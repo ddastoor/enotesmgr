@@ -72,6 +72,23 @@ export async function listChildren(parentId) {
     return out;
 }
 
+// List all non-trashed children of parentId with sync metadata fields.
+// Returns [{id,name,mimeType,appProperties,modifiedTime,size,md5Checksum}].
+export async function listChildrenForSync(parentId) {
+    const out = [];
+    let pageToken = null;
+    do {
+        const q = `'${parentId}' in parents and trashed=false`;
+        let url = `${API}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,mimeType,appProperties,modifiedTime,size,md5Checksum)&pageSize=1000&spaces=${DRIVE_SPACES}`;
+        if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
+        const res = await driveFetch(url, { headers: authHeaders() });
+        const data = await res.json();
+        (data.files || []).forEach((f) => out.push(f));
+        pageToken = data.nextPageToken;
+    } while (pageToken);
+    return out;
+}
+
 export async function createFolder(name, parentId) {
     const metadata = { name, mimeType: FOLDER_MIME };
     if (parentId) metadata.parents = [parentId];

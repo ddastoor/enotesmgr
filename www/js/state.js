@@ -20,6 +20,12 @@ export const state = {
     // Used transiently to carry a freshly chosen master password between the
     // setup / reset flows and the new-user-login routine.
     pendingMasterPassword: null,
+
+    // Session-scoped trusted-device, offline, and 2FA state.
+    mode: "online",         // "online" | "offline"
+    trustedDevice: false,
+    lastSyncAt: null,
+    totpVerified: false,
 };
 
 export function filePassword() {
@@ -35,6 +41,10 @@ export function resetState() {
     state.configJson = null;
     state.settingsJson = null;
     state.pendingMasterPassword = null;
+    state.mode = "online";
+    state.trustedDevice = false;
+    state.lastSyncAt = null;
+    state.totpVerified = false;
 }
 
 export const DEFAULT_SETTINGS = { session_timeout_seconds: 300, app_theme: "Light" };
@@ -42,3 +52,7 @@ export const DEFAULT_SETTINGS = { session_timeout_seconds: 300, app_theme: "Ligh
 export const CONFIG_FILE_NAME = "config.json";
 export const SETTINGS_FILE_NAME = "settings.json";
 export const ONE_RECOVERY_LEFT_MARKER = "one-or-no-recovery-files-left-dont-ask-marker-file";
+
+export const DEFAULT_OFFLINE_TTL_DAYS = 30;
+export const MAX_FAILED_MASTER_ATTEMPTS = 10;
+export const MAX_FAILED_TOTP_ATTEMPTS = 5;

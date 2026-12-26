@@ -211,6 +211,7 @@ const { pathToFileURL } = require("url");
         await onMain(mp);
         await mp.selectOption("#file-select", "bank");
         await mp.waitForFunction(() => document.querySelector("#editor").textContent.includes("PIN"));
+        await mp.click("#btn-edit-toggle");
         await mp.evaluate(() => {
             document.querySelector("#editor").innerHTML = `<span class="media-embed"><img style="width:60px;height:60px;display:block" src='data:image/png,x" onerror="window.opener.__pwned=1'></span>`;
         });

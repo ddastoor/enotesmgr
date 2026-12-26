@@ -78,7 +78,7 @@ function cli(args, input, driveFile) {
     });
     const open = async (name, pw) => {
         await page.selectOption("#file-select", name);
-        if (await modal(page, "save the current note").count()) await clickModal(page, "save the current note", "No");
+        if (await modal(page, "Unsaved changes").count()) await clickModal(page, "Unsaved changes", "Discard");
         if (pw) { const m = modal(page, "is a sensitive note"); await m.waitFor(); await fillPw(m, pw); await clickModal(page, "is a sensitive note", "Unlock"); }
         await waitSel(name); await status();
     };
@@ -179,12 +179,14 @@ function cli(args, input, driveFile) {
         if (n.view !== "editor") ok(await page.isDisabled("#tb-save"), `'${nameInB(n)}': Save disabled, as for any upload`);
     }
     await open("s-text", "SecretText1");
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" edited in B");
     await page.click("#tb-save"); await status();
     const st = fileByName("s-text"), outer = C.decryptData(st.content, fpB);
     ok(outer.startsWith(PREFIX) && C.decryptData(outer.slice(PREFIX.length), "SecretText1").includes("edited in B") && st.appProperties.Sensitive === "yes",
         "an imported sensitive note edited and saved in B: still locked with its note password");
     await open("rich");
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" more");
     await page.click("#tb-save"); await status();
     ok(C.decryptData(fileByName("rich").content, fpB).includes("more"), "an imported normal note edited and saved in B");

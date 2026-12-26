@@ -95,14 +95,15 @@ const WASM_PROBE = `
     await openSearch(page);
     await page.fill(".search-input", "ban"); await page.press(".search-input", "Enter"); await page.keyboard.press("Enter"); await status();
     ok(await page.inputValue("#file-select") === "bank", "search selects the note");
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" extra");
     await page.click("#tb-new");
     await modal(page, "Enter a name").locator("input").fill("second");
     await clickModal(page, "Enter a name", "OK");
-    await clickModal(page, "save the current note", "Yes"); await status();
+    await clickModal(page, "Unsaved changes", "Save"); await status();
     await page.waitForFunction(() => document.querySelector("#file-select").value === "second");
     await page.selectOption("#file-select", "bank"); await status();
-    ok((await page.textContent("#editor")).includes("extra"), "New with unsaved edits offers to save, and Yes saves");
+    ok((await page.textContent("#editor")).includes("extra"), "New with unsaved edits offers to save, and Save saves");
     await page.selectOption("#file-select", "notes.txt"); await status();
     await page.click("#tb-delete");
     await clickModal(page, "cannot be undone", "OK"); await status();
@@ -110,40 +111,42 @@ const WASM_PROBE = `
 
     console.log("C2. Save prompt when switching notes from the dropdown");
     const editorText = () => page.textContent("#editor");
-    const typeInBank = async (t) => { await page.selectOption("#file-select", "bank"); await status(); await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(t); };
-    // Yes -> saved
+    const typeInBank = async (t) => { await page.selectOption("#file-select", "bank"); await status(); await page.click("#btn-edit-toggle"); await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(t); };
+    // Save -> saved
     await typeInBank(" YES1");
     await page.selectOption("#file-select", "second");
-    await clickModal(page, "save the current note", "Yes"); await status();
-    ok(await page.inputValue("#file-select") === "second", "Yes: switches to the picked note");
+    await clickModal(page, "Unsaved changes", "Save"); await status();
+    ok(await page.inputValue("#file-select") === "second", "Save: switches to the picked note");
     await page.selectOption("#file-select", "bank"); await status();
-    ok((await editorText()).includes("YES1"), "Yes: edits were saved");
-    // No -> discarded
+    ok((await editorText()).includes("YES1"), "Save: edits were saved");
+    // Discard -> discarded
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" NO2");
     await page.selectOption("#file-select", "second");
-    await clickModal(page, "save the current note", "No"); await status();
+    await clickModal(page, "Unsaved changes", "Discard"); await status();
     await page.selectOption("#file-select", "bank"); await status();
-    ok(!(await editorText()).includes("NO2"), "No: edits were discarded");
+    ok(!(await editorText()).includes("NO2"), "Discard: edits were discarded");
     // Cancel -> stay, dropdown reverted, edits kept
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" CANCEL3");
     await page.selectOption("#file-select", "second");
-    await clickModal(page, "save the current note", "Cancel");
+    await clickModal(page, "Unsaved changes", "Cancel");
     ok(await page.inputValue("#file-select") === "bank" && (await editorText()).includes("CANCEL3"), "Cancel: stays on the note, dropdown put back, edits kept");
     // via search -> same prompt
     await openSearch(page);
     await page.fill(".search-input", "second"); await page.press(".search-input", "Enter"); await page.keyboard.press("Enter");
-    await clickModal(page, "save the current note", "Yes"); await status();
+    await clickModal(page, "Unsaved changes", "Save"); await status();
     await page.selectOption("#file-select", "bank"); await status();
-    ok((await editorText()).includes("CANCEL3"), "search selection gets the same prompt (Yes saved)");
+    ok((await editorText()).includes("CANCEL3"), "search selection gets the same prompt (Save saved)");
     // no unsaved edits -> no prompt
     await page.selectOption("#file-select", "second"); await status();
     await page.waitForTimeout(300);
-    ok(await modal(page, "save the current note").count() === 0 && await page.inputValue("#file-select") === "second", "no edits: switches without a prompt");
+    ok(await modal(page, "Unsaved changes").count() === 0 && await page.inputValue("#file-select") === "second", "no edits: switches without a prompt");
     // uploaded file (not "new") -> no prompt
     await page.selectOption("#file-select", "photo.png"); await status();
     await page.selectOption("#file-select", "bank"); await status();
     await page.waitForTimeout(300);
-    ok(await modal(page, "save the current note").count() === 0, "switching away from an uploaded file: no prompt");
+    ok(await modal(page, "Unsaved changes").count() === 0, "switching away from an uploaded file: no prompt");
 
     console.log("D. Settings / shortcuts / menu");
     await page.click("#btn-settings");

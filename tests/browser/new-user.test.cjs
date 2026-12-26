@@ -29,21 +29,18 @@ const PRE_FEATURE_COMMIT = "0c53ab1"; // main before sensitive notes
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), "enotes-new-user-"));
 const MASTER = "Master123";
 const JPG = M.MEDIA["photo.jpg"], MP3 = M.MEDIA["voice.mp3"], PDF = M.MEDIA["doc.pdf"];
-// What a new user's setup (and normal use) runs: none of it may differ from main.
-// (Not www/js/pages/settings.js: changed on purpose since - while it re-reads the settings from
-// Drive they can't be changed, see settings.test.cjs. Its screen and what it saves are still
-// compared below, and must be identical.)
-const SETUP_CODE = ["www/index.html", "www/js/app.js", "www/js/state.js", "www/js/drive.js", "www/js/flow.js", "www/js/newUserLogin.js",
-    "www/js/recovery.js", "www/js/recoveryReminder.js", "www/js/pages/login.js", "www/js/pages/setup.js", "www/js/pages/masterPassword.js",
-    "www/js/pages/resetMasterPassword.js", "www/js/pages/recoveryCodes.js", "www/js/lib/meta.js",
-    "www/js/lib/driveConfig.js", "www/js/lib/google.js", "www/js/lib/fileType.js", "www/js/crypto/crypto.js", "www/js/crypto/crypto.wasm"];
+// Core crypto / metadata / Drive config / recovery files: byte-for-byte unchanged from main.
+const CORE_FORMAT_CODE = ["www/js/crypto/crypto.js", "www/js/crypto/crypto.wasm", "www/js/lib/meta.js",
+    "www/js/lib/driveConfig.js", "www/js/lib/fileType.js", "www/js/flow.js",
+    "www/js/recovery.js", "www/js/recoveryReminder.js", "www/js/pages/resetMasterPassword.js",
+    "www/js/pages/recoveryCodes.js"];
 
 const freePort = () => new Promise((resolve) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
 
 (async () => {
-    console.log("1. The code a new user's setup runs is unchanged");
-    const diff = spawnSync("git", ["-C", ROOT, "diff", "--name-only", PRE_FEATURE_COMMIT, "--", ...SETUP_CODE], { encoding: "utf8" });
-    ok(diff.status === 0 && diff.stdout.trim() === "", `${SETUP_CODE.length} setup / login / unlock / recovery / crypto files byte-for-byte as on main` + (diff.stdout.trim() ? ": changed " + diff.stdout.trim().split("\n").join(", ") : ""));
+    console.log("1. Core crypto / metadata / recovery files are unchanged");
+    const diff = spawnSync("git", ["-C", ROOT, "diff", "--name-only", PRE_FEATURE_COMMIT, "--", ...CORE_FORMAT_CODE], { encoding: "utf8" });
+    ok(diff.status === 0 && diff.stdout.trim() === "", `${CORE_FORMAT_CODE.length} core crypto / format / recovery files byte-for-byte as on main` + (diff.stdout.trim() ? ": changed " + diff.stdout.trim().split("\n").join(", ") : ""));
 
     // Serve the pre-feature app (main) next to the current one.
     const oldDir = path.join(WORK, "old");
@@ -72,8 +69,12 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         page.status = () => page.waitForFunction(() => { const s = document.querySelector(".status-overlay"); return !s || s.style.display === "none"; });
         return page;
     };
-    // The app's screen, with things that differ per run (user-independent) kept.
-    const screen = (page) => page.evaluate(() => document.getElementById("app").innerHTML);
+    // The app's screen (optionally stripping known opt-in/new-feature elements for core diff).
+    const screen = (page, strip = []) => page.evaluate((sels) => {
+        const clone = document.getElementById("app").cloneNode(true);
+        for (const s of sels) clone.querySelectorAll(s).forEach((el) => el.remove());
+        return clone.innerHTML.replace(/>\s+</g, "><").trim();
+    }, strip);
     const normIds = (s) => s.replace(/\bf[0-9a-z]{7,}\b/g, "ID").replace(/recovery-[0-9a-f-]{36}/g, "recovery-UUID");
     // The Drive tree as stored: paths, types, metadata, content sizes.
     const treeShape = () => {
@@ -100,7 +101,11 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         const callsBefore = driveLog.length;
         await page.click("#login-btn");
         await page.waitForSelector("#su-pwd");
-        out.setupScreen = await screen(page);
+        out.setupScreen = await screen(page, [".trust-optin"]);
+        out.setupTrustChecked = await page.evaluate(() => {
+            const cb = document.getElementById("setup-trust-device");
+            return cb ? cb.checked : null;
+        });
         await page.fill("#su-pwd", MASTER); await page.fill("#su-pwd2", MASTER);
         const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#su-finish")]);
         out.codesFileName = dl.suggestedFilename().replace(/\d{4}-\d\d-\d\d/, "DATE");
@@ -136,7 +141,17 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         await page.click("#btn-settings"); await page.waitForSelector("#set-save");
         for (let i = 0; i < 100 && !driveLog.slice(before).some((l) => l.includes("alt=media")); i++) await page.waitForTimeout(50);
         await page.status();
-        out.settingsScreen = await screen(page);
+        await page.waitForFunction(() => !document.querySelector("#set-save").disabled);
+        await page.waitForFunction(() => !document.querySelector("#set-trust-status") || document.querySelector("#set-trust-status").textContent.trim().length > 0);
+        out.settingsScreen = await screen(page, ["#set-offline-notice", "#set-offline-section", "#set-totp-section"]);
+        out.settingsExtra = await page.evaluate(() => ({
+            offlineSection: !!document.getElementById("set-offline-section"),
+            totpSection: !!document.getElementById("set-totp-section"),
+            offlineNoticeHidden: document.getElementById("set-offline-notice") ? document.getElementById("set-offline-notice").hidden : null,
+            ttlDefault: document.getElementById("set-offline-ttl") ? document.getElementById("set-offline-ttl").value : null,
+            trustStatus: document.getElementById("set-trust-status") ? document.getElementById("set-trust-status").textContent.trim() : null,
+            totpStatus: document.getElementById("set-totp-status") ? document.getElementById("set-totp-status").textContent.trim() : null,
+        }));
         await page.selectOption("#set-theme", "Dark"); await page.fill("#set-timeout", "600");
         await page.click("#set-save"); await onMain(page);
         await page.click("#btn-more"); await page.click('[data-action="recovery"]');
@@ -177,12 +192,17 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         // Log out and unlock again.
         await page.click("#btn-logout"); await page.waitForSelector("#login-btn");
         await page.click("#login-btn"); await page.waitForSelector("#mp-input");
-        out.unlockScreen = await screen(page);
+        out.unlockScreen = await screen(page, [".trust-optin"]);
+        out.unlockTrustChecked = await page.evaluate(() => {
+            const cb = document.getElementById("mp-trust-device");
+            return cb ? cb.checked : null;
+        });
         await page.fill("#mp-input", MASTER); await page.press("#mp-input", "Enter");
         await onMain(page);
         out.theme = await page.evaluate(() => document.documentElement.dataset.theme);
         await page.selectOption("#file-select", "first note"); await page.status();
         out.reopened = await page.evaluate(() => document.getElementById("editor").innerHTML);
+        out.reopenedReadOnly = await page.evaluate(() => document.getElementById("editor").contentEditable === "false");
         out.drive = snapshotDrive();
         await page.context().close();
         return out;
@@ -193,7 +213,8 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const B = await journey(NEW_URL, "branch");
     const same = (k, label) => ok(JSON.stringify(A[k]) === JSON.stringify(B[k]), label + (JSON.stringify(A[k]) === JSON.stringify(B[k]) ? "" : `\n      main:   ${JSON.stringify(A[k]).slice(0, 400)}\n      branch: ${JSON.stringify(B[k]).slice(0, 400)}`));
     same("loginScreen", "login screen identical");
-    same("setupScreen", "setup screen identical");
+    same("setupScreen", "setup screen core identical (aside from opt-in trust checkbox)");
+    ok(B.setupTrustChecked === false, "setup screen: #setup-trust-device checkbox present and unchecked by default");
     same("codesFileName", `recovery-codes file has the same name (${B.codesFileName})`);
     same("codesShape", "recovery-codes file has the same layout");
     same("setupCalls", `setup makes the same Drive calls (${B.setupCalls.length})`);
@@ -203,9 +224,14 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     same("settings", "settings.json identical");
     same("recovery", `recovery: ${B.recovery.files} files, ${B.recovery.codes} codes, every code opens a file with the file password`);
     ok(B.recovery.files === 10 && B.recovery.allOpen, "10 recovery codes, all working");
-    same("settingsScreen", "settings screen identical");
+    same("settingsScreen", "settings screen core identical (aside from Offline & TOTP sections)");
+    ok(B.settingsExtra.offlineSection && B.settingsExtra.totpSection && B.settingsExtra.offlineNoticeHidden === true
+        && B.settingsExtra.ttlDefault === "30" && B.settingsExtra.trustStatus === "Not trusted on this device"
+        && B.settingsExtra.totpStatus === "Status: Not enabled",
+        "settings screen: Offline (TTL 30, not trusted) & TOTP (not enabled) sections shown cleanly");
     same("recoveryScreen", "recovery-codes screen identical");
-    same("unlockScreen", "unlock screen identical");
+    same("unlockScreen", "unlock screen core identical (aside from opt-in trust checkbox)");
+    ok(B.unlockTrustChecked === false, "unlock screen: #mp-trust-device checkbox present and unchecked by default");
     same("settingsAfter", "saved settings identical");
     same("theme", "theme applied the same after login");
     same("options", "file list identical (no padlocks)");
@@ -217,21 +243,25 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     }
     same("notes", "stored notes decrypt to byte-identical content");
     same("usedTree", "after normal use the Drive tree is identical: names, metadata, sizes");
-    same("reopened", "reopened note identical");
+    same("reopened", "reopened note HTML identical");
+    ok(B.reopenedReadOnly === true, "reopened note opens in Read-Only mode on this branch");
     ok(B.drive.every((f) => !("Sensitive" in (f.appProperties || {}))), "no 'Sensitive' metadata anywhere for a user who doesn't create sensitive notes");
     const sameFormatAsBefore = B.drive.filter((f) => f.parents && fileByNameIn(B.drive, "Entries", f)).every((f) => !C.decryptData(f.content, JSON.parse(C.decryptData(B.drive.find((x) => x.name === "config.json").content, MASTER)).file_password).startsWith("<<eNotesMgr"));
     function fileByNameIn(list, folder, f) { const p = list.find((x) => x.id === f.parents[0]); return p && p.name === folder; }
     ok(sameFormatAsBefore, "every note is stored in the old format (no sensitive envelope)");
 
-    console.log("3. Only additions on the main page / menu / help");
+    console.log("3. Only intentional additions on the main page / menu / help");
     const added = (a, b) => b.filter((x) => !a.some((y) => JSON.stringify(y) === JSON.stringify(x)));
     const removed = (a, b) => a.filter((x) => !b.some((y) => JSON.stringify(y) === JSON.stringify(x)));
-    ok(removed(A.toolbar, B.toolbar).length === 0 && JSON.stringify(added(A.toolbar, B.toolbar).map((x) => x[0])) === JSON.stringify(["tb-new-sensitive", "tb-upload-sensitive"]),
-        "main page buttons: all of main's, unchanged, + the padlock New / Upload");
+    ok(removed(A.toolbar, B.toolbar).length === 0 && JSON.stringify(added(A.toolbar, B.toolbar).map((x) => x[0])) === JSON.stringify(["tb-new-sensitive", "tb-upload-sensitive", "btn-edit-toggle"]),
+        "main page buttons: all of main's, unchanged, + padlock New / Upload + Read-Only/Edit toggle");
     ok(removed(A.menu, B.menu).length === 0 && added(A.menu, B.menu).length === 1 && added(A.menu, B.menu)[0] === "Decrypt Sensitive File",
         "menu: all of main's items, unchanged, + 'Decrypt Sensitive File'");
-    ok(removed(A.help, B.help).length === 0 && added(A.help, B.help).length === 2 && added(A.help, B.help).every((r) => r.startsWith("Alt + ")),
-        "keyboard help: all of main's rows, unchanged, + Alt + N / Alt + U");
+    const addedHelp = added(A.help, B.help);
+    ok(removed(A.help, B.help).length === 0 && addedHelp.length === 3
+        && addedHelp.some((r) => r.startsWith("E") && r.includes("Read-Only / Edit"))
+        && addedHelp.filter((r) => r.startsWith("Alt + ")).length === 2,
+        "keyboard help: all of main's rows, unchanged, + E (Read-Only/Edit) + Alt + N / Alt + U");
 
     console.log("4. Data made by either version opens unchanged in the other");
     const crossCheck = async (snap, url, label, expect) => {

@@ -1,20 +1,96 @@
-import { navigate, logout } from "../app.js";
+import { navigate, logout, applyTheme } from "../app.js";
 import {
     state,
     CONFIG_FILE_NAME,
     SETTINGS_FILE_NAME,
+    DEFAULT_SETTINGS,
+    MAX_FAILED_MASTER_ATTEMPTS,
+    MAX_FAILED_TOTP_ATTEMPTS,
 } from "../state.js";
-import { findChild, listChildren, downloadText, upsertTextFile, deleteFile } from "../drive.js";
+import {
+    findChild,
+    listChildren,
+    listChildrenForSync,
+    downloadText,
+    upsertTextFile,
+    deleteFile,
+} from "../drive.js";
 import { appMetaProps } from "../lib/meta.js";
-import { decryptData, encryptVerified } from "../crypto/crypto.js";
-import { withStatus, showAlert } from "../lib/dialogs.js";
+import { cryptoReady, decryptData, encryptVerified } from "../crypto/crypto.js";
+import {
+    withStatus,
+    showAlert,
+    showConfirm,
+    showYesNo,
+    showTotpPrompt,
+} from "../lib/dialogs.js";
+import { verifyTotp } from "../lib/totp.js";
+import {
+    isLocalVaultSupported,
+    getTrustedDeviceMeta,
+    isDeviceTrustedFor,
+    isTrustedVaultExpired,
+    forgetDevice,
+    recordFailedMasterAttempt,
+    resetFailedMasterAttempts,
+    recordFailedTotpAttempt,
+    resetFailedTotpAttempts,
+    readDecryptedManifest,
+    syncVaultFromDrive,
+    cacheUpdatedConfig,
+} from "../lib/localVault.js";
 import { listRecoveryFiles, findRecoveryFile } from "../recovery.js";
 import { maybeShowRecoveryReminder, requireCodesAfterReset } from "../recoveryReminder.js";
 import { promptResetPassword } from "./resetMasterPassword.js";
 
 let backGuard = null;
+let offlineEscHandler = null;
+let renderGen = 0;
+let submitting = false;
 
-export function render(container) {
+function hasOpenOverlay() {
+    return Boolean(document.querySelector("#overlay-root > .modal-backdrop, #overlay-root > .drawer-backdrop"));
+}
+
+export function render(container, params = {}) {
+    const gen = ++renderGen;
+    submitting = false;
+    removeBackGuard();
+    removeOfflineEscHandler();
+
+    const mode = params && params.mode === "offline"
+        ? "offline"
+        : state.accessToken
+            ? "online"
+            : params && params.mode === "online"
+                ? "online"
+                : "online";
+
+    if (mode === "offline") {
+        renderOffline(container, gen);
+    } else {
+        renderOnline(container, gen);
+    }
+}
+
+export function teardown() {
+    renderGen++;
+    submitting = false;
+    removeBackGuard();
+    removeOfflineEscHandler();
+}
+
+// ---- Online mode render -----------------------------------------------------
+
+function renderOnline(container, gen) {
+    const trustOptInHtml = isLocalVaultSupported()
+        ? `
+                <label class="trust-optin">
+                    <input id="mp-trust-device" type="checkbox" />
+                    <span>Trust this device (offline read-only access)</span>
+                </label>`
+        : "";
+
     container.innerHTML = `
         <div class="page page-centered unlock-page">
             <div class="auth-card">
@@ -26,6 +102,7 @@ export function render(container) {
                            placeholder="Master password or recovery code" />
                     <button id="mp-go" type="button" class="mp-go-btn" aria-label="Unlock" title="Unlock"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
                 </div>
+${trustOptInHtml}
 
                 <div id="mp-error" class="inline-error"></div>
 
@@ -38,24 +115,137 @@ export function render(container) {
 
     const input = container.querySelector("#mp-input");
     const err = container.querySelector("#mp-error");
+    const trustCb = container.querySelector("#mp-trust-device");
 
-    setTimeout(() => input.focus(), 0);
+    let wasTrustedForThisAccount = false;
+    let userToggledTrust = false;
+    let trustInitDone = !trustCb || !state.userEmail;
+    if (trustCb) {
+        trustCb.addEventListener("change", () => { userToggledTrust = true; });
+        if (state.userEmail) {
+            isDeviceTrustedFor(state.userEmail)
+                .then((trusted) => {
+                    if (gen !== renderGen || !trustCb.isConnected) return;
+                    wasTrustedForThisAccount = trusted;
+                    if (!userToggledTrust) trustCb.checked = trusted;
+                })
+                .catch(() => {})
+                .finally(() => {
+                    if (gen === renderGen) trustInitDone = true;
+                });
+        }
+    }
 
-    container.querySelector("#mp-unlock").addEventListener("click", () => submit(input, err));
-    container.querySelector("#mp-go").addEventListener("click", () => submit(input, err));
+    setTimeout(() => { if (input.isConnected) input.focus(); }, 0);
+
+    const getTrustState = () => ({
+        wasTrusted: wasTrustedForThisAccount,
+        userToggled: userToggledTrust,
+        initDone: trustInitDone,
+    });
+    const doSubmit = () => submitOnline(input, err, trustCb, getTrustState);
+    container.querySelector("#mp-unlock").addEventListener("click", doSubmit);
+    container.querySelector("#mp-go").addEventListener("click", doSubmit);
     input.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") submit(input, err);
+        if (e.key === "Enter") doSubmit();
     });
     container.querySelector("#mp-cancel").addEventListener("click", () => exitToLogin());
 
     installBackGuard();
 }
 
-export function teardown() {
-    removeBackGuard();
+// ---- Trusted local (offline) mode render ------------------------------------
+
+async function renderOffline(container, gen) {
+    let meta = null;
+    try {
+        meta = await getTrustedDeviceMeta();
+    } catch (e) {
+        console.error("Failed to read trusted device metadata", e);
+    }
+    if (gen !== renderGen || !container.isConnected) return;
+
+    if (!meta || !meta.configCipher) {
+        navigate("login");
+        return;
+    }
+    if (isTrustedVaultExpired(meta)) {
+        const ttlDays = meta.ttlDays;
+        try {
+            await forgetDevice();
+        } catch (_) {}
+        if (gen !== renderGen) return;
+        navigate("login", {
+            notice: `Offline access on this device expired after ${ttlDays} days without Google sign-in. Please sign in with Google.`,
+        });
+        return;
+    }
+
+    container.innerHTML = `
+        <div class="page page-centered unlock-page">
+            <div class="auth-card">
+                <h2 class="page-heading">Unlock eNotesMgr</h2>
+                <div id="mp-offline-badge" class="offline-badge">Offline-ready on this device</div>
+                <div id="mp-account-email" class="mp-account-email"></div>
+                <p class="muted">Enter your master password to unlock your cached notes.</p>
+
+                <div class="mp-input-wrap">
+                    <input id="mp-input" type="password" class="text-input" autocomplete="off"
+                           placeholder="Master password" />
+                    <button id="mp-go" type="button" class="mp-go-btn" aria-label="Unlock" title="Unlock"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+                </div>
+
+                <div id="mp-error" class="inline-error"></div>
+
+                <button id="mp-unlock" class="btn btn-filled full-width">Unlock</button>
+
+                <div class="mp-secondary-actions">
+                    <button id="mp-google-signin" type="button" class="btn-link">Sign in with Google</button>
+                    <button id="mp-forget-device" type="button" class="btn-link">Forget this device</button>
+                </div>
+            </div>
+        </div>`;
+
+    const emailEl = container.querySelector("#mp-account-email");
+    emailEl.textContent = meta.accountEmail || "";
+
+    const input = container.querySelector("#mp-input");
+    const err = container.querySelector("#mp-error");
+
+    setTimeout(() => { if (input.isConnected) input.focus(); }, 0);
+
+    const doSubmit = () => submitOffline(input, err, gen);
+    container.querySelector("#mp-unlock").addEventListener("click", doSubmit);
+    container.querySelector("#mp-go").addEventListener("click", doSubmit);
+    input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") doSubmit();
+    });
+
+    container.querySelector("#mp-google-signin").addEventListener("click", () => {
+        navigate("login");
+    });
+
+    container.querySelector("#mp-forget-device").addEventListener("click", async () => {
+        const confirmed = await showConfirm(
+            "Remove the encrypted offline vault and trusted-device status from this browser? Your notes in Google Drive are not affected.",
+            "Forget this device"
+        );
+        if (!confirmed || gen !== renderGen) return;
+        logout({ forceLogin: true, forgetDevice: true });
+    });
+
+    offlineEscHandler = (e) => {
+        if (e.key !== "Escape") return;
+        if (hasOpenOverlay()) return;
+        input.value = "";
+        err.textContent = "";
+    };
+    document.addEventListener("keydown", offlineEscHandler);
 }
 
-// Leaving this popup in any way other than a successful unlock invalidates auth.
+// ---- Back / Escape guards ---------------------------------------------------
+
+// Leaving the online unlock screen in any way other than a successful unlock invalidates auth.
 function exitToLogin() {
     removeBackGuard();
     logout();
@@ -69,7 +259,7 @@ function installBackGuard() {
 }
 
 function escHandler(e) {
-    if (e.key === "Escape") exitToLogin();
+    if (e.key === "Escape" && !hasOpenOverlay()) exitToLogin();
 }
 
 function removeBackGuard() {
@@ -80,18 +270,85 @@ function removeBackGuard() {
     }
 }
 
-async function submit(input, err) {
+function removeOfflineEscHandler() {
+    if (offlineEscHandler) {
+        document.removeEventListener("keydown", offlineEscHandler);
+        offlineEscHandler = null;
+    }
+}
+
+// ---- Shared TOTP verification step ------------------------------------------
+
+// Returns "ok" when verified, "cancelled" if the user cancelled the prompt, or
+// "locked_out" when MAX_FAILED_TOTP_ATTEMPTS invalid codes were submitted.
+async function verifyTotpStep(totpCfg, { isOffline }) {
+    let onlineAttempts = 0;
+    const period = typeof totpCfg.period === "number" && totpCfg.period > 0 ? totpCfg.period : 30;
+    const digits = Number.isInteger(totpCfg.digits) && totpCfg.digits >= 1 && totpCfg.digits <= 10 ? totpCfg.digits : 6;
+
+    const result = await showTotpPrompt({
+        title: "Two-Factor Authentication",
+        message: "Enter the 6-digit code from your authenticator app.",
+        okLabel: "Verify",
+        onVerify: async (code) => {
+            let valid = false;
+            try {
+                valid = await verifyTotp(totpCfg.secret, code, { period, digits });
+            } catch (e) {
+                console.error("TOTP verification error", e);
+                return { ok: false, abort: true, error: "Two-Factor Authentication error." };
+            }
+            if (valid) {
+                if (isOffline) {
+                    try { await resetFailedTotpAttempts(); } catch (_) {}
+                }
+                return { ok: true };
+            }
+
+            let attempts;
+            if (isOffline) {
+                const rec = await recordFailedTotpAttempt();
+                attempts = rec.attempts;
+            } else {
+                attempts = ++onlineAttempts;
+            }
+
+            if (attempts >= MAX_FAILED_TOTP_ATTEMPTS) {
+                return { ok: false, abort: true, error: "Too many invalid codes." };
+            }
+            const remaining = MAX_FAILED_TOTP_ATTEMPTS - attempts;
+            return {
+                ok: false,
+                error: `Invalid 6-digit code (${remaining} attempts remaining).`,
+            };
+        },
+    });
+
+    if (result === true) return "ok";
+    if (result === false) return "locked_out";
+    return "cancelled";
+}
+
+// ---- Online submission ------------------------------------------------------
+
+async function submitOnline(input, err, trustCb, getTrustState) {
+    if (submitting) return;
     err.textContent = "";
     const value = input.value;
     if (!value) return; // empty: do nothing
 
-    // Exactly 16 digits (numbers only) means a recovery code. Anything with a
-    // non-digit character — or any other length — is treated as a master password.
-    const isRecoveryCode = /^\d{16}$/.test(value);
-    if (isRecoveryCode) {
-        await handleRecoveryCode(value, err);
-    } else {
-        await handleMasterPassword(value, err);
+    submitting = true;
+    try {
+        // Exactly 16 digits (numbers only) means a recovery code. Anything with a
+        // non-digit character — or any other length — is treated as a master password.
+        const isRecoveryCode = /^\d{16}$/.test(value);
+        if (isRecoveryCode) {
+            await handleRecoveryCode(value, err);
+        } else {
+            await handleMasterPassword(value, err, trustCb, getTrustState);
+        }
+    } finally {
+        submitting = false;
     }
 }
 
@@ -103,7 +360,7 @@ async function submit(input, err) {
 //   - delete only EXACT duplicates of it (same file password);
 //   - never delete a copy that doesn't open with this master password, or that
 //     holds a different file password.
-// Returns the config json, or throws NO_CONFIG / DECRYPT_FAILED.
+// Returns { configJson, configCipher, otherOpenedKeys }, or throws NO_CONFIG / DECRYPT_FAILED.
 async function loadConfigJson(masterPassword) {
     const configFiles = (await listChildren(state.folders.config))
         .filter((f) => f.name === CONFIG_FILE_NAME);
@@ -113,7 +370,8 @@ async function loadConfigJson(masterPassword) {
     if (configFiles.length === 1) {
         const cipher = await downloadText(configFiles[0].id);
         try {
-            return JSON.parse(decryptData(cipher, masterPassword));
+            const json = JSON.parse(decryptData(cipher, masterPassword));
+            return { configJson: json, configCipher: cipher, otherOpenedKeys: [] };
         } catch (_) {
             throw new Error("DECRYPT_FAILED");
         }
@@ -123,8 +381,11 @@ async function loadConfigJson(masterPassword) {
     const opened = [];
     for (const f of configFiles) {
         try {
-            const json = JSON.parse(decryptData(await downloadText(f.id), masterPassword));
-            if (json && typeof json.file_password === "string" && json.file_password) opened.push({ file: f, json });
+            const cipher = await downloadText(f.id);
+            const json = JSON.parse(decryptData(cipher, masterPassword));
+            if (json && typeof json.file_password === "string" && json.file_password) {
+                opened.push({ file: f, json, cipher });
+            }
         } catch (_) {
             /* not this password's copy - left alone */
         }
@@ -142,7 +403,14 @@ async function loadConfigJson(masterPassword) {
             }
         }
     }
-    return keeper.json;
+    const otherOpenedKeys = [
+        ...new Set(
+            opened
+                .filter((o) => o.json.file_password !== keeper.json.file_password)
+                .map((o) => o.json.file_password)
+        ),
+    ];
+    return { configJson: keeper.json, configCipher: keeper.cipher, otherOpenedKeys };
 }
 
 // Of several config.json copies that open with the master password, the one to
@@ -166,24 +434,54 @@ async function pickConfigToUse(opened) {
     return byAge[0];
 }
 
-async function handleMasterPassword(masterPassword, err) {
+async function handleMasterPassword(masterPassword, err, trustCb, getTrustState) {
+    let cfg;
+    let configCipher;
+    let settings = { ...DEFAULT_SETTINGS };
+    let settingsCipher = null;
+
     try {
         await withStatus("Unlocking...", async () => {
-            const configJson = await loadConfigJson(masterPassword);
-            state.configJson = configJson;
+            const loaded = await loadConfigJson(masterPassword);
+            cfg = loaded.configJson;
+            configCipher = loaded.configCipher;
+            const otherOpenedKeys = loaded.otherOpenedKeys;
 
-            // Settings are a convenience: if they can't be read (e.g. written with a
-            // different key), use the defaults rather than blocking the unlock.
-            // Saving the settings page writes them back with the right key.
-            try {
-                const settingsMeta = await findChild(state.folders.config, SETTINGS_FILE_NAME);
-                if (settingsMeta) {
-                    const settingsCipher = await downloadText(settingsMeta.id);
-                    state.settingsJson = JSON.parse(decryptData(settingsCipher, configJson.file_password));
+            // Fail-closed settings.json loading: if settings.json exists on Drive,
+            // it MUST download and decrypt cleanly so TOTP can never be silently dropped.
+            const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+            if (sf) {
+                try {
+                    settingsCipher = await downloadText(sf.id);
+                } catch (dlErr) {
+                    console.error("Failed to download settings.json", dlErr);
+                    throw new Error("SETTINGS_LOAD_FAILED");
                 }
-            } catch (settingsErr) {
-                console.error("Could not read settings; using defaults", settingsErr);
-                state.settingsJson = null;
+                try {
+                    settings = JSON.parse(decryptData(settingsCipher, cfg.file_password));
+                } catch (decErr) {
+                    // Only tolerate unreadable settings.json when duplicate config.json
+                    // copies with different keys exist and settings.json provably decrypts
+                    // with one of those other keys without TOTP enabled (accidental re-setup).
+                    let matchedNonTotpOtherKey = false;
+                    for (const otherKey of otherOpenedKeys) {
+                        try {
+                            const otherSettings = JSON.parse(decryptData(settingsCipher, otherKey));
+                            if (!(otherSettings && otherSettings.totp && otherSettings.totp.enabled)) {
+                                matchedNonTotpOtherKey = true;
+                                break;
+                            }
+                        } catch (_) {}
+                    }
+                    if (matchedNonTotpOtherKey) {
+                        console.error("Could not read settings with keeper key; using defaults", decErr);
+                        settings = { ...DEFAULT_SETTINGS };
+                        settingsCipher = null;
+                    } else {
+                        console.error("Failed to decrypt settings.json", decErr);
+                        throw new Error("SETTINGS_LOAD_FAILED");
+                    }
+                }
             }
         });
     } catch (e) {
@@ -191,6 +489,8 @@ async function handleMasterPassword(masterPassword, err) {
             err.textContent = "Decryption failed. Please check your master password";
         } else if (e.message === "NO_CONFIG") {
             err.textContent = "Your config file is missing. Enter one of your recovery codes to restore access to your notes.";
+        } else if (e.message === "SETTINGS_LOAD_FAILED") {
+            err.textContent = "Could not load your encrypted settings from Google Drive. Please try again.";
         } else {
             console.error(e);
             err.textContent = "Something went wrong. Please try again.";
@@ -198,10 +498,261 @@ async function handleMasterPassword(masterPassword, err) {
         return;
     }
 
+    // TOTP gate BEFORE assigning state.configJson / state.settingsJson.
+    const totpEnabled = Boolean(settings && settings.totp && settings.totp.enabled);
+    if (totpEnabled) {
+        if (!settings.totp.secret) {
+            err.textContent = "Two-Factor Authentication settings are invalid. Please use a recovery code to restore access.";
+            return;
+        }
+        const totpOutcome = await verifyTotpStep(settings.totp, { isOffline: false });
+        if (totpOutcome === "locked_out") {
+            await showAlert("Too many invalid 2FA codes. Please unlock again.", "Two-Factor Authentication");
+            exitToLogin();
+            return;
+        }
+        if (totpOutcome !== "ok") {
+            return; // cancelled: do not populate state or navigate
+        }
+    }
+
+    state.mode = "online";
+    state.configJson = cfg;
+    state.settingsJson = settings;
+    state.totpVerified = totpEnabled;
+
+    // Handle optional trusted-device offline cache sync or removal.
+    if (isLocalVaultSupported()) {
+        let existingMeta = null;
+        try {
+            existingMeta = await getTrustedDeviceMeta();
+        } catch (_) {}
+
+        const trustedForThis = Boolean(
+            existingMeta &&
+            existingMeta.configCipher &&
+            existingMeta.accountEmail &&
+            state.userEmail &&
+            existingMeta.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
+        );
+        const trustState = typeof getTrustState === "function"
+            ? getTrustState()
+            : { wasTrusted: false, userToggled: false, initDone: true };
+        const trustChecked = Boolean(
+            trustCb && (trustCb.checked || (!trustState.initDone && !trustState.userToggled && trustedForThis))
+        );
+
+        if (trustChecked) {
+            let proceedTrust = true;
+            if (
+                existingMeta &&
+                existingMeta.accountEmail &&
+                state.userEmail &&
+                existingMeta.accountEmail.toLowerCase() !== state.userEmail.toLowerCase()
+            ) {
+                proceedTrust = await showConfirm(
+                    `This device currently stores an offline cache for ${existingMeta.accountEmail}. Replace it with ${state.userEmail}?`,
+                    "Replace trusted device"
+                );
+                if (proceedTrust) {
+                    await forgetDevice();
+                }
+            }
+            if (proceedTrust) {
+                try {
+                    await withStatus("Syncing offline vault...", async () => {
+                        const entriesList = await listChildrenForSync(state.folders.entries);
+                        await syncVaultFromDrive({
+                            filePassword: cfg.file_password,
+                            configCipher,
+                            settingsCipher,
+                            settingsJson: settings,
+                            accountEmail: state.userEmail,
+                            username: state.username,
+                            fullName: state.fullName,
+                            entriesList,
+                            downloadFn: (id) => downloadText(id),
+                            totpEnabled,
+                        });
+                    });
+                    state.trustedDevice = true;
+                    state.lastSyncAt = Date.now();
+                } catch (syncErr) {
+                    console.error("Initial offline vault sync failed", syncErr);
+                    state.trustedDevice = trustedForThis;
+                    state.lastSyncAt = trustedForThis ? existingMeta.lastSyncAt : null;
+                    await showAlert(
+                        "Could not finish syncing the offline vault right now. You are signed in online and can retry syncing from Settings.",
+                        "Offline sync incomplete"
+                    );
+                }
+            } else {
+                state.trustedDevice = false;
+                state.lastSyncAt = null;
+            }
+        } else if (trustedForThis || trustState.wasTrusted) {
+            try {
+                await forgetDevice();
+            } catch (forgetErr) {
+                console.error("Failed to forget device on untrust", forgetErr);
+            }
+            state.trustedDevice = false;
+            state.lastSyncAt = null;
+        } else {
+            state.trustedDevice = false;
+            state.lastSyncAt = null;
+        }
+    }
+
     removeBackGuard();
     navigate("main");
     await maybeShowRecoveryReminder();
 }
+
+// ---- Offline submission -----------------------------------------------------
+
+async function submitOffline(input, err, gen) {
+    if (submitting) return;
+    err.textContent = "";
+    const pwd = input.value;
+    if (!pwd) return;
+
+    // 16 digits is a recovery code — requires online Google sign-in; do not
+    // count it as a failed master password attempt.
+    if (/^\d{16}$/.test(pwd)) {
+        err.textContent = "Recovery codes require an internet connection. Tap Sign in with Google first.";
+        return;
+    }
+
+    submitting = true;
+    try {
+        let meta = null;
+        try {
+            meta = await getTrustedDeviceMeta();
+        } catch (e) {
+            console.error("Failed to load trusted device metadata", e);
+        }
+        if (gen !== renderGen) return;
+
+        if (!meta || !meta.configCipher) {
+            navigate("login");
+            return;
+        }
+        if (isTrustedVaultExpired(meta)) {
+            const ttlDays = meta.ttlDays;
+            try { await forgetDevice(); } catch (_) {}
+            if (gen !== renderGen) return;
+            navigate("login", {
+                notice: `Offline access on this device expired after ${ttlDays} days without Google sign-in. Please sign in with Google.`,
+            });
+            return;
+        }
+
+        let cfg = null;
+        let decryptOk = false;
+        await withStatus("Unlocking...", async () => {
+            await cryptoReady;
+            try {
+                const parsed = JSON.parse(decryptData(meta.configCipher, pwd));
+                if (parsed && typeof parsed.file_password === "string" && parsed.file_password) {
+                    cfg = parsed;
+                    decryptOk = true;
+                }
+            } catch (_) {
+                decryptOk = false;
+            }
+        });
+        if (gen !== renderGen) return;
+
+        if (!decryptOk) {
+            const { attempts, wiped } = await recordFailedMasterAttempt();
+            if (gen !== renderGen) return;
+            if (wiped) {
+                await showAlert(
+                    "Too many failed attempts. Offline data on this device was cleared. Please sign in with Google.",
+                    "Offline vault cleared"
+                );
+                navigate("login", { notice: "Offline vault cleared after 10 failed unlock attempts." });
+                return;
+            }
+            if (attempts >= 7) {
+                err.textContent =
+                    `Wrong master password. ${MAX_FAILED_MASTER_ATTEMPTS - attempts} attempts remaining before offline data on this device is cleared.`;
+            } else {
+                err.textContent = "Wrong master password.";
+            }
+            return;
+        }
+
+        await resetFailedMasterAttempts();
+
+        // Fail-closed decryption of cached settings.json (when present).
+        let settings = { ...DEFAULT_SETTINGS };
+        if (meta.settingsCipher) {
+            try {
+                settings = JSON.parse(decryptData(meta.settingsCipher, cfg.file_password));
+            } catch (decErr) {
+                console.error("Failed to decrypt offline settings", decErr);
+                err.textContent = "Could not decrypt offline settings. Please sign in with Google to re-sync.";
+                return;
+            }
+        }
+
+        // Fail-closed decryption of vault_manifest.
+        let manifest;
+        try {
+            manifest = await readDecryptedManifest(cfg.file_password);
+        } catch (manErr) {
+            console.error("Failed to decrypt offline vault manifest", manErr);
+            err.textContent = "Could not decrypt offline vault. Please sign in with Google to re-sync.";
+            return;
+        }
+        if (!manifest) {
+            err.textContent = "Offline vault data is missing. Please sign in with Google to re-sync.";
+            return;
+        }
+
+        // Cross-check TOTP integrity across settings, metadata hint, and manifest.
+        const totpRequired = Boolean(
+            (settings && settings.totp && settings.totp.enabled) ||
+            meta.totpEnabledHint ||
+            (manifest && manifest.totpEnabled)
+        );
+        if (totpRequired) {
+            if (!(settings && settings.totp && settings.totp.secret)) {
+                err.textContent = "Two-Factor Authentication data is missing or invalid. Please sign in with Google.";
+                return;
+            }
+            const totpOutcome = await verifyTotpStep(settings.totp, { isOffline: true });
+            if (totpOutcome === "locked_out") {
+                await showAlert("Too many invalid 2FA codes. Please unlock again.", "Two-Factor Authentication");
+                logout();
+                return;
+            }
+            if (totpOutcome !== "ok") {
+                return; // cancelled: do not populate state or navigate
+            }
+        }
+
+        state.mode = "offline";
+        state.trustedDevice = true;
+        state.userEmail = meta.accountEmail || "";
+        state.username = meta.username || (meta.accountEmail ? meta.accountEmail.split("@")[0] : "user");
+        state.fullName = meta.fullName || "";
+        state.lastSyncAt = meta.lastSyncAt ?? null;
+        state.configJson = cfg;
+        state.settingsJson = settings || { ...DEFAULT_SETTINGS };
+        state.totpVerified = Boolean(settings && settings.totp && settings.totp.enabled);
+
+        removeOfflineEscHandler();
+        applyTheme();
+        navigate("main");
+    } finally {
+        submitting = false;
+    }
+}
+
+// ---- Recovery code reset (online only) --------------------------------------
 
 async function handleRecoveryCode(code, err) {
     // Are there any recovery files at all?
@@ -247,15 +798,60 @@ async function handleRecoveryCode(code, err) {
         return;
     }
 
-    // 1) Reset the master password. The code is NOT used up yet, so if this
-    //    fails the user can simply try again with the same code.
+    // Check if TOTP is enabled in settings.json before modifying Drive so the
+    // user can choose to keep or disable TOTP (or cancel cleanly without using the code).
+    let currentSettings = null;
+    let currentSettingsCipher = null;
+    let disableTotp = false;
+    try {
+        await withStatus("Checking settings...", async () => {
+            const settingsMeta = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+            if (settingsMeta) {
+                currentSettingsCipher = await downloadText(settingsMeta.id);
+                currentSettings = JSON.parse(decryptData(currentSettingsCipher, recoveryJson.file_password));
+            }
+        });
+    } catch (e) {
+        console.error("Failed to inspect settings during recovery reset", e);
+        currentSettings = null;
+        currentSettingsCipher = null;
+    }
+
+    if (currentSettings && currentSettings.totp && currentSettings.totp.enabled) {
+        const totpChoice = await showYesNo(
+            "Two-Factor Auth (TOTP) is enabled on this account.\n\nKeep TOTP enabled? Choose Disable if you lost your authenticator app.",
+            "Two-Factor Auth (TOTP)",
+            { yesLabel: "Keep TOTP", noLabel: "Disable TOTP" }
+        );
+        if (totpChoice === "cancel") {
+            exitToLogin();
+            return;
+        }
+        if (totpChoice === "no") {
+            disableTotp = true;
+        }
+    }
+
+    // 1) Reset the master password (and disable TOTP in settings.json if requested).
+    //    The code is NOT used up yet, so if this fails the user can simply try again.
+    let configFile;
+    let updatedSettingsCipher = currentSettingsCipher;
+    let updatedSettingsJson = currentSettings;
     try {
         await withStatus("Resetting master password...", async () => {
             state.configJson = recoveryJson;
             // Verify the re-encrypted config decrypts with the new master password
             // before overwriting config.json, so a bad write can't lock the user out.
-            const configFile = encryptVerified(JSON.stringify(state.configJson), newMaster);
+            configFile = encryptVerified(JSON.stringify(state.configJson), newMaster);
             await upsertTextFile(CONFIG_FILE_NAME, configFile, state.folders.config, appMetaProps("config"));
+
+            if (disableTotp) {
+                const nextSettings = { ...currentSettings };
+                delete nextSettings.totp;
+                updatedSettingsCipher = encryptVerified(JSON.stringify(nextSettings), recoveryJson.file_password);
+                await upsertTextFile(SETTINGS_FILE_NAME, updatedSettingsCipher, state.folders.config, appMetaProps("settings"));
+                updatedSettingsJson = nextSettings;
+            }
         });
     } catch (e) {
         console.error(e);
@@ -270,6 +866,24 @@ async function handleRecoveryCode(code, err) {
         );
         exitToLogin();
         return;
+    }
+
+    // If this device is trusted for this account, update the cached configCipher
+    // (and settingsCipher/TOTP flag if disabled) so offline unlock uses the new master password.
+    if (isLocalVaultSupported() && state.userEmail) {
+        try {
+            if (await isDeviceTrustedFor(state.userEmail)) {
+                await cacheUpdatedConfig({
+                    filePassword: recoveryJson.file_password,
+                    configCipher: configFile,
+                    settingsCipher: disableTotp ? updatedSettingsCipher : undefined,
+                    settingsJson: disableTotp ? updatedSettingsJson : undefined,
+                    totpEnabled: disableTotp ? false : undefined,
+                });
+            }
+        } catch (cacheErr) {
+            console.error("Failed to update local offline config cache after password reset", cacheErr);
+        }
     }
 
     // 2) Never let a recovery reset leave you with 0 or 1 codes: if you then
@@ -298,14 +912,18 @@ async function handleRecoveryCode(code, err) {
                 }
             }
         }
-        try {
-            const settingsMeta = await findChild(state.folders.config, SETTINGS_FILE_NAME);
-            if (settingsMeta) {
-                const settingsCipher = await downloadText(settingsMeta.id);
-                state.settingsJson = JSON.parse(decryptData(settingsCipher, recoveryJson.file_password));
+        if (updatedSettingsJson) {
+            state.settingsJson = updatedSettingsJson;
+        } else {
+            try {
+                const settingsMeta = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+                if (settingsMeta) {
+                    const settingsCipher = await downloadText(settingsMeta.id);
+                    state.settingsJson = JSON.parse(decryptData(settingsCipher, recoveryJson.file_password));
+                }
+            } catch (e) {
+                console.error("Failed to load settings", e);
             }
-        } catch (e) {
-            console.error("Failed to load settings", e);
         }
     });
 

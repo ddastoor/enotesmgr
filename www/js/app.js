@@ -5,6 +5,12 @@
 import { state, resetState, DEFAULT_SETTINGS } from "./state.js";
 import { hideStatus } from "./lib/dialogs.js";
 import { clearFileIdCache } from "./drive.js";
+import {
+    isLocalVaultSupported,
+    getTrustedDeviceMeta,
+    isTrustedVaultExpired,
+    forgetDevice,
+} from "./lib/localVault.js";
 
 import * as login from "./pages/login.js";
 import * as setup from "./pages/setup.js";
@@ -25,8 +31,11 @@ const routes = {
 };
 
 let currentPage = null;
+// Monotonic navigation/logout generation counter to drop stale async transitions.
+let navGen = 0;
 
 export function navigate(pageName, params = {}) {
+    navGen++;
     const page = routes[pageName];
     if (!page) throw new Error(`Unknown page: ${pageName}`);
 
@@ -38,7 +47,15 @@ export function navigate(pageName, params = {}) {
         stopSessionTimer();
     }
 
-    if (currentPage && currentPage.teardown) currentPage.teardown();
+    const prevPage = currentPage;
+    currentPage = null;
+    if (prevPage && prevPage.teardown) {
+        try {
+            prevPage.teardown();
+        } catch (e) {
+            console.error("Page teardown error", e);
+        }
+    }
     hideStatus();
 
     applyTheme();
@@ -57,11 +74,61 @@ export function applyTheme() {
     document.documentElement.dataset.theme = theme === "Dark" ? "dark" : "light";
 }
 
+// ---- Trusted device routing helper -----------------------------------------
+
+async function routeAfterVaultCheck(gen, fallbackNotice = "", { skipPlainLogin = false } = {}) {
+    let meta = null;
+    try {
+        meta = await getTrustedDeviceMeta();
+    } catch (e) {
+        console.error("Failed to read trusted device metadata", e);
+    }
+    if (gen !== navGen) return;
+
+    if (!meta || !meta.configCipher) {
+        if (skipPlainLogin && !fallbackNotice) return;
+        navigate("login", fallbackNotice ? { notice: fallbackNotice } : {});
+        return;
+    }
+
+    if (isTrustedVaultExpired(meta)) {
+        const ttlDays = meta.ttlDays;
+        try {
+            await forgetDevice();
+        } catch (e) {
+            console.error("Failed to clear expired offline vault", e);
+        }
+        if (gen !== navGen) return;
+        navigate("login", {
+            notice: `Offline access on this device expired after ${ttlDays} days without Google sign-in. Please sign in with Google.`,
+        });
+        return;
+    }
+
+    navigate("masterPassword", { mode: "offline" });
+}
+
 // ---- Logout -----------------------------------------------------------------
 
-// Invalidate the session silently: drop the token, clear all browser storage,
-// and return to login. Does NOT revoke the Google grant.
-export function logout() {
+// Invalidate the session silently: drop the token, clear local/session storage,
+// and route to offline unlock (if this device is trusted and unexpired) or login.
+// Does NOT revoke the Google grant and preserves IndexedDB unless forgetDevice is true.
+export function logout(options = {}) {
+    const opts = options || {};
+    const gen = ++navGen;
+
+    // Tear down the active page first (before clearing state) so guards such as
+    // beforeunload/popstate are always removed and inactivity auto-logout is never blocked.
+    const prevPage = currentPage;
+    currentPage = null;
+    if (prevPage && prevPage.teardown) {
+        try {
+            prevPage.teardown();
+        } catch (e) {
+            console.error("Page teardown error during logout", e);
+        }
+    }
+
     stopSessionTimer();
     resetState();
     clearFileIdCache();
@@ -71,11 +138,29 @@ export function logout() {
     // (The status spinner is kept: it is reused, and navigate() hides it.)
     document.querySelectorAll("#overlay-root > .modal-backdrop, #overlay-root > .drawer-backdrop")
         .forEach((el) => el.remove());
+    const container = document.getElementById("app");
+    if (container) container.innerHTML = "";
+    hideStatus();
     try {
         localStorage.clear();
         sessionStorage.clear();
     } catch (_) {}
-    navigate("login");
+
+    const noticeParams = opts.notice ? { notice: opts.notice } : {};
+    if (opts.forgetDevice) {
+        forgetDevice()
+            .catch((e) => console.error("Failed to forget device on logout", e))
+            .finally(() => {
+                if (gen !== navGen) return;
+                navigate("login", noticeParams);
+            });
+        return;
+    }
+    if (opts.forceLogin || !isLocalVaultSupported()) {
+        navigate("login", noticeParams);
+        return;
+    }
+    routeAfterVaultCheck(gen, opts.notice || "");
 }
 
 // ---- Inactivity session timeout --------------------------------------------
@@ -87,6 +172,9 @@ export function logout() {
 // activity, and the page becoming visible / focused / restored again, first
 // checks how long it has really been since the last activity and logs out if
 // the timeout has passed.
+
+const MIN_TIMEOUT_SECONDS = 60;
+const MAX_TIMEOUT_SECONDS = 3600;
 
 let timerId = null;
 let suspendCount = 0;
@@ -101,7 +189,10 @@ const wakeEvents = [
 
 function timeoutSeconds() {
     const s = state.settingsJson && state.settingsJson.session_timeout_seconds;
-    return Number.isFinite(s) ? s : DEFAULT_SETTINGS.session_timeout_seconds;
+    if (typeof s === "number" && Number.isFinite(s)) {
+        return Math.min(MAX_TIMEOUT_SECONDS, Math.max(MIN_TIMEOUT_SECONDS, s));
+    }
+    return DEFAULT_SETTINGS.session_timeout_seconds;
 }
 
 function isExpired() {
@@ -154,6 +245,7 @@ function startSessionTimer() {
 function stopSessionTimer() {
     if (timerId) clearTimeout(timerId);
     timerId = null;
+    suspendCount = 0;
     sessionActive = false;
     activityEvents.forEach((ev) => document.removeEventListener(ev, onActivity));
     wakeEvents.forEach(([target, ev]) => target.removeEventListener(ev, onWake));
@@ -189,9 +281,19 @@ function isFramed() {
     }
 }
 
+async function boot() {
+    if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("./sw.js").catch(() => {});
+    }
+    navigate("login", { skipOfflineCheck: true });
+    if (!isLocalVaultSupported()) return;
+    const gen = navGen;
+    await routeAfterVaultCheck(gen, "", { skipPlainLogin: true });
+}
+
 if (isFramed()) {
     document.body.textContent =
         "For your security, eNotesMgr can't be shown inside another website. Open it directly in its own tab.";
 } else {
-    navigate("login");
+    boot();
 }

@@ -3,17 +3,44 @@
 // sign-in (GIS), and page helpers. No real Google account is ever touched.
 // Each suite is run as: node <suite>.test.cjs <baseUrl>  (see ../../run-all.mjs)
 const { chromium } = require("playwright");
+const crypto = require("crypto");
 const fs = require("fs");
 
 const BASE = process.argv[2];
 const FOLDER = "application/vnd.google-apps.folder";
 
 // ---------------- fake Google Drive ----------------
-const drive = new Map(); // id -> {id,name,mimeType,parents,appProperties,content}
+const drive = new Map(); // id -> {id,name,mimeType,parents,appProperties,content,modifiedTime,size,md5Checksum}
+drive.offline = false;
+drive.gisOffline = false;
+drive.userEmail = "tester@gmail.com";
+drive.displayName = "Test User";
+drive.failSettingsDownload = false;
+
 let idc = 0;
+let lastModMs = 0;
 const newId = () => "f" + (++idc).toString(36) + Math.random().toString(36).slice(2, 8);
+const nextModifiedTime = () => {
+    const now = Date.now();
+    lastModMs = now > lastModMs ? now : lastModMs + 1;
+    return new Date(lastModMs).toISOString();
+};
+const contentSize = (c) => String(Buffer.byteLength(c || "", "utf8"));
+const contentMd5 = (c) => crypto.createHash("md5").update(c || "", "utf8").digest("hex");
+function stampMeta(f) {
+    f.modifiedTime = nextModifiedTime();
+    f.size = contentSize(f.content);
+    f.md5Checksum = contentMd5(f.content);
+    return f;
+}
 const children = (pid) => [...drive.values()].filter((f) => f.parents.includes(pid));
-const pub = (f) => ({ id: f.id, name: f.name, mimeType: f.mimeType, appProperties: f.appProperties });
+const pub = (f, fields = "") => {
+    const out = { id: f.id, name: f.name, mimeType: f.mimeType, appProperties: f.appProperties };
+    if (fields.includes("modifiedTime")) out.modifiedTime = f.modifiedTime || nextModifiedTime();
+    if (fields.includes("size")) out.size = f.size !== undefined ? String(f.size) : contentSize(f.content);
+    if (fields.includes("md5Checksum")) out.md5Checksum = contentMd5(f.content);
+    return out;
+};
 function delTree(id) { children(id).forEach((c) => delTree(c.id)); drive.delete(id); }
 function folderByName(name) { return [...drive.values()].find((f) => f.name === name && f.mimeType === FOLDER); }
 function parseMultipart(body, ctype) {
@@ -27,6 +54,7 @@ function parseMultipart(body, ctype) {
 let driveCalls = 0;
 const driveLog = []; // every Drive request (method + decoded URL)
 async function driveRoute(route) {
+    if (drive.offline) return route.abort("internetdisconnected");
     driveCalls++;
     const req = route.request();
     driveLog.push(req.method() + ' ' + decodeURIComponent(req.url()));
@@ -46,9 +74,10 @@ async function driveRoute(route) {
     if (global.failDeletes && m === "DELETE") return json({ error: "injected failure" }, 500);
     const p = url.pathname;
     let mm;
-    if (p === "/drive/v3/about") return json({ user: { emailAddress: "tester@gmail.com", displayName: "Test User" } });
+    if (p === "/drive/v3/about") return json({ user: { emailAddress: drive.userEmail, displayName: drive.displayName } });
     if (p === "/drive/v3/files" && m === "GET") {
         const q = url.searchParams.get("q");
+        const fields = url.searchParams.get("fields") || "";
         const parent = /'([^']+)' in parents/.exec(q)[1];
         const nm = /name='((?:\\.|[^'\\])*)'/.exec(q);
         const name = nm ? nm[1].replace(/\\(.)/g, "$1") : null;
@@ -63,13 +92,13 @@ async function driveRoute(route) {
         // Simulated slow Drive: global.slowLookups = { "<name>": [ms, ...] } makes the next name
         // lookups for <name> take that long (answered as of the time of the request).
         const wait = name !== null && global.slowLookups && global.slowLookups[name] && global.slowLookups[name].length ? global.slowLookups[name].shift() : 0;
-        const answer = files.map(pub);
+        const answer = files.map((f) => pub(f, fields));
         if (wait > 0) await new Promise((r) => setTimeout(r, wait));
         return json({ files: answer });
     }
     if (p === "/drive/v3/files" && m === "POST") {
         const meta = JSON.parse(req.postData());
-        const f = { id: newId(), name: meta.name, mimeType: meta.mimeType, parents: meta.parents || [], appProperties: meta.appProperties, content: "" };
+        const f = stampMeta({ id: newId(), name: meta.name, mimeType: meta.mimeType, parents: meta.parents || [], appProperties: meta.appProperties, content: "" });
         drive.set(f.id, f);
         return json({ id: f.id, name: f.name });
     }
@@ -77,6 +106,7 @@ async function driveRoute(route) {
         const f = drive.get(mm[1]);
         if (!f) return json({ error: "not found" }, 404);
         if (m === "GET" && url.searchParams.get("alt") === "media") {
+            if (drive.failSettingsDownload && f.name === "settings.json") return json({ error: "injected failure" }, 500);
             // Simulated slow / failing Drive: global.slowDownloads = { "<name>": [ms | "fail", ...] }
             // makes the next downloads of <name> take that long (the content is the one at the time
             // of the request, as over a slow connection), or fail with a server error.
@@ -87,12 +117,12 @@ async function driveRoute(route) {
             if (step > 0) await new Promise((r) => setTimeout(r, step));
             return route.fulfill({ status: 200, contentType: "text/plain", body });
         }
-        if (m === "PATCH") { Object.assign(f, { name: JSON.parse(req.postData()).name }); return json({ id: f.id, name: f.name }); }
+        if (m === "PATCH") { Object.assign(f, { name: JSON.parse(req.postData()).name }); stampMeta(f); return json({ id: f.id, name: f.name }); }
         if (m === "DELETE") { delTree(f.id); return route.fulfill({ status: 204, body: "" }); }
     }
     if (p === "/upload/drive/v3/files" && m === "POST") {
         const { meta, content } = parseMultipart(req.postData(), req.headers()["content-type"]);
-        const f = { id: newId(), name: meta.name, mimeType: meta.mimeType, parents: meta.parents, appProperties: meta.appProperties, content };
+        const f = stampMeta({ id: newId(), name: meta.name, mimeType: meta.mimeType, parents: meta.parents, appProperties: meta.appProperties, content });
         drive.set(f.id, f);
         return json({ id: f.id, name: f.name });
     }
@@ -105,6 +135,7 @@ async function driveRoute(route) {
             f.content = content;
             f.appProperties = { ...(f.appProperties || {}), ...(meta.appProperties || {}) };
         }
+        stampMeta(f);
         return json({ id: f.id, name: f.name });
     }
     console.log("UNHANDLED drive call", m, req.url());
@@ -112,8 +143,31 @@ async function driveRoute(route) {
 }
 
 const GIS_STUB = `window.google = { accounts: { oauth2: { initTokenClient(cfg) {
-  const c = { callback: cfg.callback, requestAccessToken() { setTimeout(() => c.callback({ access_token: "fake-token-1" }), 10); } };
+  const c = {
+    callback: cfg.callback,
+    error_callback: cfg.error_callback,
+    requestAccessToken(opts) {
+      window.__gisCalls = window.__gisCalls || [];
+      window.__gisCalls.push({ prompt: opts?.prompt, hint: opts?.hint });
+      if (window.__gisFailNext) {
+        const err = window.__gisFailNext;
+        window.__gisFailNext = null;
+        setTimeout(() => c.error_callback && c.error_callback({ type: err }), 10);
+        return;
+      }
+      if (window.__gisFailPromptNone && opts && opts.prompt === "") {
+        setTimeout(() => c.error_callback && c.error_callback({ type: "interaction_required" }), 10);
+        return;
+      }
+      setTimeout(() => c.callback({ access_token: "fake-token-1" }), 10);
+    },
+  };
   return c; } } } };`;
+
+function gisRoute(route) {
+    if (drive.gisOffline) return route.abort("internetdisconnected");
+    return route.fulfill({ contentType: "application/javascript", body: GIS_STUB });
+}
 
 // ---------------- helpers ----------------
 let failures = 0;
@@ -121,7 +175,7 @@ const ok = (c, msg) => { console.log((c ? "  PASS " : "  FAIL ") + msg); if (!c)
 
 async function newPage(browser, opts = {}) {
     const ctx = await browser.newContext({ acceptDownloads: true, ...opts });
-    await ctx.route("https://accounts.google.com/gsi/client", (r) => r.fulfill({ contentType: "application/javascript", body: GIS_STUB }));
+    await ctx.route("https://accounts.google.com/gsi/client", gisRoute);
     await ctx.route("https://fonts.googleapis.com/**", (r) => r.fulfill({ contentType: "text/css", body: "" }));
     await ctx.route("https://www.googleapis.com/**", driveRoute);
     const page = await ctx.newPage();
@@ -170,6 +224,6 @@ function finish() {
 }
 
 module.exports = {
-    chromium, fs, BASE, FOLDER, drive, children, folderByName, parseMultipart, driveLog, driveRoute, GIS_STUB,
+    chromium, fs, BASE, FOLDER, drive, children, folderByName, parseMultipart, driveLog, driveRoute, gisRoute, GIS_STUB,
     ok, finish, newPage, modal, clickModal, login, unlockInput, onMain, logout, recoveryFiles, readDownload, openSearch,
 };

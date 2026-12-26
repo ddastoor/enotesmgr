@@ -79,7 +79,7 @@ function cli(cwd, args, input, driveFile) {
     });
     const open = async (name, pw) => {
         await page.selectOption("#file-select", name);
-        if (await modal(page, "save the current note").count()) await clickModal(page, "save the current note", "No");
+        if (await modal(page, "Unsaved changes").count()) await clickModal(page, "Unsaved changes", "Discard");
         if (pw) { const m = modal(page, "is a sensitive note"); await m.waitFor(); await fillPw(m, pw); await clickModal(page, "is a sensitive note", "Unlock"); }
         await waitSel(name); await status();
     };
@@ -198,6 +198,7 @@ function cli(cwd, args, input, driveFile) {
         `SHA-256 of every note's Download: the same before and after - ${NOTES.length} notes`);
     if (group === "rich") {
         await open("s-text", "NotePass0x");
+        await page.click("#btn-edit-toggle");
         await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" edited after");
         await page.click("#tb-save"); await status();
         ok(C.decryptData(C.decryptData(fileByName("s-text").content, newFp).slice("<<eNotesMgr-sensitive-note-v1>>".length), "NotePass0x").includes("edited after"),

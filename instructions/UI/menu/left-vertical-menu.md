@@ -6,6 +6,14 @@
             A button with label 'Dismiss' \(first item\) {
                 on click { Dismiss the menu pane }
             }
+            Unsaved-changes check {
+                Before executing any menu action that navigates away from the main page or wipes local/Drive data ('Recovery Codes', 'Forget this device', 'Wipe all App Data'), check whether the currently open rich text note has real unsaved edits (SHA-256 comparison against last-saved content; see ../main-page.md). If unsaved edits exist, prompt Save / Discard / Cancel first; if the user cancels (or a save fails), abort the menu action and keep the edits.
+            }
+
+            Offline mode disabled states {
+                When the app is running in offline/cached mode (no active Google Drive session), menu items that require Google Drive or a live OAuth access token ('Recovery Codes', 'Copy Export Token', 'Wipe all App Data') MUST be disabled (styled dimmed with clear tooltips explaining online access is required). Local-only items ('Forget this device' when trusted, 'Download Export Utility' on PC, 'Decrypt Sensitive File' on PC) remain enabled offline.
+            }
+
             A scrollable list of menu items displayed vertically {
                 [
                     
@@ -13,9 +21,25 @@
                     {
                         menu item: "Recovery Codes" {
                             tooltip: "Generate Recovery Codes"
+                            disabled when offline (requires Google Drive).
                             on click {
                                 Dismiss the menu pane
+                                Run unsaved-changes check (if cancelled, stop).
                                 Redirect to UI @ ./menu/menu-items/recovery-codes.md
+                            }
+                        }
+                    }
+
+                    <!-- forget trusted device (PC & mobile, shown only when browser is trusted) -->
+                    {
+                        menu item: "Forget this device" {
+                            Shown on BOTH PC and mobile whenever this browser is currently trusted (holds an encrypted local IndexedDB vault). Hidden when the browser is not trusted.
+                            tooltip: "Remove the locally cached encrypted vault from this browser (does not affect Google Drive)"
+                            on click {
+                                Dismiss the menu pane
+                                Run unsaved-changes check (if cancelled, stop).
+                                Ask the user to confirm removing the local cached vault from this browser.
+                                On confirm: wipe the local IndexedDB vault ('forgetDevice'). If currently in an offline-only session, log out to the Login page; if online, remain in the online session without a local cache.
                             }
                         }
                     }
@@ -35,6 +59,7 @@
                     {
                         menu item: "Copy Export Token" {
                             PC only - NOT shown on mobile.
+                            disabled when offline (no active Google Drive OAuth token).
                             tooltip: "Copy a token for the export utility's online mode"
                             on click {
                                 Dismiss the menu pane
@@ -60,9 +85,11 @@
                     {
                         menu item: "Wipe all App Data" {
                             PC only - this item is NOT shown on mobile \(it is a destructive desktop action\). A non-clickable section label "Danger Zone (PC only)" precedes it, and the item is styled as a danger/destructive item.
+                            disabled when offline (requires Google Drive).
                             tooltip: "Permanently delete the eNotes Manager folder and all its contents from Google Drive"
                             on click {
                                 Dismiss the menu pane
+                                Run unsaved-changes check (if cancelled, stop).
                                 Run the wipe-all-app-data flow \(see ./menu/menu-items/wipe-app-data.md\).
                             }
                         }

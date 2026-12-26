@@ -139,6 +139,7 @@ function cli(cliPath, args, input, driveFile) {
     await page.waitForTimeout(300);
     ok(await unlockModal().count() === 0 && (await editorText()).includes(PREFIX + "QUJD"),
         "a normal note whose text is the sensitive marker opens as a normal note");
+    await page.click("#btn-edit-toggle");
     await page.click("#tb-delete"); await clickModal(page, "cannot be undone", "OK"); await status();
 
     console.log("2. Padlock New: a sensitive rich text note");
@@ -278,16 +279,26 @@ function cli(cliPath, args, input, driveFile) {
     await searchPick("ban"); await abortOpen("cancel", false);
     ok(await sel() === "bank" && (await editorText()).includes("PIN 4242 secret") && await selectedLabel() === "bank" + LOCK,
         "picking the open sensitive note again via Search asks again; Cancel keeps it as it was");
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" DRAFT");
     await searchPick("ban");
-    await clickModal(page, "save the current note", "No"); // the usual unsaved-changes prompt comes first
+    await clickModal(page, "Unsaved changes", "Discard"); // the usual unsaved-changes prompt comes first (Discard reverts in memory)
     await abortOpen("WrongPass9", false);
-    ok(await sel() === "bank" && (await editorText()).includes("PIN 4242 secret DRAFT"), "... and a wrong password there keeps the unsaved edits on screen");
-    // Refresh of the open sensitive note asks for its password too.
-    await page.click("#tb-refresh"); await abortOpen("cancel", false);
-    ok(await sel() === "bank" && (await editorText()).includes("PIN 4242 secret DRAFT"), "Refresh asks for the password; Cancel keeps the note as it was (draft included)");
+    ok(await sel() === "bank" && (await editorText()).includes("PIN 4242 secret") && !(await editorText()).includes("DRAFT"),
+        "... and after Discard + wrong password, stays on 'bank' with the discarded draft reverted");
+    // Refresh of the open sensitive note asks for unsaved changes first, then asks for its password.
+    await page.click("#btn-edit-toggle");
+    await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" DRAFT");
+    await page.click("#tb-refresh");
+    await clickModal(page, "Unsaved changes", "Cancel");
+    ok(await sel() === "bank" && (await editorText()).includes("PIN 4242 secret DRAFT"), "Refresh with unsaved edits: Cancel keeps the draft on screen");
+    await page.click("#tb-refresh");
+    await clickModal(page, "Unsaved changes", "Discard");
+    await abortOpen("cancel", false);
+    ok(await sel() === "bank" && (await editorText()).includes("PIN 4242 secret") && !(await editorText()).includes("DRAFT"),
+        "Refresh asks for the password; Cancel keeps the note as it was");
     await page.click("#tb-refresh"); await abortOpen("WrongPass9", false);
-    ok(await sel() === "bank" && (await editorText()).includes("PIN 4242 secret DRAFT"), "Refresh + wrong password: aborted, note kept as it was");
+    ok(await sel() === "bank" && (await editorText()).includes("PIN 4242 secret"), "Refresh + wrong password: aborted, note kept as it was");
     await page.click("#tb-refresh");
     await unlockModal().waitFor(); await fillPw(unlockModal(), NOTE_PW); await clickModal(page, "is a sensitive note", "Unlock"); await status();
     ok(await sel() === "bank" && (await editorText()).includes("PIN 4242 secret") && !(await editorText()).includes("DRAFT"),
@@ -298,6 +309,7 @@ function cli(cliPath, args, input, driveFile) {
     ok(await sel() === "bank" && (await editorText()).includes("PIN 4242 secret"), "search + right password: the note opens");
 
     console.log("4. Save / refresh / unsaved-changes prompt keep both layers");
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" EDIT1");
     await page.click("#tb-save"); await status();
     ok((inner("bank", NOTE_PW) || "").includes("EDIT1") && !outer("bank").includes("EDIT1"), "Save keeps it locked with the note password");
@@ -308,10 +320,11 @@ function cli(cliPath, args, input, driveFile) {
     await page.click("#tb-refresh");
     await unlockModal().waitFor(); await fillPw(unlockModal(), NOTE_PW); await clickModal(page, "is a sensitive note", "Unlock"); await status();
     ok((await editorText()).includes("EDIT1"), "Refresh (with the password) shows the saved edit");
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" EDIT2");
     await page.selectOption("#file-select", "plain");
-    await clickModal(page, "save the current note", "Yes"); await status();
-    ok(await sel() === "plain" && (inner("bank", NOTE_PW) || "").includes("EDIT2") && !outer("bank").includes("EDIT2"), "switching notes: Yes saves it, still locked");
+    await clickModal(page, "Unsaved changes", "Save"); await status();
+    ok(await sel() === "plain" && (inner("bank", NOTE_PW) || "").includes("EDIT2") && !outer("bank").includes("EDIT2"), "switching notes: Save saves it, still locked");
 
     console.log("5. Download of an open sensitive note");
     await open("bank", NOTE_PW);
@@ -386,7 +399,7 @@ function cli(cliPath, args, input, driveFile) {
 
     console.log("9. Export CLI: sensitive notes come out still locked, as <name>.sensitive");
     await page.selectOption("#file-select", "plain");
-    await clickModal(page, "save the current note", "No"); // drop the unsaved " more"
+    await clickModal(page, "Unsaved changes", "Discard"); // drop the unsaved " more"
     await status();
     const [dlPlain] = await Promise.all([page.waitForEvent("download"), page.click("#tb-download")]);
     const plainHtml = fs.readFileSync(await dlPlain.path());
@@ -462,6 +475,7 @@ function cli(cliPath, args, input, driveFile) {
     ok(await optionText("diary") === "diary", "metadata mark missing: listed without the padlock before it is opened");
     await open("diary", "DiaryPass1");
     ok(await selectedLabel() === "diary" + LOCK && (await editorText()).includes("dear diary"), "opened with its password: shown as 'diary 🔒'");
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type("!"); await page.click("#tb-save"); await status();
     ok(fileByName("diary").appProperties.Sensitive === "yes" && (inner("diary", "DiaryPass1") || "").includes("dear diary!"), "its next save stores Sensitive=yes again (still locked)");
     // A note created sensitive whose content was replaced by an unlocked one

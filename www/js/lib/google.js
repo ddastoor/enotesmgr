@@ -10,20 +10,31 @@ const SCOPE = DRIVE_SCOPE;
 
 let tokenClient = null;
 let gisReadyPromise = null;
+let activeCallback = null;
+let activeErrorCallback = null;
 
 function loadGisScript() {
+    if (window.google?.accounts?.oauth2) return Promise.resolve();
     if (gisReadyPromise) return gisReadyPromise;
     gisReadyPromise = new Promise((resolve, reject) => {
-        if (window.google && window.google.accounts && window.google.accounts.oauth2) {
-            resolve();
-            return;
-        }
         const script = document.createElement("script");
         script.src = "https://accounts.google.com/gsi/client";
         script.async = true;
         script.defer = true;
-        script.onload = () => resolve();
-        script.onerror = () => reject(new Error("Failed to load Google Identity Services"));
+        script.onload = () => {
+            if (window.google?.accounts?.oauth2) {
+                resolve();
+            } else {
+                gisReadyPromise = null;
+                script.remove();
+                reject(new Error("Failed to load Google Identity Services"));
+            }
+        };
+        script.onerror = () => {
+            gisReadyPromise = null;
+            script.remove();
+            reject(new Error("Failed to load Google Identity Services"));
+        };
         document.head.appendChild(script);
     });
     return gisReadyPromise;
@@ -32,34 +43,75 @@ function loadGisScript() {
 // Triggers the OAuth flow and resolves with an access token string.
 // The consent screen only appears the first time; afterwards Google remembers
 // the grant for this client and returns a token without re-prompting consent.
-export async function requestAccessToken() {
+export async function requestAccessToken(options = {}) {
+    const { prompt = "select_account", hint = "" } = options || {};
     await loadGisScript();
 
     return new Promise((resolve, reject) => {
+        let settled = false;
+        const onSuccess = (response) => {
+            if (settled) return;
+            settled = true;
+            if (response && response.access_token) {
+                resolve(response.access_token);
+            } else if (response && response.error) {
+                reject(new Error(response.error));
+            } else {
+                reject(new Error("No access token returned"));
+            }
+        };
+        const onError = (err) => {
+            if (settled) return;
+            settled = true;
+            reject(new Error(err && err.type ? err.type : "OAuth failed"));
+        };
+
+        activeCallback = onSuccess;
+        activeErrorCallback = onError;
+
         if (!tokenClient) {
             tokenClient = window.google.accounts.oauth2.initTokenClient({
                 client_id: CLIENT_ID,
                 scope: SCOPE,
-                callback: (response) => {
-                    if (response && response.access_token) {
-                        resolve(response.access_token);
-                    } else {
-                        reject(new Error("No access token returned"));
-                    }
-                },
-                error_callback: (err) => {
-                    reject(new Error(err && err.type ? err.type : "OAuth failed"));
-                },
+                callback: (response) => activeCallback && activeCallback(response),
+                error_callback: (err) => activeErrorCallback && activeErrorCallback(err),
             });
-        } else {
-            tokenClient.callback = (response) => {
-                if (response && response.access_token) resolve(response.access_token);
-                else reject(new Error("No access token returned"));
-            };
         }
-        // 'select_account' always shows the account chooser so the user can pick
+        // Reassign both handlers on every invocation so subsequent logins
+        // (including popup cancel / errors) settle the current Promise.
+        tokenClient.callback = onSuccess;
+        tokenClient.error_callback = onError;
+
+        // 'select_account' shows the account chooser so the user can pick
         // which Google account to use. It does NOT re-show the consent screen
         // once the grant exists (consent is only prompted the first time).
-        tokenClient.requestAccessToken({ prompt: "select_account" });
+        const reqOpts = { prompt };
+        if (typeof hint === "string" && hint) {
+            reqOpts.hint = hint;
+        }
+        try {
+            tokenClient.requestAccessToken(reqOpts);
+        } catch (err) {
+            if (!settled) {
+                settled = true;
+                reject(err);
+            }
+        }
     });
+}
+
+// Attempts a hinted OAuth token request when an email is known; falls back to
+// the account chooser unless the user explicitly closed the popup.
+export async function requestAccessTokenWithHint(email) {
+    if (!email) {
+        return requestAccessToken({ prompt: "select_account" });
+    }
+    try {
+        return await requestAccessToken({ prompt: "", hint: email });
+    } catch (err) {
+        if (err && err.message === "popup_closed") {
+            throw err;
+        }
+        return requestAccessToken({ prompt: "select_account", hint: email });
+    }
 }

@@ -52,6 +52,11 @@ Main page keyboard shortcuts {
             note: matched on the physical U key (KeyboardEvent.code "KeyU"), for the same reason as Alt+N.
         }
 
+        'E' {
+            focus condition: not in the rich text area.
+            action: toggle Read-Only / Edit mode for the currently open rich text note (same as clicking the Read-Only / Edit mode pill button in the editor toolbar; does nothing when offline, when no rich text note is open, or when the toggle is disabled).
+        }
+
         'R' {
             focus condition: not in the rich text area.
             action: like pressing the Rename button.

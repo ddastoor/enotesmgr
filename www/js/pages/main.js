@@ -1,39 +1,83 @@
-import { navigate, logout } from "../app.js";
-import { state, filePassword } from "../state.js";
+import { navigate, logout, applyTheme } from "../app.js";
+import {
+    state,
+    filePassword,
+    CONFIG_FILE_NAME,
+    SETTINGS_FILE_NAME,
+    MAX_FAILED_TOTP_ATTEMPTS,
+} from "../state.js";
 import {
     listChildren,
+    listChildrenForSync,
     downloadText,
     createTextFile,
     updateTextFile,
     renameFile,
     deleteFile,
     findChild,
+    findChildren,
+    getUserInfo,
 } from "../drive.js";
+import { ensureFolders } from "../flow.js";
+import { requestAccessTokenWithHint } from "../lib/google.js";
 import { encryptData, encryptVerified, decryptData } from "../crypto/crypto.js";
-import { withStatus, flashStatus, showAlert, showPrompt, showConfirm, showYesNo, buildModal, showPasswordPrompt } from "../lib/dialogs.js";
+import {
+    withStatus,
+    flashStatus,
+    showAlert,
+    showPrompt,
+    showConfirm,
+    showYesNo,
+    buildModal,
+    showPasswordPrompt,
+    showTotpPrompt,
+} from "../lib/dialogs.js";
 import { nowStamp } from "../lib/meta.js";
 import { detectFileType } from "../lib/fileType.js";
 import { buildNoteExport } from "../lib/noteExport.js";
 import { showNoteSearch } from "../lib/searchDialog.js";
 import { isSensitiveContent, wrapSensitive, unwrapSensitive } from "../lib/sensitiveNote.js";
+import {
+    getTrustedDeviceMeta,
+    forgetDevice,
+    readDecryptedManifest,
+    readCachedEntryCipher,
+    syncVaultFromDrive,
+    cacheUpsertedNote,
+    cacheRenamedNote,
+    cacheDeletedNote,
+    recordFailedTotpAttempt,
+    resetFailedTotpAttempts,
+} from "../lib/localVault.js";
+import { verifyTotp } from "../lib/totp.js";
 import { openMenu } from "./menu.js";
 
 // --- page-local state --------------------------------------------------------
-let entries = [];          // [{id, name}] sorted alphabetically
-let current = null;        // {id, name, meta, sensitive, notePassword} or null (dummy); see note-meta-data.md
+let entries = [];          // [{id, name, meta, ...}] sorted alphabetically
+let current = null;        // {id, name, meta, sensitive, notePassword, cached?, localKey?} or null (dummy); see note-meta-data.md
 // A sensitive note (see instructions/sensitive-notes.md) is sensitive from the
 // moment it is created and stays so. While it is the open note it has
 // sensitive: true and notePassword: its own extra password (needed to save it
 // again). The password is dropped when another note is opened and when the page
 // is left (teardown: settings, logout, session timeout).
 let dirty = false;
+let editMode = false;
 // The dropdown value of the note that is actually on screen ("" = none). When
 // opening a sensitive note is aborted, the dropdown goes back to this.
 let shownSelection = "";
-// SHA-256 (hex) of the loaded note's content, used to skip a Save when the
-// content is unchanged. null when no richtext note is loaded. See
-// snapshotContentHash() / saveCurrentNote().
+// SHA-256 (hex) and clean HTML snapshot of the loaded/saved richtext note's
+// content, used to detect true unsaved changes, skip no-op Saves, and perform
+// instant in-memory reverts without hitting Drive.
 let savedContentHash = null;
+let savedContentHtml = null;
+let cachedManifest = null;
+let keydownHandler = null;
+let beforeUnloadHandler = null;
+let popStateHandler = null;
+let hasUnsavedHistoryEntry = false;
+let reconcileTimer = null;
+let handlingPopState = false;
+let connecting = false;
 
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 
@@ -143,6 +187,11 @@ export function render(container) {
                 <div id="kbd-hint" class="kbd-hint">(? for keyboard shortcuts)</div>
             </header>
 
+            <div id="offline-bar" class="offline-bar" hidden>
+                <span id="offline-sync-status" class="offline-sync-status"></span>
+                <button id="btn-connect-sync" class="btn btn-filled btn-connect-sync" type="button">Connect &amp; Sync Google</button>
+            </div>
+
             <section class="toolbar glass">
                 <select id="file-select" class="file-select" title="Select a note"></select>
                 <button id="tb-search" class="btn btn-tonal tb-search" title="Search notes" aria-label="Search notes"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
@@ -158,19 +207,22 @@ export function render(container) {
             </section>
 
             <section class="note-area">
-                <div id="editor-wrap" class="editor-wrap">
+                <div id="editor-wrap" class="editor-wrap is-readonly">
                     <div class="editor-toolbar">
-                        <button data-cmd="undo" class="fmt-btn fmt-btn-compact" title="Undo">↶</button>
-                        <button data-cmd="redo" class="fmt-btn fmt-btn-compact" title="Redo">↷</button>
-                        <button data-cmd="bold" class="fmt-btn" title="Bold"><b>B</b></button>
-                        <button data-cmd="italic" class="fmt-btn" title="Italic"><i>I</i></button>
-                        <button data-cmd="underline" class="fmt-btn" title="Underline"><u>U</u></button>
-                        <button id="ins-image" class="fmt-btn" title="Insert Image from local device">🖼️</button>
-                        <button id="ins-audio" class="fmt-btn" title="Insert Audio from local device">🔊</button>
+                        <button id="btn-edit-toggle" class="edit-toggle-btn" type="button" aria-pressed="false" title="Toggle Read-Only / Edit mode (E)">🔒 Read-Only · Edit</button>
+                        <div class="editor-format-controls" id="editor-format-controls" hidden>
+                            <button data-cmd="undo" class="fmt-btn fmt-btn-compact" title="Undo" type="button">↶</button>
+                            <button data-cmd="redo" class="fmt-btn fmt-btn-compact" title="Redo" type="button">↷</button>
+                            <button data-cmd="bold" class="fmt-btn" title="Bold" type="button"><b>B</b></button>
+                            <button data-cmd="italic" class="fmt-btn" title="Italic" type="button"><i>I</i></button>
+                            <button data-cmd="underline" class="fmt-btn" title="Underline" type="button"><u>U</u></button>
+                            <button id="ins-image" class="fmt-btn" title="Insert Image from local device" type="button">🖼️</button>
+                            <button id="ins-audio" class="fmt-btn" title="Insert Audio from local device" type="button">🔊</button>
+                        </div>
                     </div>
                     <!-- spellcheck off: browser "enhanced" / cloud spell checkers
                          (Chrome, Edge) send the typed text to their servers. -->
-                    <div id="editor" class="editor" contenteditable="true" spellcheck="false"
+                    <div id="editor" class="editor is-readonly" contenteditable="false" spellcheck="false"
                          data-placeholder="Write your note here..."></div>
                 </div>
                 <div id="media-viewer" class="media-viewer" hidden></div>
@@ -186,40 +238,63 @@ export function render(container) {
     container.querySelector("#fullname").textContent = state.fullName || "";
 
     // Header buttons
-    container.querySelector("#btn-settings").addEventListener("click", () => navigate("settings"));
-    container.querySelector("#btn-more").addEventListener("click", () => openMenu());
-    container.querySelector("#btn-logout").addEventListener("click", () => logout());
+    container.querySelector("#btn-settings").addEventListener("click", async () => {
+        if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before opening Settings?"))) return;
+        navigate("settings");
+    });
+    container.querySelector("#btn-more").addEventListener("click", () =>
+        openMenu({
+            confirmLeave: () => confirmLeaveIfDirty("You have unsaved changes. Save before leaving this note?"),
+        })
+    );
+    container.querySelector("#btn-logout").addEventListener("click", async () => {
+        if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before logging out?"))) return;
+        logout();
+    });
+
+    // Offline banner button
+    container.querySelector("#btn-connect-sync").addEventListener("click", onConnectAndSync);
+
+    // Per-note Read-Only / Edit mode toggle
+    container.querySelector("#btn-edit-toggle").addEventListener("click", onToggleEdit);
 
     // Toolbar buttons
     container.querySelector("#tb-refresh").addEventListener("click", onRefresh);
     container.querySelector("#tb-new").addEventListener("click", onNew);
-    container.querySelector("#tb-upload").addEventListener("click", () =>
-        container.querySelector("#hidden-upload").click());
+    container.querySelector("#tb-upload").addEventListener("click", () => {
+        if (state.mode === "offline") return;
+        container.querySelector("#hidden-upload").click();
+    });
     container.querySelector("#tb-download").addEventListener("click", onDownload);
     container.querySelector("#tb-save").addEventListener("click", onSave);
     container.querySelector("#tb-rename").addEventListener("click", onRename);
     container.querySelector("#tb-new-sensitive").addEventListener("click", onNewSensitive);
-    container.querySelector("#tb-upload-sensitive").addEventListener("click", () =>
-        container.querySelector("#hidden-upload-sensitive").click());
+    container.querySelector("#tb-upload-sensitive").addEventListener("click", () => {
+        if (state.mode === "offline") return;
+        container.querySelector("#hidden-upload-sensitive").click();
+    });
     container.querySelector("#tb-delete").addEventListener("click", onDelete);
 
     container.querySelector("#file-select").addEventListener("change", onSelectChange);
     container.querySelector("#tb-search").addEventListener("click", onSearch);
 
-    // Editor format buttons
+    // Editor format buttons (Edit mode only)
     container.querySelectorAll(".editor-toolbar [data-cmd]").forEach((btn) => {
         btn.addEventListener("mousedown", (e) => {
             e.preventDefault(); // keep selection in editor
+            if (!editMode) return;
             document.execCommand(btn.dataset.cmd, false, null);
             markDirty();
         });
     });
     container.querySelector("#ins-image").addEventListener("mousedown", (e) => {
         e.preventDefault();
+        if (!editMode) return;
         container.querySelector("#hidden-ins-image").click();
     });
     container.querySelector("#ins-audio").addEventListener("mousedown", (e) => {
         e.preventDefault();
+        if (!editMode) return;
         container.querySelector("#hidden-ins-audio").click();
     });
 
@@ -234,6 +309,7 @@ export function render(container) {
     // Undo/Redo buttons use, so the keyboard and buttons share one history.
     // Ctrl/Cmd+Z = undo, Ctrl/Cmd+Y or Ctrl/Cmd+Shift+Z = redo.
     container.querySelector("#editor").addEventListener("keydown", (e) => {
+        if (!editMode) return;
         if (!(e.ctrlKey || e.metaKey)) return;
         const k = e.key.toLowerCase();
         if (k === "z" && !e.shiftKey) {
@@ -248,7 +324,7 @@ export function render(container) {
     });
 
     // On PC, let the user click an embedded image/audio to select it and then
-    // remove it with Delete / Backspace. (Mobile taps already open the image.)
+    // remove it with Delete / Backspace (Edit mode only).
     if (!isMobile()) wireEmbedSelection(container.querySelector("#editor"));
 
     // Hidden file inputs
@@ -257,28 +333,84 @@ export function render(container) {
     container.querySelector("#hidden-ins-image").addEventListener("change", onInsertImage);
     container.querySelector("#hidden-ins-audio").addEventListener("change", onInsertAudio);
 
+    // Browser tab close / reload guard (only while editing with unsaved changes).
+    beforeUnloadHandler = (e) => {
+        if (current && editMode && dirty) {
+            e.preventDefault();
+            e.returnValue = "";
+        }
+    };
+    window.addEventListener("beforeunload", beforeUnloadHandler);
+
+    // Phone Back / swipe-back guard while editing with unsaved changes.
+    popStateHandler = () => {
+        if (!(current && editMode && dirty)) {
+            hasUnsavedHistoryEntry = false;
+            return;
+        }
+        try {
+            history.pushState({ enotesmgrUnsaved: true }, "");
+            hasUnsavedHistoryEntry = true;
+        } catch (_) {
+            /* ignore */
+        }
+        if (handlingPopState) return;
+        handlingPopState = true;
+        confirmLeaveIfDirty("You have unsaved changes. Save before leaving edit mode?")
+            .then((proceed) => {
+                if (proceed && current && editMode) setEditMode(false);
+            })
+            .finally(() => {
+                handlingPopState = false;
+            });
+    };
+    window.addEventListener("popstate", popStateHandler);
+
     // Keyboard shortcuts are PC-only (see instructions/UI/keyboard-shortcuts.md).
     if (!isMobile()) {
         keydownHandler = onGlobalKeydown;
         document.addEventListener("keydown", keydownHandler);
     }
 
+    updateOfflineBar();
+    setEditMode(false);
     refreshEntries();
 }
 
 export function teardown() {
     // Leaving the main page (settings, recovery codes, logout, session timeout):
-    // forget the open sensitive note's password. Reopening it asks again.
+    // forget the open sensitive note's password and clean up all listeners/state.
     if (current) current.notePassword = null;
     if (keydownHandler) {
         document.removeEventListener("keydown", keydownHandler);
         keydownHandler = null;
     }
+    if (beforeUnloadHandler) {
+        window.removeEventListener("beforeunload", beforeUnloadHandler);
+        beforeUnloadHandler = null;
+    }
+    if (popStateHandler) {
+        window.removeEventListener("popstate", popStateHandler);
+        popStateHandler = null;
+    }
+    if (reconcileTimer) {
+        clearTimeout(reconcileTimer);
+        reconcileTimer = null;
+    }
+    current = null;
+    entries = [];
+    dirty = false;
+    editMode = false;
+    shownSelection = "";
+    savedContentHash = null;
+    savedContentHtml = null;
+    cachedManifest = null;
+    hasUnsavedHistoryEntry = false;
+    handlingPopState = false;
+    connecting = false;
 }
 
 // --- keyboard shortcuts (PC only) --------------------------------------------
-let keydownHandler = null;
-
 // True while a modal/drawer popup is open over the main page; shortcuts are
 // suppressed in that case. The transient status spinner (.status-overlay) is
 // intentionally not counted as a popup.
@@ -342,6 +474,15 @@ function onGlobalKeydown(e) {
     switch (e.key) {
         case "/": e.preventDefault(); clickToolbar("tb-search"); break;
         case "?": e.preventDefault(); showShortcutsHelp(); break;
+        case "e": case "E": {
+            const toggle = document.getElementById("btn-edit-toggle");
+            const wrap = document.getElementById("editor-wrap");
+            if (toggle && !toggle.disabled && !toggle.hidden && (!wrap || !wrap.hidden)) {
+                e.preventDefault();
+                toggle.click();
+            }
+            break;
+        }
         case "n": case "N": e.preventDefault(); clickToolbar("tb-new"); break;
         case "u": case "U": e.preventDefault(); clickToolbar("tb-upload"); break;
         case "r": case "R": e.preventDefault(); clickToolbar("tb-rename"); break;
@@ -357,6 +498,7 @@ function onGlobalKeydown(e) {
 function showShortcutsHelp() {
     const rows = [
         ["/ &nbsp;or&nbsp; Ctrl + K", "Search notes"],
+        ["<kbd>E</kbd>", "Toggle Read-Only / Edit mode"],
         ["Ctrl + S", "Save the current note"],
         ["N", "New note"],
         ["U", "Upload a file"],
@@ -402,7 +544,7 @@ function rebuildSelect(selectedName = "") {
         sel.appendChild(opt);
     });
     sel.value = selectedName;
-    shownSelection = selectedName;
+    shownSelection = sel.value;
 }
 
 // A sensitive note is listed (and shown while open) as its name + a padlock.
@@ -412,8 +554,26 @@ function optionLabel(e) {
 
 async function refreshEntries(selectedName = "") {
     try {
-        const files = await withStatus("Loading...", () => listChildren(state.folders.entries));
-        entries = files.map((f) => ({ id: f.id, name: f.name, meta: f.appProperties || null }));
+        if (state.mode === "offline") {
+            cachedManifest = await withStatus("Loading...", () => readDecryptedManifest(filePassword()));
+            const list = (cachedManifest && Array.isArray(cachedManifest.entries)) ? cachedManifest.entries : [];
+            if (cachedManifest && typeof cachedManifest.syncedAt === "number" && !state.lastSyncAt) {
+                state.lastSyncAt = cachedManifest.syncedAt;
+            }
+            entries = list.map((f) => ({
+                id: f.id,
+                name: f.name,
+                meta: f.appProperties || null,
+                appProperties: f.appProperties || null,
+                cached: f.cached !== false,
+                skipReason: f.skipReason || null,
+                localKey: f.localKey || null,
+            }));
+            updateOfflineBar();
+        } else {
+            const files = await withStatus("Loading...", () => listChildren(state.folders.entries));
+            entries = files.map((f) => ({ id: f.id, name: f.name, meta: f.appProperties || null }));
+        }
         sortEntries();
         rebuildSelect(selectedName);
         updateButtons();
@@ -427,30 +587,21 @@ async function onSelectChange(e) {
     const sel = e.target;
     const name = sel.value;
     // Switching away from a rich text note with unsaved changes: offer to save
-    // first (same prompt as New / Upload). The dropdown already shows the new
-    // pick, so on Cancel - or if the save fails - put it back and stay on the
-    // current note with its edits intact. Search selections come through here too.
-    if (current) {
-        let proceed;
-        try {
-            proceed = await maybeSaveBeforeSwitch();
-        } catch (err) {
-            console.error(err);
-            sel.value = current.name;
-            await showAlert("Could not save this note.", "Error");
-            return;
-        }
-        if (!proceed) {
-            sel.value = current.name;
-            return;
-        }
+    // or discard first. The dropdown already shows the new pick, so on Cancel -
+    // or if the save fails - put it back and stay on the current note with its
+    // edits intact. Search selections come through here too.
+    if (current && !(await confirmLeaveIfDirty())) {
+        sel.value = current.name;
+        return;
     }
     if (!name) {
         current = null;
         showEditor("");
         savedContentHash = null;
+        savedContentHtml = null;
         dirty = false;
-        updateButtons();
+        disarmUnsavedGuards();
+        setEditMode(false);
         shownSelection = "";
         return;
     }
@@ -458,9 +609,9 @@ async function onSelectChange(e) {
     if (entry) {
         const result = await loadNote(entry);
         if (result === "shown") shownSelection = name;
-        // Opening a sensitive note was aborted (Cancel / wrong password): stay on
-        // the note that is on screen (if any), exactly as it was.
-        else if (result === "aborted") sel.value = shownSelection;
+        // Opening a note was aborted (Cancel / wrong password / missing cache)
+        // or failed: stay on the note that is on screen (if any), as it was.
+        else sel.value = shownSelection;
     }
 }
 
@@ -479,16 +630,53 @@ async function onSearch() {
 
 // --- load / save -------------------------------------------------------------
 // Returns "shown", "failed" (error shown), or "aborted" (opening a sensitive
-// note was cancelled / its password was wrong / it was refused; the note that
-// was open stays exactly as it was).
+// note was cancelled / its password was wrong / it was refused / offline cache
+// missing; the note that was open stays exactly as it was).
 // A sensitive note asks for its password EVERY time it is loaded: selected in
 // the dropdown or via search (even the note already open), and on Refresh.
 async function loadNote(entry) {
     try {
-        const stored = await withStatus("Loading...", async () => {
-            const cipher = await downloadText(entry.id);
-            return decryptData(cipher, filePassword());
-        });
+        if (state.mode === "offline" && entry.cached === false) {
+            const editor = document.getElementById("editor");
+            if (editor) editor.innerHTML = "";
+            showViewerMessage(
+                "This file exceeds the 2 MB offline cache limit. Tap Connect & Sync Google to view or download it."
+            );
+            const meta = entry.appProperties || entry.meta || {};
+            current = {
+                id: entry.id,
+                name: entry.name,
+                meta,
+                sensitive: isMarkedSensitive(meta),
+                notePassword: null,
+                cached: false,
+                localKey: entry.localKey || null,
+            };
+            savedContentHash = null;
+            savedContentHtml = null;
+            dirty = false;
+            disarmUnsavedGuards();
+            setEditMode(false);
+            return "shown";
+        }
+
+        let stored;
+        if (state.mode === "offline") {
+            const cipher = await withStatus("Loading...", () => readCachedEntryCipher(entry.localKey));
+            if (cipher === null) {
+                const sel = document.getElementById("file-select");
+                if (sel) sel.value = shownSelection;
+                await showAlert("Cached note not found. Tap Connect & Sync Google to refresh.", "Offline cache");
+                return "aborted";
+            }
+            stored = await withStatus("Loading...", async () => decryptData(cipher, filePassword()));
+        } else {
+            stored = await withStatus("Loading...", async () => {
+                const cipher = await downloadText(entry.id);
+                return decryptData(cipher, filePassword());
+            });
+        }
+
         let decrypted = stored;
         let notePassword = null;
         if (isSensitiveContent(stored)) {
@@ -517,15 +705,28 @@ async function loadNote(entry) {
         const { meta, content } = entry.meta && entry.meta.FileType
             ? { meta: entry.meta, content: decrypted }
             : parseNote(decrypted);
-        current = { id: entry.id, name: entry.name, meta, sensitive: notePassword !== null, notePassword };
+        current = {
+            id: entry.id,
+            name: entry.name,
+            meta,
+            sensitive: notePassword !== null,
+            notePassword,
+            cached: entry.cached !== false,
+            localKey: entry.localKey || null,
+        };
         displayNote(meta, content);
-        if (isMediaType(meta)) savedContentHash = null;
-        else await snapshotContentHash();
+        if (isMediaType(meta)) {
+            savedContentHash = null;
+            savedContentHtml = null;
+        } else {
+            savedContentHtml = content;
+            await snapshotContentHash();
+        }
         dirty = false;
-        updateButtons();
-        // For a richtext note, put the caret in the editor so the user can type
-        // right away.
-        if (!isMediaType(meta)) document.getElementById("editor").focus();
+        disarmUnsavedGuards();
+        // Existing rich-text notes always open in Read-Only mode without
+        // auto-focusing the editor (prevents accidental edits & mobile keyboard popup).
+        setEditMode(false);
         return "shown";
     } catch (e) {
         console.error(e);
@@ -536,6 +737,7 @@ async function loadNote(entry) {
 
 async function onRefresh() {
     if (!current) return;
+    if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before refreshing this note?"))) return;
     const entry = entries.find((x) => x.id === current.id);
     if (entry) await loadNote(entry);
 }
@@ -575,10 +777,18 @@ function sealContent(content, note) {
     return wrapSensitive(encryptVerified(content, note.notePassword));
 }
 
-// Re-fetch a sensitive uploaded note from Drive and return its actual content
-// (both layers removed). Used by Download, since an upload isn't kept on screen.
+// Re-fetch an uploaded note from Drive (or local cache in offline mode) and
+// return its actual content (both layers removed if sensitive). Used by
+// Download, since an upload isn't kept on screen.
 async function fetchNoteContent(note) {
-    const stored = decryptData(await downloadText(note.id), filePassword());
+    let cipher;
+    if (state.mode === "offline") {
+        cipher = await readCachedEntryCipher(note.localKey);
+        if (cipher === null) throw new Error("Cached note not found");
+    } else {
+        cipher = await downloadText(note.id);
+    }
+    const stored = decryptData(cipher, filePassword());
     return isSensitiveContent(stored)
         ? decryptData(unwrapSensitive(stored), note.notePassword)
         : stored;
@@ -618,22 +828,34 @@ function askNewNotePassword(name) {
 async function createSensitiveNote(name, content, meta, notePassword, status) {
     const created = await withStatus(status, async () => {
         const cipher = encryptData(sealContent(content, { sensitive: true, notePassword }), filePassword());
-        return createTextFile(name, cipher, state.folders.entries, meta);
+        const res = await createTextFile(name, cipher, state.folders.entries, meta);
+        await writeThroughUpsert(res.id, name, meta, cipher);
+        return res;
     });
     entries.push({ id: created.id, name, meta });
     sortEntries();
     rebuildSelect(name);
     current = { id: created.id, name, meta, sensitive: true, notePassword };
     displayNote(meta, content);
-    if (isMediaType(meta)) savedContentHash = null;
-    else await snapshotContentHash();
-    dirty = false;
-    updateButtons();
-    if (!isMediaType(meta)) document.getElementById("editor").focus();
+    if (isMediaType(meta)) {
+        savedContentHash = null;
+        savedContentHtml = null;
+        dirty = false;
+        disarmUnsavedGuards();
+        setEditMode(false);
+    } else {
+        savedContentHtml = "";
+        await snapshotContentHash();
+        dirty = false;
+        disarmUnsavedGuards();
+        setEditMode(true);
+        document.getElementById("editor").focus();
+    }
 }
 
 // "New" sensitive rich text note: same as New, plus the note's own password.
 async function onNewSensitive() {
+    if (state.mode === "offline") return;
     const entered = await showPrompt("Enter a name for the new sensitive note:", { title: "New sensitive note" });
     if (!entered) return;
     const name = stripExtension(entered.trim());
@@ -644,10 +866,7 @@ async function onNewSensitive() {
     }
     const notePassword = await askNewNotePassword(name);
     if (notePassword === null) return;
-    if (current) {
-        const proceed = await maybeSaveBeforeSwitch();
-        if (!proceed) return;
-    }
+    if (current && !(await confirmLeaveIfDirty())) return;
     try {
         const stamp = nowStamp();
         const meta = {
@@ -668,19 +887,16 @@ async function onNewSensitive() {
 async function onUploadSensitiveFile(e) {
     const file = e.target.files[0];
     e.target.value = ""; // allow re-selecting same file later
-    if (!file) return;
+    if (!file || state.mode === "offline") return;
 
     const fileType = await detectFileType(file);
-    if (current) {
-        const proceed = await maybeSaveBeforeSwitch();
-        if (!proceed) return;
-    }
     if (entries.some((x) => x.name === file.name)) {
         await showAlert("Filename already exists", "Error");
         return;
     }
     const notePassword = await askNewNotePassword(file.name);
     if (notePassword === null) return;
+    if (current && !(await confirmLeaveIfDirty())) return;
     try {
         const dataUrl = await readFileAsDataURL(file);
         const stamp = nowStamp();
@@ -701,13 +917,15 @@ async function onUploadSensitiveFile(e) {
 // Returns true if it actually wrote to Drive, false if it was a no-op
 // (content unchanged) so callers can react (e.g. flash "Nothing to save..").
 async function saveCurrentNote() {
-    if (!current || isMediaType(current.meta)) return false;
+    if (!current || isMediaType(current.meta) || state.mode !== "online") return false;
     const content = readEditorContent();
     // Skip the Drive round trip entirely if the content is byte-for-byte what we
     // last loaded/saved (compared via SHA-256 of the content only).
     const hash = await sha256Hex(content);
     if (hash === savedContentHash) {
+        savedContentHtml = content;
         dirty = false;
+        disarmUnsavedGuards();
         return false;
     }
     // Content changed: encrypt the content alone and update the file's metadata
@@ -717,17 +935,20 @@ async function saveCurrentNote() {
         // (A sensitive note is locked with its own password first.)
         const cipher = encryptData(sealContent(content, current), filePassword());
         await updateTextFile(current.id, cipher, meta);
+        await writeThroughUpsert(current.id, current.name, meta, cipher);
     });
     current.meta = meta;
     const listed = entries.find((x) => x.id === current.id);
     if (listed) listed.meta = meta;
     savedContentHash = hash;
+    savedContentHtml = content;
     dirty = false;
+    disarmUnsavedGuards();
     return true;
 }
 
 async function onSave() {
-    if (!current || isMediaType(current.meta)) return;
+    if (!current || !editMode || isMediaType(current.meta) || state.mode !== "online") return;
     try {
         const saved = await saveCurrentNote();
         if (!saved) await flashStatus("Nothing to save..", 600);
@@ -735,23 +956,44 @@ async function onSave() {
         console.error(e);
         await showAlert("Could not save this note.", "Error");
     }
-    // After a save, move focus out of the rich text editor (back onto the page).
+    // Stay in Edit mode after Save; move focus out of the rich text editor.
     document.getElementById("editor").blur();
 }
 
-// If a note created via "new" (a rich text note) has unsaved changes, offer to
-// save it. Returns false if the user cancelled the surrounding action entirely.
-async function maybeSaveBeforeSwitch() {
-    if (current && current.meta.CreationMethod === "new" && dirty) {
-        const ans = await showYesNo("Do you want to save the current note?", "Unsaved changes");
-        if (ans === "cancel") return false;
-        if (ans === "yes") await saveCurrentNote();
+// Guard any in-app navigation or action that leaves the current edited note.
+// Uses SHA-256 content comparison so edits that were undone back to saved
+// state never trigger a false-positive prompt.
+async function confirmLeaveIfDirty(msg = "You have unsaved changes. Save before continuing?") {
+    if (!(await hasUnsavedChanges())) {
+        dirty = false;
+        disarmUnsavedGuards();
+        return true;
     }
+    const choice = await showYesNo(msg, "Unsaved changes", {
+        yesLabel: "Save",
+        noLabel: "Discard",
+    });
+    if (choice === "cancel") return false;
+    if (choice === "yes") {
+        try {
+            await saveCurrentNote();
+            return true;
+        } catch (err) {
+            console.error(err);
+            await showAlert(
+                "Could not save this note. Please check your connection and try again.",
+                "Save failed"
+            );
+            return false;
+        }
+    }
+    revertUnsavedChanges();
     return true;
 }
 
 // --- New / Upload / Rename / Delete -----------------------------------------
 async function onNew() {
+    if (state.mode === "offline") return;
     const entered = await showPrompt("Enter a name for the new note:", { title: "New note" });
     if (!entered) return;
     const name = stripExtension(entered.trim());
@@ -760,10 +1002,7 @@ async function onNew() {
         await showAlert("Filename already exists", "Error");
         return;
     }
-    if (current) {
-        const proceed = await maybeSaveBeforeSwitch();
-        if (!proceed) return;
-    }
+    if (current && !(await confirmLeaveIfDirty())) return;
     try {
         const stamp = nowStamp();
         const meta = {
@@ -774,18 +1013,21 @@ async function onNew() {
         };
         const created = await withStatus("Creating...", async () => {
             const cipher = encryptData("", filePassword());
-            return createTextFile(name, cipher, state.folders.entries, meta);
+            const res = await createTextFile(name, cipher, state.folders.entries, meta);
+            await writeThroughUpsert(res.id, name, meta, cipher);
+            return res;
         });
         entries.push({ id: created.id, name, meta });
         sortEntries();
         rebuildSelect(name);
-        current = { id: created.id, name, meta };
+        current = { id: created.id, name, meta, sensitive: false, notePassword: null };
         displayNote(meta, "");
+        savedContentHtml = "";
         await snapshotContentHash();
         dirty = false;
-        updateButtons();
-        // A new note is always richtext: put the caret in the editor so the user
-        // can start typing right away.
+        disarmUnsavedGuards();
+        setEditMode(true);
+        // A brand-new note opens directly in Edit mode with the caret focused.
         document.getElementById("editor").focus();
     } catch (e) {
         console.error(e);
@@ -796,20 +1038,17 @@ async function onNew() {
 async function onUploadFile(e) {
     const file = e.target.files[0];
     e.target.value = ""; // allow re-selecting same file later
-    if (!file) return;
+    if (!file || state.mode === "offline") return;
 
     // Determine the type from the file's CONTENT (magic number), not its
     // extension / File.type — see ../lib/fileType.js. Any file may be uploaded;
     // an unrecognised signature is recorded as "UNKNOWN".
     const fileType = await detectFileType(file);
-    if (current) {
-        const proceed = await maybeSaveBeforeSwitch();
-        if (!proceed) return;
-    }
     if (entries.some((x) => x.name === file.name)) {
         await showAlert("Filename already exists", "Error");
         return;
     }
+    if (current && !(await confirmLeaveIfDirty())) return;
     try {
         const dataUrl = await readFileAsDataURL(file);
         const stamp = nowStamp();
@@ -821,15 +1060,20 @@ async function onUploadFile(e) {
         };
         const created = await withStatus("Uploading...", async () => {
             const cipher = encryptData(dataUrl, filePassword());
-            return createTextFile(file.name, cipher, state.folders.entries, meta);
+            const res = await createTextFile(file.name, cipher, state.folders.entries, meta);
+            await writeThroughUpsert(res.id, file.name, meta, cipher);
+            return res;
         });
         entries.push({ id: created.id, name: file.name, meta });
         sortEntries();
         rebuildSelect(file.name);
-        current = { id: created.id, name: file.name, meta };
+        current = { id: created.id, name: file.name, meta, sensitive: false, notePassword: null };
         displayNote(meta, dataUrl);
+        savedContentHash = null;
+        savedContentHtml = null;
         dirty = false;
-        updateButtons();
+        disarmUnsavedGuards();
+        setEditMode(false);
     } catch (err) {
         console.error(err);
         await showAlert("Could not upload the file.", "Error");
@@ -842,6 +1086,7 @@ async function onUploadFile(e) {
 // decoded back to its original bytes under its own name.
 async function onDownload() {
     if (!current) return;
+    if (state.mode === "offline" && current.cached === false) return;
     // A sensitive note downloads unlocked (it is open), so check first.
     if (current.sensitive && !(await showConfirm(
         `"${current.name}" is a sensitive note. The downloaded file will NOT be encrypted: ` +
@@ -851,11 +1096,8 @@ async function onDownload() {
         // any on-screen edits are included); an uploaded file (image/audio/other)
         // can't be edited, so re-fetch + decrypt its stored data: URL.
         let content;
-        if (isMediaType(current.meta) && current.sensitive) {
+        if (isMediaType(current.meta)) {
             content = await withStatus("Preparing download...", () => fetchNoteContent(current));
-        } else if (isMediaType(current.meta)) {
-            content = await withStatus("Preparing download...", async () =>
-                decryptData(await downloadText(current.id), filePassword()));
         } else {
             content = readEditorContent();
         }
@@ -880,7 +1122,8 @@ function downloadBlob(filename, blob) {
 }
 
 async function onRename() {
-    if (!current) return;
+    if (!current || state.mode === "offline") return;
+    if (!isMediaType(current.meta) && !editMode) return;
     const name = await showPrompt("Enter a new name for this note:", {
         title: "Rename note",
         initial: current.name,
@@ -892,7 +1135,13 @@ async function onRename() {
         return;
     }
     try {
-        await withStatus("Renaming...", () => renameFile(current.id, name));
+        await withStatus("Renaming...", async () => {
+            await renameFile(current.id, name);
+            if (state.mode === "online" && state.trustedDevice) {
+                state.lastSyncAt = Date.now();
+                await cacheRenamedNote({ filePassword: filePassword(), id: current.id, name }).catch(() => {});
+            }
+        });
         const entry = entries.find((x) => x.id === current.id);
         if (entry) entry.name = name;
         current.name = name;
@@ -906,18 +1155,29 @@ async function onRename() {
 }
 
 async function onDelete() {
-    if (!current) return;
+    if (!current || state.mode === "offline") return;
+    if (!isMediaType(current.meta) && !editMode) return;
     const ok = await showConfirm(`Delete "${current.name}"? This cannot be undone.`, "Delete note");
     if (!ok) return;
     try {
-        await withStatus("Deleting...", () => deleteFile(current.id));
-        entries = entries.filter((x) => x.id !== current.id);
+        const deletedId = current.id;
+        await withStatus("Deleting...", async () => {
+            await deleteFile(deletedId);
+            if (state.mode === "online" && state.trustedDevice) {
+                state.lastSyncAt = Date.now();
+                await cacheDeletedNote({ filePassword: filePassword(), id: deletedId }).catch(() => {});
+            }
+        });
+        entries = entries.filter((x) => x.id !== deletedId);
         current = null;
+        savedContentHash = null;
+        savedContentHtml = null;
+        dirty = false;
+        disarmUnsavedGuards();
         sortEntries();
         rebuildSelect("");
         showEditor("");
-        dirty = false;
-        updateButtons();
+        setEditMode(false);
     } catch (e) {
         console.error(e);
         await showAlert("Could not delete the note.", "Error");
@@ -956,25 +1216,31 @@ function showMedia(dataUrl, fileType) {
     }
 }
 
-// For an uploaded note that isn't image/audio (a detected non-media type, or
-// UNKNOWN): we don't render its contents, just show a centered prompt to
-// download it (e.g. via the export utility). See instructions/UI/main-page.md.
-function showUndisplayable() {
+// Show a centered informational message inside #media-viewer (used for
+// undisplayable uploaded files and >2 MB files skipped from the offline cache).
+function showViewerMessage(text) {
     document.getElementById("editor-wrap").hidden = true;
     const viewer = document.getElementById("media-viewer");
     viewer.hidden = false;
     viewer.innerHTML = "";
     const msg = document.createElement("div");
     msg.className = "viewer-message";
-    msg.textContent = "Download this note to view";
+    msg.textContent = text;
     viewer.appendChild(msg);
+}
+
+// For an uploaded note that isn't image/audio (a detected non-media type, or
+// UNKNOWN): we don't render its contents, just show a centered prompt to
+// download it (e.g. via the export utility). See instructions/UI/main-page.md.
+function showUndisplayable() {
+    showViewerMessage("Download this note to view");
 }
 
 // --- rich text embeds --------------------------------------------------------
 async function onInsertImage(e) {
     const file = e.target.files[0];
     e.target.value = "";
-    if (!file) return;
+    if (!editMode || !file) return;
     const dataUrl = await readFileAsDataURL(file);
     insertImageEmbed(dataUrl);
 }
@@ -1002,6 +1268,7 @@ function insertImageEmbed(dataUrl) {
 // paste and insert it as a proper .media-embed instead of the browser's bare
 // <img>. Non-image pastes (text, etc.) fall through to default handling.
 async function onEditorPaste(e) {
+    if (!editMode) return;
     const items = e.clipboardData && e.clipboardData.items;
     if (!items) return;
     const imageItem = Array.from(items)
@@ -1017,7 +1284,7 @@ async function onEditorPaste(e) {
 async function onInsertAudio(e) {
     const file = e.target.files[0];
     e.target.value = "";
-    if (!file) return;
+    if (!editMode || !file) return;
     const dataUrl = await readFileAsDataURL(file);
     const span = document.createElement("span");
     span.className = "media-embed";
@@ -1032,7 +1299,7 @@ async function onInsertAudio(e) {
 }
 
 // Re-decorate embeds after loading saved HTML: mobile tap-to-open handlers, and
-// on PC the ✕ delete button on each embed.
+// the ✕ delete button on each embed.
 function decorateEmbeds(editor) {
     if (isMobile()) {
         editor.querySelectorAll(".media-embed img").forEach((img) => {
@@ -1047,8 +1314,8 @@ function decorateEmbeds(editor) {
 // Idempotent: never adds a second button to the same embed.
 //   - PC: the badge shows on hover/selection (CSS) and the ✕ click is handled by
 //     the delegated handler in wireEmbedSelection().
-//   - Mobile: the badge is always visible (CSS); since mobile has no easy undo,
-//     the tap here confirms before deleting.
+//   - Mobile: the badge is visible in Edit mode (hidden in Read-Only via CSS);
+//     since mobile has no easy undo, the tap here confirms before deleting.
 function addEmbedDeleteButton(embed) {
     if (embed.querySelector(":scope > .embed-del")) return;
     const btn = document.createElement("button");
@@ -1060,6 +1327,7 @@ function addEmbedDeleteButton(embed) {
     if (isMobile()) {
         btn.addEventListener("click", async (e) => {
             e.stopPropagation();
+            if (!editMode) return;
             const kind = embed.querySelector("audio") ? "audio" : "image";
             if (await showConfirm(`Remove this ${kind}?`, "Remove")) deleteEmbed(embed);
         });
@@ -1081,6 +1349,7 @@ function readEditorContent() {
 // contenteditable native undo stack (Ctrl+Z). A direct embed.remove() mutates
 // the DOM outside that stack and so cannot be undone.
 function deleteEmbed(embed) {
+    if (!editMode) return;
     const editor = document.getElementById("editor");
     editor.focus();
     const sel = window.getSelection();
@@ -1095,13 +1364,14 @@ function deleteEmbed(embed) {
 // Allow embedded media (images / audio) to be selected by clicking and then
 // removed with Delete or Backspace. Embeds are contenteditable="false", so the
 // browser won't let the caret enter them or delete them normally; we handle the
-// selection and removal ourselves.
+// selection and removal ourselves (Edit mode only).
 function wireEmbedSelection(editor) {
     const clearSelection = () =>
         editor.querySelectorAll(".media-embed.selected")
             .forEach((el) => el.classList.remove("selected"));
 
     editor.addEventListener("click", (e) => {
+        if (!editMode || popupOpen()) return;
         // Clicking the ✕ button removes the embed outright.
         if (e.target.closest(".embed-del")) {
             const embed = e.target.closest(".media-embed");
@@ -1125,11 +1395,13 @@ function wireEmbedSelection(editor) {
 
         // Clicking anywhere outside an editor drops the selection highlight.
         document.addEventListener("click", (e) => {
+            if (!editMode || popupOpen()) return;
             if (e.target.closest(".editor")) return;
             clearAll();
         });
 
         document.addEventListener("keydown", (e) => {
+            if (!editMode || popupOpen()) return;
             if (e.key !== "Delete" && e.key !== "Backspace") return;
             const selected = document.querySelector(".media-embed.selected");
             if (!selected) return;
@@ -1156,7 +1428,7 @@ function insertNodeAtCursor(node) {
     }
     range.insertNode(node);
     // Place a space + caret after the embed so typing continues normally.
-    const space = document.createTextNode(" ");
+    const space = document.createTextNode("\u00a0");
     range.setStartAfter(node);
     range.insertNode(space);
     range.setStartAfter(space);
@@ -1189,9 +1461,547 @@ function openInNewWindow(dataUrl) {
     body.appendChild(img);
 }
 
-// --- helpers -----------------------------------------------------------------
-function markDirty() { dirty = true; }
+// --- read-only / edit mode & unsaved-changes guards --------------------------
+function setEditMode(enabled) {
+    const wrap = document.getElementById("editor-wrap");
+    const editor = document.getElementById("editor");
+    const fmtControls = document.getElementById("editor-format-controls");
+    const toggleBtn = document.getElementById("btn-edit-toggle");
 
+    const canEdit = state.mode === "online" && Boolean(current && !isMediaType(current.meta));
+    editMode = Boolean(enabled) && canEdit;
+
+    if (wrap) {
+        wrap.classList.toggle("is-editing", editMode);
+        wrap.classList.toggle("is-readonly", !editMode);
+    }
+    if (editor) {
+        editor.contentEditable = editMode ? "true" : "false";
+        editor.classList.toggle("is-readonly", !editMode);
+        if (!editMode) {
+            editor.querySelectorAll(".media-embed.selected")
+                .forEach((el) => el.classList.remove("selected"));
+        }
+    }
+    if (fmtControls) {
+        fmtControls.hidden = !editMode;
+    }
+    if (toggleBtn) {
+        toggleBtn.setAttribute("aria-pressed", String(editMode));
+        toggleBtn.classList.toggle("is-offline", state.mode === "offline");
+        toggleBtn.classList.toggle("is-editing", editMode);
+        toggleBtn.disabled = !current || isMediaType(current.meta);
+        if (state.mode === "offline") {
+            toggleBtn.textContent = "🔒 Read-Only (Offline)";
+        } else if (editMode) {
+            toggleBtn.textContent = "✏️ Editing · Done";
+        } else {
+            toggleBtn.textContent = "🔒 Read-Only · Edit";
+        }
+    }
+    updateButtons();
+}
+
+async function hasUnsavedChanges() {
+    if (!current || !editMode || isMediaType(current.meta) || savedContentHash === null) return false;
+    const editor = document.getElementById("editor");
+    if (!editor) return false;
+    return (await sha256Hex(readEditorContent())) !== savedContentHash;
+}
+
+function armUnsavedHistoryGuard() {
+    if (!dirty || hasUnsavedHistoryEntry) return;
+    try {
+        history.pushState({ enotesmgrUnsaved: true }, "");
+        hasUnsavedHistoryEntry = true;
+    } catch (_) {
+        /* ignore if history API is restricted */
+    }
+}
+
+function disarmUnsavedGuards() {
+    if (reconcileTimer) {
+        clearTimeout(reconcileTimer);
+        reconcileTimer = null;
+    }
+    hasUnsavedHistoryEntry = false;
+}
+
+function markDirty() {
+    if (!editMode || !current || isMediaType(current.meta)) return;
+    dirty = true;
+    armUnsavedHistoryGuard();
+    if (reconcileTimer) clearTimeout(reconcileTimer);
+    reconcileTimer = setTimeout(reconcileDirtyState, 120);
+}
+
+async function reconcileDirtyState() {
+    reconcileTimer = null;
+    if (!current || !editMode || isMediaType(current.meta) || savedContentHash === null) {
+        dirty = false;
+        return;
+    }
+    const editor = document.getElementById("editor");
+    if (!editor) return;
+    const currentId = current.id;
+    const expectedHash = savedContentHash;
+    const hash = await sha256Hex(readEditorContent());
+    if (!current || current.id !== currentId || savedContentHash !== expectedHash) return;
+    if (hash === expectedHash) {
+        dirty = false;
+    } else {
+        dirty = true;
+        armUnsavedHistoryGuard();
+    }
+}
+
+// Instant in-memory revert of unsaved edits without reloading from Drive or
+// re-prompting for a sensitive note's password.
+function revertUnsavedChanges() {
+    const editor = document.getElementById("editor");
+    if (editor && savedContentHtml !== null) {
+        editor.innerHTML = savedContentHtml;
+        decorateEmbeds(editor);
+    }
+    dirty = false;
+    disarmUnsavedGuards();
+    setEditMode(false);
+}
+
+async function onToggleEdit() {
+    if (!current || isMediaType(current.meta)) return;
+    if (state.mode === "offline") {
+        const ok = await showConfirm(
+            "Offline / cached mode is read-only. Connect & Sync with Google Drive to edit notes?",
+            "Read-Only (Offline)"
+        );
+        if (ok) await onConnectAndSync();
+        return;
+    }
+    if (!editMode) {
+        setEditMode(true);
+        const editor = document.getElementById("editor");
+        if (editor) editor.focus();
+        return;
+    }
+    if (!(await hasUnsavedChanges())) {
+        dirty = false;
+        disarmUnsavedGuards();
+        setEditMode(false);
+        return;
+    }
+    const choice = await showYesNo(
+        "You have unsaved changes. Save before switching to Read-Only?",
+        "Unsaved changes",
+        { yesLabel: "Save", noLabel: "Discard" }
+    );
+    if (choice === "yes") {
+        try {
+            await saveCurrentNote();
+            setEditMode(false);
+        } catch (err) {
+            console.error(err);
+            await showAlert(
+                "Could not save this note. Please check your connection and try again.",
+                "Save failed"
+            );
+        }
+    } else if (choice === "no") {
+        revertUnsavedChanges();
+    }
+}
+
+// --- offline bar, write-through cache & Connect & Sync Google ----------------
+function formatLastSync(ts) {
+    if (typeof ts !== "number" || !Number.isFinite(ts)) return "previously";
+    try {
+        return new Date(ts).toLocaleString(undefined, {
+            dateStyle: "medium",
+            timeStyle: "short",
+        });
+    } catch (_) {
+        return new Date(ts).toLocaleString();
+    }
+}
+
+function updateOfflineBar() {
+    const bar = document.getElementById("offline-bar");
+    const status = document.getElementById("offline-sync-status");
+    if (!bar || !status) return;
+    if (state.mode === "offline") {
+        const ts = state.lastSyncAt ?? (cachedManifest && cachedManifest.syncedAt) ?? null;
+        status.textContent = `Offline / Cached · Last synced ${formatLastSync(ts)}`;
+        bar.hidden = false;
+    } else {
+        bar.hidden = true;
+    }
+}
+
+async function writeThroughUpsert(id, name, meta, cipher) {
+    if (state.mode !== "online" || !state.trustedDevice) return;
+    state.lastSyncAt = Date.now();
+    await cacheUpsertedNote({
+        filePassword: filePassword(),
+        entry: {
+            id,
+            name,
+            appProperties: meta,
+            modifiedTime: new Date().toISOString(),
+            size: cipher.length,
+        },
+        cipher,
+    }).catch(() => {});
+}
+
+async function onConnectAndSync() {
+    if (state.mode !== "offline" || connecting) return;
+    connecting = true;
+    try {
+        // 1. Obtain Google OAuth token hinted with the offline vault's account.
+        let token;
+        try {
+            token = await requestAccessTokenWithHint(state.userEmail);
+        } catch (err) {
+            console.error(err);
+            await showAlert("Google sign-in was cancelled or failed. Staying in offline mode.", "Sign-in failed");
+            return;
+        }
+
+        // 2. Temporarily set accessToken to verify the signed-in Google account matches.
+        state.accessToken = token;
+        let userInfo;
+        try {
+            userInfo = await withStatus("Connecting to Google Drive...", () => getUserInfo());
+        } catch (err) {
+            console.error(err);
+            state.accessToken = null;
+            await showAlert("Could not reach Google Drive. Staying in offline mode.", "Connection failed");
+            return;
+        }
+        const signedInEmail = (userInfo && userInfo.emailAddress) || "";
+        const expectedEmail = state.userEmail || "";
+        if (!signedInEmail || !expectedEmail || signedInEmail.toLowerCase() !== expectedEmail.toLowerCase()) {
+            state.accessToken = null;
+            await showAlert(
+                `Signed-in Google account (${signedInEmail || "unknown"}) does not match the offline vault account (${expectedEmail}). Staying in offline mode.`,
+                "Account mismatch"
+            );
+            return;
+        }
+        if (userInfo.displayName) {
+            state.fullName = userInfo.displayName;
+            const fnEl = document.getElementById("fullname");
+            if (fnEl) fnEl.textContent = state.fullName;
+        }
+
+        // 3. Resolve Drive folder IDs.
+        try {
+            await withStatus("Connecting to Google Drive...", () => ensureFolders());
+        } catch (err) {
+            console.error(err);
+            state.accessToken = null;
+            await showAlert("Could not access your Google Drive folders. Staying in offline mode.", "Connection failed");
+            return;
+        }
+
+        // 4. Verify Drive Config/config.json and Config/settings.json before granting online access.
+        let meta;
+        let configFiles;
+        let driveConfigCipher = null;
+        let driveSettingsCipher = null;
+        try {
+            meta = await getTrustedDeviceMeta();
+            await withStatus("Verifying vault...", async () => {
+                configFiles = await findChildren(state.folders.config, CONFIG_FILE_NAME);
+                const settingsFile = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+                if (configFiles.length === 1) {
+                    driveConfigCipher = await downloadText(configFiles[0].id);
+                } else if (configFiles.length > 1) {
+                    const ciphers = await Promise.all(configFiles.map((f) => downloadText(f.id)));
+                    driveConfigCipher = (meta && meta.configCipher && ciphers.find((c) => c === meta.configCipher)) || ciphers[0];
+                }
+                if (settingsFile) {
+                    driveSettingsCipher = await downloadText(settingsFile.id);
+                }
+            });
+        } catch (err) {
+            console.error(err);
+            state.accessToken = null;
+            await showAlert("Could not verify your Google Drive vault. Staying in offline mode.", "Verification failed");
+            return;
+        }
+
+        if (!configFiles || configFiles.length === 0 || !driveConfigCipher) {
+            await forgetDevice().catch(() => {});
+            await showAlert(
+                "Your eNotesMgr configuration file was not found on Google Drive. This device's offline cache has been cleared — please sign in again.",
+                "Vault not found"
+            );
+            logout({ forceLogin: true });
+            return;
+        }
+
+        // Fail-closed on Drive settings.json decryption: if it exists and fails to
+        // decrypt with the current file_password, the vault key was rotated remotely.
+        let driveSettings = null;
+        if (driveSettingsCipher !== null) {
+            try {
+                driveSettings = JSON.parse(decryptData(driveSettingsCipher, filePassword()));
+            } catch (_) {
+                await forgetDevice().catch(() => {});
+                await showAlert(
+                    "Your vault encryption key changed on Google Drive. Please sign in again.",
+                    "Encryption key changed"
+                );
+                logout({ forceLogin: true });
+                return;
+            }
+        }
+
+        // If Drive's config.json changed remotely (e.g., master password reset or key
+        // rotation), require the current master password before upgrading the session.
+        if (meta && meta.configCipher && driveConfigCipher !== meta.configCipher) {
+            let verified = false;
+            let promptError = "";
+            while (!verified) {
+                const enteredMaster = await showPasswordPrompt(
+                    "Your master password or vault configuration changed on Google Drive. Enter your current master password to connect and sync:",
+                    {
+                        title: "Verify Master Password",
+                        okLabel: "Verify",
+                        error: promptError,
+                    }
+                );
+                if (enteredMaster === null) {
+                    state.accessToken = null;
+                    return;
+                }
+                let remoteConfig = null;
+                try {
+                    remoteConfig = await withStatus("Verifying...", async () =>
+                        JSON.parse(decryptData(driveConfigCipher, enteredMaster))
+                    );
+                } catch (_) {
+                    remoteConfig = null;
+                }
+                if (!remoteConfig || typeof remoteConfig.file_password !== "string" || !remoteConfig.file_password) {
+                    promptError = "Incorrect master password. Please try again.";
+                    continue;
+                }
+                if (remoteConfig.file_password !== filePassword()) {
+                    await forgetDevice().catch(() => {});
+                    await showAlert(
+                        "Your vault encryption key changed on Google Drive. Please sign in again.",
+                        "Encryption key changed"
+                    );
+                    logout({ forceLogin: true });
+                    return;
+                }
+                verified = true;
+            }
+        }
+
+        // If 2FA is enabled on Drive and either wasn't verified in this session or its
+        // secret changed remotely, require a live 6-digit TOTP code before going online.
+        const driveTotpEnabled = Boolean(driveSettings && driveSettings.totp && driveSettings.totp.enabled);
+        const driveTotpSecret = driveSettings && driveSettings.totp && driveSettings.totp.secret;
+        const localTotpSecret = state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.secret;
+        if (driveTotpEnabled && (!state.totpVerified || driveTotpSecret !== localTotpSecret)) {
+            if (!driveTotpSecret) {
+                state.accessToken = null;
+                await showAlert(
+                    "Two-factor authentication configuration on Google Drive is invalid. Staying in offline mode.",
+                    "Two-Factor Authentication"
+                );
+                return;
+            }
+            let lockedOut = false;
+            const totpPeriod = typeof driveSettings.totp.period === "number" && driveSettings.totp.period > 0
+                ? driveSettings.totp.period
+                : 30;
+            const totpDigits = Number.isInteger(driveSettings.totp.digits) && driveSettings.totp.digits >= 1 && driveSettings.totp.digits <= 10
+                ? driveSettings.totp.digits
+                : 6;
+            const ok = await showTotpPrompt({
+                title: "Two-Factor Authentication",
+                message: "Enter the 6-digit code from your authenticator app to connect and sync.",
+                okLabel: "Verify",
+                onVerify: async (code) => {
+                    const valid = await verifyTotp(driveTotpSecret, code, {
+                        period: totpPeriod,
+                        digits: totpDigits,
+                    });
+                    if (valid) {
+                        await resetFailedTotpAttempts().catch(() => {});
+                        return { ok: true };
+                    }
+                    const res = await recordFailedTotpAttempt().catch(() => ({ attempts: 0, lockedOut: false }));
+                    if (res.lockedOut) {
+                        lockedOut = true;
+                        return { abort: true };
+                    }
+                    const remaining = Math.max(0, MAX_FAILED_TOTP_ATTEMPTS - res.attempts);
+                    return {
+                        error: remaining > 0
+                            ? `Invalid code. ${remaining} attempt(s) remaining.`
+                            : "Invalid code.",
+                    };
+                },
+            });
+            if (ok !== true) {
+                state.accessToken = null;
+                if (lockedOut) {
+                    await showAlert(
+                        "Too many invalid authenticator codes. Please sign in again later.",
+                        "Two-Factor Authentication"
+                    );
+                    logout({ forceLogin: true });
+                }
+                return;
+            }
+            state.totpVerified = true;
+        }
+
+        // 5. Sync from Drive, switch to online mode, update theme/UI, and refresh open view.
+        const effectiveSettings = driveSettings || state.settingsJson;
+        const prevOpenId = current ? current.id : null;
+        const prevOpenName = current ? current.name : "";
+        const prevOpenSensitive = current ? Boolean(current.sensitive) : false;
+        const prevOpenCached = current ? current.cached !== false : true;
+
+        try {
+            await withStatus("Syncing with Google Drive...", async () => {
+                const remoteEntries = await listChildrenForSync(state.folders.entries);
+                await syncVaultFromDrive({
+                    filePassword: filePassword(),
+                    configCipher: driveConfigCipher,
+                    settingsCipher: driveSettingsCipher,
+                    settingsJson: effectiveSettings,
+                    accountEmail: state.userEmail,
+                    username: state.username,
+                    fullName: state.fullName,
+                    entriesList: remoteEntries,
+                    downloadFn: (id) => downloadText(id),
+                    totpEnabled: Boolean(effectiveSettings && effectiveSettings.totp && effectiveSettings.totp.enabled),
+                });
+            });
+        } catch (err) {
+            console.error(err);
+            state.accessToken = null;
+            await showAlert("Could not sync with Google Drive. Staying in offline mode.", "Sync failed");
+            return;
+        }
+
+        state.mode = "online";
+        state.trustedDevice = true;
+        state.settingsJson = effectiveSettings;
+        state.lastSyncAt = Date.now();
+        applyTheme();
+        updateOfflineBar();
+
+        await refreshEntries(prevOpenName);
+        const stillThere = prevOpenId
+            ? entries.find((x) => x.id === prevOpenId) || entries.find((x) => x.name === prevOpenName)
+            : null;
+        if (stillThere) {
+            if (stillThere.name !== prevOpenName) rebuildSelect(stillThere.name);
+            if (prevOpenSensitive && prevOpenCached && current && current.notePassword) {
+                // Re-sync already-unlocked sensitive note with its in-memory password so
+                // the user isn't re-prompted unnecessarily.
+                try {
+                    const stored = await withStatus("Refreshing...", async () => {
+                        const cipher = await downloadText(stillThere.id);
+                        return decryptData(cipher, filePassword());
+                    });
+                    if (isSensitiveContent(stored)) {
+                        const decrypted = decryptData(unwrapSensitive(stored), current.notePassword);
+                        const { meta: noteMeta, content } = stillThere.meta && stillThere.meta.FileType
+                            ? { meta: stillThere.meta, content: decrypted }
+                            : parseNote(decrypted);
+                        current = {
+                            id: stillThere.id,
+                            name: stillThere.name,
+                            meta: noteMeta,
+                            sensitive: true,
+                            notePassword: current.notePassword,
+                            cached: true,
+                            localKey: null,
+                        };
+                        displayNote(noteMeta, content);
+                        if (isMediaType(noteMeta)) {
+                            savedContentHash = null;
+                            savedContentHtml = null;
+                        } else {
+                            savedContentHtml = content;
+                            await snapshotContentHash();
+                        }
+                        dirty = false;
+                        disarmUnsavedGuards();
+                        setEditMode(false);
+                    } else {
+                        const res = await loadNote(stillThere);
+                        if (res === "shown") {
+                            shownSelection = stillThere.name;
+                        } else {
+                            current = null;
+                            savedContentHash = null;
+                            savedContentHtml = null;
+                            dirty = false;
+                            disarmUnsavedGuards();
+                            showEditor("");
+                            rebuildSelect("");
+                            setEditMode(false);
+                        }
+                    }
+                } catch (_) {
+                    const res = await loadNote(stillThere);
+                    if (res === "shown") {
+                        shownSelection = stillThere.name;
+                    } else {
+                        current = null;
+                        savedContentHash = null;
+                        savedContentHtml = null;
+                        dirty = false;
+                        disarmUnsavedGuards();
+                        showEditor("");
+                        rebuildSelect("");
+                        setEditMode(false);
+                    }
+                }
+            } else {
+                const res = await loadNote(stillThere);
+                if (res === "shown") {
+                    shownSelection = stillThere.name;
+                } else {
+                    current = null;
+                    savedContentHash = null;
+                    savedContentHtml = null;
+                    dirty = false;
+                    disarmUnsavedGuards();
+                    showEditor("");
+                    rebuildSelect("");
+                    setEditMode(false);
+                }
+            }
+        } else {
+            current = null;
+            savedContentHash = null;
+            savedContentHtml = null;
+            dirty = false;
+            disarmUnsavedGuards();
+            showEditor("");
+            rebuildSelect("");
+            setEditMode(false);
+        }
+
+        updateButtons();
+        await flashStatus("Synced with Google Drive", 1300);
+    } finally {
+        connecting = false;
+    }
+}
+
+// --- helpers -----------------------------------------------------------------
 function readFileAsDataURL(file) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -1202,14 +2012,53 @@ function readFileAsDataURL(file) {
 }
 
 function updateButtons() {
+    const isOffline = state.mode === "offline";
     const isDummy = !current;
-    const isMedia = current && isMediaType(current.meta);
+    const isMedia = Boolean(current && isMediaType(current.meta));
 
-    document.getElementById("tb-refresh").disabled = isDummy;
-    document.getElementById("tb-rename").disabled = isDummy;
-    document.getElementById("tb-delete").disabled = isDummy;
-    // Download is available for any loaded note (richtext or uploaded file).
-    document.getElementById("tb-download").disabled = isDummy;
-    // Save disabled for the dummy entry and for uploaded media files.
-    document.getElementById("tb-save").disabled = isDummy || isMedia;
+    const tbNew = document.getElementById("tb-new");
+    const tbUpload = document.getElementById("tb-upload");
+    const tbNewSensitive = document.getElementById("tb-new-sensitive");
+    const tbUploadSensitive = document.getElementById("tb-upload-sensitive");
+    const tbRefresh = document.getElementById("tb-refresh");
+    const tbDownload = document.getElementById("tb-download");
+    const tbSave = document.getElementById("tb-save");
+    const tbRename = document.getElementById("tb-rename");
+    const tbDelete = document.getElementById("tb-delete");
+
+    if (!tbRefresh) return;
+
+    if (isOffline) {
+        tbNew.disabled = true;
+        tbUpload.disabled = true;
+        tbNewSensitive.disabled = true;
+        tbUploadSensitive.disabled = true;
+        tbSave.disabled = true;
+        tbRename.disabled = true;
+        tbDelete.disabled = true;
+        tbRefresh.disabled = isDummy;
+        tbDownload.disabled = isDummy || current.cached === false;
+        return;
+    }
+
+    tbNew.disabled = false;
+    tbUpload.disabled = false;
+    tbNewSensitive.disabled = false;
+    tbUploadSensitive.disabled = false;
+    tbRefresh.disabled = isDummy;
+    tbDownload.disabled = isDummy;
+
+    if (isDummy) {
+        tbSave.disabled = true;
+        tbRename.disabled = true;
+        tbDelete.disabled = true;
+    } else if (isMedia) {
+        tbSave.disabled = true;
+        tbRename.disabled = false;
+        tbDelete.disabled = false;
+    } else {
+        tbSave.disabled = !editMode;
+        tbRename.disabled = !editMode;
+        tbDelete.disabled = !editMode;
+    }
 }

@@ -1,8 +1,9 @@
-import { navigate } from "../app.js";
+import { navigate, logout } from "../app.js";
 import { state } from "../state.js";
-import { showAlert } from "../lib/dialogs.js";
+import { showAlert, showConfirm, flashStatus } from "../lib/dialogs.js";
 import { wipeAppData } from "../wipeAppData.js";
 import { decryptSensitiveFile } from "../sensitiveDecrypt.js";
+import { forgetDevice } from "../lib/localVault.js";
 
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 
@@ -40,8 +41,19 @@ async function copyExportToken() {
 
 // Left vertical menu pane that slides in from the left. Rendered into
 // #overlay-root so it floats above the current page.
-export function openMenu() {
+export function openMenu({ confirmLeave } = {}) {
     const rootEl = document.getElementById("overlay-root");
+    const isOffline = state.mode === "offline";
+    const offlineClass = isOffline ? " is-disabled" : "";
+    const offlineDisabledAttr = isOffline ? " disabled" : "";
+
+    // Shown on both mobile and PC whenever this browser holds a trusted offline vault.
+    const forgetItem = state.trustedDevice ? `
+                <li>
+                    <button class="drawer-item drawer-item-danger" data-action="forget-device" title="Remove the encrypted offline cache and trusted-device status from this browser">
+                        Forget this device
+                    </button>
+                </li>` : "";
 
     // The export utility is a desktop command-line tool, so its download item is
     // shown on PC only (not mobile).
@@ -53,7 +65,7 @@ export function openMenu() {
                     </button>
                 </li>
                 <li>
-                    <button class="drawer-item" data-action="copy-token" title="Copy a token for the export utility's online mode">
+                    <button class="drawer-item${offlineClass}" data-action="copy-token"${offlineDisabledAttr} title="Copy a token for the export utility's online mode">
                         Copy Export Token
                     </button>
                 </li>
@@ -67,63 +79,97 @@ export function openMenu() {
     const wipeItem = isMobile() ? "" : `
                 <li class="drawer-section">Danger Zone (PC only)</li>
                 <li>
-                    <button class="drawer-item drawer-item-danger" data-action="wipe-data" title="Permanently delete the eNotes Manager folder and all its contents from Google Drive">
+                    <button class="drawer-item drawer-item-danger${offlineClass}" data-action="wipe-data"${offlineDisabledAttr} title="Permanently delete the eNotes Manager folder and all its contents from Google Drive">
                         Wipe all App Data
                     </button>
                 </li>`;
 
-    const wrap = document.createElement("div");
-    wrap.className = "drawer-backdrop";
-    wrap.innerHTML = `
+    const backdrop = document.createElement("div");
+    backdrop.className = "drawer-backdrop";
+    backdrop.innerHTML = `
         <nav class="drawer">
             <button class="btn btn-tonal drawer-dismiss">Dismiss</button>
             <ul class="drawer-list">
                 <li>
-                    <button class="drawer-item" data-action="recovery" title="Generate Recovery Codes">
+                    <button class="drawer-item${offlineClass}" data-action="recovery"${offlineDisabledAttr} title="Generate Recovery Codes">
                         Recovery Codes
                     </button>
-                </li>
-${exportItem}${wipeItem}
+                </li>${forgetItem}${exportItem}${wipeItem}
             </ul>
         </nav>`;
 
     function close() {
         document.removeEventListener("keydown", onKey);
-        wrap.remove();
+        backdrop.remove();
     }
-    function onKey(e) { if (e.key === "Escape") close(); }
+    function onKey(e) {
+        if (!backdrop.isConnected) {
+            document.removeEventListener("keydown", onKey);
+            return;
+        }
+        if (e.key === "Escape") close();
+    }
 
-    wrap.addEventListener("click", (e) => {
-        if (e.target === wrap) close(); // click outside the pane
+    backdrop.addEventListener("click", (e) => {
+        if (e.target === backdrop) close(); // click outside the pane
     });
-    wrap.querySelector(".drawer-dismiss").addEventListener("click", close);
-    wrap.querySelector('[data-action="recovery"]').addEventListener("click", () => {
+    backdrop.querySelector(".drawer-dismiss").addEventListener("click", close);
+    backdrop.querySelector('[data-action="recovery"]').addEventListener("click", async () => {
+        if (isOffline) return;
         close();
+        if (typeof confirmLeave === "function" && !(await confirmLeave())) return;
         navigate("recoveryCodes");
     });
-    const exportBtn = wrap.querySelector('[data-action="dl-export"]');
+    const forgetBtn = backdrop.querySelector('[data-action="forget-device"]');
+    if (forgetBtn) forgetBtn.addEventListener("click", async () => {
+        close();
+        if (isOffline && typeof confirmLeave === "function" && !(await confirmLeave())) return;
+        const confirmed = await showConfirm(
+            "Remove the encrypted offline vault and trusted-device status from this browser? Your notes in Google Drive are not affected.",
+            "Forget this device"
+        );
+        if (!confirmed) return;
+        try {
+            await forgetDevice();
+        } catch (e) {
+            console.error("Failed to forget device", e);
+            await showAlert("Could not clear local offline data. Please try again.", "Error");
+            return;
+        }
+        state.trustedDevice = false;
+        state.lastSyncAt = null;
+        if (state.mode === "offline") {
+            logout({ forceLogin: true });
+        } else {
+            await flashStatus("Device forgotten");
+        }
+    });
+    const exportBtn = backdrop.querySelector('[data-action="dl-export"]');
     if (exportBtn) exportBtn.addEventListener("click", () => {
         close();
         downloadExportUtility();
     });
-    const tokenBtn = wrap.querySelector('[data-action="copy-token"]');
+    const tokenBtn = backdrop.querySelector('[data-action="copy-token"]');
     if (tokenBtn) tokenBtn.addEventListener("click", () => {
+        if (isOffline) return;
         close();
         copyExportToken();
     });
-    const sensitiveBtn = wrap.querySelector('[data-action="decrypt-sensitive"]');
+    const sensitiveBtn = backdrop.querySelector('[data-action="decrypt-sensitive"]');
     if (sensitiveBtn) sensitiveBtn.addEventListener("click", () => {
         close();
         decryptSensitiveFile();
     });
-    const wipeBtn = wrap.querySelector('[data-action="wipe-data"]');
-    if (wipeBtn) wipeBtn.addEventListener("click", () => {
+    const wipeBtn = backdrop.querySelector('[data-action="wipe-data"]');
+    if (wipeBtn) wipeBtn.addEventListener("click", async () => {
+        if (isOffline) return;
         close();
+        if (typeof confirmLeave === "function" && !(await confirmLeave())) return;
         wipeAppData();
     });
     document.addEventListener("keydown", onKey);
 
-    rootEl.appendChild(wrap);
+    rootEl.appendChild(backdrop);
     // Trigger slide-in animation.
-    requestAnimationFrame(() => wrap.classList.add("open"));
+    requestAnimationFrame(() => backdrop.classList.add("open"));
 }

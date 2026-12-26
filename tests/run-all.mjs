@@ -5,8 +5,10 @@
 //   node tests/run-all.mjs --only crypto   # one suite (repeat --only for more)
 //   node tests/run-all.mjs --jobs 1        # one suite at a time, output shown live
 //
-// Suites: verify, crypto, cli, sensitive, cli-options, cli-transfer, cli-regression, app-core, features, framing, password-rules,
-// recovery-lockout, data-safety, cli-roundtrip, sensitive-notes, cli-matrix, media-parity, new-user, transfer, google-signin, fonts. The browser suites run against the app in ./www served by
+// Suites: verify, crypto, runner, cli, sensitive, cli-options, cli-transfer, cli-regression, cli-rotate, totp,
+// app-core, features, framing, password-rules, recovery-lockout, data-safety, cli-roundtrip, sensitive-notes,
+// cli-matrix, media-parity, new-user, transfer, rotate, lifecycle, google-signin, fonts, settings,
+// readonly-edit, offline-trusted, totp-browser. The browser suites run against the app in ./www served by
 // ./serve.py on a free local port, with Google sign-in stubbed and Google Drive
 // faked in memory - no real Google account is ever used.
 //
@@ -43,6 +45,7 @@ const NODE_SUITES = [
     { name: "cli-transfer", desc: "export CLI: -m export / -m import (moving notes to another account)", args: [path.join(TESTS, "cli/transfer.mjs")] },
     { name: "cli-regression", desc: "export CLI: the existing modes behave exactly as before -m export / -m import", args: [path.join(TESTS, "cli/regression.mjs")] },
     { name: "cli-rotate", desc: "export CLI: -m rotate - a new file password for the same account, nothing lost", args: [path.join(TESTS, "cli/rotate.mjs")] },
+    { name: "totp", desc: "TOTP (RFC 6238/4648), ISO/IEC 18004 QR encoder, and localVault helpers", args: [path.join(TESTS, "totp.test.mjs")] },
 ];
 const BROWSER_SUITES = [
     { name: "app-core", desc: "setup, unlock, notes, recovery, timeout, CSP, popup" },
@@ -62,6 +65,9 @@ const BROWSER_SUITES = [
     { name: "google-signin", desc: "real Google sign-in script works under the CSP (needs internet)" },
     { name: "fonts", desc: "self-hosted font: no Google Fonts, untampered, looks identical" },
     { name: "settings", desc: "Settings can't be changed while they load from Drive; a late load is ignored" },
+    { name: "readonly-edit", desc: "read-only / edit mode, smart dirty check, sensitive discard, exit guards" },
+    { name: "offline-trusted", desc: "trusted-device offline vault, zero-plaintext IDB, Connect & Sync, TTL, brute-force wipe, PWA/SW" },
+    { name: "totp-browser", file: "totp.test.cjs", desc: "TOTP 2FA: enrollment, online/offline unlock, fail-closed settings, lockout, recovery reset, disable" },
 ];
 
 // --- what to run --------------------------------------------------------------
@@ -84,9 +90,9 @@ const LIVE = JOBS === 1 && !CHECK_PARTS;
 
 // Suites that can run in parts at once (each part its own process, chosen with the environment
 // variable ENOTES_TEST_PART; the suite passes when every part passes): those with a
-// "<suite>.parts.mjs" file next to them (see lib/pool.mjs). Only when several run at once - with
+// "<suite>.parts.mjs" file next to it (see lib/pool.mjs). Only when several run at once - with
 // --jobs 1 a suite runs whole, as always.
-const scriptOf = (s) => (s.browser ? path.join(TESTS, "browser", `${s.name}.test.cjs`) : s.args[0]);
+const scriptOf = (s) => (s.browser ? path.join(TESTS, "browser", s.file || `${s.name}.test.cjs`) : s.args[0]);
 const partEnv = (part) => (part ? { ENOTES_TEST_PART: part } : {});
 const PARTS = {};
 for (const s of ALL) {
@@ -102,21 +108,22 @@ const EXPECTED_SECONDS = {
     "cli-rotate [resume]": 43, "cli-rotate [settings-and-rest]": 27,
     "lifecycle [uploads-media-sensitive]": 112, "lifecycle [rich-sensitive]": 106, "lifecycle [uploads-media]": 85, "lifecycle [mixed]": 80,
     "lifecycle [uploads-files-sensitive]": 79, "lifecycle [rich]": 73, "lifecycle [uploads-files]": 65,
-    "rotate [uploads-media]": 98, "rotate [rich]": 95, "rotate [uploads-files]": 79,
-    "cli-options [mixed:offline]": 79, "cli-transfer [import-errors]": 69,
+    "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "rotate [uploads-files]": 79,
+    "cli-options [mixed:offline]": 79, "readonly-edit": 70, "cli-transfer [import-errors]": 69, "totp-browser": 65,
     "cli-options [sensitive:offline]": 64, "cli-options [mixed:sensitive]": 58, "sensitive-notes": 57,
     "cli-matrix": 55, "cli-options [sensitive:sensitive]": 54, "transfer": 51, "cli-transfer [import]": 50,
     "cli-options [mixed:online]": 48, "cli-regression [mixed:off]": 47, "recovery-lockout [reset]": 47,
     "cli-transfer [export-errors]": 46, "new-user": 43, "cli-regression [mixed:sensitive]": 41,
     "cli-options [sensitive:online]": 39, "cli-regression [mixed:on]": 38, "cli-regression [none:off]": 36,
-    "data-safety": 36, "media-parity": 35, "cli": 35, "settings [change]": 33, "app-core": 33,
+    "data-safety": 36, "media-parity": 35, "cli": 35,
+    "settings [change]": 33, "app-core": 33,
     "cli-regression [none:on]": 32, "recovery-lockout [last-code]": 30, "settings [leave]": 30,
     "recovery-lockout [code-sets]": 29, "cli-options [clash:offline]": 28, "cli-transfer [export]": 27,
     "features": 24, "cli-transfer [rest]": 23, "cli-regression [sensitive:on]": 23,
     "recovery-lockout [setup]": 23, "cli-options [none:offline]": 20, "cli-options [clash:online]": 20,
     "cli-regression [none:sensitive]": 19, "cli-regression [sensitive:sensitive]": 19,
     "cli-regression [sensitive:off]": 18, "settings [fail-cancel]": 18, "cli-options [none:online]": 17,
-    "settings [loading]": 17, "cli-roundtrip": 15, "cli-options [mixed:offline-notes]": 14, "runner": 12,
+    "settings [loading]": 17, "cli-roundtrip": 15, "cli-options [mixed:offline-notes]": 14, "runner": 12, "totp": 12,
     "fonts": 10, "cli-options [mixed:mirror]": 9, "cli-options [clash:sensitive]": 9, "password-rules": 9,
     "cli-options [sensitive:offline-notes]": 8, "cli-options [none:offline-notes]": 7,
     "cli-options [sensitive:mirror]": 7, "cli-options [clash:offline-notes]": 5, "google-signin": 5,

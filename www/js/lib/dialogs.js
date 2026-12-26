@@ -53,7 +53,7 @@ export async function withStatus(message, fn) {
 }
 
 export function buildModal({ title, body, buttons }) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
         const backdrop = document.createElement("div");
         backdrop.className = "modal-backdrop";
 
@@ -64,14 +64,30 @@ export function buildModal({ title, body, buttons }) {
         modal.innerHTML = `${titleHtml}<div class="modal-body"></div><div class="modal-actions"></div>`;
         modal.querySelector(".modal-body").append(body);
 
+        let closed = false;
         const actions = modal.querySelector(".modal-actions");
         buttons.forEach((btn) => {
             const b = document.createElement("button");
             b.textContent = btn.label;
             b.className = "btn " + (btn.variant || "btn-tonal");
             b.addEventListener("click", () => {
+                if (closed || b.disabled) return;
                 const value = btn.onClick ? btn.onClick() : btn.value;
                 if (value === undefined) return; // validation may cancel close
+                if (value && typeof value.then === "function") {
+                    value.then((resolved) => {
+                        if (closed || !backdrop.isConnected) return;
+                        if (resolved === undefined) return;
+                        close(resolved);
+                    }, (err) => {
+                        if (closed || !backdrop.isConnected) return;
+                        closed = true;
+                        document.removeEventListener("keydown", onKey);
+                        backdrop.remove();
+                        reject(err);
+                    });
+                    return;
+                }
                 close(value);
             });
             actions.appendChild(b);
@@ -87,13 +103,19 @@ export function buildModal({ title, body, buttons }) {
                 return;
             }
             if (e.key === "Escape") {
-                const cancelBtn = buttons.find((x) => x.isCancel);
-                if (cancelBtn) close(cancelBtn.value);
+                const idx = buttons.findIndex((x) => x.isCancel);
+                if (idx !== -1) {
+                    const cancelEl = actions.children[idx];
+                    if (cancelEl && cancelEl.disabled) return;
+                    close(buttons[idx].value);
+                }
             }
         }
         document.addEventListener("keydown", onKey);
 
         function close(value) {
+            if (closed) return;
+            closed = true;
             document.removeEventListener("keydown", onKey);
             backdrop.remove();
             resolve(value);
@@ -251,9 +273,10 @@ export function showPasswordPrompt(message, {
     return result;
 }
 
-// Yes / No / Cancel style confirm used for "save current note?" prompts.
-// Returns "yes", "no", or "cancel".
-export function showYesNo(message, title = "") {
+// Yes / No / Cancel style confirm used for "save current note?" and
+// trusted-device prompts. Returns "yes", "no", or "cancel".
+export function showYesNo(message, title = "Confirm", opts = {}) {
+    const { yesLabel = "Yes", noLabel = "No", cancelLabel = "Cancel" } = opts || {};
     const body = document.createElement("div");
     body.className = "modal-text";
     body.textContent = message;
@@ -261,11 +284,116 @@ export function showYesNo(message, title = "") {
         title,
         body,
         buttons: [
-            { label: "Cancel", value: "cancel", variant: "btn-tonal", isCancel: true },
-            { label: "No", value: "no", variant: "btn-tonal" },
-            { label: "Yes", value: "yes", primary: true, variant: "btn-filled" },
+            { label: cancelLabel, value: "cancel", variant: "btn-tonal", isCancel: true },
+            { label: noLabel, value: "no", variant: "btn-tonal" },
+            { label: yesLabel, value: "yes", primary: true, variant: "btn-filled" },
         ],
     });
+}
+
+// 6-digit TOTP verification modal.
+// Resolves null on Cancel/Escape. When onVerify is omitted, resolves the
+// cleaned 6-digit code string. When onVerify is provided, calls
+// `await onVerify(code)`: `{ ok: true }` closes and resolves true,
+// `{ abort: true }` closes and resolves false, and any other result shows
+// `res?.error || "Invalid code."`, clears/refocuses the input, and stays open.
+export function showTotpPrompt(opts = {}) {
+    const {
+        title = "Two-Factor Authentication",
+        message = "Enter the 6-digit code from your authenticator app.",
+        okLabel = "Verify",
+        cancelLabel = "Cancel",
+        error = "",
+        onVerify = null,
+    } = opts || {};
+
+    const body = document.createElement("div");
+    body.className = "modal-text";
+
+    const label = document.createElement("div");
+    label.textContent = message;
+    label.style.marginBottom = "10px";
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.inputMode = "numeric";
+    input.autocomplete = "one-time-code";
+    input.maxLength = 10;
+    input.spellcheck = false;
+    input.className = "text-input totp-code-input";
+    input.placeholder = "000000";
+
+    const err = document.createElement("div");
+    err.className = "inline-error error-msg";
+    err.textContent = error;
+
+    body.append(label, input, err);
+
+    setTimeout(() => input.focus(), 0);
+
+    let verifying = false;
+    const setDisabled = (disabled) => {
+        input.disabled = disabled;
+        const card = input.closest(".modal-card");
+        if (card) {
+            card.querySelectorAll(".modal-actions .btn").forEach((b) => { b.disabled = disabled; });
+        }
+    };
+
+    const submit = () => {
+        if (verifying) return undefined;
+        const code = input.value.replace(/[\s-]+/g, "");
+        if (!/^\d{6}$/.test(code)) {
+            err.textContent = "Please enter a 6-digit code.";
+            input.focus();
+            return undefined;
+        }
+        if (!onVerify) return code;
+
+        verifying = true;
+        err.textContent = "";
+        setDisabled(true);
+        return (async () => {
+            try {
+                const res = await onVerify(code);
+                if (res && res.ok) return true;
+                if (res && res.abort) return false;
+                verifying = false;
+                setDisabled(false);
+                err.textContent = (res && res.error) || "Invalid code.";
+                input.value = "";
+                input.focus();
+                return undefined;
+            } catch (e) {
+                verifying = false;
+                setDisabled(false);
+                err.textContent = (e && e.message) || "Invalid code.";
+                input.value = "";
+                input.focus();
+                return undefined;
+            }
+        })();
+    };
+
+    const result = buildModal({
+        title,
+        body,
+        buttons: [
+            { label: cancelLabel, value: null, variant: "btn-tonal", isCancel: true },
+            { label: okLabel, variant: "btn-filled", onClick: submit },
+        ],
+    });
+
+    input.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        if (verifying) return;
+        const card = input.closest(".modal-card");
+        const okBtn = card && card.querySelectorAll(".modal-actions .btn")[1];
+        if (okBtn && !okBtn.disabled) okBtn.click();
+    });
+
+    return result;
 }
 
 function escapeHtml(str) {
