@@ -149,3 +149,14 @@ vite.config.ts.timestamp-*
 # package-lock.json. Rebuild: `cd <vendor> && npm install && npm run build`.
 !src/lib/filetype-vendor/dist/
 !www/js/lib/filetype-vendor/dist/
+
+# Android native app build outputs, local config, IDE metadata, and signing keystores
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.keystore
+*.jks
+android/.idea/
+
