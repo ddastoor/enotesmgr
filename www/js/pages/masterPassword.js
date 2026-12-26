@@ -1,4 +1,4 @@
-import { navigate, logout, applyTheme } from "../app.js";
+import { navigate, logout, applyTheme, applyNoteFontSize } from "../app.js";
 import {
     state,
     CONFIG_FILE_NAME,
@@ -19,6 +19,7 @@ import { appMetaProps } from "../lib/meta.js";
 import { cryptoReady, decryptData, encryptVerified } from "../crypto/crypto.js";
 import {
     withStatus,
+    flashStatus,
     showAlert,
     showConfirm,
     showYesNo,
@@ -535,6 +536,12 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
             state.userEmail &&
             existingMeta.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
         );
+        const remoteEpoch = typeof settings?.device_epoch === "number" ? settings.device_epoch : 0;
+        const revokedRemotely = Boolean(
+            trustedForThis &&
+            typeof settings?.device_epoch === "number" &&
+            (existingMeta.deviceEpoch || 0) < settings.device_epoch
+        );
         const trustState = typeof getTrustState === "function"
             ? getTrustState()
             : { wasTrusted: false, userToggled: false, initDone: true };
@@ -560,6 +567,9 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
             }
             if (proceedTrust) {
                 try {
+                    if (revokedRemotely) {
+                        await forgetDevice();
+                    }
                     await withStatus("Syncing offline vault...", async () => {
                         const entriesList = await listChildrenForSync(state.folders.entries);
                         await syncVaultFromDrive({
@@ -567,6 +577,7 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
                             configCipher,
                             settingsCipher,
                             settingsJson: settings,
+                            deviceEpoch: remoteEpoch,
                             accountEmail: state.userEmail,
                             username: state.username,
                             fullName: state.fullName,
@@ -577,10 +588,13 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
                     });
                     state.trustedDevice = true;
                     state.lastSyncAt = Date.now();
+                    if (revokedRemotely) {
+                        await flashStatus("This device was revoked remotely — refreshed offline cache.");
+                    }
                 } catch (syncErr) {
                     console.error("Initial offline vault sync failed", syncErr);
-                    state.trustedDevice = trustedForThis;
-                    state.lastSyncAt = trustedForThis ? existingMeta.lastSyncAt : null;
+                    state.trustedDevice = revokedRemotely ? false : trustedForThis;
+                    state.lastSyncAt = !revokedRemotely && trustedForThis ? existingMeta.lastSyncAt : null;
                     await showAlert(
                         "Could not finish syncing the offline vault right now. You are signed in online and can retry syncing from Settings.",
                         "Offline sync incomplete"
@@ -590,7 +604,7 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
                 state.trustedDevice = false;
                 state.lastSyncAt = null;
             }
-        } else if (trustedForThis || trustState.wasTrusted) {
+        } else if (revokedRemotely || trustedForThis || trustState.wasTrusted) {
             try {
                 await forgetDevice();
             } catch (forgetErr) {
@@ -605,6 +619,8 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
     }
 
     removeBackGuard();
+    applyTheme();
+    applyNoteFontSize();
     navigate("main");
     await maybeShowRecoveryReminder();
 }
@@ -746,6 +762,7 @@ async function submitOffline(input, err, gen) {
 
         removeOfflineEscHandler();
         applyTheme();
+        applyNoteFontSize();
         navigate("main");
     } finally {
         submitting = false;

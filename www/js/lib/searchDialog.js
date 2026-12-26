@@ -1,15 +1,49 @@
-// Note-name search dialog. Shows a search box above a filterable, alphabetically
-// sorted list of note names and resolves with the chosen name (or null if the
-// user cancels / escapes). The caller is responsible for actually selecting the
-// returned note. Renders into #overlay-root so it floats above the main page.
+// Note-name search dialog. Shows a search box above a filterable list of note
+// names and resolves with the chosen name (or null if the user cancels /
+// escapes). Supports optional tag filter chips, Recent / Pinned / All Notes
+// grouping, and on-demand RAM full-text search over normal (non-sensitive)
+// notes. Renders into #overlay-root so it floats above the main page.
 
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 
-// names: an array of note names, already sorted alphabetically by the caller.
+// names: an array of note names, pre-sorted by the caller.
 // sensitive (optional): a Set of the names that are sensitive notes; they are
 // listed with a padlock after the name (like the file selector). Filtering and
 // the returned value only ever use the plain name.
-export function showNoteSearch(names, sensitive = null) {
+// opts (optional):
+//   pinnedNames     - Set<string> of pinned note names
+//   recentNames     - string[] of RAM-only recent note names (newest first)
+//   tagsByName      - Map<string, string[]> of noteName -> encrypted tags
+//   onContentSearch - async (query, onProgress) => Array<{ name, snippet }>
+export function showNoteSearch(names, sensitive = null, opts = {}) {
+    const {
+        pinnedNames = null,
+        recentNames = [],
+        tagsByName = null,
+        onContentSearch = null,
+    } = opts || {};
+
+    const pinnedSet = pinnedNames instanceof Set
+        ? pinnedNames
+        : new Set(Array.isArray(pinnedNames) ? pinnedNames : []);
+    const recentList = Array.isArray(recentNames) ? recentNames : [];
+    const tagsMap = tagsByName instanceof Map ? tagsByName : new Map();
+    const hasContentSearch = typeof onContentSearch === "function";
+
+    // Collect sorted unique tags across all known notes.
+    const uniqueTagSet = new Set();
+    for (const n of names) {
+        const list = tagsMap.get(n);
+        if (!Array.isArray(list)) continue;
+        for (const t of list) {
+            const s = String(t).trim();
+            if (s) uniqueTagSet.add(s);
+        }
+    }
+    const uniqueTags = Array.from(uniqueTagSet).sort((a, b) =>
+        a.localeCompare(b, undefined, { sensitivity: "base" })
+    );
+
     return new Promise((resolve) => {
         const mobile = isMobile();
 
@@ -30,41 +64,321 @@ export function showNoteSearch(names, sensitive = null) {
         const list = modal.querySelector(".search-list");
         const cancelBtn = modal.querySelector(".search-cancel");
 
-        let filtered = [];   // names currently shown
-        let activeIdx = -1;  // highlighted index within `filtered`
+        let activeTag = "";
+        let fullTextMode = false;
+        let fullTextResults = []; // [{ name, snippet }] — cleared immediately on exit/close
+        let fullTextSeq = 0;
+        let fullTextTimer = null;
+        let filtered = [];        // note names currently shown as .search-item in DOM order
+        let activeIdx = -1;       // highlighted index within `filtered`
+        let settled = false;
+
+        // Optional encrypted tag filter chip bar (only shown when >= 1 tag exists).
+        let tagBar = null;
+        if (uniqueTags.length > 0) {
+            tagBar = document.createElement("div");
+            tagBar.className = "search-tag-bar";
+            tagBar.setAttribute("role", "group");
+            tagBar.setAttribute("aria-label", "Filter by tag");
+
+            const addChip = (label, value, isActive) => {
+                const chip = document.createElement("button");
+                chip.type = "button";
+                chip.className = "search-tag-chip" + (isActive ? " active" : "");
+                chip.dataset.tag = value;
+                chip.setAttribute("aria-pressed", isActive ? "true" : "false");
+                chip.textContent = label;
+                tagBar.appendChild(chip);
+            };
+            addChip("All", "", true);
+            for (const tag of uniqueTags) addChip(tag, tag, false);
+
+            tagBar.addEventListener("click", (e) => {
+                const chip = e.target.closest(".search-tag-chip");
+                if (!chip) return;
+                activeTag = chip.dataset.tag || "";
+                tagBar.querySelectorAll(".search-tag-chip").forEach((el) => {
+                    const on = (el.dataset.tag || "") === activeTag;
+                    el.classList.toggle("active", on);
+                    el.setAttribute("aria-pressed", on ? "true" : "false");
+                });
+                if (fullTextMode) renderFullTextResults();
+                else renderList();
+                input.focus();
+            });
+
+            list.parentNode.insertBefore(tagBar, list);
+        }
+
+        // Optional RAM full-text search mode bar (normal non-sensitive notes only).
+        let fullTextBtn = null;
+        let fullTextStatus = null;
+        if (hasContentSearch) {
+            const modeBar = document.createElement("div");
+            modeBar.className = "search-mode-bar";
+
+            fullTextBtn = document.createElement("button");
+            fullTextBtn.id = "btn-ram-fulltext";
+            fullTextBtn.type = "button";
+            fullTextBtn.className = "btn btn-tonal btn-sm";
+            fullTextBtn.setAttribute("aria-pressed", "false");
+            fullTextBtn.textContent = "Search inside notes (RAM)";
+
+            fullTextStatus = document.createElement("span");
+            fullTextStatus.id = "search-fulltext-status";
+            fullTextStatus.className = "search-fulltext-status";
+            fullTextStatus.setAttribute("aria-live", "polite");
+
+            modeBar.append(fullTextBtn, fullTextStatus);
+            list.parentNode.insertBefore(modeBar, list);
+
+            fullTextBtn.addEventListener("click", () => {
+                fullTextMode = !fullTextMode;
+                fullTextBtn.setAttribute("aria-pressed", fullTextMode ? "true" : "false");
+                fullTextBtn.classList.toggle("is-active", fullTextMode);
+                if (fullTextMode) {
+                    input.placeholder = "Search inside notes (min 2 chars)...";
+                    fullTextStatus.textContent = "Normal notes only (sensitive notes skipped)";
+                    const q = input.value.trim();
+                    if (q.length >= 2) {
+                        runFullTextSearch(q);
+                    } else {
+                        fullTextResults = [];
+                        renderFullTextResults();
+                    }
+                } else {
+                    clearFullTextState();
+                    input.placeholder = "Search notes...";
+                    fullTextStatus.textContent = "";
+                    renderList();
+                }
+                input.focus();
+            });
+        }
+
+        function clearFullTextState() {
+            fullTextSeq++;
+            if (fullTextTimer) {
+                clearTimeout(fullTextTimer);
+                fullTextTimer = null;
+            }
+            fullTextResults = [];
+        }
+
+        function matchesActiveTag(name) {
+            if (!activeTag) return true;
+            const listForNote = tagsMap.get(name);
+            return Array.isArray(listForNote) && listForNote.includes(activeTag);
+        }
+
+        function createSearchItem(name, idx, snippet = "") {
+            const li = document.createElement("li");
+            li.className = "search-item";
+            li.setAttribute("role", "option");
+            li.dataset.idx = String(idx);
+            li.dataset.name = name;
+
+            const target = snippet ? document.createElement("div") : li;
+            if (snippet) target.className = "search-item-title";
+
+            if (pinnedSet.has(name)) {
+                const pin = document.createElement("span");
+                pin.className = "search-pin";
+                pin.setAttribute("aria-hidden", "true");
+                pin.textContent = "\u2605 ";
+                target.appendChild(pin);
+            }
+
+            target.appendChild(document.createTextNode(name));
+
+            if (sensitive && sensitive.has(name)) {
+                const lock = document.createElement("span");
+                lock.className = "search-lock";
+                lock.title = "Sensitive note";
+                lock.setAttribute("aria-label", "sensitive note");
+                lock.textContent = " \u{1F512}";
+                target.appendChild(lock);
+            }
+
+            const noteTags = tagsMap.get(name);
+            if (Array.isArray(noteTags) && noteTags.length > 0) {
+                const wrap = document.createElement("span");
+                wrap.className = "search-item-tags";
+                for (const t of noteTags) {
+                    const badge = document.createElement("span");
+                    badge.className = "search-tag-badge";
+                    badge.textContent = t;
+                    wrap.appendChild(badge);
+                }
+                target.appendChild(wrap);
+            }
+
+            if (snippet) {
+                li.appendChild(target);
+                const snip = document.createElement("div");
+                snip.className = "search-snippet";
+                snip.textContent = snippet;
+                li.appendChild(snip);
+            }
+
+            return li;
+        }
+
+        function appendSectionHeader(label) {
+            const hdr = document.createElement("li");
+            hdr.className = "search-section-header";
+            hdr.setAttribute("role", "presentation");
+            hdr.textContent = label;
+            list.appendChild(hdr);
+        }
+
+        function renderEmpty(text) {
+            const empty = document.createElement("li");
+            empty.className = "search-empty";
+            empty.textContent = text;
+            list.appendChild(empty);
+            activeIdx = -1;
+        }
 
         function renderList() {
             // Blank or whitespace-only search is treated as empty -> show all.
             const q = input.value.trim().toLowerCase();
-            filtered = q ? names.filter((n) => n.toLowerCase().includes(q)) : names.slice();
+            const taggedPool = activeTag ? names.filter(matchesActiveTag) : names.slice();
+            const matched = q
+                ? taggedPool.filter((n) => n.toLowerCase().includes(q))
+                : taggedPool;
 
             list.innerHTML = "";
-            if (filtered.length === 0) {
-                const empty = document.createElement("li");
-                empty.className = "search-empty";
-                empty.textContent = "No matching notes";
-                list.appendChild(empty);
-                activeIdx = -1;
+            filtered = [];
+
+            if (matched.length === 0) {
+                renderEmpty("No matching notes");
                 return;
             }
-            filtered.forEach((name, i) => {
-                const li = document.createElement("li");
-                li.className = "search-item";
-                li.setAttribute("role", "option");
-                li.dataset.idx = String(i);
-                li.textContent = name;
-                if (sensitive && sensitive.has(name)) {
-                    const lock = document.createElement("span");
-                    lock.className = "search-lock";
-                    lock.title = "Sensitive note";
-                    lock.setAttribute("aria-label", "sensitive note");
-                    lock.textContent = " \u{1F512}";
-                    li.appendChild(lock);
+
+            if (!q && (recentList.length > 0 || pinnedSet.size > 0)) {
+                const matchedSet = new Set(matched);
+                const recents = [];
+                const seen = new Set();
+                for (const n of recentList) {
+                    if (matchedSet.has(n) && !seen.has(n)) {
+                        seen.add(n);
+                        recents.push(n);
+                    }
                 }
-                list.appendChild(li);
+                const pinned = [];
+                for (const n of matched) {
+                    if (pinnedSet.has(n) && !seen.has(n)) {
+                        seen.add(n);
+                        pinned.push(n);
+                    }
+                }
+                const rest = [];
+                for (const n of matched) {
+                    if (!seen.has(n)) {
+                        seen.add(n);
+                        rest.push(n);
+                    }
+                }
+
+                if (recents.length > 0 || pinned.length > 0) {
+                    const addGroup = (title, group) => {
+                        if (group.length === 0) return;
+                        appendSectionHeader(title);
+                        for (const name of group) {
+                            const idx = filtered.length;
+                            filtered.push(name);
+                            list.appendChild(createSearchItem(name, idx));
+                        }
+                    };
+                    addGroup("Recent", recents);
+                    addGroup("Pinned", pinned);
+                    addGroup("All Notes", rest);
+                    activeIdx = 0;
+                    paintActive();
+                    return;
+                }
+            }
+
+            // Flat list (when query is non-empty or no recents/pins exist).
+            matched.forEach((name, i) => {
+                filtered.push(name);
+                list.appendChild(createSearchItem(name, i));
             });
             activeIdx = 0;
             paintActive();
+        }
+
+        function renderFullTextResults(searching = false) {
+            const q = input.value.trim();
+            list.innerHTML = "";
+            filtered = [];
+
+            if (q.length < 2) {
+                if (fullTextStatus) {
+                    fullTextStatus.textContent = "Normal notes only (sensitive notes skipped)";
+                }
+                renderEmpty("Type at least 2 characters to search inside normal notes (RAM only)");
+                return;
+            }
+
+            if (searching) {
+                renderEmpty("Searching normal notes in RAM...");
+                return;
+            }
+
+            const visible = fullTextResults.filter((r) => r && matchesActiveTag(r.name));
+            if (fullTextStatus) {
+                fullTextStatus.textContent =
+                    `${visible.length} match${visible.length === 1 ? "" : "es"} · Normal notes only (sensitive notes skipped)`;
+            }
+
+            if (visible.length === 0) {
+                renderEmpty("No matching content in normal notes");
+                return;
+            }
+
+            visible.forEach((r, i) => {
+                filtered.push(r.name);
+                list.appendChild(createSearchItem(r.name, i, r.snippet || ""));
+            });
+            activeIdx = 0;
+            paintActive();
+        }
+
+        async function runFullTextSearch(query) {
+            if (!hasContentSearch || settled || !fullTextMode) return;
+            const q = query.trim();
+            const seq = ++fullTextSeq;
+            if (q.length < 2) {
+                fullTextResults = [];
+                renderFullTextResults(false);
+                return;
+            }
+            if (fullTextStatus) {
+                fullTextStatus.textContent = "Searching in RAM... (sensitive notes skipped)";
+            }
+            renderFullTextResults(true);
+            try {
+                const results = await onContentSearch(q, (progress) => {
+                    if (seq !== fullTextSeq || settled || !fullTextMode || !fullTextStatus) return;
+                    if (progress && typeof progress.done === "number" && typeof progress.total === "number") {
+                        fullTextStatus.textContent =
+                            `Searching ${progress.done}/${progress.total} normal notes... (sensitive notes skipped)`;
+                    }
+                });
+                if (seq !== fullTextSeq || settled || !fullTextMode) return;
+                fullTextResults = Array.isArray(results) ? results : [];
+                renderFullTextResults(false);
+            } catch (err) {
+                if (seq !== fullTextSeq || settled || !fullTextMode) return;
+                console.error(err);
+                fullTextResults = [];
+                if (fullTextStatus) {
+                    fullTextStatus.textContent = "Search failed · Normal notes only (sensitive notes skipped)";
+                }
+                renderEmpty("Could not search note contents");
+            }
         }
 
         function paintActive() {
@@ -83,10 +397,12 @@ export function showNoteSearch(names, sensitive = null) {
             paintActive();
         }
 
-        let settled = false;
         function finish(value) {
             if (settled) return;
             settled = true;
+            clearFullTextState();
+            filtered = [];
+            list.innerHTML = "";
             document.removeEventListener("keydown", onEsc);
             backdrop.remove();
             resolve(value);
@@ -96,9 +412,33 @@ export function showNoteSearch(names, sensitive = null) {
         }
 
         // Typing/deleting re-filters; refocusing the box selects the whole word.
-        input.addEventListener("input", renderList);
+        input.addEventListener("input", () => {
+            if (fullTextMode) {
+                if (fullTextTimer) clearTimeout(fullTextTimer);
+                const q = input.value.trim();
+                if (q.length < 2) {
+                    fullTextSeq++;
+                    fullTextResults = [];
+                    renderFullTextResults(false);
+                    return;
+                }
+                fullTextTimer = setTimeout(() => {
+                    fullTextTimer = null;
+                    runFullTextSearch(input.value.trim());
+                }, 220);
+            } else {
+                renderList();
+            }
+        });
         input.addEventListener("focus", () => input.select());
         input.addEventListener("keydown", (e) => {
+            if (fullTextMode && e.key === "Enter" && fullTextTimer) {
+                e.preventDefault();
+                clearTimeout(fullTextTimer);
+                fullTextTimer = null;
+                runFullTextSearch(input.value.trim());
+                return;
+            }
             // Enter or ArrowDown drops focus into the list at the first match.
             if ((e.key === "ArrowDown" || e.key === "Enter") && filtered.length) {
                 e.preventDefault();
@@ -142,6 +482,8 @@ export function showNoteSearch(names, sensitive = null) {
         function onEsc(e) {
             // Removed without an answer (logout closes open popups): just detach.
             if (!backdrop.isConnected) {
+                clearFullTextState();
+                filtered = [];
                 document.removeEventListener("keydown", onEsc);
                 return;
             }
@@ -156,3 +498,4 @@ export function showNoteSearch(names, sensitive = null) {
         setTimeout(() => input.focus(), 0);
     });
 }
+

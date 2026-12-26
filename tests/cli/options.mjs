@@ -225,12 +225,49 @@ function checkExport(label, r, vault, notes, fromMirror = false) {
         `${label}: ` + (sens.length ? `says ${sens.length} sensitive note(s) need 'Decrypt Sensitive File'` : "no sensitive-note hint"));
     ok(isPrivate(r), `${label}: output private (700 / 600)`);
 }
+// Strict normalization helper for comparing NEWCLI exported .html notes against
+// the ORIGINAL CLI (419c522): verifies the exact CSP <meta> tag is present and
+// strips ONLY that CSP line + exact Phase 2 EDITOR_CSS rules inside <head>, so
+// every other byte (and every non-HTML file) stays 100% byte-for-byte checked.
+const EXPORT_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:;" />`;
+const EXPORT_VIEWPORT_LINE = `<meta name="viewport" content="width=device-width, initial-scale=1" />\n`;
+const EXPORT_PHASE2_CSS = [
+    `  .mono-inline { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; font-size: 0.92em; background: #f0edf7; padding: 1px 5px; border-radius: 5px; }`,
+    `  .checklist-row { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0; }`,
+    `  .checklist-box { flex: 0 0 auto; width: 17px; height: 17px; margin: 4px 0 0; accent-color: #7c5fd0; }`,
+    `  .secret-mask { display: inline-block; background: #f0edf7; border: 1px dashed #b69df0; border-radius: 5px; padding: 0 5px; filter: blur(5px); cursor: pointer; transition: filter .15s; }`,
+    `  .secret-mask:hover, .secret-mask:focus { filter: none; }`,
+].join("\n");
+const EXPORT_HTML_PREFIX = '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8" />';
+const isExportedHtml = (buf) => buf.subarray(0, EXPORT_HTML_PREFIX.length).toString("utf8") === EXPORT_HTML_PREFIX;
+function normalizeNewHtmlForBaseline(buf) {
+    if (!isExportedHtml(buf)) return { buf, isHtml: false, hasCsp: true };
+    const text = buf.toString("utf8");
+    const headEnd = text.indexOf("</head>");
+    if (headEnd === -1) return { buf, isHtml: true, hasCsp: false };
+    const head = text.slice(0, headEnd);
+    const cspAnchor = EXPORT_VIEWPORT_LINE + EXPORT_CSP_META + "\n";
+    const cssAnchor = `\n${EXPORT_PHASE2_CSS}\n</style>`;
+    const hasCsp = head.includes(cspAnchor);
+    if (!hasCsp || !head.includes(cssAnchor)) return { buf, isHtml: true, hasCsp };
+    const normalizedHead = head.replace(cspAnchor, EXPORT_VIEWPORT_LINE).replace(cssAnchor, "\n</style>");
+    return { buf: Buffer.from(normalizedHead + text.slice(headEnd), "utf8"), isHtml: true, hasCsp: true };
+}
+
 // Same files as the ORIGINAL CLI for the normal notes (the sensitive feature
-// changes nothing for them).
+// changes nothing for them; exported HTML adds strict CSP + Phase 2 CSS in <head>).
 function checkVsOriginal(label, rNew, rOld, vault) {
     const normals = expectedFor(vault, vault.notes.filter((n) => !n.pw)).map((e) => e.filename);
-    ok(normals.every((f) => rOld.files[f] && rNew.files[f] && Buffer.compare(rOld.files[f], rNew.files[f]) === 0),
-        `${label}: normal notes byte-for-byte what the ORIGINAL CLI writes (${normals.length} files)`);
+    let allCspOk = true;
+    const allMatch = normals.every((f) => {
+        if (!rOld.files[f] || !rNew.files[f]) return false;
+        if (!f.toLowerCase().endsWith(".html")) return Buffer.compare(rOld.files[f], rNew.files[f]) === 0;
+        const norm = normalizeNewHtmlForBaseline(rNew.files[f]);
+        if (norm.isHtml && !norm.hasCsp) allCspOk = false;
+        return Buffer.compare(rOld.files[f], norm.buf) === 0;
+    });
+    ok(allCspOk && allMatch,
+        `${label}: normal notes byte-for-byte what the ORIGINAL CLI writes (${normals.length} files; exported HTML includes strict CSP + Phase 2 CSS)`);
 }
 
 const vaultNotes = {

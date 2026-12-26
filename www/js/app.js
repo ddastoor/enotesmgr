@@ -3,8 +3,14 @@
 // the OAuth redirect/popup flow stays simple.
 
 import { state, resetState, DEFAULT_SETTINGS } from "./state.js";
-import { hideStatus } from "./lib/dialogs.js";
-import { clearFileIdCache } from "./drive.js";
+import { hideStatus, showAlert } from "./lib/dialogs.js";
+import {
+    clearFileIdCache,
+    setAuthRefreshHandler,
+    getUserInfoWithToken,
+} from "./drive.js";
+import { requestAccessTokenWithHint } from "./lib/google.js";
+import { clearClipboardOnLogout } from "./lib/clipboard.js";
 import {
     isLocalVaultSupported,
     getTrustedDeviceMeta,
@@ -31,8 +37,9 @@ const routes = {
 };
 
 let currentPage = null;
-// Monotonic navigation/logout generation counter to drop stale async transitions.
+// Monotonic navigation/logout generation counters to drop stale async transitions.
 let navGen = 0;
+let logoutGen = 0;
 
 export function navigate(pageName, params = {}) {
     navGen++;
@@ -59,11 +66,20 @@ export function navigate(pageName, params = {}) {
     hideStatus();
 
     applyTheme();
+    applyNoteFontSize();
 
     const container = document.getElementById("app");
     container.innerHTML = "";
     currentPage = page;
     page.render(container, params);
+}
+
+// Reflect the Note Font Size setting on the document ("compact" | "normal" | "large").
+// Resets to "normal" whenever settings are cleared (e.g. logout).
+export function applyNoteFontSize() {
+    const raw = String((state.settingsJson && state.settingsJson.note_font_size) || "Normal").toLowerCase();
+    document.documentElement.dataset.fontSize =
+        raw === "compact" || raw === "large" ? raw : "normal";
 }
 
 // Reflect the App Theme setting on the document. Driven by settings json, so it
@@ -72,6 +88,7 @@ export function navigate(pageName, params = {}) {
 export function applyTheme() {
     const theme = (state.settingsJson && state.settingsJson.app_theme) || DEFAULT_SETTINGS.app_theme;
     document.documentElement.dataset.theme = theme === "Dark" ? "dark" : "light";
+    applyNoteFontSize();
 }
 
 // ---- Trusted device routing helper -----------------------------------------
@@ -116,6 +133,10 @@ async function routeAfterVaultCheck(gen, fallbackNotice = "", { skipPlainLogin =
 export function logout(options = {}) {
     const opts = options || {};
     const gen = ++navGen;
+    logoutGen++;
+
+    // Best-effort clipboard wipe if a secret countdown is active.
+    clearClipboardOnLogout().catch(() => {});
 
     // Tear down the active page first (before clearing state) so guards such as
     // beforeunload/popstate are always removed and inactivity auto-logout is never blocked.
@@ -130,7 +151,9 @@ export function logout(options = {}) {
     }
 
     stopSessionTimer();
+    removePrivacyCurtain();
     resetState();
+    applyNoteFontSize();
     clearFileIdCache();
     // Close any open popup / menu drawer. They live in #overlay-root, which page
     // navigation doesn't touch, so after an auto-logout e.g. the search popup
@@ -163,7 +186,73 @@ export function logout(options = {}) {
     routeAfterVaultCheck(gen, opts.notice || "");
 }
 
-// ---- Inactivity session timeout --------------------------------------------
+// ---- Privacy curtain --------------------------------------------------------
+
+let privacyCurtainEl = null;
+let hasSeenFocus = typeof document !== "undefined" && typeof document.hasFocus === "function" && document.hasFocus();
+
+window.addEventListener("focus", () => {
+    hasSeenFocus = true;
+});
+
+function ensurePrivacyCurtain() {
+    if (privacyCurtainEl && privacyCurtainEl.isConnected) return privacyCurtainEl;
+    const existing = document.getElementById("privacy-curtain");
+    if (existing) {
+        privacyCurtainEl = existing;
+        return privacyCurtainEl;
+    }
+    const root = document.getElementById("overlay-root");
+    if (!root) return null;
+
+    const el = document.createElement("div");
+    el.id = "privacy-curtain";
+    el.className = "privacy-curtain";
+    el.hidden = true;
+    el.setAttribute("role", "presentation");
+    el.setAttribute("aria-label", "eNotesMgr Protected");
+    el.innerHTML = `
+        <div class="privacy-curtain-card">
+            <svg class="privacy-curtain-icon" viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+            </svg>
+            <div class="privacy-curtain-title">eNotesMgr Protected</div>
+        </div>`;
+
+    const dismissIfVisible = () => {
+        if (document.visibilityState === "visible") {
+            hidePrivacyCurtain();
+        }
+    };
+    el.addEventListener("pointerdown", dismissIfVisible);
+    el.addEventListener("click", dismissIfVisible);
+
+    root.appendChild(el);
+    privacyCurtainEl = el;
+    return privacyCurtainEl;
+}
+
+function showPrivacyCurtain() {
+    const el = ensurePrivacyCurtain();
+    if (el) el.hidden = false;
+}
+
+function hidePrivacyCurtain() {
+    const el = privacyCurtainEl || document.getElementById("privacy-curtain");
+    if (el) el.hidden = true;
+}
+
+function removePrivacyCurtain() {
+    const el = privacyCurtainEl || document.getElementById("privacy-curtain");
+    if (el) {
+        el.hidden = true;
+        el.remove();
+    }
+    privacyCurtainEl = null;
+}
+
+// ---- Inactivity & background session timeout --------------------------------
 //
 // Measured in wall-clock time (Date.now), not just with a setTimeout: timers
 // don't advance while a laptop sleeps, a phone suspends the tab, or the page sits
@@ -177,15 +266,12 @@ const MIN_TIMEOUT_SECONDS = 60;
 const MAX_TIMEOUT_SECONDS = 3600;
 
 let timerId = null;
+let bgLockTimerId = null;
+let hiddenSince = null;
 let suspendCount = 0;
 let sessionActive = false;
 let lastActivity = 0; // Date.now() of the last user activity
 const activityEvents = ["mousemove", "mousedown", "keydown", "touchstart", "scroll", "click"];
-const wakeEvents = [
-    [document, "visibilitychange"],
-    [window, "pageshow"],
-    [window, "focus"],
-];
 
 function timeoutSeconds() {
     const s = state.settingsJson && state.settingsJson.session_timeout_seconds;
@@ -193,6 +279,19 @@ function timeoutSeconds() {
         return Math.min(MAX_TIMEOUT_SECONDS, Math.max(MIN_TIMEOUT_SECONDS, s));
     }
     return DEFAULT_SETTINGS.session_timeout_seconds;
+}
+
+function backgroundLockSeconds() {
+    const s = state.settingsJson && state.settingsJson.background_lock_seconds;
+    if (typeof s === "number" && Number.isFinite(s) && s >= 0) {
+        return s;
+    }
+    return null;
+}
+
+function clearBgLockTimer() {
+    if (bgLockTimerId) clearTimeout(bgLockTimerId);
+    bgLockTimerId = null;
 }
 
 function isExpired() {
@@ -216,6 +315,7 @@ function checkSession() {
 }
 
 function onActivity() {
+    hasSeenFocus = true;
     if (isExpired()) {
         logout();
         return;
@@ -229,13 +329,82 @@ function onWake() {
     checkSession();
 }
 
+function onVisibilityChange() {
+    if (!sessionActive) return;
+
+    if (document.visibilityState === "hidden") {
+        if (suspendCount > 0) return;
+        showPrivacyCurtain();
+        hiddenSince = Date.now();
+        clearBgLockTimer();
+        const bgLockSec = backgroundLockSeconds();
+        if (bgLockSec === 0) {
+            logout();
+            return;
+        }
+        if (typeof bgLockSec === "number" && bgLockSec > 0) {
+            bgLockTimerId = setTimeout(() => {
+                bgLockTimerId = null;
+                if (sessionActive && suspendCount === 0 && document.visibilityState === "hidden") {
+                    logout();
+                }
+            }, bgLockSec * 1000);
+        }
+        return;
+    }
+
+    // Page became visible again.
+    clearBgLockTimer();
+    hidePrivacyCurtain();
+    const elapsedHidden = hiddenSince !== null ? Date.now() - hiddenSince : null;
+    hiddenSince = null;
+    const bgLockSec = backgroundLockSeconds();
+    if (
+        elapsedHidden !== null &&
+        typeof bgLockSec === "number" &&
+        bgLockSec > 0 &&
+        suspendCount === 0 &&
+        elapsedHidden >= bgLockSec * 1000
+    ) {
+        logout();
+        return;
+    }
+    checkSession();
+}
+
+function onWindowFocus() {
+    hasSeenFocus = true;
+    if (document.visibilityState === "visible") {
+        hidePrivacyCurtain();
+    }
+    onWake();
+}
+
+function onWindowBlur() {
+    if (
+        state.settingsJson?.blur_on_window_blur === true &&
+        sessionActive &&
+        suspendCount === 0 &&
+        hasSeenFocus
+    ) {
+        showPrivacyCurtain();
+    }
+}
+
 function startSessionTimer() {
     if (!sessionActive) {
         // A fresh authenticated session starts its countdown now.
         sessionActive = true;
         lastActivity = Date.now();
+        hiddenSince = null;
+        ensurePrivacyCurtain();
         activityEvents.forEach((ev) => document.addEventListener(ev, onActivity, { passive: true }));
-        wakeEvents.forEach(([target, ev]) => target.addEventListener(ev, onWake));
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        window.addEventListener("pageshow", onWake);
+        window.addEventListener("focus", onWindowFocus);
+        window.addEventListener("blur", onWindowBlur);
+    } else {
+        ensurePrivacyCurtain();
     }
     // Navigating between authenticated pages: re-arm (picks up a changed timeout
     // setting). An already-expired session is logged out by the timer right away.
@@ -245,17 +414,26 @@ function startSessionTimer() {
 function stopSessionTimer() {
     if (timerId) clearTimeout(timerId);
     timerId = null;
+    clearBgLockTimer();
+    hiddenSince = null;
     suspendCount = 0;
     sessionActive = false;
+    removePrivacyCurtain();
     activityEvents.forEach((ev) => document.removeEventListener(ev, onActivity));
-    wakeEvents.forEach(([target, ev]) => target.removeEventListener(ev, onWake));
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    window.removeEventListener("pageshow", onWake);
+    window.removeEventListener("focus", onWindowFocus);
+    window.removeEventListener("blur", onWindowBlur);
 }
 
-// Suspend auto-logout during long operations (e.g. generating recovery codes).
+// Suspend auto-logout during long operations (e.g. generating recovery codes, OAuth refresh).
 export function suspendSessionTimer() {
     suspendCount++;
     if (timerId) clearTimeout(timerId);
     timerId = null;
+    clearBgLockTimer();
+    hiddenSince = null;
+    hidePrivacyCurtain();
 }
 
 export function resumeSessionTimer() {
@@ -265,6 +443,48 @@ export function resumeSessionTimer() {
         lastActivity = Date.now();
         scheduleTimer();
     }
+}
+
+export function isSessionSuspended() {
+    return suspendCount > 0;
+}
+
+// ---- 401 OAuth token expiry recovery ---------------------------------------
+
+function registerAuthRefreshHandler() {
+    setAuthRefreshHandler(async () => {
+        if (state.mode !== "online" || !state.userEmail) return false;
+        const expectedEmail = state.userEmail;
+        const myLogoutGen = logoutGen;
+
+        suspendSessionTimer();
+        try {
+            const token = await requestAccessTokenWithHint(expectedEmail);
+            if (!token) return false;
+            if (myLogoutGen !== logoutGen || state.mode !== "online" || !state.userEmail) {
+                return false;
+            }
+            const info = await getUserInfoWithToken(token);
+            const returnedEmail = (info && info.emailAddress) || "";
+            if (!returnedEmail || returnedEmail.toLowerCase() !== expectedEmail.toLowerCase()) {
+                await showAlert(
+                    `Google signed in as ${returnedEmail || "a different account"}, which does not match ${expectedEmail}. Please sign in with ${expectedEmail}.`,
+                    "Account mismatch"
+                );
+                return false;
+            }
+            if (myLogoutGen !== logoutGen || state.mode !== "online") {
+                return false;
+            }
+            state.accessToken = token;
+            return true;
+        } catch (err) {
+            console.error("OAuth token refresh failed", err);
+            return false;
+        } finally {
+            resumeSessionTimer();
+        }
+    });
 }
 
 // ---- Boot -------------------------------------------------------------------
@@ -282,6 +502,7 @@ function isFramed() {
 }
 
 async function boot() {
+    registerAuthRefreshHandler();
     if ("serviceWorker" in navigator) {
         navigator.serviceWorker.register("./sw.js").catch(() => {});
     }

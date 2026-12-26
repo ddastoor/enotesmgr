@@ -67,6 +67,10 @@ function escapeHtml(s) {
     return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
 
+// Strict Content-Security-Policy embedded into every exported standalone HTML
+// note so offline exports never execute scripts or phone home for remote assets.
+export const EXPORT_HTML_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:;";
+
 // Faithful subset of the app's editor styles (www/css/styles.css), with CSS
 // variables resolved to literals so the file is standalone. Runtime-only
 // decorations (✕ button, selection outline) are intentionally omitted — they are
@@ -78,12 +82,18 @@ const EDITOR_CSS = `
   .media-embed { position: relative; display: inline-block; margin: 4px; padding: 4px; border: 2px solid #e8ddfb; border-radius: 10px; background: #f0edf7; vertical-align: middle; }
   .media-embed img { display: block; }
   audio { display: block; margin: 6px 0; }
+  .mono-inline { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; font-size: 0.92em; background: #f0edf7; padding: 1px 5px; border-radius: 5px; }
+  .checklist-row { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0; }
+  .checklist-box { flex: 0 0 auto; width: 17px; height: 17px; margin: 4px 0 0; accent-color: #7c5fd0; }
+  .secret-mask { display: inline-block; background: #f0edf7; border: 1px dashed #b69df0; border-radius: 5px; padding: 0 5px; filter: blur(5px); cursor: pointer; transition: filter .15s; }
+  .secret-mask:hover, .secret-mask:focus { filter: none; }
 `;
 
 function richTextToHtml(title, contentHtml) {
     return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="${EXPORT_HTML_CSP}" />
 <title>${escapeHtml(title)}</title>
 <style>${EDITOR_CSS}</style></head>
 <body><div class="editor">${contentHtml}</div></body></html>`;

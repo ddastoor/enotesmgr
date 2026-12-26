@@ -30,10 +30,36 @@ const WORK = fs.mkdtempSync(path.join(os.tmpdir(), "enotes-new-user-"));
 const MASTER = "Master123";
 const JPG = M.MEDIA["photo.jpg"], MP3 = M.MEDIA["voice.mp3"], PDF = M.MEDIA["doc.pdf"];
 // Core crypto / metadata / Drive config / recovery files: byte-for-byte unchanged from main.
-const CORE_FORMAT_CODE = ["www/js/crypto/crypto.js", "www/js/crypto/crypto.wasm", "www/js/lib/meta.js",
+// (www/js/crypto/crypto.js intentionally added the wasm_malloc === 0 OOM guard.)
+const CORE_FORMAT_CODE = ["www/js/crypto/crypto.wasm", "www/js/lib/meta.js",
     "www/js/lib/driveConfig.js", "www/js/lib/fileType.js", "www/js/flow.js",
     "www/js/recovery.js", "www/js/recoveryReminder.js", "www/js/pages/resetMasterPassword.js",
     "www/js/pages/recoveryCodes.js"];
+
+// Strict normalization helper for comparing branch exported .html Downloads against
+// pre-feature commit 0c53ab1: verifies the exact CSP <meta> tag is present and
+// strips ONLY that CSP line + exact Phase 2 EDITOR_CSS rules inside <head>.
+const EXPORT_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:;" />`;
+const EXPORT_VIEWPORT_LINE = `<meta name="viewport" content="width=device-width, initial-scale=1" />\n`;
+const EXPORT_PHASE2_CSS = [
+    `  .mono-inline { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; font-size: 0.92em; background: #f0edf7; padding: 1px 5px; border-radius: 5px; }`,
+    `  .checklist-row { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0; }`,
+    `  .checklist-box { flex: 0 0 auto; width: 17px; height: 17px; margin: 4px 0 0; accent-color: #7c5fd0; }`,
+    `  .secret-mask { display: inline-block; background: #f0edf7; border: 1px dashed #b69df0; border-radius: 5px; padding: 0 5px; filter: blur(5px); cursor: pointer; transition: filter .15s; }`,
+    `  .secret-mask:hover, .secret-mask:focus { filter: none; }`,
+].join("\n");
+function normalizeNewHtmlForBaseline(buf) {
+    const text = buf.toString("utf8");
+    const headEnd = text.indexOf("</head>");
+    if (headEnd === -1) return { buf, hasCsp: false };
+    const head = text.slice(0, headEnd);
+    const cspAnchor = EXPORT_VIEWPORT_LINE + EXPORT_CSP_META + "\n";
+    const cssAnchor = `\n${EXPORT_PHASE2_CSS}\n</style>`;
+    const hasCsp = head.includes(cspAnchor);
+    if (!hasCsp || !head.includes(cssAnchor)) return { buf, hasCsp };
+    const normalizedHead = head.replace(cspAnchor, EXPORT_VIEWPORT_LINE).replace(cssAnchor, "\n</style>");
+    return { buf: Buffer.from(normalizedHead + text.slice(headEnd), "utf8"), hasCsp: true };
+}
 
 const freePort = () => new Promise((resolve) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
 
@@ -143,12 +169,27 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         await page.status();
         await page.waitForFunction(() => !document.querySelector("#set-save").disabled);
         await page.waitForFunction(() => !document.querySelector("#set-trust-status") || document.querySelector("#set-trust-status").textContent.trim().length > 0);
-        out.settingsScreen = await screen(page, ["#set-offline-notice", "#set-offline-section", "#set-totp-section"]);
+        out.settingsScreen = await screen(page, [
+            "#set-offline-notice",
+            "#set-security-section",
+            "#set-offline-section",
+            "#set-totp-section",
+            "#set-account-security-section",
+            "#set-hygiene-section",
+        ]);
         out.settingsExtra = await page.evaluate(() => ({
+            securitySection: !!document.getElementById("set-security-section"),
             offlineSection: !!document.getElementById("set-offline-section"),
             totpSection: !!document.getElementById("set-totp-section"),
+            accountSecuritySection: !!document.getElementById("set-account-security-section"),
+            hygieneSection: !!document.getElementById("set-hygiene-section"),
             offlineNoticeHidden: document.getElementById("set-offline-notice") ? document.getElementById("set-offline-notice").hidden : null,
             ttlDefault: document.getElementById("set-offline-ttl") ? document.getElementById("set-offline-ttl").value : null,
+            maxMbDefault: document.getElementById("set-offline-max-mb") ? document.getElementById("set-offline-max-mb").value : null,
+            fontSizeDefault: document.getElementById("set-font-size") ? document.getElementById("set-font-size").value : null,
+            sensitiveRelockDefault: document.getElementById("set-sensitive-relock") ? document.getElementById("set-sensitive-relock").value : null,
+            bgLockDefault: document.getElementById("set-bg-lock") ? document.getElementById("set-bg-lock").value : null,
+            blurWindowDefault: document.getElementById("set-blur-window") ? document.getElementById("set-blur-window").checked : null,
             trustStatus: document.getElementById("set-trust-status") ? document.getElementById("set-trust-status").textContent.trim() : null,
             totpStatus: document.getElementById("set-totp-status") ? document.getElementById("set-totp-status").textContent.trim() : null,
         }));
@@ -224,18 +265,33 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     same("settings", "settings.json identical");
     same("recovery", `recovery: ${B.recovery.files} files, ${B.recovery.codes} codes, every code opens a file with the file password`);
     ok(B.recovery.files === 10 && B.recovery.allOpen, "10 recovery codes, all working");
-    same("settingsScreen", "settings screen core identical (aside from Offline & TOTP sections)");
-    ok(B.settingsExtra.offlineSection && B.settingsExtra.totpSection && B.settingsExtra.offlineNoticeHidden === true
-        && B.settingsExtra.ttlDefault === "30" && B.settingsExtra.trustStatus === "Not trusted on this device"
+    same("settingsScreen", "settings screen core identical (aside from Security, Offline, TOTP, Account Security & Hygiene sections)");
+    ok(B.settingsExtra.securitySection && B.settingsExtra.offlineSection && B.settingsExtra.totpSection
+        && B.settingsExtra.accountSecuritySection && B.settingsExtra.hygieneSection
+        && B.settingsExtra.offlineNoticeHidden === true
+        && B.settingsExtra.ttlDefault === "30" && B.settingsExtra.maxMbDefault === "25"
+        && B.settingsExtra.fontSizeDefault === "Normal" && B.settingsExtra.sensitiveRelockDefault === "30"
+        && B.settingsExtra.bgLockDefault === "" && B.settingsExtra.blurWindowDefault === false
+        && B.settingsExtra.trustStatus === "Not trusted on this device"
         && B.settingsExtra.totpStatus === "Status: Not enabled",
-        "settings screen: Offline (TTL 30, not trusted) & TOTP (not enabled) sections shown cleanly");
+        "settings screen: Security (Normal font, 30s relock, normal bg lock, blur off), Offline (TTL 30, 25 MB cap, not trusted), TOTP (not enabled), Account Security & Hygiene defaults verified");
     same("recoveryScreen", "recovery-codes screen identical");
     same("unlockScreen", "unlock screen core identical (aside from opt-in trust checkbox)");
     ok(B.unlockTrustChecked === false, "unlock screen: #mp-trust-device checkbox present and unchecked by default");
     same("settingsAfter", "saved settings identical");
     same("theme", "theme applied the same after login");
     same("options", "file list identical (no padlocks)");
-    same("downloads", "Downloads identical (rich text with picture and audio clip, renamed upload)");
+    {
+        const firstNoteRaw = Buffer.from(B.downloads["first note"][1], "base64");
+        const normFirstNote = normalizeNewHtmlForBaseline(firstNoteRaw);
+        const normBDownloads = {
+            ...B.downloads,
+            "first note": [B.downloads["first note"][0], normFirstNote.buf.toString("base64")],
+        };
+        ok(normFirstNote.hasCsp, "first note.html Download includes exact strict export CSP meta tag");
+        ok(JSON.stringify(A.downloads) === JSON.stringify(normBDownloads),
+            "Downloads identical to main once strict CSP & Phase 2 CSS are normalized (rich text with picture and audio clip, renamed upload)");
+    }
     {
         const html = Buffer.from(B.downloads["first note"][1], "base64").toString("utf8"), jpg = html.indexOf(JPG.b64), mp3 = html.indexOf(MP3.b64);
         ok(jpg > 0 && mp3 > jpg && M.sha(Buffer.from(B.downloads["renamed.pdf"][1], "base64")) === PDF.sha256,
@@ -253,15 +309,25 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     console.log("3. Only intentional additions on the main page / menu / help");
     const added = (a, b) => b.filter((x) => !a.some((y) => JSON.stringify(y) === JSON.stringify(x)));
     const removed = (a, b) => a.filter((x) => !b.some((y) => JSON.stringify(y) === JSON.stringify(x)));
-    ok(removed(A.toolbar, B.toolbar).length === 0 && JSON.stringify(added(A.toolbar, B.toolbar).map((x) => x[0])) === JSON.stringify(["tb-new-sensitive", "tb-upload-sensitive", "btn-edit-toggle"]),
-        "main page buttons: all of main's, unchanged, + padlock New / Upload + Read-Only/Edit toggle");
-    ok(removed(A.menu, B.menu).length === 0 && added(A.menu, B.menu).length === 1 && added(A.menu, B.menu)[0] === "Decrypt Sensitive File",
-        "menu: all of main's items, unchanged, + 'Decrypt Sensitive File'");
+    const expectedAddedButtons = [
+        "btn-lock", "tb-new-sensitive", "tb-upload-sensitive",
+        "btn-edit-toggle", "btn-note-find", "btn-copy-lines", "btn-note-info",
+        "btn-fmt-mono", "insertUnorderedList", "btn-ins-checklist",
+        "btn-ins-date", "btn-ins-template", "btn-mask-secret", "btn-pw-gen",
+    ];
+    const actualAddedButtons = added(A.toolbar, B.toolbar).map((x) => x[0]);
+    ok(removed(A.toolbar, B.toolbar).length === 0 && JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons),
+        "main page buttons: all of main's, unchanged, + intentional Phase 1/2 controls" + (JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons) ? "" : ` (got ${JSON.stringify(actualAddedButtons)})`));
+    const actualAddedMenu = added(A.menu, B.menu);
+    ok(removed(A.menu, B.menu).length === 0 && JSON.stringify(actualAddedMenu) === JSON.stringify(["Password Generator", "Decrypt Sensitive File"]),
+        "menu: all of main's items, unchanged, + 'Password Generator' + 'Decrypt Sensitive File'" + (JSON.stringify(actualAddedMenu) === JSON.stringify(["Password Generator", "Decrypt Sensitive File"]) ? "" : ` (got ${JSON.stringify(actualAddedMenu)})`));
     const addedHelp = added(A.help, B.help);
-    ok(removed(A.help, B.help).length === 0 && addedHelp.length === 3
+    ok(removed(A.help, B.help).length === 0 && addedHelp.length === 5
+        && addedHelp.some((r) => r.startsWith("Ctrl + F") && r.includes("Find in"))
         && addedHelp.some((r) => r.startsWith("E") && r.includes("Read-Only / Edit"))
+        && addedHelp.some((r) => r.startsWith("L") && r.includes("Lock now"))
         && addedHelp.filter((r) => r.startsWith("Alt + ")).length === 2,
-        "keyboard help: all of main's rows, unchanged, + E (Read-Only/Edit) + Alt + N / Alt + U");
+        "keyboard help: all of main's rows, unchanged, + Ctrl + F (Find in note) + E (Read-Only/Edit) + L (Lock now) + Alt + N / Alt + U" + (addedHelp.length === 5 ? "" : ` (got ${JSON.stringify(addedHelp)})`));
 
     console.log("4. Data made by either version opens unchanged in the other");
     const crossCheck = async (snap, url, label, expect) => {

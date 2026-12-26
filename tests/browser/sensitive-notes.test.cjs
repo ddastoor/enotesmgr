@@ -184,7 +184,7 @@ function cli(cliPath, args, input, driveFile) {
     await page.click("#tb-search");
     await page.waitForSelector(".search-item");
     const searchLabels = await page.$$eval(".search-item", (lis) => lis.map((li) => li.textContent));
-    ok(searchLabels.join("|") === ["bank" + LOCK, "doc.pdf", "plain"].join("|"), "search list: 'bank 🔒', 'doc.pdf', 'plain' - padlock only on the sensitive note: " + searchLabels.join(" | "));
+    ok([...searchLabels].sort().join("|") === ["bank" + LOCK, "doc.pdf", "plain"].join("|"), "search list: 'bank 🔒', 'doc.pdf', 'plain' - padlock only on the sensitive note: " + searchLabels.join(" | "));
     await page.fill(".search-input", "\u{1F512}");
     ok(await page.locator(".search-item").count() === 0, "search: the padlock is not part of the name (typing it matches nothing)");
     await page.fill(".search-input", "bank");

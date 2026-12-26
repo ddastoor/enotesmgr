@@ -1,10 +1,20 @@
-import { navigate, logout, applyTheme } from "../app.js";
+import {
+    navigate,
+    logout,
+    applyTheme,
+    applyNoteFontSize,
+    suspendSessionTimer,
+    resumeSessionTimer,
+    isSessionSuspended,
+} from "../app.js";
 import {
     state,
     filePassword,
     CONFIG_FILE_NAME,
     SETTINGS_FILE_NAME,
+    DEFAULT_SETTINGS,
     MAX_FAILED_TOTP_ATTEMPTS,
+    DEFAULT_SENSITIVE_RELOCK_SECONDS,
 } from "../state.js";
 import {
     listChildren,
@@ -12,11 +22,14 @@ import {
     downloadText,
     createTextFile,
     updateTextFile,
+    upsertTextFile,
     renameFile,
     deleteFile,
     findChild,
     findChildren,
     getUserInfo,
+    listFileRevisions,
+    downloadRevisionText,
 } from "../drive.js";
 import { ensureFolders } from "../flow.js";
 import { requestAccessTokenWithHint } from "../lib/google.js";
@@ -32,12 +45,13 @@ import {
     showPasswordPrompt,
     showTotpPrompt,
 } from "../lib/dialogs.js";
-import { nowStamp } from "../lib/meta.js";
+import { nowStamp, appMetaProps } from "../lib/meta.js";
 import { detectFileType } from "../lib/fileType.js";
 import { buildNoteExport } from "../lib/noteExport.js";
 import { showNoteSearch } from "../lib/searchDialog.js";
 import { isSensitiveContent, wrapSensitive, unwrapSensitive } from "../lib/sensitiveNote.js";
 import {
+    isLocalVaultSupported,
     getTrustedDeviceMeta,
     forgetDevice,
     readDecryptedManifest,
@@ -46,15 +60,22 @@ import {
     cacheUpsertedNote,
     cacheRenamedNote,
     cacheDeletedNote,
+    cacheUpdatedSettings,
     recordFailedTotpAttempt,
     resetFailedTotpAttempts,
+    resolveMaxOfflineFileMb,
+    resolveMaxOfflineFileBytes,
 } from "../lib/localVault.js";
 import { verifyTotp } from "../lib/totp.js";
+import { sanitizeHtml } from "../lib/sanitize.js";
+import { copySecretWithAutoClear } from "../lib/clipboard.js";
+import { showPasswordGeneratorModal } from "../lib/pwgen.js";
+import { showTemplatePickerModal } from "../lib/templates.js";
 import { openMenu } from "./menu.js";
 
 // --- page-local state --------------------------------------------------------
-let entries = [];          // [{id, name, meta, ...}] sorted alphabetically
-let current = null;        // {id, name, meta, sensitive, notePassword, cached?, localKey?} or null (dummy); see note-meta-data.md
+let entries = [];          // [{id, name, meta, ...}] sorted (pinned first, then alphabetical)
+let current = null;        // {id, name, meta, sensitive, notePassword, cached?, localKey?, approxBytes?} or null (dummy)
 // A sensitive note (see instructions/sensitive-notes.md) is sensitive from the
 // moment it is created and stays so. While it is the open note it has
 // sensitive: true and notePassword: its own extra password (needed to save it
@@ -74,16 +95,27 @@ let cachedManifest = null;
 let keydownHandler = null;
 let beforeUnloadHandler = null;
 let popStateHandler = null;
+let onlineStatusHandler = null;
+let visibilityChangeHandler = null;
+let sensitiveHiddenAt = null;
 let hasUnsavedHistoryEntry = false;
 let reconcileTimer = null;
 let handlingPopState = false;
 let connecting = false;
+let findMatches = [];
+let findIndex = -1;
+let quickCopyOpen = false;
+const secretRevealTimers = new Map();
+const activeTimerSuspensions = new Set();
+const mobileZoomBoundImgs = new WeakSet();
+let activePickerRelease = null;
 
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
+const utf8Encoder = new TextEncoder();
 
 // SHA-256 of a string as a lowercase hex digest (Web Crypto; secure-context).
 async function sha256Hex(str) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+    const digest = await crypto.subtle.digest("SHA-256", utf8Encoder.encode(str));
     return Array.from(new Uint8Array(digest))
         .map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -179,6 +211,7 @@ export function render(container) {
                     <div class="header-actions">
                         <button id="btn-settings" class="icon-btn" title="Settings">⚙️</button>
                         <button id="btn-more" class="icon-btn" title="More options">☰</button>
+                        <button id="btn-lock" class="icon-btn" title="Lock now (L)" aria-label="Lock now"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg></button>
                         <button id="btn-logout" class="icon-btn" title="Logout" aria-label="Logout"><svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M5 11H13V13H5V16L0 12L5 8V11ZM3.99927 18H6.70835C8.11862 19.2447 9.97111 20 12 20C16.4183 20 20 16.4183 20 12C20 7.58172 16.4183 4 12 4C9.97111 4 8.11862 4.75527 6.70835 6H3.99927C5.82368 3.57111 8.72836 2 12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22C8.72836 22 5.82368 20.4289 3.99927 18Z"/></svg></button>
                     </div>
                 </div>
@@ -210,20 +243,39 @@ export function render(container) {
                 <div id="editor-wrap" class="editor-wrap is-readonly">
                     <div class="editor-toolbar">
                         <button id="btn-edit-toggle" class="edit-toggle-btn" type="button" aria-pressed="false" title="Toggle Read-Only / Edit mode (E)">🔒 Read-Only · Edit</button>
+                        <button id="btn-note-find" class="icon-btn-sm" type="button" title="Find in note (Ctrl+F)" aria-label="Find in note" hidden>🔍</button>
+                        <button id="btn-copy-lines" class="btn btn-tonal btn-sm" type="button" aria-pressed="false" title="Quick-copy lines &amp; values with 30s auto-clear" hidden>📋 Copy Lines</button>
+                        <button id="btn-note-info" class="icon-btn-sm" type="button" title="Note info, pin, tags &amp; versions" aria-label="Note info" hidden>ⓘ</button>
                         <div class="editor-format-controls" id="editor-format-controls" hidden>
                             <button data-cmd="undo" class="fmt-btn fmt-btn-compact" title="Undo" type="button">↶</button>
                             <button data-cmd="redo" class="fmt-btn fmt-btn-compact" title="Redo" type="button">↷</button>
                             <button data-cmd="bold" class="fmt-btn" title="Bold" type="button"><b>B</b></button>
                             <button data-cmd="italic" class="fmt-btn" title="Italic" type="button"><i>I</i></button>
                             <button data-cmd="underline" class="fmt-btn" title="Underline" type="button"><u>U</u></button>
+                            <button id="btn-fmt-mono" class="fmt-btn" title="Monospace / Code" type="button">&lt;/&gt;</button>
+                            <button data-cmd="insertUnorderedList" class="fmt-btn" title="Bullet list" type="button">•</button>
+                            <button id="btn-ins-checklist" class="fmt-btn" title="Insert checklist item" type="button">☑</button>
+                            <button id="btn-ins-date" class="fmt-btn" title="Insert today's date (YYYY-MM-DD)" type="button">📅</button>
+                            <button id="btn-ins-template" class="fmt-btn" title="Insert note template" type="button">📄</button>
+                            <button id="btn-mask-secret" class="fmt-btn" title="Hide / mask selected secret" type="button">🙈</button>
+                            <button id="btn-pw-gen" class="fmt-btn" title="Password &amp; Passphrase Generator" type="button">🔑</button>
                             <button id="ins-image" class="fmt-btn" title="Insert Image from local device" type="button">🖼️</button>
                             <button id="ins-audio" class="fmt-btn" title="Insert Audio from local device" type="button">🔊</button>
                         </div>
+                    </div>
+                    <div id="in-note-find" class="in-note-find" hidden>
+                        <input id="find-input" type="text" class="text-input find-input" placeholder="Find in note..."
+                               autocomplete="off" autocapitalize="off" spellcheck="false" />
+                        <span id="find-count" class="find-count" aria-live="polite"></span>
+                        <button id="find-prev" type="button" class="icon-btn-sm" title="Previous match (Shift+Enter)" aria-label="Previous match">▲</button>
+                        <button id="find-next" type="button" class="icon-btn-sm" title="Next match (Enter)" aria-label="Next match">▼</button>
+                        <button id="find-close" type="button" class="icon-btn-sm" title="Close find (Esc)" aria-label="Close find">✕</button>
                     </div>
                     <!-- spellcheck off: browser "enhanced" / cloud spell checkers
                          (Chrome, Edge) send the typed text to their servers. -->
                     <div id="editor" class="editor is-readonly" contenteditable="false" spellcheck="false"
                          data-placeholder="Write your note here..."></div>
+                    <div id="quick-copy-view" class="quick-copy-view" hidden></div>
                 </div>
                 <div id="media-viewer" class="media-viewer" hidden></div>
             </section>
@@ -247,6 +299,10 @@ export function render(container) {
             confirmLeave: () => confirmLeaveIfDirty("You have unsaved changes. Save before leaving this note?"),
         })
     );
+    container.querySelector("#btn-lock").addEventListener("click", async () => {
+        if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before locking?"))) return;
+        logout();
+    });
     container.querySelector("#btn-logout").addEventListener("click", async () => {
         if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before logging out?"))) return;
         logout();
@@ -255,15 +311,43 @@ export function render(container) {
     // Offline banner button
     container.querySelector("#btn-connect-sync").addEventListener("click", onConnectAndSync);
 
-    // Per-note Read-Only / Edit mode toggle
+    // Per-note Read-Only / Edit mode toggle & Read-Only bar controls
     container.querySelector("#btn-edit-toggle").addEventListener("click", onToggleEdit);
+    container.querySelector("#btn-note-find").addEventListener("click", () => {
+        const bar = document.getElementById("in-note-find");
+        if (bar && !bar.hidden) closeInNoteFind();
+        else openInNoteFind();
+    });
+    container.querySelector("#btn-copy-lines").addEventListener("click", toggleQuickCopyMode);
+    container.querySelector("#btn-note-info").addEventListener("click", () => openNoteInfoModal());
+
+    // In-note Find bar controls
+    const findInputEl = container.querySelector("#find-input");
+    findInputEl.addEventListener("input", runInNoteFind);
+    findInputEl.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            closeInNoteFind();
+        } else if (e.key === "Enter") {
+            e.preventDefault();
+            if (findMatches.length) setActiveFindMatch(findIndex + (e.shiftKey ? -1 : 1));
+        }
+    });
+    container.querySelector("#find-prev").addEventListener("click", () => {
+        if (findMatches.length) setActiveFindMatch(findIndex - 1);
+    });
+    container.querySelector("#find-next").addEventListener("click", () => {
+        if (findMatches.length) setActiveFindMatch(findIndex + 1);
+    });
+    container.querySelector("#find-close").addEventListener("click", closeInNoteFind);
 
     // Toolbar buttons
     container.querySelector("#tb-refresh").addEventListener("click", onRefresh);
     container.querySelector("#tb-new").addEventListener("click", onNew);
     container.querySelector("#tb-upload").addEventListener("click", () => {
         if (state.mode === "offline") return;
-        container.querySelector("#hidden-upload").click();
+        openFilePickerWithSuspend(container.querySelector("#hidden-upload"));
     });
     container.querySelector("#tb-download").addEventListener("click", onDownload);
     container.querySelector("#tb-save").addEventListener("click", onSave);
@@ -271,7 +355,7 @@ export function render(container) {
     container.querySelector("#tb-new-sensitive").addEventListener("click", onNewSensitive);
     container.querySelector("#tb-upload-sensitive").addEventListener("click", () => {
         if (state.mode === "offline") return;
-        container.querySelector("#hidden-upload-sensitive").click();
+        openFilePickerWithSuspend(container.querySelector("#hidden-upload-sensitive"));
     });
     container.querySelector("#tb-delete").addEventListener("click", onDelete);
 
@@ -287,28 +371,86 @@ export function render(container) {
             markDirty();
         });
     });
+    container.querySelector("#btn-fmt-mono").addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        if (!editMode) return;
+        toggleMonospaceFormat();
+    });
+    container.querySelector("#btn-ins-checklist").addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        if (!editMode) return;
+        insertChecklistItem();
+    });
+    container.querySelector("#btn-ins-date").addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        if (!editMode) return;
+        insertTodayDate();
+    });
+    container.querySelector("#btn-ins-template").addEventListener("mousedown", (e) => {
+        e.preventDefault();
+    });
+    container.querySelector("#btn-ins-template").addEventListener("click", onInsertTemplate);
+    container.querySelector("#btn-mask-secret").addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        if (!editMode) return;
+        toggleSecretMaskFormat();
+    });
+    container.querySelector("#btn-pw-gen").addEventListener("mousedown", (e) => {
+        e.preventDefault();
+    });
+    container.querySelector("#btn-pw-gen").addEventListener("click", onOpenPasswordGenerator);
     container.querySelector("#ins-image").addEventListener("mousedown", (e) => {
         e.preventDefault();
         if (!editMode) return;
-        container.querySelector("#hidden-ins-image").click();
+        openFilePickerWithSuspend(container.querySelector("#hidden-ins-image"));
     });
     container.querySelector("#ins-audio").addEventListener("mousedown", (e) => {
         e.preventDefault();
         if (!editMode) return;
-        container.querySelector("#hidden-ins-audio").click();
+        openFilePickerWithSuspend(container.querySelector("#hidden-ins-audio"));
     });
 
-    container.querySelector("#editor").addEventListener("input", markDirty);
+    const editorEl = container.querySelector("#editor");
+    editorEl.addEventListener("input", () => {
+        if (findMatches.length) {
+            clearFindHighlights(editorEl);
+            const countEl = document.getElementById("find-count");
+            if (countEl) countEl.textContent = "";
+        }
+        markDirty();
+    });
 
-    // Intercept pasted images (e.g. screenshots) so they get wrapped in the same
-    // .media-embed structure (with the ✕ delete button) as the Insert Image
-    // button, instead of the browser's bare <img>.
-    container.querySelector("#editor").addEventListener("paste", onEditorPaste);
+    // Checklist toggles: interactive only in Edit mode.
+    editorEl.addEventListener("change", (e) => {
+        const cb = e.target && e.target.closest && e.target.closest("input.checklist-box");
+        if (!cb) return;
+        if (!editMode) {
+            cb.checked = cb.hasAttribute("checked");
+            return;
+        }
+        if (cb.checked) cb.setAttribute("checked", "");
+        else cb.removeAttribute("checked");
+        markDirty();
+    });
+
+    // Inline secret masking: tapping a .secret-mask in Read-Only mode reveals
+    // it for 10 seconds before auto-re-hiding.
+    editorEl.addEventListener("click", (e) => {
+        if (editMode) return;
+        if (e.target && e.target.closest && e.target.closest(".secret-copy-btn")) return;
+        const mask = e.target && e.target.closest && e.target.closest(".secret-mask");
+        if (!mask) return;
+        e.preventDefault();
+        toggleSecretReveal(mask);
+    });
+
+    // Intercept pasted images (e.g. screenshots) and sanitize pasted HTML.
+    editorEl.addEventListener("paste", onEditorPaste);
 
     // Keyboard undo/redo. Routed through the same execCommand the toolbar
     // Undo/Redo buttons use, so the keyboard and buttons share one history.
     // Ctrl/Cmd+Z = undo, Ctrl/Cmd+Y or Ctrl/Cmd+Shift+Z = redo.
-    container.querySelector("#editor").addEventListener("keydown", (e) => {
+    editorEl.addEventListener("keydown", (e) => {
         if (!editMode) return;
         if (!(e.ctrlKey || e.metaKey)) return;
         const k = e.key.toLowerCase();
@@ -325,13 +467,22 @@ export function render(container) {
 
     // On PC, let the user click an embedded image/audio to select it and then
     // remove it with Delete / Backspace (Edit mode only).
-    if (!isMobile()) wireEmbedSelection(container.querySelector("#editor"));
+    if (!isMobile()) wireEmbedSelection(editorEl);
 
     // Hidden file inputs
     container.querySelector("#hidden-upload").addEventListener("change", onUploadFile);
     container.querySelector("#hidden-upload-sensitive").addEventListener("change", onUploadSensitiveFile);
     container.querySelector("#hidden-ins-image").addEventListener("change", onInsertImage);
     container.querySelector("#hidden-ins-audio").addEventListener("change", onInsertAudio);
+
+    // Online / offline network banner updates.
+    onlineStatusHandler = () => updateOfflineBar();
+    window.addEventListener("online", onlineStatusHandler);
+    window.addEventListener("offline", onlineStatusHandler);
+
+    // Sensitive-note background auto-re-lock.
+    visibilityChangeHandler = onVisibilityChange;
+    document.addEventListener("visibilitychange", visibilityChangeHandler);
 
     // Browser tab close / reload guard (only while editing with unsaved changes).
     beforeUnloadHandler = (e) => {
@@ -381,6 +532,9 @@ export function teardown() {
     // Leaving the main page (settings, recovery codes, logout, session timeout):
     // forget the open sensitive note's password and clean up all listeners/state.
     if (current) current.notePassword = null;
+    releaseAllTimerSuspensions();
+    clearSecretRevealTimers();
+    clearFindHighlights();
     if (keydownHandler) {
         document.removeEventListener("keydown", keydownHandler);
         keydownHandler = null;
@@ -392,6 +546,15 @@ export function teardown() {
     if (popStateHandler) {
         window.removeEventListener("popstate", popStateHandler);
         popStateHandler = null;
+    }
+    if (onlineStatusHandler) {
+        window.removeEventListener("online", onlineStatusHandler);
+        window.removeEventListener("offline", onlineStatusHandler);
+        onlineStatusHandler = null;
+    }
+    if (visibilityChangeHandler) {
+        document.removeEventListener("visibilitychange", visibilityChangeHandler);
+        visibilityChangeHandler = null;
     }
     if (reconcileTimer) {
         clearTimeout(reconcileTimer);
@@ -405,9 +568,13 @@ export function teardown() {
     savedContentHash = null;
     savedContentHtml = null;
     cachedManifest = null;
+    sensitiveHiddenAt = null;
     hasUnsavedHistoryEntry = false;
     handlingPopState = false;
     connecting = false;
+    findMatches = [];
+    findIndex = -1;
+    quickCopyOpen = false;
 }
 
 // --- keyboard shortcuts (PC only) --------------------------------------------
@@ -430,16 +597,32 @@ function onGlobalKeydown(e) {
     const editor = document.getElementById("editor");
     const ae = document.activeElement;
     const inEditor = !!(editor && ae && (ae === editor || editor.contains(ae)));
+    const inFormControl = !!(ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA"));
+    const inTextInput = inEditor || inFormControl;
 
     const ctrl = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
 
-    // Escape: drop focus from wherever it is (the rich text editor, a button, a
-    // text/dropdown control, ...) back onto the page. Works regardless of current
-    // focus. (When a popup is open it handles Escape itself — we returned above.)
+    // Escape: close in-note Find bar if open; otherwise drop focus back onto the page.
     if (e.key === "Escape") {
+        const findBar = document.getElementById("in-note-find");
+        if (findBar && !findBar.hidden) {
+            e.preventDefault();
+            closeInNoteFind();
+            return;
+        }
         e.preventDefault();
         if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+        return;
+    }
+
+    // Ctrl+F: Find in the current rich-text note. Works inside or outside the editor.
+    if (ctrl && !e.altKey && key === "f") {
+        const wrap = document.getElementById("editor-wrap");
+        if (current && !isMediaType(current.meta) && wrap && !wrap.hidden) {
+            e.preventDefault();
+            openInNoteFind();
+        }
         return;
     }
 
@@ -449,9 +632,9 @@ function onGlobalKeydown(e) {
         clickToolbar("tb-save");
         return;
     }
-    // Ctrl+K: open search. Not while typing in the editor.
+    // Ctrl+K: open search. Not while typing in the editor or find input.
     if (ctrl && !e.altKey && key === "k") {
-        if (inEditor) return;
+        if (inTextInput) return;
         e.preventDefault();
         clickToolbar("tb-search");
         return;
@@ -461,15 +644,15 @@ function onGlobalKeydown(e) {
     // the editor: on a Mac, Option+N / Option+U type accents (ñ, ü) there.
     // Matched on the physical key (e.code), since on a Mac e.key is the accent.
     if (e.altKey && !ctrl && !e.shiftKey && (e.code === "KeyN" || e.code === "KeyU")) {
-        if (inEditor) return;
+        if (inTextInput) return;
         e.preventDefault();
         clickToolbar(e.code === "KeyN" ? "tb-new-sensitive" : "tb-upload-sensitive");
         return;
     }
 
-    // Remaining shortcuts: single keys, no Ctrl/Alt/Meta, and not in the editor.
+    // Remaining shortcuts: single keys, no Ctrl/Alt/Meta, and not in text inputs.
     if (ctrl || e.altKey) return;
-    if (inEditor) return;
+    if (inTextInput) return;
 
     switch (e.key) {
         case "/": e.preventDefault(); clickToolbar("tb-search"); break;
@@ -489,6 +672,7 @@ function onGlobalKeydown(e) {
         case "d": case "D": e.preventDefault(); clickToolbar("tb-download"); break;
         case "s": case "S": e.preventDefault(); clickToolbar("btn-settings"); break;
         case "m": case "M": e.preventDefault(); clickToolbar("btn-more"); break;
+        case "l": case "L": e.preventDefault(); clickToolbar("btn-lock"); break;
         case "x": case "X": e.preventDefault(); clickToolbar("tb-delete"); break;
         case "q": case "Q": e.preventDefault(); clickToolbar("btn-logout"); break;
     }
@@ -498,6 +682,7 @@ function onGlobalKeydown(e) {
 function showShortcutsHelp() {
     const rows = [
         ["/ &nbsp;or&nbsp; Ctrl + K", "Search notes"],
+        ["Ctrl + F", "Find in the current note"],
         ["<kbd>E</kbd>", "Toggle Read-Only / Edit mode"],
         ["Ctrl + S", "Save the current note"],
         ["N", "New note"],
@@ -509,6 +694,7 @@ function showShortcutsHelp() {
         ["X", "Delete the current note"],
         ["S", "Open Settings"],
         ["M", "Open the More options menu"],
+        ["L", "Lock now"],
         ["Q", "Log out"],
         ["?", "Show this keyboard shortcuts help"],
         ["Esc", "Move focus back to the page"],
@@ -527,7 +713,13 @@ function showShortcutsHelp() {
 
 // --- entries / selector ------------------------------------------------------
 function sortEntries() {
-    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+    const pinned = getPinnedIds();
+    entries.sort((a, b) => {
+        const ap = pinned.has(a.id) ? 0 : 1;
+        const bp = pinned.has(b.id) ? 0 : 1;
+        if (ap !== bp) return ap - bp;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    });
 }
 
 function rebuildSelect(selectedName = "") {
@@ -547,9 +739,11 @@ function rebuildSelect(selectedName = "") {
     shownSelection = sel.value;
 }
 
-// A sensitive note is listed (and shown while open) as its name + a padlock.
+// A pinned note gets a leading star; a sensitive note gets a trailing padlock.
 function optionLabel(e) {
-    return isMarkedSensitive(e.meta) ? `${e.name} \u{1F512}` : e.name;
+    const pinned = getPinnedIds().has(e.id);
+    const sens = isMarkedSensitive(e.meta);
+    return `${pinned ? "\u2605 " : ""}${e.name}${sens ? " \u{1F512}" : ""}`;
 }
 
 async function refreshEntries(selectedName = "") {
@@ -568,6 +762,7 @@ async function refreshEntries(selectedName = "") {
                 cached: f.cached !== false,
                 skipReason: f.skipReason || null,
                 localKey: f.localKey || null,
+                size: typeof f.size === "number" ? f.size : null,
             }));
             updateOfflineBar();
         } else {
@@ -596,6 +791,7 @@ async function onSelectChange(e) {
     }
     if (!name) {
         current = null;
+        sensitiveHiddenAt = null;
         showEditor("");
         savedContentHash = null;
         savedContentHtml = null;
@@ -618,9 +814,32 @@ async function onSelectChange(e) {
 // Open the note-search dialog; if the user picks a note, select it in the
 // dropdown and run the normal file-selection flow.
 async function onSearch() {
+    const pinnedIds = getPinnedIds();
+    const tagsById = getNoteTagsMap();
+    const byId = new Map(entries.map((e) => [e.id, e]));
+
+    const pinnedNames = new Set(
+        entries.filter((e) => pinnedIds.has(e.id)).map((e) => e.name)
+    );
+    const recentNames = (Array.isArray(state.recentNoteIds) ? state.recentNoteIds : [])
+        .map((id) => byId.get(id))
+        .filter(Boolean)
+        .map((e) => e.name);
+    const tagsByName = new Map();
+    for (const e of entries) {
+        const tags = tagsById.get(e.id);
+        if (tags && tags.length) tagsByName.set(e.name, tags);
+    }
+
     const chosen = await showNoteSearch(
         entries.map((e) => e.name), // entries are pre-sorted
-        new Set(entries.filter((e) => isMarkedSensitive(e.meta)).map((e) => e.name)), // listed with a padlock
+        new Set(entries.filter((e) => isMarkedSensitive(e.meta)).map((e) => e.name)),
+        {
+            pinnedNames,
+            recentNames,
+            tagsByName,
+            onContentSearch: runRamContentSearch,
+        }
     );
     if (!chosen) return;
     const sel = document.getElementById("file-select");
@@ -637,11 +856,11 @@ async function onSearch() {
 async function loadNote(entry) {
     try {
         if (state.mode === "offline" && entry.cached === false) {
+            closeInNoteFind();
+            closeQuickCopyMode();
+            clearSecretRevealTimers();
             const editor = document.getElementById("editor");
             if (editor) editor.innerHTML = "";
-            showViewerMessage(
-                "This file exceeds the 2 MB offline cache limit. Tap Connect & Sync Google to view or download it."
-            );
             const meta = entry.appProperties || entry.meta || {};
             current = {
                 id: entry.id,
@@ -651,7 +870,14 @@ async function loadNote(entry) {
                 notePassword: null,
                 cached: false,
                 localKey: entry.localKey || null,
+                approxBytes: typeof entry.size === "number" ? entry.size : null,
             };
+            sensitiveHiddenAt = null;
+            const limitMb = resolveMaxOfflineFileMb(state.settingsJson);
+            showViewerMessage(
+                `This file exceeds the ${limitMb} MB offline cache limit. Tap Connect & Sync Google to view or download it.`
+            );
+            recordRecentNote(current.id);
             savedContentHash = null;
             savedContentHtml = null;
             dirty = false;
@@ -660,7 +886,14 @@ async function loadNote(entry) {
             return "shown";
         }
 
+        // Clear any stale offline-cap viewer notice before showing the online
+        // loading spinner so the old offline message never sits behind it.
+        if (state.mode === "online" && current && current.cached === false) {
+            clearStaleMediaViewer();
+        }
+
         let stored;
+        let cipherByteLength = null;
         if (state.mode === "offline") {
             const cipher = await withStatus("Loading...", () => readCachedEntryCipher(entry.localKey));
             if (cipher === null) {
@@ -669,10 +902,12 @@ async function loadNote(entry) {
                 await showAlert("Cached note not found. Tap Connect & Sync Google to refresh.", "Offline cache");
                 return "aborted";
             }
+            cipherByteLength = utf8Encoder.encode(cipher).byteLength;
             stored = await withStatus("Loading...", async () => decryptData(cipher, filePassword()));
         } else {
             stored = await withStatus("Loading...", async () => {
                 const cipher = await downloadText(entry.id);
+                cipherByteLength = utf8Encoder.encode(cipher).byteLength;
                 return decryptData(cipher, filePassword());
             });
         }
@@ -713,8 +948,11 @@ async function loadNote(entry) {
             notePassword,
             cached: entry.cached !== false,
             localKey: entry.localKey || null,
+            approxBytes: typeof entry.size === "number" ? entry.size : (cipherByteLength ?? utf8Encoder.encode(content).byteLength),
         };
+        sensitiveHiddenAt = null;
         displayNote(meta, content);
+        recordRecentNote(current.id);
         if (isMediaType(meta)) {
             savedContentHash = null;
             savedContentHtml = null;
@@ -826,8 +1064,10 @@ function askNewNotePassword(name) {
 // password, then encrypted with the file password like every note, so it is
 // never stored without the note password. Then show it like New / Upload do.
 async function createSensitiveNote(name, content, meta, notePassword, status) {
+    let cipherBytes = 0;
     const created = await withStatus(status, async () => {
         const cipher = encryptData(sealContent(content, { sensitive: true, notePassword }), filePassword());
+        cipherBytes = utf8Encoder.encode(cipher).byteLength;
         const res = await createTextFile(name, cipher, state.folders.entries, meta);
         await writeThroughUpsert(res.id, name, meta, cipher);
         return res;
@@ -835,8 +1075,19 @@ async function createSensitiveNote(name, content, meta, notePassword, status) {
     entries.push({ id: created.id, name, meta });
     sortEntries();
     rebuildSelect(name);
-    current = { id: created.id, name, meta, sensitive: true, notePassword };
+    current = {
+        id: created.id,
+        name,
+        meta,
+        sensitive: true,
+        notePassword,
+        cached: true,
+        localKey: null,
+        approxBytes: cipherBytes,
+    };
+    sensitiveHiddenAt = null;
     displayNote(meta, content);
+    recordRecentNote(current.id);
     if (isMediaType(meta)) {
         savedContentHash = null;
         savedContentHtml = null;
@@ -931,13 +1182,16 @@ async function saveCurrentNote() {
     // Content changed: encrypt the content alone and update the file's metadata
     // (appProperties) with a refreshed DateTimeModified.
     const meta = { ...current.meta, DateTimeModified: nowStamp() };
+    let cipherBytes = current.approxBytes ?? null;
     await withStatus("Saving...", async () => {
         // (A sensitive note is locked with its own password first.)
         const cipher = encryptData(sealContent(content, current), filePassword());
+        cipherBytes = utf8Encoder.encode(cipher).byteLength;
         await updateTextFile(current.id, cipher, meta);
         await writeThroughUpsert(current.id, current.name, meta, cipher);
     });
     current.meta = meta;
+    current.approxBytes = cipherBytes;
     const listed = entries.find((x) => x.id === current.id);
     if (listed) listed.meta = meta;
     savedContentHash = hash;
@@ -1011,8 +1265,10 @@ async function onNew() {
             CreationMethod: "new",
             FileType: "richtext",
         };
+        let cipherBytes = 0;
         const created = await withStatus("Creating...", async () => {
             const cipher = encryptData("", filePassword());
+            cipherBytes = utf8Encoder.encode(cipher).byteLength;
             const res = await createTextFile(name, cipher, state.folders.entries, meta);
             await writeThroughUpsert(res.id, name, meta, cipher);
             return res;
@@ -1020,8 +1276,19 @@ async function onNew() {
         entries.push({ id: created.id, name, meta });
         sortEntries();
         rebuildSelect(name);
-        current = { id: created.id, name, meta, sensitive: false, notePassword: null };
+        current = {
+            id: created.id,
+            name,
+            meta,
+            sensitive: false,
+            notePassword: null,
+            cached: true,
+            localKey: null,
+            approxBytes: cipherBytes,
+        };
+        sensitiveHiddenAt = null;
         displayNote(meta, "");
+        recordRecentNote(current.id);
         savedContentHtml = "";
         await snapshotContentHash();
         dirty = false;
@@ -1058,8 +1325,10 @@ async function onUploadFile(e) {
             CreationMethod: "upload",
             FileType: fileType,
         };
+        let cipherBytes = 0;
         const created = await withStatus("Uploading...", async () => {
             const cipher = encryptData(dataUrl, filePassword());
+            cipherBytes = utf8Encoder.encode(cipher).byteLength;
             const res = await createTextFile(file.name, cipher, state.folders.entries, meta);
             await writeThroughUpsert(res.id, file.name, meta, cipher);
             return res;
@@ -1067,8 +1336,19 @@ async function onUploadFile(e) {
         entries.push({ id: created.id, name: file.name, meta });
         sortEntries();
         rebuildSelect(file.name);
-        current = { id: created.id, name: file.name, meta, sensitive: false, notePassword: null };
+        current = {
+            id: created.id,
+            name: file.name,
+            meta,
+            sensitive: false,
+            notePassword: null,
+            cached: true,
+            localKey: null,
+            approxBytes: cipherBytes,
+        };
+        sensitiveHiddenAt = null;
         displayNote(meta, dataUrl);
+        recordRecentNote(current.id);
         savedContentHash = null;
         savedContentHtml = null;
         dirty = false;
@@ -1169,7 +1449,30 @@ async function onDelete() {
             }
         });
         entries = entries.filter((x) => x.id !== deletedId);
+        if (Array.isArray(state.recentNoteIds)) {
+            state.recentNoteIds = state.recentNoteIds.filter((id) => id !== deletedId);
+        }
+        // Only touch settings.json if the deleted note was actually pinned or tagged.
+        const pinnedIds = getPinnedIds();
+        const tagsById = getNoteTagsMap();
+        if (pinnedIds.has(deletedId) || tagsById.has(deletedId)) {
+            const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
+            if (pinnedIds.has(deletedId)) {
+                nextSettings.pinned_ids = Array.from(pinnedIds).filter((id) => id !== deletedId);
+            }
+            if (tagsById.has(deletedId)) {
+                const nextTags = {};
+                for (const [id, list] of tagsById.entries()) {
+                    if (id !== deletedId) nextTags[id] = list;
+                }
+                nextSettings.note_tags = nextTags;
+            }
+            await persistSettingsJson(nextSettings).catch((err) => {
+                console.error("Failed to prune deleted note from settings", err);
+            });
+        }
         current = null;
+        sensitiveHiddenAt = null;
         savedContentHash = null;
         savedContentHtml = null;
         dirty = false;
@@ -1185,7 +1488,30 @@ async function onDelete() {
 }
 
 // --- editor / media views ----------------------------------------------------
+function clearStaleMediaViewer() {
+    const viewer = document.getElementById("media-viewer");
+    if (!viewer) return;
+    viewer.innerHTML = "";
+    viewer.hidden = true;
+}
+
+function appendMediaInfoButton(viewer) {
+    if (!viewer || !current) return;
+    const btn = document.createElement("button");
+    btn.id = "btn-media-info";
+    btn.type = "button";
+    btn.className = "icon-btn-sm media-info-btn";
+    btn.title = "Note info, pin & tags";
+    btn.setAttribute("aria-label", "Note info");
+    btn.textContent = "ⓘ";
+    btn.addEventListener("click", () => openNoteInfoModal());
+    viewer.appendChild(btn);
+}
+
 function showEditor(html) {
+    closeInNoteFind();
+    closeQuickCopyMode();
+    clearSecretRevealTimers();
     document.getElementById("media-viewer").hidden = true;
     const wrap = document.getElementById("editor-wrap");
     wrap.hidden = false;
@@ -1195,10 +1521,14 @@ function showEditor(html) {
 }
 
 function showMedia(dataUrl, fileType) {
+    closeInNoteFind();
+    closeQuickCopyMode();
+    clearSecretRevealTimers();
     document.getElementById("editor-wrap").hidden = true;
     const viewer = document.getElementById("media-viewer");
     viewer.hidden = false;
     viewer.innerHTML = "";
+    appendMediaInfoButton(viewer);
     if (fileType === "image") {
         const img = document.createElement("img");
         img.src = dataUrl;
@@ -1217,12 +1547,16 @@ function showMedia(dataUrl, fileType) {
 }
 
 // Show a centered informational message inside #media-viewer (used for
-// undisplayable uploaded files and >2 MB files skipped from the offline cache).
+// undisplayable uploaded files and oversized files skipped from the offline cache).
 function showViewerMessage(text) {
+    closeInNoteFind();
+    closeQuickCopyMode();
+    clearSecretRevealTimers();
     document.getElementById("editor-wrap").hidden = true;
     const viewer = document.getElementById("media-viewer");
     viewer.hidden = false;
     viewer.innerHTML = "";
+    appendMediaInfoButton(viewer);
     const msg = document.createElement("div");
     msg.className = "viewer-message";
     msg.textContent = text;
@@ -1256,6 +1590,7 @@ function insertImageEmbed(dataUrl) {
     img.src = dataUrl;
     if (isMobile()) {
         img.className = "mobile-img";
+        mobileZoomBoundImgs.add(img);
         img.addEventListener("click", () => openInNewWindow(dataUrl));
     }
     span.appendChild(img);
@@ -1264,21 +1599,47 @@ function insertImageEmbed(dataUrl) {
     markDirty();
 }
 
-// When an image (e.g. a pasted screenshot) is on the clipboard, intercept the
-// paste and insert it as a proper .media-embed instead of the browser's bare
-// <img>. Non-image pastes (text, etc.) fall through to default handling.
+// Intercept pasted images (wrapping them in .media-embed) and sanitize pasted
+// HTML through our strict allowlist before inserting via execCommand so native
+// undo stays intact. Pure plain-text pastes fall through to default handling.
 async function onEditorPaste(e) {
     if (!editMode) return;
-    const items = e.clipboardData && e.clipboardData.items;
-    if (!items) return;
-    const imageItem = Array.from(items)
-        .find((it) => it.kind === "file" && it.type.startsWith("image/"));
-    if (!imageItem) return;
-    const file = imageItem.getAsFile();
-    if (!file) return;
-    e.preventDefault();
-    const dataUrl = await readFileAsDataURL(file);
-    insertImageEmbed(dataUrl);
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const items = cd.items;
+    if (items) {
+        const imageItem = Array.from(items)
+            .find((it) => it.kind === "file" && it.type.startsWith("image/"));
+        if (imageItem) {
+            const file = imageItem.getAsFile();
+            if (file) {
+                e.preventDefault();
+                const dataUrl = await readFileAsDataURL(file);
+                insertImageEmbed(dataUrl);
+                return;
+            }
+        }
+    }
+    const html = cd.getData("text/html");
+    if (html) {
+        e.preventDefault();
+        const clean = sanitizeHtml(html);
+        const editor = document.getElementById("editor");
+        if (clean) {
+            document.execCommand("insertHTML", false, clean);
+            if (editor) {
+                decorateEmbeds(editor);
+                syncChecklists(editor);
+            }
+            markDirty();
+        } else {
+            const plain = cd.getData("text/plain");
+            if (plain) {
+                document.execCommand("insertText", false, plain);
+                markDirty();
+            }
+        }
+    }
 }
 
 async function onInsertAudio(e) {
@@ -1298,16 +1659,26 @@ async function onInsertAudio(e) {
     markDirty();
 }
 
-// Re-decorate embeds after loading saved HTML: mobile tap-to-open handlers, and
-// the ✕ delete button on each embed.
+// Re-decorate embeds after loading saved HTML: mobile tap-to-open handlers,
+// the ✕ delete button on each embed, inline secret masking (Read-Only only,
+// zero mutation on plain notes), and checklist disabled state.
 function decorateEmbeds(editor) {
+    if (!editor) return;
     if (isMobile()) {
         editor.querySelectorAll(".media-embed img").forEach((img) => {
             img.classList.add("mobile-img");
-            img.addEventListener("click", () => openInNewWindow(img.src));
+            if (!mobileZoomBoundImgs.has(img)) {
+                mobileZoomBoundImgs.add(img);
+                img.addEventListener("click", () => openInNewWindow(img.src));
+            }
         });
     }
     editor.querySelectorAll(".media-embed").forEach(addEmbedDeleteButton);
+    if (!editMode) {
+        convertDoublePipeSecrets(editor);
+        decorateSecrets(editor);
+    }
+    syncChecklists(editor);
 }
 
 // Add a ✕ button to an embed so it can be removed with a click/tap.
@@ -1335,13 +1706,42 @@ function addEmbedDeleteButton(embed) {
     embed.appendChild(btn);
 }
 
-// Serialize the editor's note content, stripping runtime-only decorations (the
-// ✕ delete buttons and the selection highlight) so they never get persisted.
+// Serialize the editor's note content, stripping runtime-only decorations
+// (Find highlights, ✕ delete buttons, secret copy buttons, reveal state,
+// runtime ||secret|| wrappers, selection highlights, and checklist disabled
+// attributes) so persisted HTML stays clean and deterministic.
 function readEditorContent() {
-    const clone = document.getElementById("editor").cloneNode(true);
-    clone.querySelectorAll(".embed-del").forEach((el) => el.remove());
+    const editor = document.getElementById("editor");
+    const clone = editor.cloneNode(true);
+    const marks = clone.querySelectorAll("mark.find-hit");
+    if (marks.length) {
+        marks.forEach((mark) => {
+            const parent = mark.parentNode;
+            if (!parent) return;
+            while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+            parent.removeChild(mark);
+        });
+        clone.normalize();
+    }
+    clone.querySelectorAll(".embed-del, .secret-copy-btn").forEach((el) => el.remove());
     clone.querySelectorAll(".media-embed.selected")
         .forEach((el) => el.classList.remove("selected"));
+    clone.querySelectorAll(".secret-mask.secret-revealed")
+        .forEach((el) => el.classList.remove("secret-revealed"));
+    const pipeSpans = clone.querySelectorAll('.secret-mask[data-pipe-secret="1"]');
+    if (pipeSpans.length) {
+        pipeSpans.forEach((span) => {
+            span.replaceWith(document.createTextNode(`||${span.textContent}||`));
+        });
+        clone.normalize();
+    }
+    const origBoxes = editor.querySelectorAll("input.checklist-box");
+    clone.querySelectorAll("input.checklist-box").forEach((cb, i) => {
+        cb.removeAttribute("disabled");
+        const isChecked = origBoxes[i] ? origBoxes[i].checked : cb.checked;
+        if (isChecked) cb.setAttribute("checked", "");
+        else cb.removeAttribute("checked");
+    });
     return clone.innerHTML;
 }
 
@@ -1440,9 +1840,15 @@ function insertNodeAtCursor(node) {
 // Built with DOM calls, never an HTML string: the popup shares this page's
 // origin, and a crafted image URL (a data: URL can contain a `"`) pasted into an
 // HTML string could break out of the src attribute and add an event handler.
+// Briefly suspends the session timer so inspecting a zoomed image on mobile
+// does not immediately trip sensitive-note re-lock or timeout.
 function openInNewWindow(dataUrl) {
+    const release = createScopedSuspension(60_000, 1500);
     const w = window.open();
-    if (!w) return;
+    if (!w) {
+        release();
+        return;
+    }
     const doc = w.document;
     doc.title = "Image";
     const body = doc.body || doc.documentElement.appendChild(doc.createElement("body"));
@@ -1471,6 +1877,10 @@ function setEditMode(enabled) {
     const canEdit = state.mode === "online" && Boolean(current && !isMediaType(current.meta));
     editMode = Boolean(enabled) && canEdit;
 
+    if (editMode) {
+        closeQuickCopyMode();
+    }
+
     if (wrap) {
         wrap.classList.toggle("is-editing", editMode);
         wrap.classList.toggle("is-readonly", !editMode);
@@ -1478,10 +1888,16 @@ function setEditMode(enabled) {
     if (editor) {
         editor.contentEditable = editMode ? "true" : "false";
         editor.classList.toggle("is-readonly", !editMode);
-        if (!editMode) {
+        if (editMode) {
+            clearSecretRevealTimers();
+            stripSecretDecorationsForEdit(editor);
+        } else {
             editor.querySelectorAll(".media-embed.selected")
                 .forEach((el) => el.classList.remove("selected"));
+            convertDoublePipeSecrets(editor);
+            decorateSecrets(editor);
         }
+        syncChecklists(editor);
     }
     if (fmtControls) {
         fmtControls.hidden = !editMode;
@@ -1630,9 +2046,18 @@ function updateOfflineBar() {
     if (!bar || !status) return;
     if (state.mode === "offline") {
         const ts = state.lastSyncAt ?? (cachedManifest && cachedManifest.syncedAt) ?? null;
-        status.textContent = `Offline / Cached · Last synced ${formatLastSync(ts)}`;
+        const timeStr = formatLastSync(ts);
+        const isOnline = typeof navigator !== "undefined" ? navigator.onLine !== false : true;
+        if (!isOnline) {
+            status.textContent = `Offline (no internet) · Last synced ${timeStr}`;
+            bar.classList.remove("is-online-nudge");
+        } else {
+            status.textContent = `Back online · Last synced ${timeStr} — tap Connect & Sync Google`;
+            bar.classList.add("is-online-nudge");
+        }
         bar.hidden = false;
     } else {
+        bar.classList.remove("is-online-nudge");
         bar.hidden = true;
     }
 }
@@ -1650,6 +2075,7 @@ async function writeThroughUpsert(id, name, meta, cipher) {
             size: cipher.length,
         },
         cipher,
+        settingsJson: state.settingsJson,
     }).catch(() => {});
 }
 
@@ -1660,7 +2086,12 @@ async function onConnectAndSync() {
         // 1. Obtain Google OAuth token hinted with the offline vault's account.
         let token;
         try {
-            token = await requestAccessTokenWithHint(state.userEmail);
+            suspendSessionTimer();
+            try {
+                token = await requestAccessTokenWithHint(state.userEmail);
+            } finally {
+                resumeSessionTimer();
+            }
         } catch (err) {
             console.error(err);
             await showAlert("Google sign-in was cancelled or failed. Staying in offline mode.", "Sign-in failed");
@@ -1756,6 +2187,20 @@ async function onConnectAndSync() {
                 logout({ forceLogin: true });
                 return;
             }
+        }
+
+        // Remote device-epoch revocation check: if another session revoked all
+        // offline devices, immediately wipe this device's offline vault and sign out.
+        const driveEpoch = typeof driveSettings?.device_epoch === "number" ? driveSettings.device_epoch : 0;
+        const localEpoch = meta && typeof meta.deviceEpoch === "number" ? meta.deviceEpoch : 0;
+        if (driveEpoch > localEpoch) {
+            await forgetDevice().catch(() => {});
+            await showAlert(
+                "This device was revoked from another session. Offline data on this device has been cleared.",
+                "Device revoked"
+            );
+            logout({ forceLogin: true });
+            return;
         }
 
         // If Drive's config.json changed remotely (e.g., master password reset or key
@@ -1897,7 +2342,13 @@ async function onConnectAndSync() {
         state.settingsJson = effectiveSettings;
         state.lastSyncAt = Date.now();
         applyTheme();
+        applyNoteFontSize();
         updateOfflineBar();
+
+        // Clear any stale offline limit message before refreshing or loading online.
+        if (!prevOpenCached) {
+            clearStaleMediaViewer();
+        }
 
         await refreshEntries(prevOpenName);
         const stillThere = prevOpenId
@@ -1909,8 +2360,10 @@ async function onConnectAndSync() {
                 // Re-sync already-unlocked sensitive note with its in-memory password so
                 // the user isn't re-prompted unnecessarily.
                 try {
+                    let cipherBytes = null;
                     const stored = await withStatus("Refreshing...", async () => {
                         const cipher = await downloadText(stillThere.id);
+                        cipherBytes = utf8Encoder.encode(cipher).byteLength;
                         return decryptData(cipher, filePassword());
                     });
                     if (isSensitiveContent(stored)) {
@@ -1926,8 +2379,10 @@ async function onConnectAndSync() {
                             notePassword: current.notePassword,
                             cached: true,
                             localKey: null,
+                            approxBytes: cipherBytes,
                         };
                         displayNote(noteMeta, content);
+                        recordRecentNote(current.id);
                         if (isMediaType(noteMeta)) {
                             savedContentHash = null;
                             savedContentHtml = null;
@@ -2011,10 +2466,42 @@ function readFileAsDataURL(file) {
     });
 }
 
+function escapeHtml(str) {
+    const div = document.createElement("div");
+    div.textContent = str == null ? "" : String(str);
+    return div.innerHTML;
+}
+
+function formatBytes(bytes) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "—";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatDateTime(value) {
+    if (!value) return "—";
+    try {
+        const d = new Date(value);
+        if (Number.isNaN(d.getTime())) return String(value);
+        return d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    } catch (_) {
+        return String(value);
+    }
+}
+
 function updateButtons() {
     const isOffline = state.mode === "offline";
     const isDummy = !current;
     const isMedia = Boolean(current && isMediaType(current.meta));
+    const showRichTools = !isDummy && !isMedia && !(isOffline && current.cached === false);
+
+    const findBtn = document.getElementById("btn-note-find");
+    const copyLinesBtn = document.getElementById("btn-copy-lines");
+    const infoBtn = document.getElementById("btn-note-info");
+    if (findBtn) findBtn.hidden = !showRichTools;
+    if (copyLinesBtn) copyLinesBtn.hidden = !showRichTools || editMode;
+    if (infoBtn) infoBtn.hidden = !showRichTools;
 
     const tbNew = document.getElementById("tb-new");
     const tbUpload = document.getElementById("tb-upload");
@@ -2062,3 +2549,1351 @@ function updateButtons() {
         tbDelete.disabled = !editMode;
     }
 }
+
+// --- session timer suspension (file pickers & mobile image popup) ------------
+function createScopedSuspension(maxMs = 120_000, focusedFallbackMs = 1500) {
+    let released = false;
+    let focusDelayTimer = null;
+    let focusedCheckTimer = null;
+    let maxCapTimer = null;
+
+    const release = () => {
+        if (released) return;
+        released = true;
+        activeTimerSuspensions.delete(release);
+        if (focusDelayTimer) { clearTimeout(focusDelayTimer); focusDelayTimer = null; }
+        if (focusedCheckTimer) { clearTimeout(focusedCheckTimer); focusedCheckTimer = null; }
+        if (maxCapTimer) { clearTimeout(maxCapTimer); maxCapTimer = null; }
+        window.removeEventListener("focus", onFocusReturn);
+        document.removeEventListener("visibilitychange", onVisReturn);
+        resumeSessionTimer();
+    };
+
+    const onFocusReturn = () => {
+        if (focusDelayTimer) clearTimeout(focusDelayTimer);
+        focusDelayTimer = setTimeout(release, 400);
+    };
+    const onVisReturn = () => {
+        if (document.visibilityState === "visible") {
+            if (focusDelayTimer) clearTimeout(focusDelayTimer);
+            focusDelayTimer = setTimeout(release, 400);
+        }
+    };
+
+    activeTimerSuspensions.add(release);
+    suspendSessionTimer();
+    window.addEventListener("focus", onFocusReturn);
+    document.addEventListener("visibilitychange", onVisReturn);
+    if (focusedFallbackMs > 0) {
+        focusedCheckTimer = setTimeout(() => {
+            if (document.visibilityState === "visible" && (!document.hasFocus || document.hasFocus())) {
+                release();
+            }
+        }, focusedFallbackMs);
+    }
+    if (maxMs > 0) {
+        maxCapTimer = setTimeout(release, maxMs);
+    }
+    return release;
+}
+
+function openFilePickerWithSuspend(input) {
+    if (!input) return;
+    if (activePickerRelease) activePickerRelease();
+
+    let released = false;
+    let focusFallbackTimer = null;
+    let safetyCheckTimer = null;
+
+    const release = () => {
+        if (released) return;
+        released = true;
+        if (activePickerRelease === release) activePickerRelease = null;
+        activeTimerSuspensions.delete(release);
+        if (focusFallbackTimer) { clearTimeout(focusFallbackTimer); focusFallbackTimer = null; }
+        if (safetyCheckTimer) { clearTimeout(safetyCheckTimer); safetyCheckTimer = null; }
+        input.removeEventListener("change", onDone);
+        input.removeEventListener("cancel", onDone);
+        window.removeEventListener("focus", onWindowFocus);
+        resumeSessionTimer();
+    };
+
+    const onDone = () => release();
+    const onWindowFocus = () => {
+        if (focusFallbackTimer) clearTimeout(focusFallbackTimer);
+        focusFallbackTimer = setTimeout(release, 500);
+    };
+
+    activePickerRelease = release;
+    activeTimerSuspensions.add(release);
+    suspendSessionTimer();
+    input.addEventListener("change", onDone, { once: true });
+    input.addEventListener("cancel", onDone, { once: true });
+    window.addEventListener("focus", onWindowFocus);
+    // If click() never blurred the page (e.g. blocked or stubbed), release cleanly
+    // so suspendCount never leaks stuck > 0.
+    safetyCheckTimer = setTimeout(() => {
+        if (document.visibilityState === "visible" && (!document.hasFocus || document.hasFocus())) {
+            release();
+        }
+    }, 1500);
+
+    try {
+        input.click();
+    } catch (err) {
+        release();
+        throw err;
+    }
+}
+
+function releaseAllTimerSuspensions() {
+    if (activePickerRelease) activePickerRelease();
+    for (const rel of Array.from(activeTimerSuspensions)) {
+        try { rel(); } catch (_) {}
+    }
+    activeTimerSuspensions.clear();
+}
+
+// --- sensitive-note auto-re-lock on background -------------------------------
+function onVisibilityChange() {
+    if (document.visibilityState === "hidden") {
+        if (current && current.sensitive && !isSessionSuspended()) {
+            sensitiveHiddenAt = Date.now();
+        }
+        return;
+    }
+    if (document.visibilityState === "visible" && sensitiveHiddenAt !== null) {
+        const hiddenAt = sensitiveHiddenAt;
+        sensitiveHiddenAt = null;
+        const relockSec = typeof state.settingsJson?.sensitive_relock_seconds === "number"
+            ? state.settingsJson.sensitive_relock_seconds
+            : DEFAULT_SENSITIVE_RELOCK_SECONDS;
+        if (relockSec > 0 && current && current.sensitive && (Date.now() - hiddenAt) >= relockSec * 1000) {
+            relockSensitiveNote();
+        }
+    }
+}
+
+function relockSensitiveNote() {
+    if (current) current.notePassword = null;
+    closeInNoteFind();
+    closeQuickCopyMode();
+    clearSecretRevealTimers();
+    const editor = document.getElementById("editor");
+    const viewer = document.getElementById("media-viewer");
+    const wrap = document.getElementById("editor-wrap");
+    if (editor) editor.innerHTML = "";
+    if (viewer) {
+        viewer.innerHTML = "";
+        viewer.hidden = true;
+    }
+    if (wrap) wrap.hidden = false;
+    current = null;
+    savedContentHash = null;
+    savedContentHtml = null;
+    dirty = false;
+    disarmUnsavedGuards();
+    setEditMode(false);
+    const sel = document.getElementById("file-select");
+    if (sel) sel.value = "";
+    shownSelection = "";
+    updateButtons();
+    flashStatus("Sensitive note locked");
+}
+
+// --- in-note Find bar (Ctrl+F) -----------------------------------------------
+function openInNoteFind() {
+    if (!current || isMediaType(current.meta)) return;
+    const bar = document.getElementById("in-note-find");
+    const input = document.getElementById("find-input");
+    if (!bar || !input) return;
+    if (quickCopyOpen) closeQuickCopyMode();
+    bar.hidden = false;
+    input.focus();
+    input.select();
+    if (input.value) runInNoteFind();
+}
+
+function closeInNoteFind() {
+    clearFindHighlights();
+    const bar = document.getElementById("in-note-find");
+    const countEl = document.getElementById("find-count");
+    if (bar) bar.hidden = true;
+    if (countEl) countEl.textContent = "";
+}
+
+function clearFindHighlights(root = document.getElementById("editor")) {
+    findMatches = [];
+    findIndex = -1;
+    if (!root) return;
+    const marks = root.querySelectorAll("mark.find-hit");
+    if (!marks.length) return;
+    marks.forEach((mark) => {
+        const parent = mark.parentNode;
+        if (!parent) return;
+        while (mark.firstChild) {
+            parent.insertBefore(mark.firstChild, mark);
+        }
+        parent.removeChild(mark);
+    });
+    root.normalize();
+}
+
+function runInNoteFind() {
+    const editor = document.getElementById("editor");
+    const input = document.getElementById("find-input");
+    const countEl = document.getElementById("find-count");
+    if (!editor || !input) return;
+    clearFindHighlights(editor);
+    const query = input.value;
+    if (!query) {
+        if (countEl) countEl.textContent = "";
+        return;
+    }
+    const qLower = query.toLowerCase();
+    const qLen = query.length;
+    const textNodes = [];
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+            if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
+            const parent = node.parentElement;
+            if (parent && parent.closest(".embed-del, .secret-copy-btn")) {
+                return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+        },
+    });
+    let tn;
+    while ((tn = walker.nextNode())) {
+        if (tn.nodeValue.toLowerCase().includes(qLower)) textNodes.push(tn);
+    }
+
+    for (const node of textNodes) {
+        const text = node.nodeValue;
+        const lower = text.toLowerCase();
+        const frag = document.createDocumentFragment();
+        let pos = 0;
+        let idx = lower.indexOf(qLower, pos);
+        while (idx !== -1) {
+            if (idx > pos) frag.appendChild(document.createTextNode(text.slice(pos, idx)));
+            const mark = document.createElement("mark");
+            mark.className = "find-hit";
+            mark.textContent = text.slice(idx, idx + qLen);
+            frag.appendChild(mark);
+            findMatches.push(mark);
+            pos = idx + qLen;
+            idx = lower.indexOf(qLower, pos);
+        }
+        if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
+        if (node.parentNode) node.parentNode.replaceChild(frag, node);
+    }
+
+    if (findMatches.length === 0) {
+        if (countEl) countEl.textContent = "0 / 0";
+        findIndex = -1;
+        return;
+    }
+    setActiveFindMatch(0);
+}
+
+function setActiveFindMatch(idx) {
+    if (!findMatches.length) return;
+    findIndex = ((idx % findMatches.length) + findMatches.length) % findMatches.length;
+    findMatches.forEach((m, i) => m.classList.toggle("find-hit-active", i === findIndex));
+    const countEl = document.getElementById("find-count");
+    if (countEl) countEl.textContent = `${findIndex + 1} / ${findMatches.length}`;
+    const active = findMatches[findIndex];
+    if (active && active.scrollIntoView) {
+        active.scrollIntoView({ block: "nearest" });
+    }
+}
+
+// --- one-tap mobile Quick-Copy mode (#quick-copy-view) -----------------------
+function toggleQuickCopyMode() {
+    if (quickCopyOpen) closeQuickCopyMode();
+    else openQuickCopyMode();
+}
+
+function closeQuickCopyMode() {
+    const editor = document.getElementById("editor");
+    const qcv = document.getElementById("quick-copy-view");
+    const btn = document.getElementById("btn-copy-lines");
+    quickCopyOpen = false;
+    if (qcv) {
+        qcv.innerHTML = "";
+        qcv.hidden = true;
+    }
+    if (editor) editor.hidden = false;
+    if (btn) {
+        btn.classList.remove("is-active");
+        btn.setAttribute("aria-pressed", "false");
+    }
+}
+
+function openQuickCopyMode() {
+    if (editMode || !current || isMediaType(current.meta)) return;
+    const editor = document.getElementById("editor");
+    const qcv = document.getElementById("quick-copy-view");
+    const btn = document.getElementById("btn-copy-lines");
+    if (!editor || !qcv) return;
+
+    closeInNoteFind();
+    const lines = extractQuickCopyLines(editor);
+    qcv.innerHTML = "";
+
+    if (lines.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "quick-copy-empty";
+        empty.textContent = "No copyable text lines in this note.";
+        qcv.appendChild(empty);
+    } else {
+        for (const item of lines) {
+            const row = document.createElement("div");
+            row.className = "quick-copy-row";
+
+            const content = document.createElement("div");
+            content.className = "quick-copy-content";
+
+            const actions = document.createElement("div");
+            actions.className = "quick-copy-actions";
+
+            if (item.kind === "kv") {
+                const keySpan = document.createElement("span");
+                keySpan.className = "quick-copy-label";
+                keySpan.textContent = item.label;
+
+                const valSpan = document.createElement("span");
+                valSpan.className = "quick-copy-value" + (item.valueMasked ? " is-masked" : "");
+                valSpan.textContent = item.valueDisplay;
+
+                content.append(keySpan, valSpan);
+
+                const copyValBtn = document.createElement("button");
+                copyValBtn.type = "button";
+                copyValBtn.className = "btn btn-primary btn-sm quick-copy-btn";
+                copyValBtn.textContent = "Copy";
+                copyValBtn.addEventListener("click", () => {
+                    copySecretWithAutoClear(item.value, { label: `${item.label} copied`, seconds: 30 });
+                });
+
+                const copyLineBtn = document.createElement("button");
+                copyLineBtn.type = "button";
+                copyLineBtn.className = "btn btn-tonal btn-sm quick-copy-line-btn";
+                copyLineBtn.textContent = "Line";
+                copyLineBtn.addEventListener("click", () => {
+                    copySecretWithAutoClear(item.fullText, { label: "Line copied", seconds: 30 });
+                });
+
+                actions.append(copyValBtn, copyLineBtn);
+            } else {
+                const txt = document.createElement("span");
+                txt.className = "quick-copy-value" + (item.hasSecret ? " is-masked" : "");
+                txt.textContent = item.displayText;
+                content.appendChild(txt);
+
+                const copyBtn = document.createElement("button");
+                copyBtn.type = "button";
+                copyBtn.className = "btn btn-primary btn-sm quick-copy-btn";
+                copyBtn.textContent = "Copy";
+                copyBtn.addEventListener("click", () => {
+                    copySecretWithAutoClear(item.fullText, { label: "Line copied", seconds: 30 });
+                });
+                actions.appendChild(copyBtn);
+            }
+
+            row.append(content, actions);
+            qcv.appendChild(row);
+        }
+    }
+
+    quickCopyOpen = true;
+    editor.hidden = true;
+    qcv.hidden = false;
+    if (btn) {
+        btn.classList.add("is-active");
+        btn.setAttribute("aria-pressed", "true");
+    }
+}
+
+const BLOCK_TAGS = new Set([
+    "div", "p", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+    "blockquote", "pre", "tr", "hr",
+]);
+
+function extractQuickCopyLines(editor) {
+    const rawLines = [];
+    let curSegs = [];
+
+    const flushLine = () => {
+        if (curSegs.length > 0) {
+            rawLines.push(curSegs);
+            curSegs = [];
+        }
+    };
+
+    const walk = (node, inSecret) => {
+        if (!node) return;
+        if (node.nodeType === Node.TEXT_NODE) {
+            const val = node.nodeValue || "";
+            if (!val) return;
+            const parts = val.split(/\r?\n/);
+            for (let i = 0; i < parts.length; i++) {
+                if (i > 0) flushLine();
+                if (parts[i]) curSegs.push({ text: parts[i], masked: inSecret });
+            }
+            return;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return;
+        const el = node;
+        const tag = el.tagName.toLowerCase();
+        if (
+            tag === "button" || tag === "img" || tag === "audio" || tag === "input" ||
+            el.classList.contains("embed-del") || el.classList.contains("secret-copy-btn")
+        ) {
+            return;
+        }
+        if (tag === "br") {
+            flushLine();
+            return;
+        }
+        const nextSecret = inSecret || el.classList.contains("secret-mask");
+        if (BLOCK_TAGS.has(tag)) {
+            flushLine();
+            for (const child of el.childNodes) walk(child, nextSecret);
+            flushLine();
+            return;
+        }
+        if (tag === "td" || tag === "th") {
+            if (curSegs.length > 0) curSegs.push({ text: " ", masked: false });
+            for (const child of el.childNodes) walk(child, nextSecret);
+            return;
+        }
+        for (const child of el.childNodes) walk(child, nextSecret);
+    };
+
+    for (const child of editor.childNodes) walk(child, false);
+    flushLine();
+
+    const out = [];
+    for (const segs of rawLines) {
+        const chars = [];
+        const flags = [];
+        for (const seg of segs) {
+            const norm = seg.text.replace(/\u00a0/g, " ");
+            for (let i = 0; i < norm.length; i++) {
+                chars.push(norm[i]);
+                flags.push(Boolean(seg.masked));
+            }
+        }
+        let start = 0;
+        let end = chars.length;
+        while (start < end && /\s/.test(chars[start])) start++;
+        while (end > start && /\s/.test(chars[end - 1])) end--;
+        if (start >= end) continue;
+
+        const trimmedChars = chars.slice(start, end);
+        const trimmedFlags = flags.slice(start, end);
+        const fullText = trimmedChars.join("");
+
+        const buildDisplay = (from, to) => {
+            let res = "";
+            let inMaskRun = false;
+            for (let i = from; i < to; i++) {
+                if (trimmedFlags[i]) {
+                    if (!inMaskRun) {
+                        res += "••••••••";
+                        inMaskRun = true;
+                    }
+                } else {
+                    inMaskRun = false;
+                    res += trimmedChars[i];
+                }
+            }
+            return res;
+        };
+
+        const hasSecret = trimmedFlags.some(Boolean);
+        const kvMatch = /^([^:=\n]{1,32}?)\s*([:=])\s*(.+)$/.exec(fullText);
+        const isUrlLike = kvMatch && kvMatch[2] === ":" && kvMatch[3].startsWith("//");
+        const isTimeLike = kvMatch && kvMatch[2] === ":" && /^\d{1,2}$/.test(kvMatch[1].trim()) && /^\d{2}/.test(kvMatch[3]);
+
+        if (kvMatch && !isUrlLike && !isTimeLike) {
+            const label = kvMatch[1].trim();
+            const value = kvMatch[3].trim();
+            const sepPos = fullText.indexOf(kvMatch[2], label.length);
+            const valStart = fullText.indexOf(value, sepPos + 1);
+            const valueMasked = valStart >= 0 && trimmedFlags.slice(valStart).some(Boolean);
+            const valueDisplay = valueMasked ? buildDisplay(valStart, trimmedChars.length) : value;
+            out.push({
+                kind: "kv",
+                label,
+                value,
+                valueMasked,
+                valueDisplay,
+                fullText,
+                hasSecret,
+            });
+        } else {
+            out.push({
+                kind: "plain",
+                fullText,
+                hasSecret,
+                displayText: hasSecret ? buildDisplay(0, trimmedChars.length) : fullText,
+            });
+        }
+    }
+    return out;
+}
+
+// --- inline secret masking (||secret|| & .secret-mask) & checklists ----------
+function clearSecretRevealTimers() {
+    for (const [mask, timer] of secretRevealTimers.entries()) {
+        clearTimeout(timer);
+        if (mask && mask.classList) mask.classList.remove("secret-revealed");
+    }
+    secretRevealTimers.clear();
+}
+
+function getSecretMaskText(maskEl) {
+    if (!maskEl) return "";
+    const clone = maskEl.cloneNode(true);
+    clone.querySelectorAll(".secret-copy-btn").forEach((el) => el.remove());
+    return clone.textContent || "";
+}
+
+function toggleSecretReveal(maskEl) {
+    if (!maskEl) return;
+    const existing = secretRevealTimers.get(maskEl);
+    if (existing) {
+        clearTimeout(existing);
+        secretRevealTimers.delete(maskEl);
+    }
+    if (maskEl.classList.contains("secret-revealed")) {
+        maskEl.classList.remove("secret-revealed");
+        return;
+    }
+    maskEl.classList.add("secret-revealed");
+    const t = setTimeout(() => {
+        maskEl.classList.remove("secret-revealed");
+        secretRevealTimers.delete(maskEl);
+    }, 10_000);
+    secretRevealTimers.set(maskEl, t);
+}
+
+// Convert ||secret|| text syntax into blurred .secret-mask spans at runtime in
+// Read-Only mode. Strictly no-op on notes that do not contain "||".
+function convertDoublePipeSecrets(editor) {
+    if (editMode || !editor || !editor.textContent.includes("||")) return;
+    const pipeRe = /\|\|([^\n|]+)\|\|/g;
+    const matches = [];
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+            if (!node.nodeValue || !node.nodeValue.includes("||")) return NodeFilter.FILTER_REJECT;
+            const parent = node.parentElement;
+            if (parent && parent.closest(".secret-mask, .embed-del, .secret-copy-btn")) {
+                return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+        },
+    });
+    let tn;
+    while ((tn = walker.nextNode())) {
+        pipeRe.lastIndex = 0;
+        if (pipeRe.test(tn.nodeValue)) matches.push(tn);
+    }
+    if (!matches.length) return;
+
+    for (const node of matches) {
+        const text = node.nodeValue;
+        const frag = document.createDocumentFragment();
+        pipeRe.lastIndex = 0;
+        let pos = 0;
+        let m;
+        while ((m = pipeRe.exec(text)) !== null) {
+            if (m.index > pos) frag.appendChild(document.createTextNode(text.slice(pos, m.index)));
+            const span = document.createElement("span");
+            span.className = "secret-mask";
+            span.dataset.pipeSecret = "1";
+            span.textContent = m[1];
+            frag.appendChild(span);
+            pos = m.index + m[0].length;
+        }
+        if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
+        if (node.parentNode) node.parentNode.replaceChild(frag, node);
+    }
+}
+
+// Attach a non-persisted copy button immediately after each .secret-mask so
+// hidden secrets can be copied directly (30s auto-clear) without revealing them.
+// Strictly no-op on notes with zero .secret-mask elements.
+function decorateSecrets(editor) {
+    if (editMode || !editor) return;
+    const masks = editor.querySelectorAll(".secret-mask");
+    if (!masks.length) return;
+    masks.forEach((mask) => {
+        if (mask.nextElementSibling && mask.nextElementSibling.classList.contains("secret-copy-btn")) {
+            return;
+        }
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "secret-copy-btn";
+        btn.contentEditable = "false";
+        btn.setAttribute("aria-label", "Copy hidden secret");
+        btn.title = "Copy secret (30s auto-clear)";
+        btn.textContent = "📋";
+        btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const val = getSecretMaskText(mask);
+            copySecretWithAutoClear(val, { label: "Secret copied", seconds: 30 });
+        });
+        mask.insertAdjacentElement("afterend", btn);
+    });
+}
+
+// Remove runtime-only secret buttons and restore runtime ||secret|| wrappers
+// back to plain text when entering Edit mode so editing is natural.
+function stripSecretDecorationsForEdit(editor) {
+    if (!editor) return;
+    editor.querySelectorAll(".secret-copy-btn").forEach((el) => el.remove());
+    editor.querySelectorAll(".secret-mask.secret-revealed")
+        .forEach((el) => el.classList.remove("secret-revealed"));
+    const pipeSpans = editor.querySelectorAll('.secret-mask[data-pipe-secret="1"]');
+    if (pipeSpans.length) {
+        pipeSpans.forEach((span) => {
+            span.replaceWith(document.createTextNode(`||${span.textContent}||`));
+        });
+        editor.normalize();
+    }
+}
+
+function syncChecklists(editor) {
+    if (!editor) return;
+    const boxes = editor.querySelectorAll("input.checklist-box");
+    if (!boxes.length) return;
+    boxes.forEach((cb) => {
+        cb.disabled = !editMode;
+    });
+}
+
+// --- Phase 2 editor formatting & insertion tools -----------------------------
+function saveEditorRange() {
+    const editor = document.getElementById("editor");
+    const sel = window.getSelection();
+    if (!editor || !sel || !sel.rangeCount || !editor.contains(sel.anchorNode)) return null;
+    return sel.getRangeAt(0).cloneRange();
+}
+
+function ensureSelectionInEditor(editor) {
+    if (!editor) return null;
+    editor.focus();
+    const sel = window.getSelection();
+    if (!sel) return null;
+    if (!sel.rangeCount || !editor.contains(sel.anchorNode)) {
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+    }
+    return sel;
+}
+
+function restoreEditorRange(range) {
+    const editor = document.getElementById("editor");
+    if (!editor) return;
+    editor.focus();
+    const sel = window.getSelection();
+    if (!sel) return;
+    if (range) {
+        try {
+            sel.removeAllRanges();
+            sel.addRange(range);
+        } catch (_) {
+            /* ignore detached range */
+        }
+    }
+    if (!sel.rangeCount || !editor.contains(sel.anchorNode)) {
+        ensureSelectionInEditor(editor);
+    }
+}
+
+function insertPlainTextAtCursor(text) {
+    const editor = document.getElementById("editor");
+    if (!editor) return;
+    const sel = ensureSelectionInEditor(editor);
+    if (!sel) return;
+    if (!document.execCommand("insertText", false, text)) {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        const tn = document.createTextNode(text);
+        range.insertNode(tn);
+        range.setStartAfter(tn);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+    }
+}
+
+function findAncestorInEditor(node, selector, editor) {
+    let cur = node && node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+    while (cur && cur !== editor) {
+        if (cur.matches && cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+    }
+    return null;
+}
+
+function toggleMonospaceFormat() {
+    const editor = document.getElementById("editor");
+    if (!editor || !editMode) return;
+    const sel = ensureSelectionInEditor(editor);
+    if (!sel || !sel.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    const existingCode = findAncestorInEditor(range.commonAncestorContainer, "code.mono-inline", editor);
+    if (existingCode) {
+        const plain = existingCode.textContent || "";
+        const r = document.createRange();
+        r.selectNode(existingCode);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.execCommand("insertText", false, plain);
+        markDirty();
+        return;
+    }
+    const text = sel.toString();
+    if (text) {
+        document.execCommand("insertHTML", false, `<code class="mono-inline">${escapeHtml(text)}</code>`);
+    } else {
+        document.execCommand("insertHTML", false, '<code class="mono-inline">code</code>&nbsp;');
+    }
+    markDirty();
+}
+
+function insertChecklistItem() {
+    const editor = document.getElementById("editor");
+    if (!editor || !editMode) return;
+    ensureSelectionInEditor(editor);
+    document.execCommand(
+        "insertHTML",
+        false,
+        '<div class="checklist-row"><input type="checkbox" class="checklist-box">&nbsp;</div>'
+    );
+    syncChecklists(editor);
+    markDirty();
+}
+
+function insertTodayDate() {
+    if (!editMode) return;
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    insertPlainTextAtCursor(stamp);
+    markDirty();
+}
+
+async function onInsertTemplate() {
+    if (!editMode) return;
+    const savedRange = saveEditorRange();
+    const html = await showTemplatePickerModal();
+    if (!html || !editMode || !current) return;
+    const clean = sanitizeHtml(html);
+    if (!clean) return;
+    restoreEditorRange(savedRange);
+    const editor = document.getElementById("editor");
+    document.execCommand("insertHTML", false, clean);
+    if (editor) {
+        decorateEmbeds(editor);
+        syncChecklists(editor);
+    }
+    markDirty();
+}
+
+function toggleSecretMaskFormat() {
+    const editor = document.getElementById("editor");
+    if (!editor || !editMode) return;
+    const sel = ensureSelectionInEditor(editor);
+    if (!sel || !sel.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    const existingMask = findAncestorInEditor(range.commonAncestorContainer, ".secret-mask", editor);
+    if (existingMask) {
+        const plain = getSecretMaskText(existingMask);
+        const r = document.createRange();
+        r.selectNode(existingMask);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.execCommand("insertText", false, plain);
+        markDirty();
+        return;
+    }
+    const text = sel.toString();
+    if (text) {
+        document.execCommand("insertHTML", false, `<span class="secret-mask">${escapeHtml(text)}</span>&nbsp;`);
+    } else {
+        document.execCommand("insertHTML", false, '<span class="secret-mask">secret</span>&nbsp;');
+    }
+    markDirty();
+}
+
+function onOpenPasswordGenerator() {
+    if (!editMode) return;
+    const savedRange = saveEditorRange();
+    showPasswordGeneratorModal({
+        canInsert: true,
+        onInsert: (val) => {
+            if (!editMode || !current || !val) return;
+            restoreEditorRange(savedRange);
+            insertPlainTextAtCursor(val);
+            markDirty();
+        },
+    });
+}
+
+// --- encrypted pins, tags & settings persistence -----------------------------
+function getPinnedIds() {
+    const arr = state.settingsJson && Array.isArray(state.settingsJson.pinned_ids)
+        ? state.settingsJson.pinned_ids
+        : [];
+    return new Set(arr.filter((id) => typeof id === "string" && id));
+}
+
+function getNoteTagsMap() {
+    const raw = state.settingsJson && state.settingsJson.note_tags;
+    const map = new Map();
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        for (const [id, tags] of Object.entries(raw)) {
+            if (!Array.isArray(tags)) continue;
+            const cleaned = Array.from(
+                new Set(tags.map((t) => String(t).trim().slice(0, 24)).filter(Boolean))
+            ).slice(0, 10);
+            if (cleaned.length > 0) map.set(id, cleaned);
+        }
+    }
+    return map;
+}
+
+async function persistSettingsJson(nextSettings) {
+    const cleaned = { ...(nextSettings || DEFAULT_SETTINGS) };
+
+    if (Array.isArray(cleaned.pinned_ids)) {
+        const uniq = Array.from(new Set(cleaned.pinned_ids.filter((x) => typeof x === "string" && x)));
+        if (uniq.length > 0) cleaned.pinned_ids = uniq;
+        else delete cleaned.pinned_ids;
+    } else {
+        delete cleaned.pinned_ids;
+    }
+
+    if (cleaned.note_tags && typeof cleaned.note_tags === "object" && !Array.isArray(cleaned.note_tags)) {
+        const nextTags = {};
+        for (const [id, list] of Object.entries(cleaned.note_tags)) {
+            if (!Array.isArray(list)) continue;
+            const norm = Array.from(
+                new Set(list.map((t) => String(t).trim().slice(0, 24)).filter(Boolean))
+            ).slice(0, 10);
+            if (norm.length > 0) nextTags[id] = norm;
+        }
+        if (Object.keys(nextTags).length > 0) cleaned.note_tags = nextTags;
+        else delete cleaned.note_tags;
+    } else {
+        delete cleaned.note_tags;
+    }
+
+    let cipher;
+    await withStatus("Saving...", async () => {
+        cipher = encryptVerified(JSON.stringify(cleaned), filePassword());
+        await upsertTextFile(SETTINGS_FILE_NAME, cipher, state.folders.config, appMetaProps("settings"));
+    });
+    state.settingsJson = cleaned;
+    if (state.trustedDevice && isLocalVaultSupported()) {
+        try {
+            await cacheUpdatedSettings({
+                filePassword: filePassword(),
+                settingsCipher: cipher,
+                settingsJson: cleaned,
+            });
+            state.lastSyncAt = Date.now();
+        } catch (err) {
+            console.error("Failed to update local offline settings cache", err);
+        }
+    }
+    return cleaned;
+}
+
+// --- unified Note Info & Actions modal (metadata, pin, tags, versions) -------
+function resolveOfflineCacheLabel(note) {
+    if (state.mode === "offline") {
+        return note.cached === false ? "Online only" : "Cached locally";
+    }
+    if (!state.trustedDevice) return "Not trusted";
+    if (note.cached === false) return "Online only";
+    if (typeof note.approxBytes === "number") {
+        const limitBytes = resolveMaxOfflineFileBytes(state.settingsJson);
+        if (note.approxBytes > limitBytes) return "Online only";
+    }
+    return "Cached locally";
+}
+
+async function openNoteInfoModal() {
+    if (!current) return;
+    const note = current;
+    const isOffline = state.mode === "offline";
+    const isMedia = isMediaType(note.meta);
+    let openRevisionsAfter = false;
+
+    const approxSize = !isMedia && !(isOffline && note.cached === false)
+        ? utf8Encoder.encode(readEditorContent()).byteLength
+        : note.approxBytes;
+
+    const body = document.createElement("div");
+    body.className = "note-info-body";
+
+    const dl = document.createElement("dl");
+    dl.className = "info-meta-grid";
+    const metaRows = [
+        ["Name", note.name],
+        ["Created", (note.meta && note.meta.DateTimeCreated) || "—"],
+        ["Modified", (note.meta && note.meta.DateTimeModified) || "—"],
+        ["File Type", (note.meta && note.meta.FileType) || "richtext"],
+        ["Approximate Size", formatBytes(approxSize)],
+        ["Sensitive", note.sensitive ? "Yes \u{1F512}" : "No"],
+        ["Offline Cache", resolveOfflineCacheLabel(note)],
+    ];
+    for (const [k, v] of metaRows) {
+        const dt = document.createElement("dt");
+        dt.textContent = k;
+        const dd = document.createElement("dd");
+        dd.textContent = v;
+        dl.append(dt, dd);
+    }
+    body.appendChild(dl);
+
+    // Quick actions row: Pin/Unpin + Previous Versions (online rich-text)
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "settings-btn-row";
+
+    const pinBtn = document.createElement("button");
+    pinBtn.id = "btn-info-pin";
+    pinBtn.type = "button";
+    pinBtn.className = "btn btn-tonal btn-sm";
+    const paintPinBtn = () => {
+        const pinned = getPinnedIds().has(note.id);
+        pinBtn.textContent = pinned ? "\u2605 Unpin Note" : "\u2606 Pin Note";
+        pinBtn.classList.toggle("is-pinned", pinned);
+        pinBtn.disabled = isOffline;
+        if (isOffline) pinBtn.title = "Connect & Sync Google to pin or unpin notes";
+    };
+    paintPinBtn();
+    pinBtn.addEventListener("click", async () => {
+        if (state.mode === "offline") return;
+        pinBtn.disabled = true;
+        try {
+            const set = getPinnedIds();
+            if (set.has(note.id)) set.delete(note.id);
+            else set.add(note.id);
+            await persistSettingsJson({
+                ...(state.settingsJson || DEFAULT_SETTINGS),
+                pinned_ids: Array.from(set),
+            });
+            sortEntries();
+            rebuildSelect(current ? current.name : "");
+            paintPinBtn();
+        } catch (err) {
+            console.error(err);
+            await showAlert("Could not update pinned notes.", "Error");
+            paintPinBtn();
+        }
+    });
+    actionsRow.appendChild(pinBtn);
+
+    if (!isMedia) {
+        const revBtn = document.createElement("button");
+        revBtn.id = "btn-info-revisions";
+        revBtn.type = "button";
+        revBtn.className = "btn btn-tonal btn-sm";
+        revBtn.textContent = "🕒 Previous Versions";
+        revBtn.disabled = isOffline;
+        if (isOffline) revBtn.title = "Connect & Sync Google to view previous versions";
+        revBtn.addEventListener("click", () => {
+            if (state.mode === "offline") return;
+            openRevisionsAfter = true;
+            const card = body.closest(".modal-card");
+            const closeBtn = card && card.querySelector(".modal-actions .btn");
+            if (closeBtn) closeBtn.click();
+        });
+        actionsRow.appendChild(revBtn);
+    }
+    body.appendChild(actionsRow);
+
+    // Encrypted Tags section
+    const tagsSection = document.createElement("div");
+    tagsSection.className = "note-info-tags-section";
+    tagsSection.style.marginTop = "14px";
+
+    const tagsHeading = document.createElement("div");
+    tagsHeading.className = "field-label";
+    tagsHeading.textContent = "🏷 Encrypted Tags";
+    tagsSection.appendChild(tagsHeading);
+
+    const tagsList = document.createElement("div");
+    tagsList.className = "info-tags-list";
+    tagsSection.appendChild(tagsList);
+
+    const tagError = document.createElement("div");
+    tagError.className = "inline-error";
+
+    const saveTagsForNote = async (nextList) => {
+        const map = getNoteTagsMap();
+        const obj = {};
+        for (const [id, list] of map.entries()) obj[id] = list;
+        if (nextList.length > 0) obj[note.id] = nextList;
+        else delete obj[note.id];
+        await persistSettingsJson({
+            ...(state.settingsJson || DEFAULT_SETTINGS),
+            note_tags: obj,
+        });
+    };
+
+    const renderTags = () => {
+        tagsList.innerHTML = "";
+        const tags = getNoteTagsMap().get(note.id) || [];
+        if (tags.length === 0) {
+            const empty = document.createElement("span");
+            empty.className = "muted small";
+            empty.textContent = "No tags yet.";
+            tagsList.appendChild(empty);
+            return;
+        }
+        for (const tag of tags) {
+            const chip = document.createElement("span");
+            chip.className = "tag-chip";
+            const txt = document.createElement("span");
+            txt.textContent = tag;
+            chip.appendChild(txt);
+            if (!isOffline) {
+                const rm = document.createElement("button");
+                rm.type = "button";
+                rm.className = "tag-chip-del";
+                rm.setAttribute("aria-label", `Remove tag ${tag}`);
+                rm.textContent = "×";
+                rm.addEventListener("click", async () => {
+                    tagError.textContent = "";
+                    rm.disabled = true;
+                    try {
+                        const updated = (getNoteTagsMap().get(note.id) || []).filter((t) => t !== tag);
+                        await saveTagsForNote(updated);
+                        renderTags();
+                    } catch (err) {
+                        console.error(err);
+                        tagError.textContent = "Could not remove tag.";
+                        rm.disabled = false;
+                    }
+                });
+                chip.appendChild(rm);
+            }
+            tagsList.appendChild(chip);
+        }
+    };
+    renderTags();
+
+    const tagRow = document.createElement("div");
+    tagRow.className = "settings-btn-row";
+    tagRow.style.flexWrap = "nowrap";
+
+    const tagInput = document.createElement("input");
+    tagInput.id = "info-tag-input";
+    tagInput.type = "text";
+    tagInput.className = "text-input";
+    tagInput.maxLength = 24;
+    tagInput.autocomplete = "off";
+    tagInput.placeholder = isOffline ? "Online only" : "Add tag (max 24 chars)...";
+    tagInput.disabled = isOffline;
+    tagInput.style.flex = "1 1 auto";
+    tagInput.style.minWidth = "0";
+    tagInput.style.padding = "9px 12px";
+    tagInput.style.fontSize = "14px";
+
+    const addTagBtn = document.createElement("button");
+    addTagBtn.id = "btn-info-add-tag";
+    addTagBtn.type = "button";
+    addTagBtn.className = "btn btn-tonal btn-sm";
+    addTagBtn.textContent = "Add";
+    addTagBtn.disabled = isOffline;
+
+    const handleAddTag = async () => {
+        if (state.mode === "offline") return;
+        tagError.textContent = "";
+        const val = tagInput.value.trim();
+        if (!val) return;
+        if (val.length > 24) {
+            tagError.textContent = "Tags can be at most 24 characters.";
+            return;
+        }
+        const existing = getNoteTagsMap().get(note.id) || [];
+        if (existing.some((t) => t.toLowerCase() === val.toLowerCase())) {
+            tagError.textContent = "Tag already added.";
+            return;
+        }
+        if (existing.length >= 10) {
+            tagError.textContent = "Maximum 10 tags per note.";
+            return;
+        }
+        addTagBtn.disabled = true;
+        tagInput.disabled = true;
+        try {
+            await saveTagsForNote([...existing, val]);
+            tagInput.value = "";
+            renderTags();
+        } catch (err) {
+            console.error(err);
+            tagError.textContent = "Could not save tag.";
+        } finally {
+            addTagBtn.disabled = false;
+            tagInput.disabled = false;
+            tagInput.focus();
+        }
+    };
+
+    addTagBtn.addEventListener("click", handleAddTag);
+    tagInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            handleAddTag();
+        }
+    });
+
+    tagRow.append(tagInput, addTagBtn);
+    tagsSection.append(tagRow, tagError);
+    body.appendChild(tagsSection);
+
+    await buildModal({
+        title: "Note Info & Actions",
+        body,
+        buttons: [{ label: "Close", value: true, primary: true, variant: "btn-filled", isCancel: true }],
+    });
+
+    if (openRevisionsAfter) {
+        await openRevisionsModal(note);
+    }
+}
+
+async function openRevisionsModal(note) {
+    if (!note || state.mode !== "online" || isMediaType(note.meta)) return;
+    let revisions;
+    try {
+        revisions = await withStatus("Loading versions...", () => listFileRevisions(note.id));
+    } catch (err) {
+        console.error(err);
+        await showAlert("Could not load previous versions for this note.", "Error");
+        return;
+    }
+
+    let pickedRev = null;
+    const body = document.createElement("div");
+    body.className = "revisions-body";
+
+    if (!revisions || revisions.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "modal-text muted";
+        empty.textContent = "No previous versions are available for this note.";
+        body.appendChild(empty);
+    } else {
+        const list = document.createElement("div");
+        list.className = "revisions-list";
+        revisions.forEach((rev, i) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "revision-row";
+            btn.style.width = "100%";
+            btn.style.textAlign = "left";
+            btn.style.cursor = "pointer";
+            btn.style.fontFamily = "inherit";
+
+            const timeSpan = document.createElement("span");
+            timeSpan.className = "revision-time";
+            timeSpan.textContent = formatDateTime(rev.modifiedTime) + (i === 0 ? " (Latest)" : "");
+
+            const sizeSpan = document.createElement("span");
+            sizeSpan.className = "revision-size muted small";
+            const sz = rev.size !== undefined && rev.size !== null && rev.size !== "" ? Number(rev.size) : NaN;
+            sizeSpan.textContent = Number.isFinite(sz) ? formatBytes(sz) : "";
+
+            btn.append(timeSpan, sizeSpan);
+            btn.addEventListener("click", () => {
+                pickedRev = rev;
+                const card = body.closest(".modal-card");
+                const closeBtn = card && card.querySelector(".modal-actions .btn");
+                if (closeBtn) closeBtn.click();
+            });
+            list.appendChild(btn);
+        });
+        body.appendChild(list);
+    }
+
+    await buildModal({
+        title: `Previous Versions — ${note.name}`,
+        body,
+        buttons: [{ label: "Close", value: null, variant: "btn-tonal", isCancel: true }],
+    });
+
+    if (!pickedRev) return;
+
+    let revHtml;
+    try {
+        const stored = await withStatus("Loading version...", async () => {
+            const cipher = await downloadRevisionText(note.id, pickedRev.id);
+            return decryptData(cipher, filePassword());
+        });
+        let decrypted = stored;
+        if (isSensitiveContent(stored)) {
+            let inner = null;
+            if (note.notePassword) {
+                try {
+                    inner = decryptData(unwrapSensitive(stored), note.notePassword);
+                } catch (_) {
+                    inner = null;
+                }
+            }
+            if (inner === null) {
+                const unlocked = await unlockSensitive(note.name, stored);
+                if (!unlocked) return;
+                inner = unlocked.content;
+            }
+            decrypted = inner;
+        }
+        if (decrypted.includes(META_BEGIN) && decrypted.includes(META_END)) {
+            decrypted = parseNote(decrypted).content;
+        }
+        revHtml = decrypted;
+    } catch (err) {
+        console.error(err);
+        await showAlert("Could not decrypt this version.", "Error");
+        return;
+    }
+
+    await openRevisionPreviewModal(note, pickedRev, revHtml);
+}
+
+async function openRevisionPreviewModal(note, rev, revHtml) {
+    const body = document.createElement("div");
+    body.className = "revision-preview-wrap";
+
+    const metaLine = document.createElement("div");
+    metaLine.className = "muted small";
+    metaLine.style.marginBottom = "10px";
+    metaLine.textContent = `Saved ${formatDateTime(rev.modifiedTime)}`;
+
+    const preview = document.createElement("div");
+    preview.className = "revision-preview";
+    preview.innerHTML = sanitizeHtml(revHtml);
+
+    body.append(metaLine, preview);
+
+    const choice = await buildModal({
+        title: `Version Preview — ${note.name}`,
+        body,
+        buttons: [
+            { label: "Close", value: "close", variant: "btn-tonal", isCancel: true },
+            {
+                label: "Copy (30s)",
+                variant: "btn-tonal",
+                onClick: () => {
+                    const plain = preview.innerText || preview.textContent || "";
+                    copySecretWithAutoClear(plain, { label: "Version copied", seconds: 30 });
+                    return undefined;
+                },
+            },
+            { label: "Restore to Editor", value: "restore", primary: true, variant: "btn-filled" },
+        ],
+    });
+
+    if (choice !== "restore") return;
+    if (!current || current.id !== note.id) return;
+
+    closeInNoteFind();
+    closeQuickCopyMode();
+    clearSecretRevealTimers();
+    const editor = document.getElementById("editor");
+    if (!editor) return;
+    editor.innerHTML = revHtml;
+    setEditMode(true);
+    decorateEmbeds(editor);
+    syncChecklists(editor);
+    markDirty();
+    await flashStatus("Version loaded into editor — review and click Save", 1800);
+}
+
+// --- RAM-only recent notes & on-demand RAM full-text search ------------------
+function recordRecentNote(id) {
+    if (!id) return;
+    if (!Array.isArray(state.recentNoteIds)) state.recentNoteIds = [];
+    state.recentNoteIds = [id, ...state.recentNoteIds.filter((x) => x !== id)].slice(0, 5);
+}
+
+function htmlToPlainText(html) {
+    if (!html) return "";
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    if (!doc || !doc.body) return "";
+    return (doc.body.textContent || "").replace(/\s+/g, " ").trim();
+}
+
+async function runRamContentSearch(query, onProgress) {
+    const q = String(query || "").trim();
+    if (q.length < 2) return [];
+    const qLower = q.toLowerCase();
+
+    // Strictly normal (non-sensitive, non-media) notes only; sensitive notes are never touched.
+    const candidates = entries.filter(
+        (e) => !isMarkedSensitive(e.meta) && !isMediaType(e.meta)
+    );
+    const results = [];
+    const fp = filePassword();
+    if (!fp) return results;
+
+    for (let i = 0; i < candidates.length; i++) {
+        const e = candidates[i];
+        try {
+            let cipher = null;
+            if (state.mode === "offline") {
+                if (e.cached === false || !e.localKey) {
+                    if (typeof onProgress === "function") onProgress({ done: i + 1, total: candidates.length });
+                    continue;
+                }
+                cipher = await readCachedEntryCipher(e.localKey);
+            } else if (e.cached && e.localKey) {
+                cipher = await readCachedEntryCipher(e.localKey);
+            } else {
+                cipher = await downloadText(e.id);
+            }
+            if (typeof cipher === "string") {
+                const stored = decryptData(cipher, fp);
+                // Defense-in-depth: skip any note carrying the sensitive envelope.
+                if (!isSensitiveContent(stored)) {
+                    const parsed = (e.meta && e.meta.FileType)
+                        ? { meta: e.meta, content: stored }
+                        : parseNote(stored);
+                    if (!isMediaType(parsed.meta)) {
+                        const plain = htmlToPlainText(parsed.content);
+                        const hit = plain.toLowerCase().indexOf(qLower);
+                        if (hit !== -1) {
+                            const start = Math.max(0, hit - 36);
+                            const end = Math.min(plain.length, hit + q.length + 54);
+                            const prefix = start > 0 ? "…" : "";
+                            const suffix = end < plain.length ? "…" : "";
+                            results.push({
+                                name: e.name,
+                                snippet: `${prefix}${plain.slice(start, end).trim()}${suffix}`,
+                            });
+                        }
+                    }
+                }
+            }
+        } catch (_) {
+            /* skip unreadable note without breaking search */
+        }
+        if (typeof onProgress === "function") {
+            onProgress({ done: i + 1, total: candidates.length });
+        }
+    }
+    return results;
+}
+

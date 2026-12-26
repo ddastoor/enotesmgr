@@ -4,6 +4,8 @@ import { showAlert, showConfirm, flashStatus } from "../lib/dialogs.js";
 import { wipeAppData } from "../wipeAppData.js";
 import { decryptSensitiveFile } from "../sensitiveDecrypt.js";
 import { forgetDevice } from "../lib/localVault.js";
+import { copySecretWithAutoClear } from "../lib/clipboard.js";
+import { showPasswordGeneratorModal } from "../lib/pwgen.js";
 
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 
@@ -29,11 +31,13 @@ async function copyExportToken() {
         await showAlert("No active session token — please log in again.", "Export token");
         return;
     }
-    let copied = false;
-    try { await navigator.clipboard.writeText(token); copied = true; } catch { /* clipboard blocked */ }
+    const copied = await copySecretWithAutoClear(token, {
+        label: "Export token copied",
+        seconds: 30,
+    });
     await showAlert(
         copied
-            ? "Export token copied to the clipboard.\n\nIn a terminal run:\n  node enotesmgr-export-cli.js -m on\n\nand paste the token when prompted. It is valid for about 1 hour."
+            ? "Export token copied to the clipboard (auto-clears in 30s).\n\nIn a terminal run:\n  node enotesmgr-export-cli.js -m on\n\nand paste the token when prompted. It is valid for about 1 hour."
             : "Copy this export token and paste it into the CLI ('node enotesmgr-export-cli.js -m on') when prompted:\n\n" + token,
         "Export token"
     );
@@ -94,6 +98,11 @@ export function openMenu({ confirmLeave } = {}) {
                     <button class="drawer-item${offlineClass}" data-action="recovery"${offlineDisabledAttr} title="Generate Recovery Codes">
                         Recovery Codes
                     </button>
+                </li>
+                <li>
+                    <button class="drawer-item" data-action="pw-gen" title="Generate a strong random password or passphrase">
+                        Password Generator
+                    </button>
                 </li>${forgetItem}${exportItem}${wipeItem}
             </ul>
         </nav>`;
@@ -119,6 +128,10 @@ export function openMenu({ confirmLeave } = {}) {
         close();
         if (typeof confirmLeave === "function" && !(await confirmLeave())) return;
         navigate("recoveryCodes");
+    });
+    backdrop.querySelector('[data-action="pw-gen"]').addEventListener("click", () => {
+        close();
+        showPasswordGeneratorModal({ canInsert: false });
     });
     const forgetBtn = backdrop.querySelector('[data-action="forget-device"]');
     if (forgetBtn) forgetBtn.addEventListener("click", async () => {

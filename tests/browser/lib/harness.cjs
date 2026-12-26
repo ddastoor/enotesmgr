@@ -10,12 +10,14 @@ const BASE = process.argv[2];
 const FOLDER = "application/vnd.google-apps.folder";
 
 // ---------------- fake Google Drive ----------------
-const drive = new Map(); // id -> {id,name,mimeType,parents,appProperties,content,modifiedTime,size,md5Checksum}
+const drive = new Map(); // id -> {id,name,mimeType,parents,appProperties,content,modifiedTime,size,md5Checksum,revisions}
 drive.offline = false;
 drive.gisOffline = false;
 drive.userEmail = "tester@gmail.com";
 drive.displayName = "Test User";
 drive.failSettingsDownload = false;
+drive.force401Next = false;
+drive.expiredTokens = new Set();
 
 let idc = 0;
 let lastModMs = 0;
@@ -31,6 +33,16 @@ function stampMeta(f) {
     f.modifiedTime = nextModifiedTime();
     f.size = contentSize(f.content);
     f.md5Checksum = contentMd5(f.content);
+    return f;
+}
+function pushRevision(f) {
+    if (!Array.isArray(f.revisions)) f.revisions = [];
+    f.revisions.push({
+        id: "rev-" + (f.revisions.length + 1),
+        modifiedTime: f.modifiedTime,
+        size: f.size,
+        content: f.content,
+    });
     return f;
 }
 const children = (pid) => [...drive.values()].filter((f) => f.parents.includes(pid));
@@ -62,7 +74,15 @@ async function driveRoute(route) {
     const m = req.method();
     const auth = req.headers()["authorization"] || "";
     const json = (obj, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(obj) });
-    if (!auth.startsWith("Bearer fake-token")) return json({ error: "unauthorized" }, 401);
+    const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    if (!token.startsWith("fake-token")) return json({ error: "unauthorized" }, 401);
+    if (drive.force401Next) {
+        drive.force401Next = false;
+        return json({ error: "token expired" }, 401);
+    }
+    if (drive.expiredTokens && drive.expiredTokens.has(token)) {
+        return json({ error: "token expired" }, 401);
+    }
     // Failure injection, switched on by the suites via global flags.
     if (global.failUploads && m === "POST" && url.pathname === "/upload/drive/v3/files") return json({ error: "injected failure" }, 500);
     if (global.failConfigWrite && m === "PATCH" && url.pathname.startsWith("/upload/drive/v3/files/")) return json({ error: "injected failure" }, 500);
@@ -98,9 +118,25 @@ async function driveRoute(route) {
     }
     if (p === "/drive/v3/files" && m === "POST") {
         const meta = JSON.parse(req.postData());
-        const f = stampMeta({ id: newId(), name: meta.name, mimeType: meta.mimeType, parents: meta.parents || [], appProperties: meta.appProperties, content: "" });
+        const f = pushRevision(stampMeta({ id: newId(), name: meta.name, mimeType: meta.mimeType, parents: meta.parents || [], appProperties: meta.appProperties, content: "", revisions: [] }));
         drive.set(f.id, f);
         return json({ id: f.id, name: f.name });
+    }
+    if ((mm = /^\/drive\/v3\/files\/([^/]+)\/revisions$/.exec(p)) && m === "GET") {
+        const f = drive.get(decodeURIComponent(mm[1]));
+        if (!f) return json({ error: "not found" }, 404);
+        return json({ revisions: (f.revisions || []).map((r) => ({ id: r.id, modifiedTime: r.modifiedTime, size: r.size })) });
+    }
+    if ((mm = /^\/drive\/v3\/files\/([^/]+)\/revisions\/([^/]+)$/.exec(p)) && m === "GET") {
+        const f = drive.get(decodeURIComponent(mm[1]));
+        if (!f) return json({ error: "not found" }, 404);
+        const revId = decodeURIComponent(mm[2]);
+        const rev = (f.revisions || []).find((r) => r.id === revId);
+        if (!rev) return json({ error: "not found" }, 404);
+        if (url.searchParams.get("alt") === "media") {
+            return route.fulfill({ status: 200, contentType: "text/plain", body: rev.content });
+        }
+        return json({ id: rev.id, modifiedTime: rev.modifiedTime, size: rev.size });
     }
     if ((mm = /^\/drive\/v3\/files\/([^/]+)$/.exec(p))) {
         const f = drive.get(mm[1]);
@@ -122,7 +158,7 @@ async function driveRoute(route) {
     }
     if (p === "/upload/drive/v3/files" && m === "POST") {
         const { meta, content } = parseMultipart(req.postData(), req.headers()["content-type"]);
-        const f = stampMeta({ id: newId(), name: meta.name, mimeType: meta.mimeType, parents: meta.parents, appProperties: meta.appProperties, content });
+        const f = pushRevision(stampMeta({ id: newId(), name: meta.name, mimeType: meta.mimeType, parents: meta.parents, appProperties: meta.appProperties, content, revisions: [] }));
         drive.set(f.id, f);
         return json({ id: f.id, name: f.name });
     }
@@ -136,6 +172,7 @@ async function driveRoute(route) {
             f.appProperties = { ...(f.appProperties || {}), ...(meta.appProperties || {}) };
         }
         stampMeta(f);
+        pushRevision(f);
         return json({ id: f.id, name: f.name });
     }
     console.log("UNHANDLED drive call", m, req.url());
@@ -159,7 +196,10 @@ const GIS_STUB = `window.google = { accounts: { oauth2: { initTokenClient(cfg) {
         setTimeout(() => c.error_callback && c.error_callback({ type: "interaction_required" }), 10);
         return;
       }
-      setTimeout(() => c.callback({ access_token: "fake-token-1" }), 10);
+      window.__gisTokenCounter = (window.__gisTokenCounter || 0) + 1;
+      const tok = window.__gisNextToken || ("fake-token-" + window.__gisTokenCounter);
+      window.__gisNextToken = null;
+      setTimeout(() => c.callback({ access_token: tok }), 10);
     },
   };
   return c; } } } };`;

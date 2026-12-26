@@ -8,12 +8,63 @@ const API = "https://www.googleapis.com/drive/v3";
 const UPLOAD = "https://www.googleapis.com/upload/drive/v3";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 
+let authRefreshHandler = null;
+let inFlightRefresh = null;
+
+export function setAuthRefreshHandler(fn) {
+    authRefreshHandler = typeof fn === "function" ? fn : null;
+}
+
 function authHeaders(extra = {}) {
     return { Authorization: `Bearer ${state.accessToken}`, ...extra };
 }
 
+function cloneHeadersWithAuth(headers, token) {
+    if (headers instanceof Headers) {
+        const next = new Headers(headers);
+        next.set("Authorization", `Bearer ${token}`);
+        return next;
+    }
+    const next = {};
+    if (headers && typeof headers === "object") {
+        for (const [k, v] of Object.entries(headers)) {
+            if (k.toLowerCase() === "authorization") continue;
+            next[k] = v;
+        }
+    }
+    next.Authorization = `Bearer ${token}`;
+    return next;
+}
+
 async function driveFetch(url, options = {}) {
-    const res = await fetch(url, options);
+    const { _retried = false, ...fetchOptions } = options;
+    const res = await fetch(url, fetchOptions);
+    if (
+        res.status === 401 &&
+        !_retried &&
+        authRefreshHandler &&
+        state.mode === "online"
+    ) {
+        if (!inFlightRefresh) {
+            inFlightRefresh = Promise.resolve()
+                .then(() => authRefreshHandler())
+                .finally(() => { inFlightRefresh = null; });
+        }
+        let refreshed = false;
+        try {
+            refreshed = Boolean(await inFlightRefresh);
+        } catch (_) {
+            refreshed = false;
+        }
+        if (refreshed && state.accessToken) {
+            const nextHeaders = cloneHeadersWithAuth(fetchOptions.headers, state.accessToken);
+            return driveFetch(url, {
+                ...fetchOptions,
+                headers: nextHeaders,
+                _retried: true,
+            });
+        }
+    }
     if (!res.ok) {
         const text = await res.text().catch(() => "");
         const err = new Error(`Drive API error ${res.status}: ${text}`);
@@ -26,6 +77,22 @@ async function driveFetch(url, options = {}) {
 // Returns the authenticated user's info { displayName, emailAddress }.
 export async function getUserInfo() {
     const res = await driveFetch(`${API}/about?fields=user`, { headers: authHeaders() });
+    const data = await res.json();
+    return data.user || {};
+}
+
+// Returns the user's info { displayName, emailAddress } for an explicit token
+// without invoking driveFetch's 401 refresh hook (prevents recursion during refresh).
+export async function getUserInfoWithToken(token) {
+    const res = await fetch(`${API}/about?fields=user`, {
+        headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        const err = new Error(`Drive API error ${res.status}: ${text}`);
+        err.status = res.status;
+        throw err;
+    }
     const data = await res.json();
     return data.user || {};
 }
@@ -213,4 +280,23 @@ export async function renameFile(fileId, newName) {
 
 export async function deleteFile(fileId) {
     await driveFetch(`${API}/files/${fileId}`, { method: "DELETE", headers: authHeaders() });
+}
+
+// List historical revisions for a Drive file, newest first.
+export async function listFileRevisions(fileId, pageSize = 25) {
+    const res = await driveFetch(
+        `${API}/files/${encodeURIComponent(fileId)}/revisions?fields=revisions(id,modifiedTime,size)&pageSize=${pageSize}`,
+        { headers: authHeaders() }
+    );
+    const data = await res.json();
+    return (data.revisions || []).slice().reverse();
+}
+
+// Download a specific historical revision's text content.
+export async function downloadRevisionText(fileId, revisionId) {
+    const res = await driveFetch(
+        `${API}/files/${encodeURIComponent(fileId)}/revisions/${encodeURIComponent(revisionId)}?alt=media`,
+        { headers: authHeaders() }
+    );
+    return res.text();
 }

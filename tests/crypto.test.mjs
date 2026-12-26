@@ -10,10 +10,23 @@ const wasmPath = path.join(root, "www/js/crypto/crypto.wasm");
 let failures = 0;
 const ok = (c, m) => { console.log((c ? "  PASS " : "  FAIL ") + m); if (!c) failures++; };
 
-// Capture the WASM instance so we can inspect its memory afterwards.
+// Capture the WASM instance so we can inspect its memory afterwards and simulate OOM.
 let instance;
+let failMallocAt = 0; // when > 0, return 0 (NULL) on that 1-based wasm_malloc call
+let mallocCount = 0;
 const realInstantiate = WebAssembly.instantiate;
-WebAssembly.instantiate = async (...a) => { const r = await realInstantiate(...a); instance = r.instance; return r; };
+WebAssembly.instantiate = async (...a) => {
+    const r = await realInstantiate(...a);
+    const ex = r.instance.exports;
+    const wrapped = Object.assign({}, ex, {
+        wasm_malloc(size) {
+            if (failMallocAt > 0 && ++mallocCount === failMallocAt) return 0;
+            return ex.wasm_malloc(size);
+        },
+    });
+    instance = r.instance;
+    return { module: r.module, instance: { exports: wrapped } };
+};
 globalThis.__CRYPTO_WASM_BYTES__ = fs.readFileSync(wasmPath).toString("base64");
 const m = await import(pathToFileURL(path.join(root, "www/js/crypto/crypto.js")).href);
 await m.cryptoReady;
@@ -46,6 +59,28 @@ for (const bad of [undefined, null, "", 123]) {
     try { m.encryptData("x", bad); } catch (e) { e1 = e.message; }
     try { m.decryptData(fixture, bad); } catch (e) { e2 = e.message; }
     ok(e1 === "Missing password" && e2 === "Missing password", `password ${JSON.stringify(bad)} refused by encrypt and decrypt`);
+}
+
+console.log("WASM OOM allocation guard");
+{
+    ok(instance.exports.wasm_malloc(0x7fffffff) === 0, "crypto.wasm wasm_malloc(0x7fffffff) returns 0 (NULL) on OOM");
+    const OOM_PW = "OomGuardPassw0rd!!";
+    let encOom1 = "", encOom2 = "", decOom = "";
+    try {
+        failMallocAt = 1; mallocCount = 0;
+        try { m.encryptData("secret", OOM_PW); } catch (e) { encOom1 = e.message; }
+        failMallocAt = 2; mallocCount = 0;
+        try { m.encryptData("secret", OOM_PW); } catch (e) { encOom2 = e.message; }
+        failMallocAt = 2; mallocCount = 0;
+        try { m.decryptData(a, OOM_PW); } catch (e) { decOom = e.message; }
+    } finally {
+        failMallocAt = 0; mallocCount = 0;
+    }
+    ok(encOom1 === "WASM memory allocation failed", "encryptData throws 'WASM memory allocation failed' cleanly on 1st alloc OOM");
+    ok(encOom2 === "WASM memory allocation failed", "encryptData throws 'WASM memory allocation failed' cleanly on partial alloc OOM");
+    ok(decOom === "WASM memory allocation failed", "decryptData throws 'WASM memory allocation failed' cleanly on OOM");
+    ok(Buffer.from(instance.exports.memory.buffer).indexOf(Buffer.from(OOM_PW)) < 0, "password wiped from WASM memory even after partial alloc OOM");
+    ok(m.decryptData(m.encryptData("", "pw"), "pw") === "", "empty string encryption/decryption still passes after OOM");
 }
 
 console.log("Secrets don't linger in WASM memory");

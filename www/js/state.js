@@ -26,6 +26,7 @@ export const state = {
     trustedDevice: false,
     lastSyncAt: null,
     totpVerified: false,
+    recentNoteIds: [],
 };
 
 export function filePassword() {
@@ -45,6 +46,7 @@ export function resetState() {
     state.trustedDevice = false;
     state.lastSyncAt = null;
     state.totpVerified = false;
+    state.recentNoteIds = [];
 }
 
 export const DEFAULT_SETTINGS = { session_timeout_seconds: 300, app_theme: "Light" };
@@ -54,5 +56,7 @@ export const SETTINGS_FILE_NAME = "settings.json";
 export const ONE_RECOVERY_LEFT_MARKER = "one-or-no-recovery-files-left-dont-ask-marker-file";
 
 export const DEFAULT_OFFLINE_TTL_DAYS = 30;
+export const DEFAULT_OFFLINE_MAX_FILE_MB = 25;
 export const MAX_FAILED_MASTER_ATTEMPTS = 10;
 export const MAX_FAILED_TOTP_ATTEMPTS = 5;
+export const DEFAULT_SENSITIVE_RELOCK_SECONDS = 30;

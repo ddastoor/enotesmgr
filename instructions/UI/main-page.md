@@ -52,6 +52,16 @@ Main page {
                 }
             }
 
+            Lock Now button {
+                tooltip: "Lock now (L)"
+                position: in the header actions alongside Settings / More Options / Logout
+                keyboard shortcut (PC): `L` (when not in the rich text area) — see ./keyboard-shortcuts.md
+                on click {
+                    Run unsaved-changes exit guard (if cancelled, stay on the current note).
+                    Immediately lock the session: clear in-memory keys/notes and any active clipboard secret timer, and return to the Unlock page (on a trusted device) or Login page (on an untrusted device).
+                }
+            }
+
             Logout button {
                 tooltip: "Logout"
                 position: to the right of "More Options" button
@@ -105,17 +115,18 @@ Main page {
 
             Contents {
                 - Status text indicating offline read-only mode, the last sync timestamp, and (when applicable) the count of oversized notes skipped from local caching.
+                - Back-online sync nudge: when the browser detects network connectivity returning (`online` event) while in offline/cached mode, highlight the status bar and nudge the user to click 'Connect & Sync Google'.
                 - 'Connect & Sync Google' button {
                     on click {
                         Initiate a hint-assisted Google OAuth sign-in (pre-filling the trusted account's email address).
-                        Verify the signed-in Google account matches the unlocked account, upgrade the session to online read-write mode, synchronize Drive changes into the encrypted local IndexedDB vault, hide the offline bar, refresh the file selector list, and re-enable online editing/toolbar controls.
+                        Verify the signed-in Google account matches the unlocked account, verify `device_epoch` (auto-wiping if revoked remotely), upgrade the session to online read-write mode, synchronize Drive changes into the encrypted local IndexedDB vault, hide the offline bar, refresh the file selector list, and re-enable online editing/toolbar controls.
                     }
                 }
             }
 
-            2 MiB offline cache cap {
-                During sync from Google Drive, any individual entry whose ciphertext exceeds 2 MiB (2 * 1024 * 1024 bytes) is NOT stored in IndexedDB. It remains listed in the encrypted vault manifest with skipReason = "too_large".
-                Selecting an uncached >2 MiB note while offline displays a clear message in the note area informing the user that the file is larger than 2 MiB and asking them to click 'Connect & Sync Google' to view it.
+            Configurable offline file size cap (25 MB default) {
+                During sync from Google Drive, any individual entry whose ciphertext exceeds the configured `offline_max_file_mb` limit (25 MB default; configurable in Settings as 2 / 10 / 25 MB / No limit) is NOT stored in IndexedDB. It remains listed in the encrypted vault manifest with skipReason = "too_large".
+                Selecting an uncached oversized note while offline displays a clear message in the note area informing the user that the file exceeds the configured offline limit and asking them to click 'Connect & Sync Google' to view it.
             }
         }
 
@@ -230,7 +241,7 @@ Main page {
                             Update the file selector dropdown with the new filename
 
                             The 'un-encrypted note entry content' is the actual note contents only (no metadata section, no separating newline).
-                            Encrypt this with the file password and save it to the entries folder (and update the encrypted local IndexedDB vault if this browser is trusted and ciphertext <= 2 MiB). Write the note metadata to the entry's Google Drive custom file properties (appProperties) — see ./note-meta-data.md. Then re-fetch and display according to 'Note Display Methods based on FileType' (see ./note-meta-data.md)
+                            Encrypt this with the file password and save it to the entries folder (and update the encrypted local IndexedDB vault if this browser is trusted and ciphertext is within the configured `offline_max_file_mb` limit). Write the note metadata to the entry's Google Drive custom file properties (appProperties) — see ./note-meta-data.md. Then re-fetch and display according to 'Note Display Methods based on FileType' (see ./note-meta-data.md)
                             
 
                         }
@@ -243,7 +254,7 @@ Main page {
                     label: "↓D" (a down-arrow character "↓" followed by "D"). Position: immediately to the right of the Upload button.
                     tooltip: "Download"
                     disabled if {
-                        no note is currently selected (the dummy "" entry), OR (in offline mode) the selected note was skipped from the local cache because it exceeds the 2 MiB cap
+                        no note is currently selected (the dummy "" entry), OR (in offline mode) the selected note was skipped from the local cache because it exceeds the configured `offline_max_file_mb` cap
                     }
                     on click {
                         Download the currently loaded note to the user's device in UNENCRYPTED form, re-using the export utility's output logic so the downloaded file is identical to what that utility would write \(see ../../export-cli.md "Output rules"\) {
@@ -255,7 +266,7 @@ Main page {
                                 else (it is an uploaded file - image, audio, or any other type) { fetch the note file from the entries folder (or from the encrypted local IndexedDB vault when offline) and decrypt it with the file password (and, for a sensitive note, then with its note password) to get its content (a data: URL). }
                             }
                             if (it is a rich text note) {
-                                Download a standalone '<note-name>.html' that renders the note exactly how the editor displayed it (the same html the export utility produces).
+                                Download a standalone '<note-name>.html' that renders the note exactly how the editor displayed it (the same html the export utility produces), embedding a strict `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:;">` header so exported HTML never executes scripts or loads remote assets.
                             } else {
                                 Download the decoded original bytes under the note's own name (keeping its extension, or deriving one from the data: URL's MIME type when the name has none). This applies to ALL uploaded file types, not just media.
                             }
@@ -336,7 +347,7 @@ Main page {
 
                 Disable and enable the above buttons appropriately based on online/offline mode, per-note Read-Only vs Edit mode, and the file meta data keys "FileType" and "CreationMethod" for the current note.
                 Specifically:
-                    - In offline mode: Refresh, New, Upload, Save, Rename, Sensitive New, Sensitive Upload, and Delete are all disabled; File selector, Search, and Download (for cached notes <= 2 MiB) stay enabled.
+                    - In offline mode: Refresh, New, Upload, Save, Rename, Sensitive New, Sensitive Upload, and Delete are all disabled; File selector, Search, and Download (for cached notes within the configured offline limit) stay enabled.
                     - For a rich text note in Read-Only mode (default when opening an existing note): Save, Rename, and Delete are locked/disabled until the user switches the note into Edit mode.
                     - Additionally, the Save button is always disabled for the dummy file entry and for CreationMethod = "upload".
 
@@ -345,13 +356,15 @@ Main page {
             'load the note' functionality {
                 
                 In online mode: fetch the selected file from entries folder and decrypt the file using the file password.
-                In offline mode: look up the entry in the decrypted local vault manifest. If `cached` is false (`skipReason === "too_large"`, > 2 MiB), show a clear message in the note area instructing the user to click 'Connect & Sync Google' to view it and stop. Otherwise read the ciphertext from `vault_entries[localKey]` in IndexedDB and decrypt it using the file password.
+                In offline mode: look up the entry in the decrypted local vault manifest. If `cached` is false (`skipReason === "too_large"`), show a clear message in the note area instructing the user to click 'Connect & Sync Google' to view it and stop. Otherwise read the ciphertext from `vault_entries[localKey]` in IndexedDB and decrypt it using the file password.
 
                 If the result is a sensitive note's envelope, ask for its note password - every time the note is selected (file selector or search) - and decrypt with it as well (see ../sensitive-notes.md 'Opening a sensitive note'). If that prompt is cancelled or the password is wrong, abort: keep the note that is shown and put the file selector back on it. While a sensitive note is open the file selector shows it as "<name> 🔒".
 
+                Sensitive-Note Auto-Re-Lock (30s default): while a sensitive note is open, track wall-clock inactivity against `sensitive_relock_seconds` (default 30s; configurable in Settings, 0 = Off). When the timer elapses without activity, automatically close and clear the sensitive note from screen (without logging out the full session) and reset the selector to "", so viewing it again requires re-entering its extra note password.
+
                 See ./note-meta-data.md and use it to display the note in the app using the right display controls according to note meta data keys FileType and CreationMethod
 
-                Per-note Read-Only default: when loading an existing rich text note, ALWAYS open it in Read-Only mode by default (`contenteditable="false"`, formatting controls hidden, Save/Rename/Delete locked, embed `✕` buttons hidden, do NOT auto-focus the editor for editing). Capture both the baseline SHA-256 content hash and the saved-content snapshot so switching to Edit mode and discarding can revert instantaneously without re-fetching. (Only brand-new notes created via New / Sensitive New start in Edit mode with cursor focus in the editor.)
+                Per-note Read-Only default: when loading an existing rich text note, ALWAYS open it in Read-Only mode by default (`contenteditable="false"`, formatting controls hidden, Save/Rename/Delete locked, embed `✕` buttons hidden, do NOT auto-focus the editor for editing). Sanitize rendered HTML through the strict allowlist sanitizer (`sanitize.js`) and capture both the baseline SHA-256 content hash and the saved-content snapshot so switching to Edit mode and discarding can revert instantaneously without re-fetching. (Only brand-new notes created via New / Sensitive New start in Edit mode with cursor focus in the editor.)
 
             }
 
@@ -363,7 +376,7 @@ Main page {
                     How to detect "unchanged" {
                         Maintain a stored "last saved content hash" (and matching saved-content snapshot for instant Discard revert) for the currently loaded note: a SHA-256 hash (hex) computed over the note CONTENT (which is the entire un-encrypted note entry content, since metadata is no longer embedded in the file — see ./note-meta-data.md; metadata now lives in the entry's Google Drive custom file properties).
 
-                        The hash must be computed over the exact same content serialization that a save would write (the editor's content with any runtime-only decorations such as the embedded-media ✕ delete buttons and selection highlight removed). Compute the load-time/baseline hash and the save-time hash through that same serialization so that an unchanged note hashes identically. (Rationale: when content is loaded into the editor the browser may normalize the HTML, so hashing the raw stored bytes vs the editor's re-serialized content could differ even with no edit; using one consistent serialization avoids that.)
+                        The hash must be computed over the exact same content serialization that a save would write (sanitized editor content with runtime-only decorations such as embedded-media ✕ delete buttons, selection highlights, `.find-hit` search marks, `.secret-revealed` states, and `.secret-copy-btn` inline buttons removed). Compute the load-time/baseline hash and the save-time hash through that same serialization so that an unchanged note hashes identically. (Rationale: when content is loaded into the editor the browser may normalize the HTML, so hashing the raw stored bytes vs the editor's re-serialized content could differ even with no edit; using one consistent serialization avoids that.)
 
                         Set/refresh this stored hash and saved-content snapshot:
                             - when a rich text note is loaded/opened (baseline = hash of the loaded content),
@@ -385,11 +398,11 @@ Main page {
                 Actual save (only when the content changed) {
                     Set the modified 'DateTimeModified' metadata key to current date and time in the same format as mentioned in metadata keys, and write it to the entry's Google Drive custom file properties (appProperties) — see ./note-meta-data.md.
 
-                    Update the actual note content.
+                    Update the actual note content (sanitized via `sanitize.js` before encrypting).
 
                     Encrypt the current file (whether an audio, image, or rich text file) using the file password and save the encrypted contents to the currently selected file in entries folder. Show the transient status "Saving..." while the save operation is in progress.
 
-                    If this browser is trusted, also update the note entry in the encrypted local IndexedDB vault (keeping ciphertext <= 2 MiB; larger notes are marked uncached).
+                    If this browser is trusted, also update the note entry in the encrypted local IndexedDB vault (keeping ciphertext within the configured `offline_max_file_mb` limit; larger notes are marked uncached).
 
                     For a sensitive note the content is first encrypted with its note password, and that result with the file password - see ../sensitive-notes.md 'Saving a sensitive note'.
 
@@ -445,13 +458,24 @@ Main page {
                     }
 
                     Toolbar with {
-                        Read-Only / Edit mode toggle button (`.edit-toggle-btn`) {
-                            Position: at the far left of the editor toolbar (before the formatting controls wrapper).
-                            Keyboard shortcut (PC): `E` (when not focused inside the editor) — see ./keyboard-shortcuts.md.
-                            Visual states:
-                                - Read-Only: subtle surface pill with clear border and accent label.
-                                - Editing (`.is-editing`): vivid primary accent fill with white text.
-                                - Offline (`.is-offline`): subtle amber-tinted pill indicating offline read-only.
+                        Clean Read-Only / persistent bar controls {
+                            - Read-Only / Edit mode toggle button (`.edit-toggle-btn`) {
+                                Position: at the far left of the editor toolbar (before the formatting controls wrapper).
+                                Keyboard shortcut (PC): `E` (when not focused inside the editor) — see ./keyboard-shortcuts.md.
+                                Visual states:
+                                    - Read-Only: subtle surface pill with clear border and accent label.
+                                    - Editing (`.is-editing`): vivid primary accent fill with white text.
+                                    - Offline (`.is-offline`): subtle amber-tinted pill indicating offline read-only.
+                            }
+                            - Find button (`#btn-note-find`, `.icon-btn-sm`) {
+                                Opens/toggles the In-Note Find bar (`#in-note-find`, PC shortcut `Ctrl+F`).
+                            }
+                            - Copy Lines toggle button (Read-Only mode) {
+                                Toggles One-Tap Quick-Copy Mode (`#quick-copy-view`), replacing `#editor` with tappable line cards for effortless one-tap copying on mobile and PC.
+                            }
+                            - `ⓘ Note Info & Actions` button (`#btn-note-info`, `.icon-btn-sm`) {
+                                Opens the unified Note Info & Actions modal (Metadata, Pin `★`, Encrypted Tags `🏷`, and online Drive Revisions `🕒`).
+                            }
                         }
 
                         Formatting controls wrapper (`.editor-format-controls`, hidden in Read-Only mode, visible only in Edit mode) {
@@ -492,6 +516,12 @@ Main page {
                         Bold button 
                         Italic button
                         Underline button
+                        Monospace button (`</>`) — wraps/toggles selected text in inline monospace (`.mono-inline`, slashed-zero digits so `0`/`O` and `1`/`l` stay distinct).
+                        Bullet List & Checklist buttons — insert/toggle bulleted lists or interactive checklist rows (`.checklist-row` with `.checklist-box` checkboxes whose checked state persists on save).
+                        Insert Date button — inserts the current formatted date at the caret.
+                        Hide Secret button — wraps/unwraps selected text in an inline secret span (`.secret-mask`; typing `||secret||` is also supported).
+                        Templates button — opens the Templates Picker modal (`.template-list`, `.template-option-btn`) to insert structured note templates (e.g. Login/Account, Bank/Card, Wi-Fi, Server/SSH, Recovery/API Keys, Meeting/Checklist).
+                        Password Generator button — opens the local WebCrypto CSPRNG Password Generator modal (Random Password / Diceware Passphrase tabs, entropy readout, copy with 30s auto-clear, or insert directly at the editor caret).
 
                         Insert Image button {
                             Label: 🖼️
@@ -524,10 +554,28 @@ Main page {
 
                     }
 
-                    Pasting an image {
-                        When the user pastes an image (e.g. a screenshot, or any image on the clipboard) into the rich text editor while in Edit mode, it must be inserted at the cursor's current position inside the SAME kind of embedded "container" that the Insert Image button produces — NOT as a bare/plain pasted image. This means the pasted image gets the identical embedded-image-container treatment: the same selection-and-delete behaviour and the same ✕ delete button described in 'Embedded media selection and deletion' below (including the PC vs mobile differences, the resolution rules, and the tap-to-open-in-new-window behaviour on mobile), so it can be removed from the note just like an inserted image, and is removed only from the note, not from the user's device.
+                    In-Note Find (`#in-note-find`, PC shortcut `Ctrl+F`) {
+                        Compact search bar directly beneath `.editor-toolbar` containing `#find-input`, live match counter `#find-count` (`tabular-nums`), previous/next buttons (`#find-prev`, `#find-next`), and close button (`#find-close` / `Escape`).
+                        Highlights all matches with `.find-hit` and the active scrolled-into-view match with `.find-hit-active` (high contrast in both Light and Dark themes). Search highlight marks are runtime-only and stripped before hashing/saving.
+                    }
 
-                        Only image content on the clipboard is intercepted this way. Pasting other clipboard content (e.g. plain text) keeps its normal default paste behaviour.
+                    One-Tap Quick-Copy Mode (`#quick-copy-view`) {
+                        Available in Read-Only mode via the `Copy Lines` toolbar button. Replaces `#editor` with a scrollable list of `.quick-copy-row` cards parsed from the note's lines:
+                            - Lines matching `Key: Value` split into a muted label (`.quick-copy-label`) and monospace value (`.quick-copy-value`) with prominent `Copy` (copies the value) and `Line` (copies the entire line) buttons.
+                            - Plain lines display a single `Copy` button.
+                        Every copy triggers the 30-second clipboard auto-clear helper (`clipboard.js`) with a bottom floating countdown toast (`#clipboard-toast`: `Clear now` / `Keep`, automatic tab-return clear fallback if backgrounded, and automatic clear on lock/logout).
+                    }
+
+                    Inline Secret Masking (`.secret-mask`) {
+                        - Created via the Edit toolbar `Hide Secret` button or `||secret||` syntax.
+                        - In Read-Only mode: `.secret-mask` renders blurred (`filter: blur(6px)`). Tapping/clicking reveals it (`.secret-revealed`) for 10 seconds before automatically re-blurring. An adjacent inline `.secret-copy-btn` copies the secret silently (without revealing it on screen) using 30s clipboard auto-clear.
+                        - In Edit mode (`contenteditable="true"`): `.secret-mask` renders unblurred with a dashed outline so secrets can be edited cleanly.
+                    }
+
+                    Paste HTML Sanitization & Tightened CSP {
+                        - Pasting an image (e.g. a screenshot, or any image on the clipboard) into the rich text editor while in Edit mode inserts it at the cursor inside the SAME embedded `.media-embed` container as the Insert Image button (with identical selection/✕ deletion and PC vs mobile rules).
+                        - Pasting HTML content is sanitized through the strict allowlist sanitizer (`sanitize.js`) using an inert `DOMParser` before insertion (stripping scripts, event handlers, `<svg>`, `<iframe>`, external URLs, remote images, and styles while preserving safe rich-text formatting, lists, tables, checklists, `.mono-inline`, and `.secret-mask`). Plain text paste continues to work cleanly.
+                        - App-level Content-Security-Policy (`www/index.html`) tightens `img-src 'self' data: blob:` (blocking remote `https:` tracking pixels in notes).
                     }
 
                     Embedded media selection and deletion {
@@ -574,13 +622,24 @@ Main page {
                         should have a vertical and horizontal scrollbar if needed both on PC and mobile.
                         should have a placeholder text "Write your note here..."
                         text remains cleanly selectable and copyable in Read-Only mode (`user-select: text`).
+                        respects the Note Font Size setting (`Compact`, `Normal`, `Large` via `:root[data-font-size]`).
                     }
                     
+                }
+
+                Unified `ⓘ Note Info & Actions` modal (`#btn-note-info` / `#btn-media-info`) {
+                    Available for both rich text notes (via `#btn-note-info` in the editor toolbar) and uploaded media notes (via `#btn-media-info` positioned in the top-right corner of `#media-viewer`).
+                    Contents:
+                        - Metadata grid (`.info-meta-grid`): note name, Created/Modified timestamps, CreationMethod, FileType, Sensitive status, and local cache status.
+                        - Pin (`★`) toggle: pins/unpins the note (stored in encrypted `settings.json`, online only) so it appears in the Pinned section of Search.
+                        - Encrypted Tags (`🏷`, `.info-tags-list`, `.tag-chip`, `.tag-chip-del`): view, add, or remove note tags stored strictly inside encrypted `settings.json` (never written to plaintext Drive `appProperties`; editing requires online mode).
+                        - Drive Revisions (`🕒`, `.revisions-list`, `.revision-row`, `.revision-preview`, online only): lists recent historical Google Drive revisions for the note, allows decrypting and previewing a prior revision (sanitized), and restoring it.
                 }
 
 
                 Media viewer {
                     should have a vertical and horizontal scrollbar if needed both on PC and mobile.
+                    includes a top-right `ⓘ` Note Info & Actions button (`#btn-media-info`, `.icon-btn-sm`) over the viewer surface.
 
                     hidden by default, shown when an UPLOADED note (image, audio, or any other uploaded file type) is selected instead of the text editor
 

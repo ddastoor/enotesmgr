@@ -11,7 +11,7 @@
             }
 
             Offline mode disabled states {
-                When the app is running in offline/cached mode (no active Google Drive session), menu items that require Google Drive or a live OAuth access token ('Recovery Codes', 'Copy Export Token', 'Wipe all App Data') MUST be disabled (styled dimmed with clear tooltips explaining online access is required). Local-only items ('Forget this device' when trusted, 'Download Export Utility' on PC, 'Decrypt Sensitive File' on PC) remain enabled offline.
+                When the app is running in offline/cached mode (no active Google Drive session), menu items that require Google Drive or a live OAuth access token ('Recovery Codes', 'Copy Export Token', 'Wipe all App Data') MUST be disabled (styled dimmed with clear tooltips explaining online access is required). Local-only items ('Password Generator' on PC & mobile, 'Forget this device' when trusted, 'Download Export Utility' on PC, 'Decrypt Sensitive File' on PC) remain enabled offline.
             }
 
             A scrollable list of menu items displayed vertically {
@@ -26,6 +26,18 @@
                                 Dismiss the menu pane
                                 Run unsaved-changes check (if cancelled, stop).
                                 Redirect to UI @ ./menu/menu-items/recovery-codes.md
+                            }
+                        }
+                    }
+
+                    <!-- password generator (PC & mobile, online & offline) -->
+                    {
+                        menu item: "Password Generator" {
+                            Available on BOTH PC and mobile, in BOTH online and offline modes (runs 100% locally via WebCrypto CSPRNG).
+                            tooltip: "Generate strong random passwords or Diceware passphrases"
+                            on click {
+                                Dismiss the menu pane
+                                Open the Password Generator modal (Random Password and Diceware Passphrase tabs, length/character-set/word-count controls, live entropy readout, Regenerate, and Copy with 30-second clipboard auto-clear).
                             }
                         }
                     }
@@ -64,7 +76,7 @@
                             on click {
                                 Dismiss the menu pane
                                 If there is no active session token, inform the user to log in again and stop.
-                                Otherwise copy the app's current Google Drive access token to the clipboard \(if the clipboard is unavailable, show the token so it can be copied manually\), and tell the user to paste it into the export utility's online mode \(node enotesmgr-export-cli.js -m on\). The token is valid for about an hour. This is the 'token hand-off' that lets the CLI access Drive without doing its own OAuth - see ../../export-cli.md.
+                                Otherwise copy the app's current Google Drive access token to the clipboard using the 30-second clipboard auto-clear helper (showing the floating countdown toast with Clear now / Keep; if the clipboard is unavailable, show the token so it can be copied manually), and tell the user to paste it into the export utility's online mode \(node enotesmgr-export-cli.js -m on\). The token is valid for about an hour. This is the 'token hand-off' that lets the CLI access Drive without doing its own OAuth - see ../../export-cli.md.
                             }
                         }
                     }

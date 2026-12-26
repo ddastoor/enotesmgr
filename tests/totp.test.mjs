@@ -469,6 +469,15 @@ console.log("localVault helpers and encrypted IndexedDB flow");
     ok(V.resolveTtlDays({ offline_cache_ttl_days: 0 }) === 0, "resolveTtlDays allows 0 (no expiry)");
     ok(V.resolveTtlDays({ offline_cache_ttl_days: -5 }) === 30, "resolveTtlDays ignores negative values");
 
+    ok(V.DEFAULT_OFFLINE_MAX_FILE_MB === 25 && V.MAX_OFFLINE_FILE_BYTES === 25 * 1024 * 1024, "default offline max file limit is 25 MB");
+    ok(V.resolveMaxOfflineFileMb(null) === 25 && V.resolveMaxOfflineFileMb({}) === 25, "resolveMaxOfflineFileMb defaults to 25");
+    ok(V.resolveMaxOfflineFileMb({ offline_max_file_mb: 10 }) === 10, "resolveMaxOfflineFileMb reads positive limit");
+    ok(V.resolveMaxOfflineFileMb({ offline_max_file_mb: 0 }) === 0, "resolveMaxOfflineFileMb allows 0 (no limit)");
+    ok(V.resolveMaxOfflineFileMb({ offline_max_file_mb: -5 }) === 25, "resolveMaxOfflineFileMb ignores negative values");
+    ok(V.resolveMaxOfflineFileBytes(null) === 25 * 1024 * 1024, "resolveMaxOfflineFileBytes defaults to 25 MiB");
+    ok(V.resolveMaxOfflineFileBytes({ offline_max_file_mb: 2 }) === 2 * 1024 * 1024, "resolveMaxOfflineFileBytes converts MB to bytes");
+    ok(V.resolveMaxOfflineFileBytes({ offline_max_file_mb: 0 }) === Infinity, "resolveMaxOfflineFileBytes maps 0 -> Infinity");
+
     const dayMs = 24 * 60 * 60 * 1000;
     const t0 = 1_700_000_000_000;
     ok(V.isTrustedVaultExpired({ lastSyncAt: t0, ttlDays: 30 }, t0 + 29 * dayMs) === false, "not expired within TTL");
@@ -517,7 +526,8 @@ console.log("localVault helpers and encrypted IndexedDB flow");
         const setCipher = C.encryptVerified(JSON.stringify({ offline_cache_ttl_days: 14, totp_enabled: true }), fp);
         const note1Cipher = C.encryptVerified("<div>Bank PIN 9999</div>", fp);
         const note2Cipher = C.encryptVerified("<div>Grocery list</div>", fp);
-        const hugeCipher = "A".repeat(V.MAX_OFFLINE_FILE_BYTES + 100);
+        const testMaxBytes = 1024;
+        const hugeCipher = "A".repeat(testMaxBytes + 100);
 
         let downloads = 0;
         const blobs = { id1: note1Cipher, id2: note2Cipher, id3: hugeCipher };
@@ -536,14 +546,38 @@ console.log("localVault helpers and encrypted IndexedDB flow");
             username: "Alice",
             fullName: "Alice Example",
             entriesList: entries,
+            maxFileBytes: testMaxBytes,
             downloadFn: async (id) => { downloads++; return blobs[id]; },
         });
-        ok(s1.syncedCount === 2 && s1.skippedLargeCount === 1 && s1.removedCount === 0 && downloads === 2, "initial sync caches 2 small notes, skips 1 >2MiB without downloading it");
+        ok(s1.syncedCount === 2 && s1.skippedLargeCount === 1 && s1.removedCount === 0 && downloads === 2, "initial sync caches 2 small notes, skips 1 >maxFileBytes(1024) without downloading it");
+
+        // Verify non-extractable AES-256-GCM WebCrypto wrapping key and wrapped blobs at rest
+        const wrapKey = stores.get("device_key").data.get("primary");
+        let exportThrew = false;
+        if (wrapKey) {
+            try { await globalThis.crypto.subtle.exportKey("raw", wrapKey); } catch { exportThrew = true; }
+        }
+        ok(
+            Boolean(wrapKey) && wrapKey.extractable === false && wrapKey.algorithm?.name === "AES-GCM" && exportThrew,
+            "device_key stores a non-extractable AES-256-GCM WebCrypto wrapping key"
+        );
+        const rawMetaObj = stores.get("device_meta").data.get("primary");
+        const rawManifestObj = stores.get("vault_manifest").data.get("primary");
+        ok(
+            rawMetaObj.configCipher?.wrapped === true && rawMetaObj.settingsCipher?.wrapped === true && rawManifestObj.cipher?.wrapped === true,
+            "configCipher, settingsCipher, and vault_manifest cipher are AES-GCM wrapped in IndexedDB"
+        );
+        const unwrappedMeta = await V.getTrustedDeviceMeta();
+        ok(
+            unwrappedMeta.configCipher === cfgCipher && unwrappedMeta.settingsCipher === setCipher,
+            "getTrustedDeviceMeta() unwraps configCipher and settingsCipher cleanly"
+        );
 
         // Verify zero plaintext note names in device_meta or vault_manifest raw storage
-        const rawMeta = JSON.stringify(stores.get("device_meta").data.get("primary"));
-        const rawManifest = JSON.stringify(stores.get("vault_manifest").data.get("primary"));
+        const rawMeta = JSON.stringify(rawMetaObj);
+        const rawManifest = JSON.stringify(rawManifestObj);
         ok(!rawMeta.includes("bank") && !rawMeta.includes("huge.mp4") && !rawManifest.includes("bank") && !rawManifest.includes("huge.mp4"), "no plaintext note names in device_meta or encrypted vault_manifest");
+        ok(!rawMeta.includes(cfgCipher) && !rawMeta.includes(setCipher), "raw device_meta does not expose unwrapped configCipher or settingsCipher");
         ok(await V.isDeviceTrustedFor("alice@example.com"), "isDeviceTrustedFor matches case-insensitively");
 
         // Incremental sync: unchanged notes not re-downloaded, deleted note removed
@@ -557,6 +591,7 @@ console.log("localVault helpers and encrypted IndexedDB flow");
             username: "Alice",
             fullName: "Alice Example",
             entriesList: [entries[0]],
+            maxFileBytes: testMaxBytes,
             downloadFn: async (id) => { downloads++; return blobs[id]; },
         });
         ok(s2.syncedCount === 1 && s2.removedCount === 2 && downloads === 0 && stores.get("vault_entries").data.size === 1, "incremental sync reuses unchanged cache (0 downloads) and purges deleted localKeys");
@@ -585,7 +620,60 @@ console.log("localVault helpers and encrypted IndexedDB flow");
             if (i < 10) ok(r.attempts === i && !r.wiped, `master failure ${i}/10 not wiped`);
             else ok(r.attempts === 10 && r.wiped, "master failure 10/10 auto-wipes device");
         }
-        ok((await V.getTrustedDeviceMeta()) === null && stores.get("vault_entries").data.size === 0, "auto-wipe clears all 3 stores");
+        ok(
+            (await V.getTrustedDeviceMeta()) === null &&
+            stores.get("vault_entries").data.size === 0 &&
+            stores.get("device_key").data.size === 0,
+            "auto-wipe clears all stores including device_key"
+        );
+
+        // Phase 1 plain-string legacy format: readable without device_key and auto-migrates to wrapped on next write
+        const legacyManifest = { schemaVersion: 1, syncedAt: t0, totpEnabled: false, entries: [{ id: "leg1", name: "legacy", cached: false, skipReason: null, localKey: null }] };
+        const legacyManifestCipher = C.encryptVerified(JSON.stringify(legacyManifest), fp);
+        stores.get("device_key").data.clear();
+        stores.get("device_meta").data.set("primary", {
+            schemaVersion: 1,
+            accountEmail: "Alice@Example.com",
+            username: "Alice",
+            fullName: "Alice Example",
+            lastSyncAt: t0,
+            ttlDays: 30,
+            failedMasterAttempts: 0,
+            failedTotpAttempts: 0,
+            totpEnabledHint: false,
+            configCipher: cfgCipher,
+            settingsCipher: setCipher,
+            updatedAt: t0,
+        });
+        stores.get("vault_manifest").data.set("primary", { cipher: legacyManifestCipher });
+
+        const legMeta = await V.getTrustedDeviceMeta();
+        const legMan = await V.readDecryptedManifest(fp);
+        ok(
+            legMeta.configCipher === cfgCipher && legMeta.settingsCipher === setCipher && legMan.entries[0]?.name === "legacy",
+            "Phase 1 plain-string device_meta and vault_manifest read cleanly without device_key"
+        );
+        await V.cacheUpdatedSettings({
+            filePassword: fp,
+            settingsCipher: setCipher,
+            settingsJson: { offline_cache_ttl_days: 30, offline_max_file_mb: 10 },
+        });
+        const migratedKey = stores.get("device_key").data.get("primary");
+        const migratedMeta = stores.get("device_meta").data.get("primary");
+        const migratedManifest = stores.get("vault_manifest").data.get("primary");
+        const migratedUnwrapped = await V.getTrustedDeviceMeta();
+        const migratedManDec = await V.readDecryptedManifest(fp);
+        ok(
+            Boolean(migratedKey) && migratedKey.extractable === false &&
+            migratedMeta.configCipher?.wrapped === true &&
+            migratedMeta.settingsCipher?.wrapped === true &&
+            migratedManifest.cipher?.wrapped === true &&
+            migratedUnwrapped.configCipher === cfgCipher &&
+            migratedUnwrapped.settingsCipher === setCipher &&
+            migratedUnwrapped.maxFileMb === 10 &&
+            migratedManDec.entries[0]?.name === "legacy",
+            "Phase 1 plain-string records auto-migrate to AES-GCM wrapped blobs on write and unwrap cleanly"
+        );
     } finally {
         delete globalThis.indexedDB;
     }

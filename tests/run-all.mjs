@@ -6,11 +6,11 @@
 //   node tests/run-all.mjs --jobs 1        # one suite at a time, output shown live
 //
 // Suites: verify, crypto, runner, cli, sensitive, cli-options, cli-transfer, cli-regression, cli-rotate, totp,
-// app-core, features, framing, password-rules, recovery-lockout, data-safety, cli-roundtrip, sensitive-notes,
-// cli-matrix, media-parity, new-user, transfer, rotate, lifecycle, google-signin, fonts, settings,
-// readonly-edit, offline-trusted, totp-browser. The browser suites run against the app in ./www served by
-// ./serve.py on a free local port, with Google sign-in stubbed and Google Drive
-// faked in memory - no real Google account is ever used.
+// phase2-utils, app-core, features, framing, password-rules, recovery-lockout, data-safety, cli-roundtrip,
+// sensitive-notes, cli-matrix, media-parity, new-user, transfer, rotate, lifecycle, google-signin, fonts,
+// settings, readonly-edit, offline-trusted, totp-browser, phase2-security, phase2-productivity. The browser
+// suites run against the app in ./www served by ./serve.py on a free local port, with Google sign-in stubbed
+// and Google Drive faked in memory - no real Google account is ever used.
 //
 // Several jobs run at once (--jobs N; default: one per CPU thread, see
 // lib/pool.mjs): each suite is its own process with its own temp folder and its
@@ -46,6 +46,7 @@ const NODE_SUITES = [
     { name: "cli-regression", desc: "export CLI: the existing modes behave exactly as before -m export / -m import", args: [path.join(TESTS, "cli/regression.mjs")] },
     { name: "cli-rotate", desc: "export CLI: -m rotate - a new file password for the same account, nothing lost", args: [path.join(TESTS, "cli/rotate.mjs")] },
     { name: "totp", desc: "TOTP (RFC 6238/4648), ISO/IEC 18004 QR encoder, and localVault helpers", args: [path.join(TESTS, "totp.test.mjs")] },
+    { name: "phase2-utils", desc: "Phase 2 utilities: password/passphrase generator, wordlist, templates, sanitizer, clipboard, localVault v2 wrapping", args: [path.join(TESTS, "phase2-utils.test.mjs")] },
 ];
 const BROWSER_SUITES = [
     { name: "app-core", desc: "setup, unlock, notes, recovery, timeout, CSP, popup" },
@@ -68,6 +69,8 @@ const BROWSER_SUITES = [
     { name: "readonly-edit", desc: "read-only / edit mode, smart dirty check, sensitive discard, exit guards" },
     { name: "offline-trusted", desc: "trusted-device offline vault, zero-plaintext IDB, Connect & Sync, TTL, brute-force wipe, PWA/SW" },
     { name: "totp-browser", file: "totp.test.cjs", desc: "TOTP 2FA: enrollment, online/offline unlock, fail-closed settings, lockout, recovery reset, disable" },
+    { name: "phase2-security", desc: "Phase 2 security: CSP img-src, paste sanitization, privacy curtain, Lock Now, sensitive relock, bg lock, 401 refresh, clipboard auto-clear, IDB v2 wrapping, device_epoch revoke, change master password" },
+    { name: "phase2-productivity", desc: "Phase 2 productivity: in-note Find, Quick-Copy, secret masking, password generator, writing tools, Note Info/Pin/Tags/Revisions, Search upgrades, hygiene, font size, online nudge" },
 ];
 
 // --- what to run --------------------------------------------------------------
@@ -108,7 +111,7 @@ const EXPECTED_SECONDS = {
     "cli-rotate [resume]": 43, "cli-rotate [settings-and-rest]": 27,
     "lifecycle [uploads-media-sensitive]": 112, "lifecycle [rich-sensitive]": 106, "lifecycle [uploads-media]": 85, "lifecycle [mixed]": 80,
     "lifecycle [uploads-files-sensitive]": 79, "lifecycle [rich]": 73, "lifecycle [uploads-files]": 65,
-    "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "rotate [uploads-files]": 79,
+    "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "phase2-security": 95, "phase2-productivity": 95, "rotate [uploads-files]": 79,
     "cli-options [mixed:offline]": 79, "readonly-edit": 70, "cli-transfer [import-errors]": 69, "totp-browser": 65,
     "cli-options [sensitive:offline]": 64, "cli-options [mixed:sensitive]": 58, "sensitive-notes": 57,
     "cli-matrix": 55, "cli-options [sensitive:sensitive]": 54, "transfer": 51, "cli-transfer [import]": 50,
@@ -126,7 +129,7 @@ const EXPECTED_SECONDS = {
     "settings [loading]": 17, "cli-roundtrip": 15, "cli-options [mixed:offline-notes]": 14, "runner": 12, "totp": 12,
     "fonts": 10, "cli-options [mixed:mirror]": 9, "cli-options [clash:sensitive]": 9, "password-rules": 9,
     "cli-options [sensitive:offline-notes]": 8, "cli-options [none:offline-notes]": 7,
-    "cli-options [sensitive:mirror]": 7, "cli-options [clash:offline-notes]": 5, "google-signin": 5,
+    "cli-options [sensitive:mirror]": 7, "phase2-utils": 6, "cli-options [clash:offline-notes]": 5, "google-signin": 5,
     "cli-options [none:mirror]": 3, "cli-options [none:sensitive]": 3, "cli-options [clash:mirror]": 3,
     "cli-regression [mixed:on-x]": 3, "crypto": 3, "cli-regression [none:on-x]": 2,
     "cli-regression [sensitive:on-x]": 2, "cli-options [rest]": 2, "sensitive": 2, "framing": 2,

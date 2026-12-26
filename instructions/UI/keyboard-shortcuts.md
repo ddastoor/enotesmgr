@@ -30,6 +30,11 @@ Main page keyboard shortcuts {
             action: like pressing the Save button.
         }
 
+        'Ctrl+F' {
+            focus condition: anywhere while a rich text note is open (including inside the rich text editor).
+            action: open and focus the In-Note Find bar (`#in-note-find`), preventing the browser's default page-find overlay.
+        }
+
         'N' {
             focus condition: not in the rich text area.
             action: like pressing the New button.
@@ -77,6 +82,10 @@ Main page keyboard shortcuts {
             action: like pressing the 'More options' button.
         }
 
+        'L' {
+            focus condition: not in the rich text area.
+            action: lock the app immediately (same as clicking the header Lock Now button).
+        }
 
         'X' {
             focus condition: not in the rich text area.

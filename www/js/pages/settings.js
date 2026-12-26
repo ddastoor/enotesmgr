@@ -1,11 +1,14 @@
-import { navigate, logout } from "../app.js";
+import { navigate, logout, applyTheme, applyNoteFontSize } from "../app.js";
 import {
     state,
     filePassword,
     CONFIG_FILE_NAME,
     SETTINGS_FILE_NAME,
+    ONE_RECOVERY_LEFT_MARKER,
     DEFAULT_SETTINGS,
     DEFAULT_OFFLINE_TTL_DAYS,
+    DEFAULT_OFFLINE_MAX_FILE_MB,
+    DEFAULT_SENSITIVE_RELOCK_SECONDS,
     MAX_FAILED_TOTP_ATTEMPTS,
 } from "../state.js";
 import {
@@ -33,18 +36,27 @@ import {
     verifyTotp,
 } from "../lib/totp.js";
 import { renderQrSvg } from "../lib/qr.js";
+import { copySecretWithAutoClear } from "../lib/clipboard.js";
+import { validateMasterPassword } from "./setup.js";
 import {
     isLocalVaultSupported,
     getTrustedDeviceMeta,
+    getCachedVaultStats,
     forgetDevice,
     syncVaultFromDrive,
     cacheUpdatedSettings,
+    cacheUpdatedConfig,
     resolveTtlDays,
+    resolveMaxOfflineFileMb,
 } from "../lib/localVault.js";
 
 const MIN_TIMEOUT = 60;
 const MAX_TIMEOUT = 3600;
 const TTL_OPTIONS = [7, 14, 30, 90, 0];
+const MAX_MB_OPTIONS = [2, 10, 25, 0];
+const FONT_SIZE_OPTIONS = ["Compact", "Normal", "Large"];
+const SENSITIVE_RELOCK_OPTIONS = [0, 15, 30, 60];
+const BG_LOCK_OPTIONS = [0, 30, 60];
 
 let escHandler = null;
 // Counts the times the page was shown or left. A refresh from Drive only counts while the page it
@@ -62,6 +74,42 @@ function formatSyncTime(ts) {
     } catch (_) {
         return "";
     }
+}
+
+function formatBytes(bytes) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatTimersSummary(settingsObj) {
+    const cur = settingsObj || {};
+    const timeout =
+        typeof cur.session_timeout_seconds === "number" && Number.isFinite(cur.session_timeout_seconds)
+            ? cur.session_timeout_seconds
+            : DEFAULT_SETTINGS.session_timeout_seconds;
+    const relock =
+        typeof cur.sensitive_relock_seconds === "number" && Number.isFinite(cur.sensitive_relock_seconds)
+            ? cur.sensitive_relock_seconds
+            : DEFAULT_SENSITIVE_RELOCK_SECONDS;
+    const relockText = relock === 0 ? "Off" : `${relock}s`;
+    const bg = cur.background_lock_seconds;
+    const bgText =
+        bg === 0
+            ? "Immediate"
+            : typeof bg === "number" && Number.isFinite(bg) && bg > 0
+                ? `${bg}s`
+                : "Session timeout";
+    const parts = [
+        `Session ${timeout}s`,
+        `Sensitive re-lock ${relockText}`,
+        `Background lock ${bgText}`,
+    ];
+    if (cur.blur_on_window_blur === true) {
+        parts.push("Window blur curtain on");
+    }
+    return parts.join(" · ");
 }
 
 export function render(container) {
@@ -95,6 +143,45 @@ export function render(container) {
                     </select>
                 </div>
 
+                <div id="set-security-section" class="settings-section">
+                    <h2 class="settings-section-title">Security &amp; Privacy Timers</h2>
+                    <div class="setting-row">
+                        <label class="field-label" for="set-font-size">Note Font Size</label>
+                        <p class="settings-hint">Adjust text size inside the note viewer and editor.</p>
+                        <select id="set-font-size" class="text-input">
+                            <option value="Compact">Compact</option>
+                            <option value="Normal">Normal</option>
+                            <option value="Large">Large</option>
+                        </select>
+                    </div>
+                    <div class="setting-row">
+                        <label class="field-label" for="set-sensitive-relock">Sensitive Note Auto-Relock</label>
+                        <p class="settings-hint">Automatically re-lock open sensitive notes after inactivity.</p>
+                        <select id="set-sensitive-relock" class="text-input">
+                            <option value="0">Off</option>
+                            <option value="15">15 seconds</option>
+                            <option value="30">30 seconds (default)</option>
+                            <option value="60">60 seconds</option>
+                        </select>
+                    </div>
+                    <div class="setting-row">
+                        <label class="field-label" for="set-bg-lock">Lock on Background</label>
+                        <p class="settings-hint">Automatically lock the app when you switch tabs or put it in the background.</p>
+                        <select id="set-bg-lock" class="text-input">
+                            <option value="">Normal session timeout (default)</option>
+                            <option value="0">Immediate (when hidden)</option>
+                            <option value="30">30 seconds</option>
+                            <option value="60">1 minute</option>
+                        </select>
+                    </div>
+                    <div class="setting-row">
+                        <label class="checkbox-row">
+                            <input id="set-blur-window" type="checkbox" />
+                            <span>Also cover notes when desktop browser window loses focus</span>
+                        </label>
+                    </div>
+                </div>
+
                 <div id="set-offline-section" class="settings-section">
                     <h2 class="settings-section-title">Offline &amp; Trusted Device</h2>
                     <div class="setting-row">
@@ -106,6 +193,16 @@ export function render(container) {
                             <option value="30">30 days (default)</option>
                             <option value="90">90 days</option>
                             <option value="0">Never</option>
+                        </select>
+                    </div>
+                    <div class="setting-row">
+                        <label class="field-label" for="set-offline-max-mb">Offline File Size Limit</label>
+                        <p class="settings-hint">Maximum encrypted note size cached on this device for offline viewing.</p>
+                        <select id="set-offline-max-mb" class="text-input">
+                            <option value="2">2 MB</option>
+                            <option value="10">10 MB</option>
+                            <option value="25">25 MB (default)</option>
+                            <option value="0">No limit</option>
                         </select>
                     </div>
                     <div id="set-trust-status" class="settings-status-row"></div>
@@ -125,6 +222,37 @@ export function render(container) {
                     </div>
                 </div>
 
+                <div id="set-account-security-section" class="settings-section">
+                    <h2 class="settings-section-title">Account &amp; Lost-Phone Security</h2>
+                    <p class="settings-hint">Change your master password at any time, or remotely revoke offline access on lost or stolen devices.</p>
+                    <div class="settings-btn-row">
+                        <button id="btn-change-master-pwd" type="button" class="btn btn-tonal">Change Master Password</button>
+                        <button id="btn-revoke-devices" type="button" class="btn btn-danger">Lost Phone? Revoke All Trusted Devices</button>
+                    </div>
+                </div>
+
+                <div id="set-hygiene-section" class="settings-section">
+                    <h2 class="settings-section-title">Vault Hygiene Summary</h2>
+                    <div class="hygiene-list">
+                        <div class="settings-status-row hygiene-row">
+                            <span class="hygiene-label">Recovery Codes:</span>
+                            <span id="hygiene-recovery" class="hygiene-value"></span>
+                        </div>
+                        <div class="settings-status-row hygiene-row">
+                            <span class="hygiene-label">Two-Factor Auth (TOTP):</span>
+                            <span id="hygiene-totp" class="hygiene-value"></span>
+                        </div>
+                        <div class="settings-status-row hygiene-row">
+                            <span class="hygiene-label">Trusted Device Cache:</span>
+                            <span id="hygiene-offline" class="hygiene-value"></span>
+                        </div>
+                        <div class="settings-status-row hygiene-row">
+                            <span class="hygiene-label">Active Security Timers:</span>
+                            <span id="hygiene-timers" class="hygiene-value"></span>
+                        </div>
+                    </div>
+                </div>
+
                 <div id="set-error" class="inline-error"></div>
             </section>
 
@@ -137,19 +265,78 @@ export function render(container) {
     const refs = {
         timeoutInput: container.querySelector("#set-timeout"),
         themeSelect: container.querySelector("#set-theme"),
+        fontSizeSelect: container.querySelector("#set-font-size"),
+        sensitiveRelockSelect: container.querySelector("#set-sensitive-relock"),
+        bgLockSelect: container.querySelector("#set-bg-lock"),
+        blurWindowCheckbox: container.querySelector("#set-blur-window"),
         ttlSelect: container.querySelector("#set-offline-ttl"),
+        offlineMaxMbSelect: container.querySelector("#set-offline-max-mb"),
         trustStatus: container.querySelector("#set-trust-status"),
         trustSyncBtn: container.querySelector("#btn-trust-sync"),
         forgetBtn: container.querySelector("#btn-forget-device"),
         totpStatus: container.querySelector("#set-totp-status"),
         totpEnableBtn: container.querySelector("#btn-totp-enable"),
         totpDisableBtn: container.querySelector("#btn-totp-disable"),
+        changeMasterPwdBtn: container.querySelector("#btn-change-master-pwd"),
+        revokeDevicesBtn: container.querySelector("#btn-revoke-devices"),
+        hygieneRecovery: container.querySelector("#hygiene-recovery"),
+        hygieneTotp: container.querySelector("#hygiene-totp"),
+        hygieneOffline: container.querySelector("#hygiene-offline"),
+        hygieneTimers: container.querySelector("#hygiene-timers"),
         saveBtn: container.querySelector("#set-save"),
         cancelBtn: container.querySelector("#set-cancel"),
         err: container.querySelector("#set-error"),
     };
 
     const generation = ++loadGeneration;
+
+    const refreshHygieneUi = async ({ fetchRecovery = false, trustedForCurrent = null } = {}) => {
+        if (generation !== loadGeneration || !refs.hygieneTotp.isConnected) return;
+        const totpEnabled = Boolean(state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.enabled);
+        refs.hygieneTotp.textContent = totpEnabled ? "Enabled" : "Not enabled";
+        refs.hygieneTimers.textContent = formatTimersSummary(state.settingsJson);
+
+        if (state.mode === "offline") {
+            refs.hygieneRecovery.textContent = "Available online";
+        } else if (fetchRecovery && state.folders.recovery) {
+            if (!refs.hygieneRecovery.textContent) {
+                refs.hygieneRecovery.textContent = "Checking...";
+            }
+            listChildren(state.folders.recovery)
+                .then((files) => {
+                    if (generation !== loadGeneration || !refs.hygieneRecovery.isConnected) return;
+                    const count = files.filter((f) => f.name !== ONE_RECOVERY_LEFT_MARKER).length;
+                    refs.hygieneRecovery.textContent = `${count} remaining`;
+                })
+                .catch(() => {
+                    if (generation !== loadGeneration || !refs.hygieneRecovery.isConnected) return;
+                    refs.hygieneRecovery.textContent = "Unavailable";
+                });
+        }
+
+        if (!vaultSupported) {
+            refs.hygieneOffline.textContent = "Unsupported in this browser";
+            return;
+        }
+        try {
+            const stats = await getCachedVaultStats();
+            if (generation !== loadGeneration || !refs.hygieneOffline.isConnected) return;
+            const isTrustedThisAccount = trustedForCurrent !== null
+                ? Boolean(trustedForCurrent)
+                : Boolean(state.trustedDevice || stats.trusted);
+            if (isTrustedThisAccount) {
+                const limitLabel = stats.maxFileMb === 0 ? "No limit" : `${stats.maxFileMb} MB limit`;
+                refs.hygieneOffline.textContent =
+                    `Trusted · ${stats.cachedEntryCount} cached note${stats.cachedEntryCount === 1 ? "" : "s"} (${formatBytes(stats.totalBytes)}, ${limitLabel})`;
+            } else {
+                refs.hygieneOffline.textContent = "Not trusted (0 cached notes)";
+            }
+        } catch (_) {
+            if (generation === loadGeneration && refs.hygieneOffline.isConnected) {
+                refs.hygieneOffline.textContent = "Unavailable";
+            }
+        }
+    };
 
     const refreshTotpUi = () => {
         const enabled = Boolean(state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.enabled);
@@ -160,6 +347,7 @@ export function render(container) {
             refs.totpEnableBtn.disabled = true;
             refs.totpDisableBtn.disabled = true;
         }
+        refs.hygieneTotp.textContent = enabled ? "Enabled" : "Not enabled";
     };
 
     const refreshOfflineUi = async () => {
@@ -168,6 +356,7 @@ export function render(container) {
             refs.trustSyncBtn.textContent = "Trust this device & Sync";
             refs.trustSyncBtn.disabled = true;
             refs.forgetBtn.hidden = true;
+            await refreshHygieneUi();
             return;
         }
         let meta = null;
@@ -207,10 +396,11 @@ export function render(container) {
         if (state.mode === "offline") {
             refs.trustSyncBtn.disabled = true;
         }
+        await refreshHygieneUi({ trustedForCurrent });
     };
 
     // Populate fields immediately and, when online, refresh from Drive.
-    loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi);
+    loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, refreshHygieneUi);
 
     refs.cancelBtn.addEventListener("click", () => navigate("main"));
     refs.saveBtn.addEventListener("click", () => onSave(refs));
@@ -218,6 +408,8 @@ export function render(container) {
     refs.forgetBtn.addEventListener("click", () => onForgetDevice(refreshOfflineUi));
     refs.totpEnableBtn.addEventListener("click", () => onEnableTotp(refreshTotpUi, refreshOfflineUi));
     refs.totpDisableBtn.addEventListener("click", () => onDisableTotp(refreshTotpUi, refreshOfflineUi));
+    refs.changeMasterPwdBtn.addEventListener("click", () => onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi));
+    refs.revokeDevicesBtn.addEventListener("click", () => onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi));
 
     // Escape dismisses the settings page, same as pressing Cancel (unless a modal is open).
     escHandler = (e) => {
@@ -238,22 +430,54 @@ function populateFieldsFromSettings(refs, settingsObj) {
     const cur = settingsObj || {};
     refs.timeoutInput.value = cur.session_timeout_seconds || DEFAULT_SETTINGS.session_timeout_seconds;
     refs.themeSelect.value = cur.app_theme || DEFAULT_SETTINGS.app_theme;
+
+    const fontSize = FONT_SIZE_OPTIONS.includes(cur.note_font_size) ? cur.note_font_size : "Normal";
+    refs.fontSizeSelect.value = fontSize;
+
+    const relockSec =
+        typeof cur.sensitive_relock_seconds === "number" &&
+        SENSITIVE_RELOCK_OPTIONS.includes(cur.sensitive_relock_seconds)
+            ? cur.sensitive_relock_seconds
+            : DEFAULT_SENSITIVE_RELOCK_SECONDS;
+    refs.sensitiveRelockSelect.value = String(relockSec);
+
+    const bgLockVal =
+        typeof cur.background_lock_seconds === "number" &&
+        BG_LOCK_OPTIONS.includes(cur.background_lock_seconds)
+            ? String(cur.background_lock_seconds)
+            : "";
+    refs.bgLockSelect.value = bgLockVal;
+
+    refs.blurWindowCheckbox.checked = cur.blur_on_window_blur === true;
+
     const ttl = resolveTtlDays(cur);
     refs.ttlSelect.value = TTL_OPTIONS.includes(ttl) ? String(ttl) : String(DEFAULT_OFFLINE_TTL_DAYS);
+
+    const maxMb = resolveMaxOfflineFileMb(cur);
+    refs.offlineMaxMbSelect.value = MAX_MB_OPTIONS.includes(maxMb)
+        ? String(maxMb)
+        : String(DEFAULT_OFFLINE_MAX_FILE_MB);
 }
 
-async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi) {
+async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, refreshHygieneUi) {
     populateFieldsFromSettings(refs, state.settingsJson);
     refreshTotpUi();
 
     const onlineControls = [
         refs.timeoutInput,
         refs.themeSelect,
+        refs.fontSizeSelect,
+        refs.sensitiveRelockSelect,
+        refs.bgLockSelect,
+        refs.blurWindowCheckbox,
         refs.ttlSelect,
+        refs.offlineMaxMbSelect,
         refs.saveBtn,
         refs.trustSyncBtn,
         refs.totpEnableBtn,
         refs.totpDisableBtn,
+        refs.changeMasterPwdBtn,
+        refs.revokeDevicesBtn,
     ];
 
     if (state.mode === "offline") {
@@ -266,6 +490,9 @@ async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi) {
     // (a change made meanwhile would silently be undone) and the settings in memory (a Save made
     // meanwhile would be undone in memory, though stored in Drive). Cancel / Escape still work.
     for (const c of onlineControls) c.disabled = true;
+
+    // Start non-blocking recovery codes hygiene count in the background.
+    refreshHygieneUi({ fetchRecovery: true });
     try {
         const meta = await findChild(state.folders.config, SETTINGS_FILE_NAME);
         if (meta && generation === loadGeneration) {
@@ -297,16 +524,56 @@ async function onSave(refs) {
     }
     const theme = refs.themeSelect.value === "Dark" ? "Dark" : "Light";
     const ttl = parseInt(refs.ttlSelect.value, 10);
+    const maxMb = parseInt(refs.offlineMaxMbSelect.value, 10);
+    const fontSize = FONT_SIZE_OPTIONS.includes(refs.fontSizeSelect.value) ? refs.fontSizeSelect.value : "Normal";
+    const relockSec = parseInt(refs.sensitiveRelockSelect.value, 10);
+    const bgLockRaw = refs.bgLockSelect.value;
+    const blurOnWindowBlur = Boolean(refs.blurWindowCheckbox.checked);
+
     const prevSettings = state.settingsJson || {};
     const nextSettings = {
         ...prevSettings,
         session_timeout_seconds: value,
         app_theme: theme,
     };
+
     if (ttl === DEFAULT_OFFLINE_TTL_DAYS && prevSettings.offline_cache_ttl_days === undefined) {
         delete nextSettings.offline_cache_ttl_days;
     } else if (Number.isInteger(ttl) && ttl >= 0) {
         nextSettings.offline_cache_ttl_days = ttl;
+    }
+
+    if (maxMb === DEFAULT_OFFLINE_MAX_FILE_MB && prevSettings.offline_max_file_mb === undefined) {
+        delete nextSettings.offline_max_file_mb;
+    } else if (Number.isInteger(maxMb) && maxMb >= 0) {
+        nextSettings.offline_max_file_mb = maxMb;
+    }
+
+    if (fontSize === "Normal" && prevSettings.note_font_size === undefined) {
+        delete nextSettings.note_font_size;
+    } else {
+        nextSettings.note_font_size = fontSize;
+    }
+
+    if (relockSec === DEFAULT_SENSITIVE_RELOCK_SECONDS && prevSettings.sensitive_relock_seconds === undefined) {
+        delete nextSettings.sensitive_relock_seconds;
+    } else if (Number.isInteger(relockSec) && relockSec >= 0) {
+        nextSettings.sensitive_relock_seconds = relockSec;
+    }
+
+    if (bgLockRaw === "") {
+        delete nextSettings.background_lock_seconds;
+    } else {
+        const bgLockNum = parseInt(bgLockRaw, 10);
+        if (Number.isInteger(bgLockNum) && bgLockNum >= 0) {
+            nextSettings.background_lock_seconds = bgLockNum;
+        }
+    }
+
+    if (!blurOnWindowBlur && prevSettings.blur_on_window_blur === undefined) {
+        delete nextSettings.blur_on_window_blur;
+    } else {
+        nextSettings.blur_on_window_blur = blurOnWindowBlur;
     }
 
     try {
@@ -317,6 +584,8 @@ async function onSave(refs) {
         });
         // Commit in-memory state ONLY after Drive write succeeds.
         state.settingsJson = nextSettings;
+        applyTheme();
+        applyNoteFontSize();
         if (state.trustedDevice && isLocalVaultSupported()) {
             try {
                 await cacheUpdatedSettings({
@@ -329,7 +598,7 @@ async function onSave(refs) {
                 console.error("Failed to update local offline settings cache", cacheErr);
             }
         }
-        // navigate() re-applies the theme from settings json, refreshing the app.
+        // navigate() re-applies theme & font size from settings json, refreshing the app.
         navigate("main");
     } catch (e) {
         console.error(e);
@@ -416,6 +685,174 @@ async function onForgetDevice(refreshOfflineUi) {
     await flashStatus("Device forgotten");
 }
 
+// ---- Account & Lost-Phone Security actions ----------------------------------
+
+async function onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi) {
+    if (state.mode === "offline") return;
+
+    const verifiedMaster = await verifyMasterPasswordAgainstDrive("Change Master Password");
+    if (!verifiedMaster) return;
+
+    const newMaster = await showPasswordPrompt(
+        "Enter a new master password (at least 8 characters, at least 1 digit, not 16 digits).",
+        {
+            title: "Change Master Password",
+            confirm: true,
+            validate: validateMasterPassword,
+            okLabel: "Change Password",
+        }
+    );
+    if (!newMaster) return;
+
+    let newCipher;
+    try {
+        await withStatus("Updating master password...", async () => {
+            const payload = JSON.stringify({ file_password: filePassword() });
+            newCipher = encryptVerified(payload, newMaster);
+            await upsertTextFile(CONFIG_FILE_NAME, newCipher, state.folders.config, appMetaProps("config"));
+        });
+    } catch (e) {
+        console.error("Failed to update master password", e);
+        await showAlert(
+            e && e.message === "ENCRYPT_VERIFY_FAILED"
+                ? "Could not securely update your master password (encryption self-check failed). Your old password was left untouched."
+                : "Could not update your master password. Please try again.",
+            "Change Master Password"
+        );
+        return;
+    }
+
+    if (state.trustedDevice && isLocalVaultSupported()) {
+        try {
+            await cacheUpdatedConfig({
+                filePassword: filePassword(),
+                configCipher: newCipher,
+            });
+            state.lastSyncAt = Date.now();
+        } catch (cacheErr) {
+            console.error("Failed to update local offline config cache after master password change", cacheErr);
+        }
+    }
+
+    await refreshOfflineUi();
+    await refreshHygieneUi();
+    await flashStatus("Master password updated");
+}
+
+async function onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi) {
+    if (state.mode === "offline") return;
+
+    const confirmed = await showConfirm(
+        "Revoke offline access on all other trusted devices? Any revoked phone or browser will wipe its local cache as soon as it reconnects to Google Drive.",
+        "Revoke all trusted devices"
+    );
+    if (!confirmed) return;
+
+    const verifiedMaster = await verifyMasterPasswordAgainstDrive("Revoke All Trusted Devices");
+    if (!verifiedMaster) return;
+
+    const prevSettings = state.settingsJson || { ...DEFAULT_SETTINGS };
+    const nextEpoch = (typeof prevSettings.device_epoch === "number" ? prevSettings.device_epoch : 0) + 1;
+    const nextSettings = {
+        ...prevSettings,
+        device_epoch: nextEpoch,
+    };
+
+    let settingsCipher;
+    try {
+        await withStatus("Revoking trusted devices...", async () => {
+            settingsCipher = encryptVerified(JSON.stringify(nextSettings), filePassword());
+            await upsertTextFile(SETTINGS_FILE_NAME, settingsCipher, state.folders.config, appMetaProps("settings"));
+        });
+        state.settingsJson = nextSettings;
+    } catch (e) {
+        console.error("Failed to revoke trusted devices", e);
+        await showAlert("Could not revoke trusted devices right now. Please try again.", "Error");
+        return;
+    }
+
+    let isThisTrusted = Boolean(state.trustedDevice);
+    if (!isThisTrusted && isLocalVaultSupported() && state.userEmail) {
+        try {
+            const meta = await getTrustedDeviceMeta();
+            isThisTrusted = Boolean(
+                meta &&
+                meta.configCipher &&
+                meta.accountEmail &&
+                meta.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
+            );
+        } catch (_) {}
+    }
+
+    if (isThisTrusted && isLocalVaultSupported()) {
+        const keepThis = await buildModal({
+            title: "Keep this browser trusted?",
+            body: Object.assign(document.createElement("div"), {
+                className: "modal-text",
+                textContent:
+                    "All previously trusted devices have been revoked. Do you want to keep THIS browser trusted for offline access, or forget this browser as well?",
+            }),
+            buttons: [
+                { label: "Forget this device", value: false, variant: "btn-danger" },
+                { label: "Keep this device trusted", value: true, primary: true, variant: "btn-filled", isCancel: true },
+            ],
+        });
+        if (keepThis) {
+            try {
+                await cacheUpdatedSettings({
+                    filePassword: filePassword(),
+                    settingsCipher,
+                    settingsJson: nextSettings,
+                });
+                state.trustedDevice = true;
+                state.lastSyncAt = Date.now();
+            } catch (cacheErr) {
+                console.error("Failed to update device epoch in local offline cache", cacheErr);
+            }
+        } else {
+            try {
+                await forgetDevice();
+            } catch (forgetErr) {
+                console.error("Failed to forget current device after revocation", forgetErr);
+            }
+            state.trustedDevice = false;
+            state.lastSyncAt = null;
+        }
+    }
+
+    await refreshOfflineUi();
+    await refreshHygieneUi();
+
+    const postBody = document.createElement("div");
+    postBody.className = "modal-text";
+    const p1 = document.createElement("p");
+    p1.textContent =
+        "All other trusted devices have been revoked. Any revoked phone or browser will wipe its local cache as soon as it reconnects to Google Drive.";
+    const p2 = document.createElement("p");
+    p2.textContent =
+        "If your phone was lost or stolen, you should also sign it out of your Google account and change your eNotesMgr master password:";
+    const linkP = document.createElement("p");
+    const link = document.createElement("a");
+    link.href = "https://myaccount.google.com/device-activity";
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "Google Account Device Activity";
+    linkP.appendChild(link);
+    postBody.append(p1, p2, linkP);
+
+    const postAction = await buildModal({
+        title: "Trusted devices revoked",
+        body: postBody,
+        buttons: [
+            { label: "Done", value: "done", variant: "btn-tonal", isCancel: true },
+            { label: "Change Master Password Now", value: "change-pwd", primary: true, variant: "btn-filled" },
+        ],
+    });
+    if (postAction === "change-pwd") {
+        await onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi);
+    }
+}
+
 // ---- Two-Factor Auth (TOTP) actions -----------------------------------------
 
 async function verifyMasterPasswordAgainstDrive(title) {
@@ -477,11 +914,14 @@ async function showTotpEnrollmentModal(secret, uri) {
     copyBtn.className = "btn btn-tonal btn-sm";
     copyBtn.textContent = "Copy key";
     copyBtn.addEventListener("click", async () => {
-        try {
-            await navigator.clipboard.writeText(secret);
+        const copied = await copySecretWithAutoClear(secret, {
+            label: "TOTP setup key copied",
+            seconds: 30,
+        });
+        if (copied) {
             copyBtn.textContent = "Copied!";
             setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = "Copy key"; }, 1800);
-        } catch (_) {
+        } else {
             copyBtn.textContent = "Copy failed";
         }
     });

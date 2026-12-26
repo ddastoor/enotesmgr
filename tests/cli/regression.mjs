@@ -77,8 +77,37 @@ function buildVault(label, normal, sensitive) {
         drive: write("drive.json", tree), dups: write("drive-dups.json", dups), noconfig: write("drive-noconfig.json", tree.filter((f) => f.name !== "config.json")) };
 }
 
+// Strict normalization helper for comparing NEWCLI exported .html notes against
+// historical baseline 518db4b: verifies the exact CSP <meta> tag is present and
+// strips ONLY that CSP line + exact Phase 2 EDITOR_CSS rules inside <head>, so
+// every other byte (and every non-HTML / encrypted mirror file) stays 100% raw.
+const EXPORT_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:;" />`;
+const EXPORT_VIEWPORT_LINE = `<meta name="viewport" content="width=device-width, initial-scale=1" />\n`;
+const EXPORT_PHASE2_CSS = [
+    `  .mono-inline { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; font-size: 0.92em; background: #f0edf7; padding: 1px 5px; border-radius: 5px; }`,
+    `  .checklist-row { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0; }`,
+    `  .checklist-box { flex: 0 0 auto; width: 17px; height: 17px; margin: 4px 0 0; accent-color: #7c5fd0; }`,
+    `  .secret-mask { display: inline-block; background: #f0edf7; border: 1px dashed #b69df0; border-radius: 5px; padding: 0 5px; filter: blur(5px); cursor: pointer; transition: filter .15s; }`,
+    `  .secret-mask:hover, .secret-mask:focus { filter: none; }`,
+].join("\n");
+const EXPORT_HTML_PREFIX = '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8" />';
+const isExportedHtml = (buf) => buf.subarray(0, EXPORT_HTML_PREFIX.length).toString("utf8") === EXPORT_HTML_PREFIX;
+function normalizeNewHtmlForBaseline(buf) {
+    if (!isExportedHtml(buf)) return { buf, isHtml: false, hasCsp: true };
+    const text = buf.toString("utf8");
+    const headEnd = text.indexOf("</head>");
+    if (headEnd === -1) return { buf, isHtml: true, hasCsp: false };
+    const head = text.slice(0, headEnd);
+    const cspAnchor = EXPORT_VIEWPORT_LINE + EXPORT_CSP_META + "\n";
+    const cssAnchor = `\n${EXPORT_PHASE2_CSS}\n</style>`;
+    const hasCsp = head.includes(cspAnchor);
+    if (!hasCsp || !head.includes(cssAnchor)) return { buf, isHtml: true, hasCsp };
+    const normalizedHead = head.replace(cspAnchor, EXPORT_VIEWPORT_LINE).replace(cssAnchor, "\n</style>");
+    return { buf: Buffer.from(normalizedHead + text.slice(headEnd), "utf8"), isHtml: true, hasCsp: true };
+}
+
 // Run one CLI in a fresh folder on a COPY of the fake Drive; snapshot everything it did.
-function run(cli, args, input, { drive = null, env = {}, preload = [], setup = null } = {}) {
+function run(cli, args, input, { drive = null, env = {}, preload = [], setup = null, normalizeHtml = false } = {}) {
     const cwd = fs.mkdtempSync(path.join(HERE, "run-"));
     if (setup) setup(cwd);
     const before = new Set(fs.readdirSync(cwd));
@@ -87,17 +116,26 @@ function run(cli, args, input, { drive = null, env = {}, preload = [], setup = n
     const pre = [...preload, ...(drive ? [FF] : [])].flatMap((p) => ["-r", p]);
     const r = spawnSync(process.execPath, [...pre, cli, ...args.map((a) => a.replace("{cwd}", cwd))], { cwd, input: input.replaceAll("{cwd}", cwd), encoding: "utf8", env: { ...process.env, FAKE_DRIVE: driveCopy, ...env } });
     const files = {};
+    let allHtmlHaveCsp = true;
     const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).forEach((e) => {
         const p = path.join(d, e.name);
         const rel = path.relative(cwd, p).replace(/_\d{8}_\d{4}/g, "_<stamp>");
         if (d === cwd && before.has(e.name)) return; // made by setup
         const mode = (fs.statSync(p).mode & 0o777).toString(8);
         if (e.isDirectory()) { files[rel + "/"] = mode; walk(p); }
-        else files[rel] = mode + " " + crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+        else {
+            let buf = fs.readFileSync(p);
+            if (normalizeHtml && e.name.toLowerCase().endsWith(".html")) {
+                const res = normalizeNewHtmlForBaseline(buf);
+                if (res.isHtml && !res.hasCsp) allHtmlHaveCsp = false;
+                buf = res.buf;
+            }
+            files[rel] = mode + " " + crypto.createHash("sha256").update(buf).digest("hex");
+        }
     });
     walk(cwd);
     const norm = (s) => (s || "").replaceAll(cwd, "<cwd>").replace(/_\d{8}_\d{4}/g, "_<stamp>");
-    return { code: r.status, out: norm(r.stdout) + "\n--stderr--\n" + norm(r.stderr), files, driveSame: !drive || fs.readFileSync(driveCopy, "utf8") === fs.readFileSync(drive, "utf8") };
+    return { code: r.status, out: norm(r.stdout) + "\n--stderr--\n" + norm(r.stderr), files, allHtmlHaveCsp, driveSame: !drive || fs.readFileSync(driveCopy, "utf8") === fs.readFileSync(drive, "utf8") };
 }
 // The usage text (shown after a usage error) now also lists the two new modes:
 // everything before it must be identical, and every line of the old usage text
@@ -110,11 +148,12 @@ function sameOutput(a, b) {
     return a.slice(0, ia) === b.slice(0, ib) && a.slice(ia).split("\n").every((l) => newLines.has(l));
 }
 function same(label, args, input, opts = {}) {
-    const a = run(OLDCLI, args, input, opts), b = run(NEWCLI, args, input, opts);
+    const a = run(OLDCLI, args, input, opts), b = run(NEWCLI, args, input, { ...opts, normalizeHtml: true });
     const okCode = a.code === b.code, okOut = sameOutput(a.out, b.out), okFiles = JSON.stringify(a.files) === JSON.stringify(b.files);
-    ok(okCode && okOut && okFiles && a.driveSame && b.driveSame,
+    ok(okCode && okOut && okFiles && b.allHtmlHaveCsp && a.driveSame && b.driveSame,
         `${label}: same exit (${b.code}), same output, same ${Object.keys(b.files).length} file(s)` +
         (okCode ? "" : ` | exit ${a.code} vs ${b.code}`) + (okOut ? "" : ` | output differs:\n---before---\n${a.out.slice(-600)}\n---now---\n${b.out.slice(-600)}`) +
+        (b.allHtmlHaveCsp ? "" : " | exported HTML missing strict CSP meta tag") +
         (okFiles ? "" : ` | files differ: ${JSON.stringify(a.files)} vs ${JSON.stringify(b.files)}`) + (b.driveSame ? "" : " | Drive changed!"));
     return b;
 }

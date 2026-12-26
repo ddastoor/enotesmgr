@@ -43,8 +43,49 @@ Settings page {
 
                 }
 
+                'Note Font Size' (note_font_size in settings json) {
+                    type: dropdown
+                    default value: "Normal"
+                    options { "Compact", "Normal", "Large" }
+                    app behavior {
+                        Applies immediately via `data-font-size` on `<html>` (`compact` = 13.5px, `normal` = 16px, `large` = 18px in `#editor`).
+                    }
+                }
+
+                'Security & Privacy' controls {
+                    'Sensitive-Note Auto-Re-Lock' (sensitive_relock_seconds in settings json) {
+                        type: dropdown
+                        default value: 30 seconds
+                        options include 15s, 30s, 60s, 120s, and Off (0).
+                        app behavior {
+                            While a sensitive note is open, automatically closes and clears it from screen after the configured wall-clock inactivity duration without logging out the full session.
+                        }
+                    }
+
+                    'Lock-on-Background Timer' (lock_on_background_seconds in settings json) {
+                        type: dropdown
+                        options include Off (0), Immediate (0s/1s), 15s, 30s, 60s, 120s.
+                        app behavior {
+                            If the page stays hidden/backgrounded past this wall-clock threshold, immediately lock the app on return (clearing in-memory keys and active clipboard secret timers).
+                        }
+                    }
+
+                    'Privacy Curtain on Window Blur (Desktop)' (privacy_curtain_on_blur in settings json) {
+                        type: checkbox (optional, unchecked by default)
+                        app behavior {
+                            The frosted Privacy Curtain always shields content when the tab/app is hidden; enabling this option also raises the curtain whenever the desktop browser window loses focus.
+                        }
+                    }
+
+                    'Change Master Password' button (online only) {
+                        1. Re-verify the current Master Password against `config.json`.
+                        2. Prompt for and confirm a new Master Password.
+                        3. Re-encrypt `config.json` with the new Master Password (preserving `file_password` so notes remain untouched), save to Google Drive, and update the trusted device's wrapped `configCipher` in IndexedDB if trusted.
+                    }
+                }
+
                 'Offline & Trusted Device' section {
-                    Displays current device trust status (whether this browser holds an encrypted local offline vault, last synced timestamp, and cached note count / any >2 MiB skipped notes).
+                    Displays current device trust status (whether this browser holds an encrypted local offline vault, last synced timestamp, and cached note count / any skipped oversized notes).
 
                     'Offline Cache Auto-Expiry' (offline_cache_ttl_days in settings json) {
                         type: dropdown
@@ -53,11 +94,20 @@ Settings page {
                         Saved in settings json and mirrored to the trusted browser's local vault metadata so expiry is enforced on next load.
                     }
 
+                    'Offline File Size Limit' (offline_max_file_mb in settings json) {
+                        type: dropdown
+                        default value: 25 MB
+                        options: 2 MB, 10 MB, 25 MB, No limit (0).
+                        Controls the maximum ciphertext size cached per note in IndexedDB during sync (notes larger than the limit stay listed with `skipReason = "too_large"` and require online Connect & Sync to open).
+                    }
+
                     Action buttons {
                         - 'Trust this device' (when online & not yet trusted) / 'Sync Now' (when online & already trusted):
-                            Opts this browser into trusted offline access or performs an immediate encrypted vault sync from Google Drive (files up to 2 MiB each).
+                            Opts this browser into trusted offline access or performs an immediate encrypted vault sync from Google Drive (files up to the configured `offline_max_file_mb` cap).
                         - 'Forget this device' (when trusted, available both online and offline):
                             Asks for confirmation and wipes the local IndexedDB vault for this browser without touching Google Drive data. If currently in an offline-only session, logs out to the Login page.
+                        - 'Revoke All Trusted Devices' (Lost-Phone Kill Switch, online only):
+                            Re-verifies the Master Password, increments `device_epoch` in encrypted `settings.json` on Google Drive (keeping only this device's local epoch synced if trusted), and forces every other trusted browser/phone to automatically wipe its local IndexedDB vault and log out on its next sync/connect.
                     }
                 }
 
@@ -79,6 +129,14 @@ Settings page {
                     While offline, Enable/Disable TOTP controls are disabled (online Drive access is required to update encrypted settings.json).
                 }
 
+                'Vault Hygiene Summary' card (`.hygiene-grid`) {
+                    Read-only security posture summary displaying concise status rows (`.hygiene-row`) with green OK (`.hygiene-badge-ok`) or amber Warning (`.hygiene-badge-warn`) badges for key protections:
+                        - Two-Factor Auth (TOTP) enabled/disabled
+                        - Recovery Codes remaining count (when online)
+                        - Trusted Device & Offline Sync freshness
+                        - Sensitive-Note Auto-Re-Lock & Lock-on-Background status
+                }
+
                 ]
             }
             
@@ -89,7 +147,7 @@ Settings page {
             On click:
                 validate all fields using the validation rules above
                 if validation fails, show error message and do not proceed
-                if validation succeeds, update settings json with the new values from the edit fields (preserving TOTP configuration)
+                if validation succeeds, update settings json with the new values from the edit fields (preserving TOTP configuration, `device_epoch`, and encrypted note metadata/tags/pins)
                 encrypt settings json using the file password
                 save encrypted settings json to google drive (and update the trusted local vault if this browser is trusted)
                 app should reflect the changed settings values immediately from settings json

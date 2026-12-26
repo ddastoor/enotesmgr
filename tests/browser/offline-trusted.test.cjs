@@ -20,13 +20,14 @@ const DEFAULT_EMAIL = "tester@gmail.com";
 
 async function dumpVaultIdb(page) {
     return page.evaluate(async () => {
-        const openReq = indexedDB.open("enotesmgr-vault", 1);
+        const openReq = indexedDB.open("enotesmgr-vault", 2);
         const db = await new Promise((resolve, reject) => {
             openReq.onupgradeneeded = () => {
                 const d = openReq.result;
                 if (!d.objectStoreNames.contains("device_meta")) d.createObjectStore("device_meta");
                 if (!d.objectStoreNames.contains("vault_manifest")) d.createObjectStore("vault_manifest");
                 if (!d.objectStoreNames.contains("vault_entries")) d.createObjectStore("vault_entries", { keyPath: "localKey" });
+                if (!d.objectStoreNames.contains("device_key")) d.createObjectStore("device_key");
             };
             openReq.onsuccess = () => resolve(openReq.result);
             openReq.onerror = () => reject(openReq.error);
@@ -44,10 +45,18 @@ async function dumpVaultIdb(page) {
                 };
                 curReq.onerror = () => reject(curReq.error);
             });
+            const countStore = (name) => new Promise((resolve, reject) => {
+                if (!db.objectStoreNames.contains(name)) return resolve(0);
+                const tx = db.transaction(name, "readonly");
+                const req = tx.objectStore(name).count();
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
             return {
                 device_meta: await readStore("device_meta"),
                 vault_manifest: await readStore("vault_manifest"),
                 vault_entries: await readStore("vault_entries"),
+                device_key_count: await countStore("device_key"),
             };
         } finally {
             db.close();
@@ -58,7 +67,7 @@ async function dumpVaultIdb(page) {
 async function setDeviceLastSyncAt(page, ts) {
     await page.evaluate(async (newTs) => {
         const db = await new Promise((resolve, reject) => {
-            const req = indexedDB.open("enotesmgr-vault", 1);
+            const req = indexedDB.open("enotesmgr-vault", 2);
             req.onsuccess = () => resolve(req.result);
             req.onerror = () => reject(req.error);
         });
@@ -85,7 +94,7 @@ async function setDeviceLastSyncAt(page, ts) {
 }
 
 const isVaultEmpty = (d) =>
-    d.device_meta.length === 0 && d.vault_manifest.length === 0 && d.vault_entries.length === 0;
+    d.device_meta.length === 0 && d.vault_manifest.length === 0 && d.vault_entries.length === 0 && d.device_key_count === 0;
 
 (async () => {
     globalThis.__CRYPTO_WASM_BYTES__ = fs.readFileSync(path.join(ROOT, "www/js/crypto/crypto.wasm")).toString("base64");
@@ -157,7 +166,7 @@ const isVaultEmpty = (d) =>
     const FP = JSON.parse(C.decryptData(fileByName("config.json").content, MASTER_PW)).file_password;
     ok(isVaultEmpty(await dumpVaultIdb(page)), "untrusted setup leaves zero records in IndexedDB enotesmgr-vault");
 
-    // Seed 4 notes: normal rich-text, sensitive rich-text, <=2 MB real PNG, >2 MB binary upload.
+    // Seed 4 notes: normal rich-text, sensitive rich-text, small real PNG, and a ~2.3+ MB binary upload.
     await page.click("#tb-new");
     await modal(page, "Enter a name for the new note").locator("input").fill("journal");
     await clickModal(page, "Enter a name for the new note", "OK");
@@ -189,8 +198,9 @@ const isVaultEmpty = (d) =>
     await page.waitForFunction(() => document.querySelector("#file-select").value === "pic.png");
     await status();
 
-    // >2 MB encrypted file: 1.6 MiB raw -> ~2.13 MiB data URL -> ~2.84 MiB encrypted ciphertext (> 2 MiB limit)
-    const hugeBuf = Buffer.alloc(Math.floor(1.6 * 1024 * 1024), 0x5a);
+    // ~2.3+ MB encrypted file: 1.3 MiB raw -> ~1.73 MiB data URL -> ~2.31 MiB encrypted ciphertext
+    // (> 2 MiB configurable cap, < 25 MiB default cap).
+    const hugeBuf = Buffer.alloc(Math.floor(1.3 * 1024 * 1024), 0x5a);
     await page.setInputFiles("#hidden-upload", {
         name: "huge-backup.bin",
         mimeType: "application/octet-stream",
@@ -220,9 +230,12 @@ const isVaultEmpty = (d) =>
             dump.device_meta.length === 1 &&
             dump.device_meta[0].key === "primary" &&
             dump.device_meta[0].value.accountEmail === DEFAULT_EMAIL &&
+            dump.device_meta[0].value.configCipher?.wrapped === true &&
             dump.vault_manifest.length === 1 &&
-            dump.vault_entries.length === 3,
-            `trusted sync populated device_meta (1), vault_manifest (1), vault_entries (3 small cached, 1 >2MB skipped; got ${dump.vault_entries.length})`
+            dump.vault_manifest[0].value.cipher?.wrapped === true &&
+            dump.device_key_count === 1 &&
+            dump.vault_entries.length === 4,
+            `trusted sync populated device_meta (1), vault_manifest (1), device_key (1), vault_entries (all 4 cached under 25 MB default limit; got ${dump.vault_entries.length})`
         );
         ok(
             dump.vault_entries.every((e) => /^[0-9a-f-]{36}$/i.test(String(e.key))),
@@ -274,7 +287,9 @@ const isVaultEmpty = (d) =>
             deleteDis: document.getElementById("tb-delete").disabled,
         }));
         ok(
-            offlineUi.barVisible && offlineUi.barText.includes("Offline / Cached") &&
+            offlineUi.barVisible &&
+            (offlineUi.barText.includes("Offline") || offlineUi.barText.includes("Back online")) &&
+            offlineUi.barText.includes("Last synced") &&
             offlineUi.newDis && offlineUi.uploadDis && offlineUi.newSensDis && offlineUi.upSensDis &&
             offlineUi.saveDis && offlineUi.renameDis && offlineUi.deleteDis,
             "offline unlock enters Cached Read-Only mode (#offline-bar visible, write toolbar buttons disabled)"
@@ -301,23 +316,31 @@ const isVaultEmpty = (d) =>
     await status();
     ok((await page.textContent("#editor")).includes("Nuclear launch code 7744"), "offline: cached sensitive note prompts per-note password and decrypts");
 
-    // Read cached <=2 MB image
+    // Read cached small image
     await page.selectOption("#file-select", "pic.png");
     await status();
     await page.waitForSelector("#media-viewer img");
     {
         const look = await M.look(page);
-        ok(M.looksOf(look) === M.expectedLook("picture.png"), "offline: cached <=2 MB image renders accurately (" + M.looksOf(look) + ")");
+        ok(M.looksOf(look) === M.expectedLook("picture.png"), "offline: cached image renders accurately (" + M.looksOf(look) + ")");
     }
 
-    // Oversized >2 MB file shows online-only notice & disables Download
+    // ~2.3+ MB file IS cached offline under the default 25 MB limit and downloads byte-for-byte
     await page.selectOption("#file-select", "huge-backup.bin");
     await status();
-    const hugeMsg = await page.textContent("#media-viewer .viewer-message");
-    ok(
-        hugeMsg.includes("2 MB offline cache limit") && (await page.isDisabled("#tb-download")),
-        "offline: >2 MB file displays online-only notice and disables Download"
-    );
+    {
+        const hugeMsg = await page.textContent("#media-viewer .viewer-message");
+        const dlDisabled = await page.isDisabled("#tb-download");
+        let dlMatch = false;
+        if (!dlDisabled) {
+            const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#tb-download")]);
+            dlMatch = Buffer.compare(fs.readFileSync(await dl.path()), hugeBuf) === 0;
+        }
+        ok(
+            !hugeMsg.includes("offline cache limit") && !dlDisabled && dlMatch,
+            "offline: ~2.3 MB file IS cached under default 25 MB limit and downloads byte-for-byte"
+        );
+    }
 
     console.log("5. GIS offline-retry recovery, wrong email rejection, cancel safety & Connect & Sync Google");
     // 5a. Attempt Connect & Sync while STILL offline (fails GIS script load cleanly)
@@ -337,7 +360,7 @@ const isVaultEmpty = (d) =>
             (await page.isVisible("#offline-bar")) &&
             d.device_meta.length === 1 &&
             d.device_meta[0].value.accountEmail === DEFAULT_EMAIL &&
-            d.vault_entries.length === 3,
+            d.vault_entries.length === 4,
             "GIS recovered after offline failure without reload; wrong Google email rejected cleanly without corrupting local vault"
         );
     }
@@ -395,9 +418,99 @@ const isVaultEmpty = (d) =>
     await page.waitForSelector("#mp-offline-badge");
     await unlockInput(page, MASTER_PW);
     await onMain(page);
+    await status();
     await page.selectOption("#file-select", "journal");
     await status();
     ok((await page.textContent("#editor")).includes("WRITE_THROUGH_77"), "write-through cache saved online edit directly into offline IndexedDB vault");
+
+    // 5f. Configurable Offline File Size Limit (Settings #set-offline-max-mb: 2 MB -> online-only, then No limit (0) -> cached again)
+    drive.offline = false;
+    drive.gisOffline = false;
+    await page.click("#btn-connect-sync");
+    await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+    await status();
+
+    await page.click("#btn-settings");
+    await page.waitForFunction(() => !document.getElementById("set-offline-max-mb").disabled);
+    ok((await page.inputValue("#set-offline-max-mb")) === "25", "Settings Offline File Size Limit defaults to 25 MB");
+    await page.selectOption("#set-offline-max-mb", "2");
+    await page.click("#set-save");
+    await onMain(page);
+    await status();
+
+    await page.click("#btn-settings");
+    await page.waitForFunction(() => !document.getElementById("btn-trust-sync").disabled);
+    await page.click("#btn-trust-sync");
+    await page.waitForFunction(() => {
+        const t = document.getElementById("hygiene-offline")?.textContent || "";
+        return t.includes("3 cached notes") && t.includes("2 MB limit");
+    }, null, { timeout: 15000 });
+    await status();
+    ok((await dumpVaultIdb(page)).vault_entries.length === 3, "lowering Offline File Size Limit to 2 MB + Sync evicted ~2.3 MB file (3 entries cached)");
+
+    drive.offline = true;
+    drive.gisOffline = true;
+    await page.reload();
+    await page.waitForSelector("#mp-offline-badge");
+    await unlockInput(page, MASTER_PW);
+    await onMain(page);
+    await status();
+    await page.selectOption("#file-select", "huge-backup.bin");
+    await status();
+    {
+        const hugeMsg = await page.textContent("#media-viewer .viewer-message");
+        ok(
+            hugeMsg.includes("exceeds the 2 MB offline cache limit") && (await page.isDisabled("#tb-download")),
+            "offline: after lowering cap to 2 MB, ~2.3 MB file shows 'exceeds the 2 MB offline cache limit' and disables Download"
+        );
+    }
+
+    // Raise limit to No limit (0) -> Save + Sync -> reload offline -> cached again!
+    drive.offline = false;
+    drive.gisOffline = false;
+    await page.click("#btn-connect-sync");
+    await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+    await status();
+
+    await page.click("#btn-settings");
+    await page.waitForFunction(() => !document.getElementById("set-offline-max-mb").disabled);
+    await page.selectOption("#set-offline-max-mb", "0");
+    await page.click("#set-save");
+    await onMain(page);
+    await status();
+
+    await page.click("#btn-settings");
+    await page.waitForFunction(() => !document.getElementById("btn-trust-sync").disabled);
+    await page.click("#btn-trust-sync");
+    await page.waitForFunction(() => {
+        const t = document.getElementById("hygiene-offline")?.textContent || "";
+        return t.includes("4 cached notes") && t.includes("No limit");
+    }, null, { timeout: 15000 });
+    await status();
+    ok((await dumpVaultIdb(page)).vault_entries.length === 4, "setting Offline File Size Limit to No limit (0) + Sync cached ~2.3 MB file again (4 entries)");
+
+    drive.offline = true;
+    drive.gisOffline = true;
+    await page.reload();
+    await page.waitForSelector("#mp-offline-badge");
+    await unlockInput(page, MASTER_PW);
+    await onMain(page);
+    await status();
+    await page.selectOption("#file-select", "huge-backup.bin");
+    await status();
+    {
+        const hugeMsg = await page.textContent("#media-viewer .viewer-message");
+        const dlDisabled = await page.isDisabled("#tb-download");
+        let dlMatch = false;
+        if (!dlDisabled) {
+            const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#tb-download")]);
+            dlMatch = Buffer.compare(fs.readFileSync(await dl.path()), hugeBuf) === 0;
+        }
+        ok(
+            !hugeMsg.includes("offline cache limit") && !dlDisabled && dlMatch,
+            "offline: with No limit (0), ~2.3 MB file is cached again and downloads byte-for-byte"
+        );
+    }
 
     console.log("6. Remote key rotation detection");
     drive.offline = false;
