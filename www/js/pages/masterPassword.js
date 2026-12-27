@@ -24,10 +24,15 @@ import {
     showConfirm,
     showYesNo,
     showTotpPrompt,
+    buildModal,
 } from "../lib/dialogs.js";
 import { verifyTotp } from "../lib/totp.js";
 import {
     isLocalVaultSupported,
+    getActiveAccountKey,
+    setActiveAccountKey,
+    resolveAccountKeyForEmail,
+    listTrustedAccounts,
     getTrustedDeviceMeta,
     isDeviceTrustedFor,
     isTrustedVaultExpired,
@@ -39,7 +44,11 @@ import {
     readDecryptedManifest,
     syncVaultFromDrive,
     cacheUpdatedConfig,
+    loadWebAuthnKeyRecord,
+    deleteWebAuthnKeyRecord,
+    countOfflineOutboxOps,
 } from "../lib/localVault.js";
+import { isWebAuthnSupported, assertWebAuthnPrf } from "../lib/webauthn.js";
 import { listRecoveryFiles, findRecoveryFile } from "../recovery.js";
 import { maybeShowRecoveryReminder, requireCodesAfterReset } from "../recoveryReminder.js";
 import { promptResetPassword } from "./resetMasterPassword.js";
@@ -158,9 +167,18 @@ ${trustOptInHtml}
 // ---- Trusted local (offline) mode render ------------------------------------
 
 async function renderOffline(container, gen) {
+    removeOfflineEscHandler();
+    let accounts = [];
+    let activeKey = "primary";
     let meta = null;
     try {
-        meta = await getTrustedDeviceMeta();
+        accounts = await listTrustedAccounts();
+        activeKey = await getActiveAccountKey();
+        if (accounts.length > 0 && !accounts.some((a) => a.accountKey === activeKey)) {
+            activeKey = accounts[0].accountKey;
+            await setActiveAccountKey(activeKey);
+        }
+        meta = await getTrustedDeviceMeta(activeKey);
     } catch (e) {
         console.error("Failed to read trusted device metadata", e);
     }
@@ -173,7 +191,7 @@ async function renderOffline(container, gen) {
     if (isTrustedVaultExpired(meta)) {
         const ttlDays = meta.ttlDays;
         try {
-            await forgetDevice();
+            await forgetDevice(activeKey);
         } catch (_) {}
         if (gen !== renderGen) return;
         navigate("login", {
@@ -181,6 +199,16 @@ async function renderOffline(container, gen) {
         });
         return;
     }
+
+    state.activeAccountKey = activeKey;
+
+    let waRecord = null;
+    try {
+        waRecord = await loadWebAuthnKeyRecord(activeKey);
+    } catch (_) {
+        waRecord = null;
+    }
+    if (gen !== renderGen || !container.isConnected) return;
 
     container.innerHTML = `
         <div class="page page-centered unlock-page">
@@ -202,21 +230,85 @@ async function renderOffline(container, gen) {
 
                 <div class="mp-secondary-actions">
                     <button id="mp-google-signin" type="button" class="btn-link">Sign in with Google</button>
+                    <button id="mp-add-account" type="button" class="btn-link">Use another Google account</button>
                     <button id="mp-forget-device" type="button" class="btn-link">Forget this device</button>
                 </div>
             </div>
         </div>`;
 
+    const card = container.querySelector(".auth-card");
     const emailEl = container.querySelector("#mp-account-email");
     emailEl.textContent = meta.accountEmail || "";
 
+    // Multi-Account / Multi-Vault Switcher (#20): render account pills when > 1 trusted accounts exist.
+    if (accounts.length > 1) {
+        const switcher = document.createElement("div");
+        switcher.id = "mp-account-switcher";
+        switcher.className = "account-switcher";
+        switcher.setAttribute("role", "tablist");
+        switcher.setAttribute("aria-label", "Trusted vaults");
+
+        for (const acct of accounts) {
+            const pill = document.createElement("button");
+            pill.type = "button";
+            const isActive = acct.accountKey === activeKey;
+            pill.className = "account-pill" + (isActive ? " is-active" : "");
+            pill.dataset.accountKey = acct.accountKey;
+            pill.setAttribute("role", "tab");
+            pill.setAttribute("aria-selected", String(isActive));
+
+            const labelSpan = document.createElement("span");
+            labelSpan.className = "account-pill-email";
+            labelSpan.textContent = acct.accountEmail || acct.username || acct.accountKey;
+            pill.appendChild(labelSpan);
+
+            if (acct.pendingOutboxCount > 0) {
+                const badge = document.createElement("span");
+                badge.className = "account-pill-badge";
+                badge.textContent = String(acct.pendingOutboxCount);
+                pill.appendChild(badge);
+            }
+
+            pill.addEventListener("click", async () => {
+                if (submitting || acct.accountKey === activeKey) return;
+                try {
+                    await setActiveAccountKey(acct.accountKey);
+                    state.activeAccountKey = acct.accountKey;
+                } catch (e) {
+                    console.error("Failed to switch active account", e);
+                    return;
+                }
+                if (gen === renderGen && container.isConnected) {
+                    renderOffline(container, gen);
+                }
+            });
+            switcher.appendChild(pill);
+        }
+
+        card.insertBefore(switcher, emailEl);
+    }
+
     const input = container.querySelector("#mp-input");
     const err = container.querySelector("#mp-error");
+    const unlockBtn = container.querySelector("#mp-unlock");
+
+    // WebAuthn PRF Biometric / Passkey Quick-Unlock (#7) — Master Password above stays canonical fallback.
+    if (waRecord && waRecord.mode === "unlock" && isWebAuthnSupported()) {
+        const waBtn = document.createElement("button");
+        waBtn.id = "btn-webauthn-unlock";
+        waBtn.type = "button";
+        waBtn.className = "btn btn-tonal full-width mp-webauthn-btn";
+        waBtn.textContent = "🔑 Unlock with Passkey / Fingerprint";
+        waBtn.addEventListener("click", () => {
+            submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen);
+        });
+        unlockBtn.insertAdjacentElement("afterend", waBtn);
+    }
 
     setTimeout(() => { if (input.isConnected) input.focus(); }, 0);
 
-    const doSubmit = () => submitOffline(input, err, gen);
-    container.querySelector("#mp-unlock").addEventListener("click", doSubmit);
+    const doSubmit = () => submitOffline(input, err, gen, activeKey);
+    unlockBtn.addEventListener("click", doSubmit);
     container.querySelector("#mp-go").addEventListener("click", doSubmit);
     input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") doSubmit();
@@ -226,13 +318,29 @@ async function renderOffline(container, gen) {
         navigate("login");
     });
 
+    container.querySelector("#mp-add-account").addEventListener("click", () => {
+        navigate("login");
+    });
+
     container.querySelector("#mp-forget-device").addEventListener("click", async () => {
         const confirmed = await showConfirm(
             "Remove the encrypted offline vault and trusted-device status from this browser? Your notes in Google Drive are not affected.",
             "Forget this device"
         );
         if (!confirmed || gen !== renderGen) return;
-        logout({ forceLogin: true, forgetDevice: true });
+        try {
+            await forgetDevice(activeKey);
+        } catch (e) {
+            console.error("Failed to forget device", e);
+        }
+        if (gen !== renderGen) return;
+        const remaining = await listTrustedAccounts().catch(() => []);
+        if (gen !== renderGen) return;
+        if (remaining.length > 0 && container.isConnected) {
+            renderOffline(container, gen);
+        } else {
+            logout({ forceLogin: true });
+        }
     });
 
     offlineEscHandler = (e) => {
@@ -278,11 +386,11 @@ function removeOfflineEscHandler() {
     }
 }
 
-// ---- Shared TOTP verification step ------------------------------------------
+// ---- Shared TOTP & WebAuthn 2FA verification steps --------------------------
 
 // Returns "ok" when verified, "cancelled" if the user cancelled the prompt, or
 // "locked_out" when MAX_FAILED_TOTP_ATTEMPTS invalid codes were submitted.
-async function verifyTotpStep(totpCfg, { isOffline }) {
+async function verifyTotpStep(totpCfg, { isOffline, accountKey } = {}) {
     let onlineAttempts = 0;
     const period = typeof totpCfg.period === "number" && totpCfg.period > 0 ? totpCfg.period : 30;
     const digits = Number.isInteger(totpCfg.digits) && totpCfg.digits >= 1 && totpCfg.digits <= 10 ? totpCfg.digits : 6;
@@ -301,14 +409,14 @@ async function verifyTotpStep(totpCfg, { isOffline }) {
             }
             if (valid) {
                 if (isOffline) {
-                    try { await resetFailedTotpAttempts(); } catch (_) {}
+                    try { await resetFailedTotpAttempts(accountKey); } catch (_) {}
                 }
                 return { ok: true };
             }
 
             let attempts;
             if (isOffline) {
-                const rec = await recordFailedTotpAttempt();
+                const rec = await recordFailedTotpAttempt(accountKey);
                 attempts = rec.attempts;
             } else {
                 attempts = ++onlineAttempts;
@@ -328,6 +436,61 @@ async function verifyTotpStep(totpCfg, { isOffline }) {
     if (result === true) return "ok";
     if (result === false) return "locked_out";
     return "cancelled";
+}
+
+// Hardware 2FA prompt when WebAuthn PRF is enrolled in "2fa" mode (#7).
+// Returns true when assertion succeeds, false when cancelled.
+async function verifyWebAuthn2faStep(waRecord, expectedEmail) {
+    const body = document.createElement("div");
+    body.id = "webauthn-2fa-modal";
+    body.className = "modal-text";
+
+    const msg = document.createElement("p");
+    msg.textContent = "Touch your security key or verify with your passkey / fingerprint to complete Hardware 2FA.";
+    body.appendChild(msg);
+
+    const errEl = document.createElement("div");
+    errEl.id = "webauthn-2fa-error";
+    errEl.className = "inline-error";
+    body.appendChild(errEl);
+
+    let verifying = false;
+    const onVerify = () => {
+        if (verifying) return undefined;
+        verifying = true;
+        errEl.textContent = "";
+        return (async () => {
+            try {
+                const res = await assertWebAuthnPrf(waRecord, { expectedEmail });
+                if (res && res.mode === "2fa" && res.verified === true) {
+                    return true;
+                }
+                verifying = false;
+                errEl.textContent = "Hardware 2FA verification failed. Please try again.";
+                return undefined;
+            } catch (e) {
+                verifying = false;
+                if (e && e.code === "PRF_UNSUPPORTED") {
+                    errEl.textContent = e.message;
+                } else if (e && (e.name === "NotAllowedError" || e.code === "WEBAUTHN_CANCELLED")) {
+                    errEl.textContent = "Passkey prompt was cancelled. Tap Verify with Passkey to try again.";
+                } else {
+                    errEl.textContent = (e && e.message) || "Hardware 2FA verification failed. Please try again.";
+                }
+                return undefined;
+            }
+        })();
+    };
+
+    const res = await buildModal({
+        title: "Hardware 2FA Required",
+        body,
+        buttons: [
+            { label: "Cancel", value: false, variant: "btn-tonal", isCancel: true },
+            { label: "Verify with Passkey", variant: "btn-filled", primary: true, onClick: onVerify },
+        ],
+    });
+    return res === true;
 }
 
 // ---- Online submission ------------------------------------------------------
@@ -499,6 +662,29 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
         return;
     }
 
+    // Look up whether this account already has an isolated trusted slot on this browser.
+    let existingAcctKey = null;
+    let existingMeta = null;
+    if (isLocalVaultSupported() && state.userEmail) {
+        try {
+            const accounts = await listTrustedAccounts();
+            const match = accounts.find(
+                (a) => a.accountEmail && a.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
+            );
+            if (match) {
+                existingAcctKey = match.accountKey;
+                existingMeta = await getTrustedDeviceMeta(existingAcctKey);
+            }
+        } catch (_) {}
+    }
+
+    const trustedForThis = Boolean(existingMeta && existingMeta.configCipher);
+    const revokedRemotely = Boolean(
+        trustedForThis &&
+        typeof settings?.device_epoch === "number" &&
+        (existingMeta.deviceEpoch || 0) < settings.device_epoch
+    );
+
     // TOTP gate BEFORE assigning state.configJson / state.settingsJson.
     const totpEnabled = Boolean(settings && settings.totp && settings.totp.enabled);
     if (totpEnabled) {
@@ -517,31 +703,34 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
         }
     }
 
+    // Hardware 2FA gate (#7) when enrolled in "2fa" mode on this trusted browser.
+    if (existingAcctKey && !revokedRemotely) {
+        let waRecord = null;
+        try {
+            waRecord = await loadWebAuthnKeyRecord(existingAcctKey);
+        } catch (_) {
+            waRecord = null;
+        }
+        if (waRecord && waRecord.mode === "2fa") {
+            if (!isWebAuthnSupported()) {
+                err.textContent = "Hardware 2FA passkey is required but WebAuthn is not supported in this browser.";
+                return;
+            }
+            const ok2fa = await verifyWebAuthn2faStep(waRecord, state.userEmail);
+            if (!ok2fa) return;
+        }
+    }
+
     state.mode = "online";
     state.configJson = cfg;
     state.settingsJson = settings;
     state.totpVerified = totpEnabled;
     state.shoulderSurfing = Boolean(settings && settings.shoulder_surfing_default === true);
+    state.offlineOutboxEnabled = Boolean(settings && settings.offline_edit_outbox);
+    state.pendingOutboxCount = 0;
 
-    // Handle optional trusted-device offline cache sync or removal.
+    // Handle optional trusted-device offline cache sync or removal (isolated per account).
     if (isLocalVaultSupported()) {
-        let existingMeta = null;
-        try {
-            existingMeta = await getTrustedDeviceMeta();
-        } catch (_) {}
-
-        const trustedForThis = Boolean(
-            existingMeta &&
-            existingMeta.configCipher &&
-            existingMeta.accountEmail &&
-            state.userEmail &&
-            existingMeta.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
-        );
-        const revokedRemotely = Boolean(
-            trustedForThis &&
-            typeof settings?.device_epoch === "number" &&
-            (existingMeta.deviceEpoch || 0) < settings.device_epoch
-        );
         const trustState = typeof getTrustState === "function"
             ? getTrustState()
             : { wasTrusted: false, userToggled: false, initDone: true };
@@ -550,62 +739,50 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
         );
 
         if (trustChecked) {
-            let proceedTrust = true;
-            if (
-                existingMeta &&
-                existingMeta.accountEmail &&
-                state.userEmail &&
-                existingMeta.accountEmail.toLowerCase() !== state.userEmail.toLowerCase()
-            ) {
-                proceedTrust = await showConfirm(
-                    `This device currently stores an offline cache for ${existingMeta.accountEmail}. Replace it with ${state.userEmail}?`,
-                    "Replace trusted device"
-                );
-                if (proceedTrust) {
-                    await forgetDevice();
-                }
-            }
-            if (proceedTrust) {
-                try {
-                    if (revokedRemotely) {
-                        await forgetDevice();
-                    }
-                    await withStatus("Syncing offline vault...", async () => {
-                        const entriesList = await listChildrenForSync(state.folders.entries);
-                        await syncVaultFromDrive({
-                            filePassword: cfg.file_password,
-                            configCipher,
-                            settingsCipher,
-                            settingsJson: settings,
-                            accountEmail: state.userEmail,
-                            username: state.username,
-                            fullName: state.fullName,
-                            entriesList,
-                            downloadFn: (id) => downloadText(id),
-                            totpEnabled,
-                        });
-                    });
-                    state.trustedDevice = true;
-                    state.lastSyncAt = Date.now();
-                    if (revokedRemotely) {
-                        await flashStatus("This device was revoked remotely — refreshed offline cache.");
-                    }
-                } catch (syncErr) {
-                    console.error("Initial offline vault sync failed", syncErr);
-                    state.trustedDevice = revokedRemotely ? false : trustedForThis;
-                    state.lastSyncAt = !revokedRemotely && trustedForThis ? existingMeta.lastSyncAt : null;
-                    await showAlert(
-                        "Could not finish syncing the offline vault right now. You are signed in online and can retry syncing from Settings.",
-                        "Offline sync incomplete"
-                    );
-                }
-            } else {
-                state.trustedDevice = false;
-                state.lastSyncAt = null;
-            }
-        } else if (revokedRemotely || trustedForThis || trustState.wasTrusted) {
             try {
-                await forgetDevice();
+                const acctKey = existingAcctKey || (await resolveAccountKeyForEmail(state.userEmail));
+                if (revokedRemotely) {
+                    await forgetDevice(acctKey);
+                }
+                await withStatus("Syncing offline vault...", async () => {
+                    const entriesList = await listChildrenForSync(state.folders.entries);
+                    await syncVaultFromDrive({
+                        accountKey: acctKey,
+                        filePassword: cfg.file_password,
+                        configCipher,
+                        settingsCipher,
+                        settingsJson: settings,
+                        accountEmail: state.userEmail,
+                        username: state.username,
+                        fullName: state.fullName,
+                        entriesList,
+                        downloadFn: (id) => downloadText(id),
+                        totpEnabled,
+                    });
+                });
+                await setActiveAccountKey(acctKey);
+                state.activeAccountKey = acctKey;
+                state.trustedDevice = true;
+                state.lastSyncAt = Date.now();
+                state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
+                if (revokedRemotely) {
+                    await flashStatus("This device was revoked remotely — refreshed offline cache.");
+                }
+            } catch (syncErr) {
+                console.error("Initial offline vault sync failed", syncErr);
+                state.trustedDevice = revokedRemotely ? false : trustedForThis;
+                state.lastSyncAt = !revokedRemotely && trustedForThis ? existingMeta.lastSyncAt : null;
+                if (existingAcctKey && state.trustedDevice) {
+                    state.activeAccountKey = existingAcctKey;
+                }
+                await showAlert(
+                    "Could not finish syncing the offline vault right now. You are signed in online and can retry syncing from Settings.",
+                    "Offline sync incomplete"
+                );
+            }
+        } else if (existingAcctKey && (revokedRemotely || trustedForThis || trustState.wasTrusted)) {
+            try {
+                await forgetDevice(existingAcctKey);
             } catch (forgetErr) {
                 console.error("Failed to forget device on untrust", forgetErr);
             }
@@ -624,9 +801,105 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
     await maybeShowRecoveryReminder();
 }
 
-// ---- Offline submission -----------------------------------------------------
+// ---- Offline submission (Master Password & WebAuthn PRF) --------------------
 
-async function submitOffline(input, err, gen) {
+async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen) {
+    if (submitting) return;
+    err.textContent = "";
+    submitting = true;
+    try {
+        let assertion;
+        try {
+            assertion = await assertWebAuthnPrf(waRecord, { expectedEmail: meta.accountEmail });
+        } catch (e) {
+            if (gen !== renderGen) return;
+            if (e && e.code === "PRF_UNSUPPORTED") {
+                err.textContent = e.message;
+            } else if (e && (e.name === "NotAllowedError" || e.code === "WEBAUTHN_CANCELLED")) {
+                err.textContent = "Passkey unlock cancelled. Try again or enter your master password.";
+            } else {
+                err.textContent = "Passkey unlock failed. Try again or enter your master password.";
+            }
+            return;
+        }
+        if (gen !== renderGen) return;
+
+        const fp = assertion && assertion.filePassword;
+        if (typeof fp !== "string" || !fp.length) {
+            err.textContent = "Passkey unlock did not return a valid vault key. Please use your master password.";
+            return;
+        }
+
+        let settings = { ...DEFAULT_SETTINGS };
+        let manifest = null;
+        try {
+            await withStatus("Unlocking...", async () => {
+                await cryptoReady;
+                if (meta.settingsCipher) {
+                    settings = JSON.parse(decryptData(meta.settingsCipher, fp));
+                }
+                manifest = await readDecryptedManifest(fp, activeKey);
+            });
+        } catch (decErr) {
+            console.error("Failed to decrypt offline vault with passkey key", decErr);
+            err.textContent = "Passkey could not decrypt this offline vault. Please unlock with your master password.";
+            return;
+        }
+        if (gen !== renderGen) return;
+
+        if (!manifest) {
+            err.textContent = "Offline vault data is missing. Please sign in with Google to re-sync.";
+            return;
+        }
+
+        await resetFailedMasterAttempts(activeKey).catch(() => {});
+
+        // Cross-check TOTP integrity across settings, metadata hint, and manifest.
+        const totpRequired = Boolean(
+            (settings && settings.totp && settings.totp.enabled) ||
+            meta.totpEnabledHint ||
+            (manifest && manifest.totpEnabled)
+        );
+        if (totpRequired) {
+            if (!(settings && settings.totp && settings.totp.secret)) {
+                err.textContent = "Two-Factor Authentication data is missing or invalid. Please sign in with Google.";
+                return;
+            }
+            const totpOutcome = await verifyTotpStep(settings.totp, { isOffline: true, accountKey: activeKey });
+            if (totpOutcome === "locked_out") {
+                await showAlert("Too many invalid 2FA codes. Please unlock again.", "Two-Factor Authentication");
+                logout();
+                return;
+            }
+            if (totpOutcome !== "ok") {
+                return;
+            }
+        }
+
+        state.mode = "offline";
+        state.trustedDevice = true;
+        state.activeAccountKey = activeKey;
+        state.userEmail = meta.accountEmail || "";
+        state.username = meta.username || (meta.accountEmail ? meta.accountEmail.split("@")[0] : "user");
+        state.fullName = meta.fullName || "";
+        state.lastSyncAt = meta.lastSyncAt ?? null;
+        state.configJson = { file_password: fp };
+        state.settingsJson = settings || { ...DEFAULT_SETTINGS };
+        state.totpVerified = Boolean(settings && settings.totp && settings.totp.enabled);
+        state.shoulderSurfing = Boolean(state.settingsJson && state.settingsJson.shoulder_surfing_default === true);
+        state.offlineOutboxEnabled = Boolean(meta.offlineOutboxEnabled || (state.settingsJson && state.settingsJson.offline_edit_outbox));
+        state.pendingOutboxCount = await countOfflineOutboxOps(activeKey).catch(() => 0);
+
+        removeOfflineEscHandler();
+        applyTheme();
+        applyNoteFontSize();
+        navigate("main");
+    } finally {
+        submitting = false;
+    }
+}
+
+async function submitOffline(input, err, gen, activeKeyParam) {
     if (submitting) return;
     err.textContent = "";
     const pwd = input.value;
@@ -641,9 +914,10 @@ async function submitOffline(input, err, gen) {
 
     submitting = true;
     try {
+        const activeKey = activeKeyParam || (await getActiveAccountKey());
         let meta = null;
         try {
-            meta = await getTrustedDeviceMeta();
+            meta = await getTrustedDeviceMeta(activeKey);
         } catch (e) {
             console.error("Failed to load trusted device metadata", e);
         }
@@ -655,7 +929,7 @@ async function submitOffline(input, err, gen) {
         }
         if (isTrustedVaultExpired(meta)) {
             const ttlDays = meta.ttlDays;
-            try { await forgetDevice(); } catch (_) {}
+            try { await forgetDevice(activeKey); } catch (_) {}
             if (gen !== renderGen) return;
             navigate("login", {
                 notice: `Offline access on this device expired after ${ttlDays} days without Google sign-in. Please sign in with Google.`,
@@ -680,7 +954,7 @@ async function submitOffline(input, err, gen) {
         if (gen !== renderGen) return;
 
         if (!decryptOk) {
-            const { attempts, wiped } = await recordFailedMasterAttempt();
+            const { attempts, wiped } = await recordFailedMasterAttempt(activeKey);
             if (gen !== renderGen) return;
             if (wiped) {
                 await showAlert(
@@ -699,7 +973,7 @@ async function submitOffline(input, err, gen) {
             return;
         }
 
-        await resetFailedMasterAttempts();
+        await resetFailedMasterAttempts(activeKey);
 
         // Fail-closed decryption of cached settings.json (when present).
         let settings = { ...DEFAULT_SETTINGS };
@@ -716,7 +990,7 @@ async function submitOffline(input, err, gen) {
         // Fail-closed decryption of vault_manifest.
         let manifest;
         try {
-            manifest = await readDecryptedManifest(cfg.file_password);
+            manifest = await readDecryptedManifest(cfg.file_password, activeKey);
         } catch (manErr) {
             console.error("Failed to decrypt offline vault manifest", manErr);
             err.textContent = "Could not decrypt offline vault. Please sign in with Google to re-sync.";
@@ -738,7 +1012,7 @@ async function submitOffline(input, err, gen) {
                 err.textContent = "Two-Factor Authentication data is missing or invalid. Please sign in with Google.";
                 return;
             }
-            const totpOutcome = await verifyTotpStep(settings.totp, { isOffline: true });
+            const totpOutcome = await verifyTotpStep(settings.totp, { isOffline: true, accountKey: activeKey });
             if (totpOutcome === "locked_out") {
                 await showAlert("Too many invalid 2FA codes. Please unlock again.", "Two-Factor Authentication");
                 logout();
@@ -749,8 +1023,25 @@ async function submitOffline(input, err, gen) {
             }
         }
 
+        // Hardware 2FA gate (#7) when enrolled in "2fa" mode for this offline vault.
+        let waRecord = null;
+        try {
+            waRecord = await loadWebAuthnKeyRecord(activeKey);
+        } catch (_) {
+            waRecord = null;
+        }
+        if (waRecord && waRecord.mode === "2fa") {
+            if (!isWebAuthnSupported()) {
+                err.textContent = "Hardware 2FA passkey is required but WebAuthn is not supported in this browser.";
+                return;
+            }
+            const ok2fa = await verifyWebAuthn2faStep(waRecord, meta.accountEmail);
+            if (!ok2fa) return;
+        }
+
         state.mode = "offline";
         state.trustedDevice = true;
+        state.activeAccountKey = activeKey;
         state.userEmail = meta.accountEmail || "";
         state.username = meta.username || (meta.accountEmail ? meta.accountEmail.split("@")[0] : "user");
         state.fullName = meta.fullName || "";
@@ -759,6 +1050,8 @@ async function submitOffline(input, err, gen) {
         state.settingsJson = settings || { ...DEFAULT_SETTINGS };
         state.totpVerified = Boolean(settings && settings.totp && settings.totp.enabled);
         state.shoulderSurfing = Boolean(state.settingsJson && state.settingsJson.shoulder_surfing_default === true);
+        state.offlineOutboxEnabled = Boolean(meta.offlineOutboxEnabled || (state.settingsJson && state.settingsJson.offline_edit_outbox));
+        state.pendingOutboxCount = await countOfflineOutboxOps(activeKey).catch(() => 0);
 
         removeOfflineEscHandler();
         applyTheme();
@@ -886,17 +1179,24 @@ async function handleRecoveryCode(code, err) {
     }
 
     // If this device is trusted for this account, update the cached configCipher
-    // (and settingsCipher/TOTP flag if disabled) so offline unlock uses the new master password.
+    // (and settingsCipher/TOTP flag if disabled) so offline unlock uses the new master password,
+    // and clear any local WebAuthn passkey record so stale credentials cannot linger.
     if (isLocalVaultSupported() && state.userEmail) {
         try {
-            if (await isDeviceTrustedFor(state.userEmail)) {
+            const accounts = await listTrustedAccounts();
+            const match = accounts.find(
+                (a) => a.accountEmail && a.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
+            );
+            if (match) {
                 await cacheUpdatedConfig({
+                    accountKey: match.accountKey,
                     filePassword: recoveryJson.file_password,
                     configCipher: configFile,
                     settingsCipher: disableTotp ? updatedSettingsCipher : undefined,
                     settingsJson: disableTotp ? updatedSettingsJson : undefined,
                     totpEnabled: disableTotp ? false : undefined,
                 });
+                await deleteWebAuthnKeyRecord(match.accountKey).catch(() => {});
             }
         } catch (cacheErr) {
             console.error("Failed to update local offline config cache after password reset", cacheErr);

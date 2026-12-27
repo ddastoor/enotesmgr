@@ -173,9 +173,11 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
             "#set-offline-notice",
             "#set-security-section",
             "#set-offline-section",
+            "#set-webauthn-section",
             "#set-totp-section",
             "#set-account-security-section",
             "#set-hygiene-section",
+            "#set-backup-import-section",
         ]);
         out.settingsExtra = await page.evaluate(() => ({
             securitySection: !!document.getElementById("set-security-section"),
@@ -347,6 +349,7 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         "Trash",
         "Shoulder-Surfing Mode",
         "Emergency Recovery Sheet",
+        "Switch Vault",
         "Decrypt Sensitive File",
     ];
     const actualAddedMenu = added(A.menu, B.menu);

@@ -3645,3 +3645,320 @@ svg.privacy-curtain-icon {
         border: 0.75pt solid #000000;
     }
 }
+
+/* ============================================================================
+   Phase 3 Wave 3: Multi-Vault Switcher, WebAuthn PRF, Offline Outbox & Backup/CSV
+   ============================================================================ */
+
+/* Offline Unlock: Multi-Account Switcher Pills */
+#mp-account-switcher,
+.account-switcher {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0 0 14px;
+}
+
+.account-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--outline);
+    background: var(--surface-2);
+    color: var(--on-surface);
+    font-family: var(--font);
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    max-width: 100%;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.account-pill:hover {
+    border-color: var(--primary);
+    background: var(--accent-soft);
+}
+
+.account-pill.is-active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #ffffff;
+}
+
+:root[data-theme="dark"] .account-pill.is-active {
+    color: #14121a;
+}
+
+.account-pill-email {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 240px;
+}
+
+.account-pill-badge {
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.12);
+}
+
+.account-pill.is-active .account-pill-badge {
+    background: rgba(255, 255, 255, 0.24);
+}
+
+:root[data-theme="dark"] .account-pill.is-active .account-pill-badge {
+    background: rgba(20, 18, 26, 0.22);
+}
+
+/* WebAuthn PRF Quick-Unlock Button */
+#btn-webauthn-unlock,
+.mp-webauthn-btn {
+    margin-top: 10px;
+    border: 1px solid var(--primary);
+    font-weight: 700;
+}
+
+#btn-webauthn-unlock:hover,
+.mp-webauthn-btn:hover {
+    background: var(--accent-soft);
+}
+
+/* Vault Switcher Modal (Menu) */
+#vault-switcher-modal,
+.vault-switcher-modal {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: min(440px, 82vw);
+}
+
+.vault-switcher-current {
+    margin: 0;
+}
+
+.vault-switcher-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 48vh;
+    overflow-y: auto;
+}
+
+.vault-switcher-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--outline);
+    background: var(--surface-2);
+}
+
+.vault-switcher-row.is-active {
+    border-color: var(--primary);
+    background: var(--accent-soft);
+}
+
+.vault-switcher-info {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+}
+
+.vault-switcher-email {
+    font-weight: 700;
+    color: var(--on-surface);
+    word-break: break-word;
+}
+
+.vault-switcher-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.vault-badge {
+    display: inline-flex;
+    align-items: center;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--outline);
+    background: var(--surface);
+    color: var(--on-surface-muted);
+}
+
+.vault-badge.is-active {
+    border-color: var(--primary);
+    background: var(--primary);
+    color: #ffffff;
+}
+
+:root[data-theme="dark"] .vault-badge.is-active {
+    color: #14121a;
+}
+
+.vault-badge.is-pending {
+    border-color: var(--danger-deep);
+    background: rgba(193, 75, 75, 0.14);
+    color: var(--danger-deep);
+}
+
+:root[data-theme="dark"] .vault-badge.is-pending {
+    border-color: var(--danger);
+    background: rgba(240, 167, 167, 0.16);
+    color: var(--danger);
+}
+
+.vault-switcher-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+/* Settings: WebAuthn & Backup/Import Sections */
+#set-webauthn-section .settings-actions,
+#set-backup-import-section .settings-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+#webauthn-status {
+    margin-bottom: 8px;
+    font-weight: 600;
+}
+
+/* Shared Radio Option Cards (Backup Restore & CSV Import) */
+.radio-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 10px 0;
+}
+
+.radio-option {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--outline);
+    background: var(--surface-2);
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.radio-option:hover {
+    border-color: var(--primary);
+}
+
+.radio-option input[type="radio"] {
+    margin-top: 3px;
+    accent-color: var(--primary);
+}
+
+.radio-option-title {
+    display: block;
+    font-weight: 700;
+    color: var(--on-surface);
+    margin-bottom: 2px;
+}
+
+/* Offline Outbox Conflict Modal */
+#outbox-conflict-modal,
+.outbox-conflict-modal {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: min(560px, 86vw);
+}
+
+.outbox-conflict-intro {
+    margin: 0;
+}
+
+.outbox-conflict-meta {
+    margin: 0;
+}
+
+/* CSV Import Preview Modal */
+#csv-import-modal,
+.csv-import-modal {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: min(600px, 88vw);
+}
+
+.csv-summary-bar {
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--outline);
+    background: var(--accent-soft);
+    color: var(--on-surface);
+    font-size: 0.9rem;
+    font-weight: 600;
+}
+
+.csv-preview-wrap {
+    max-height: 36vh;
+    overflow: auto;
+    border: 1px solid var(--outline);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+}
+
+.csv-preview-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+}
+
+.csv-preview-table th,
+.csv-preview-table td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--outline);
+    text-align: left;
+    vertical-align: middle;
+}
+
+.csv-preview-table th {
+    position: sticky;
+    top: 0;
+    background: var(--surface-2);
+    color: var(--on-surface);
+    font-weight: 700;
+    z-index: 1;
+}
+
+.csv-preview-table tbody tr:last-child td {
+    border-bottom: none;
+}
+
+.csv-masked-pwd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    letter-spacing: 0.08em;
+    color: var(--on-surface-muted);
+}
+
+@media (max-width: 600px) {
+    .vault-switcher-row {
+        flex-direction: column;
+        align-items: stretch;
+    }
+    .vault-switcher-actions {
+        justify-content: flex-end;
+    }
+}
+

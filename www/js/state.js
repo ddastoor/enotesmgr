@@ -33,6 +33,11 @@ export const state = {
     trashFolderId: null,
     ramNoteTexts: new Map(),
     currentNoteId: null,
+
+    // Wave 3 session-scoped state (cleared on logout via resetState).
+    activeAccountKey: "primary",
+    offlineOutboxEnabled: false,
+    pendingOutboxCount: 0,
 };
 
 export function filePassword() {
@@ -61,6 +66,9 @@ export function resetState() {
         state.ramNoteTexts = new Map();
     }
     state.currentNoteId = null;
+    state.activeAccountKey = "primary";
+    state.offlineOutboxEnabled = false;
+    state.pendingOutboxCount = 0;
 }
 
 export const DEFAULT_SETTINGS = { session_timeout_seconds: 300, app_theme: "Light" };

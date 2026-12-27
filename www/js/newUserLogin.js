@@ -12,11 +12,12 @@ import { navigate } from "./app.js";
 import { upsertTextFile } from "./drive.js";
 import { appMetaProps } from "./lib/meta.js";
 import { encryptData, encryptVerified } from "./crypto/crypto.js";
-import { withStatus, showConfirm } from "./lib/dialogs.js";
+import { withStatus } from "./lib/dialogs.js";
 import { maybeShowRecoveryReminder, generateRecoveryCodesWithUI } from "./recoveryReminder.js";
 import {
     isLocalVaultSupported,
-    getTrustedDeviceMeta,
+    resolveAccountKeyForEmail,
+    setActiveAccountKey,
     forgetDevice,
     saveTrustedConfigAndSettings,
     writeEncryptedManifest,
@@ -48,41 +49,36 @@ export async function runNewUserLogin(masterPassword, { trustDevice = false } = 
     await generateRecoveryCodesWithUI(); // downloads the codes file + asks the user to confirm it's saved
 
     // Only touch IndexedDB when the user explicitly opted into trusting this device.
+    // Multi-account (#20): resolve an isolated per-account key so trusting a new
+    // account preserves any other trusted accounts already stored on this browser.
     if (trustDevice && isLocalVaultSupported()) {
         try {
-            let shouldTrust = true;
-            const existingMeta = await getTrustedDeviceMeta();
-            if (
-                existingMeta &&
-                existingMeta.accountEmail &&
-                state.userEmail &&
-                existingMeta.accountEmail.toLowerCase() !== state.userEmail.toLowerCase()
-            ) {
-                shouldTrust = await showConfirm(
-                    `This device currently stores an offline cache for ${existingMeta.accountEmail}. Replace it with ${state.userEmail}?`,
-                    "Replace trusted device"
-                );
-            }
-            if (shouldTrust) {
-                await forgetDevice(); // ensure no stale entries from any previous account remain
-                const now = Date.now();
-                await saveTrustedConfigAndSettings({
-                    accountEmail: state.userEmail,
-                    username: state.username,
-                    fullName: state.fullName,
-                    configCipher: configFile,
-                    settingsCipher: settingsFile,
-                    ttlDays: resolveTtlDays(state.settingsJson),
-                    totpEnabled: false,
-                    lastSyncAt: now,
-                });
-                await writeEncryptedManifest(
-                    { schemaVersion: 1, syncedAt: now, totpEnabled: false, entries: [] },
-                    state.configJson.file_password
-                );
-                state.trustedDevice = true;
-                state.lastSyncAt = now;
-            }
+            const acctKey = await resolveAccountKeyForEmail(state.userEmail);
+            await forgetDevice(acctKey); // clear any stale entries for this account's slot only
+            const now = Date.now();
+            await saveTrustedConfigAndSettings({
+                accountKey: acctKey,
+                accountEmail: state.userEmail,
+                username: state.username,
+                fullName: state.fullName,
+                configCipher: configFile,
+                settingsCipher: settingsFile,
+                settingsJson: state.settingsJson,
+                ttlDays: resolveTtlDays(state.settingsJson),
+                totpEnabled: false,
+                lastSyncAt: now,
+            });
+            await writeEncryptedManifest(
+                { schemaVersion: 1, syncedAt: now, totpEnabled: false, entries: [] },
+                state.configJson.file_password,
+                acctKey
+            );
+            await setActiveAccountKey(acctKey);
+            state.activeAccountKey = acctKey;
+            state.trustedDevice = true;
+            state.lastSyncAt = now;
+            state.offlineOutboxEnabled = Boolean(state.settingsJson && state.settingsJson.offline_edit_outbox);
+            state.pendingOutboxCount = 0;
         } catch (vaultErr) {
             console.error("Failed to initialize offline vault during setup", vaultErr);
             state.trustedDevice = false;

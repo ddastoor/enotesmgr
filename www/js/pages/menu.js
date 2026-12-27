@@ -1,9 +1,12 @@
 import { navigate, logout } from "../app.js";
 import { state } from "../state.js";
-import { showAlert, showConfirm, flashStatus, buildModal } from "../lib/dialogs.js";
+import { showAlert, showConfirm, withStatus, flashStatus, buildModal } from "../lib/dialogs.js";
 import { wipeAppData } from "../wipeAppData.js";
 import { decryptSensitiveFile } from "../sensitiveDecrypt.js";
-import { forgetDevice } from "../lib/localVault.js";
+import {
+    forgetDevice,
+    listTrustedAccounts,
+} from "../lib/localVault.js";
 import { copySecretWithAutoClear } from "../lib/clipboard.js";
 import { showPasswordGeneratorModal } from "../lib/pwgen.js";
 import { buildOtpAuthUri, formatSecretForDisplay } from "../lib/totp.js";
@@ -315,6 +318,180 @@ export async function openRecoverySheetModal() {
     }
 }
 
+// ---- Multi-Account / Multi-Vault Switcher Modal (#20) -----------------------
+
+function formatVaultSyncStamp(ts) {
+    if (typeof ts !== "number" || !Number.isFinite(ts)) return "";
+    try {
+        return new Date(ts).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    } catch (_) {
+        return "";
+    }
+}
+
+export async function openVaultSwitcherModal() {
+    const body = document.createElement("div");
+    body.id = "vault-switcher-modal";
+    body.className = "modal-text vault-switcher-modal";
+
+    const currentLine = document.createElement("p");
+    currentLine.className = "muted small vault-switcher-current";
+    currentLine.textContent = state.userEmail
+        ? `Current session: ${state.userEmail} (${state.mode === "offline" ? "Offline" : "Online"})`
+        : "Select a trusted vault on this browser or sign in with another Google account.";
+    body.appendChild(currentLine);
+
+    const listEl = document.createElement("div");
+    listEl.className = "vault-switcher-list";
+    body.appendChild(listEl);
+
+    let closeModal = () => {};
+
+    const renderList = async () => {
+        const accounts = await listTrustedAccounts().catch(() => []);
+        listEl.textContent = "";
+
+        if (accounts.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "vault-switcher-empty muted small";
+            empty.textContent = "No trusted offline vaults are saved in this browser yet.";
+            listEl.appendChild(empty);
+            return;
+        }
+
+        for (const acct of accounts) {
+            const isCurrentSession = Boolean(
+                (state.trustedDevice && acct.accountKey === state.activeAccountKey) ||
+                (state.userEmail && acct.accountEmail && acct.accountEmail.toLowerCase() === state.userEmail.toLowerCase())
+            );
+
+            const row = document.createElement("div");
+            row.className = "vault-switcher-row" + (isCurrentSession ? " is-active" : "");
+            row.dataset.accountKey = acct.accountKey;
+
+            const info = document.createElement("div");
+            info.className = "vault-switcher-info";
+
+            const emailDiv = document.createElement("div");
+            emailDiv.className = "vault-switcher-email";
+            emailDiv.textContent = acct.accountEmail || acct.username || acct.accountKey;
+            info.appendChild(emailDiv);
+
+            const metaDiv = document.createElement("div");
+            metaDiv.className = "vault-switcher-meta";
+
+            if (isCurrentSession) {
+                const activeBadge = document.createElement("span");
+                activeBadge.className = "vault-badge is-active";
+                activeBadge.textContent = "Active";
+                metaDiv.appendChild(activeBadge);
+            }
+            if (acct.hasWebAuthn) {
+                const waBadge = document.createElement("span");
+                waBadge.className = "vault-badge";
+                waBadge.textContent = "🔑 Passkey";
+                metaDiv.appendChild(waBadge);
+            }
+            if (acct.pendingOutboxCount > 0) {
+                const pendBadge = document.createElement("span");
+                pendBadge.className = "vault-badge is-pending";
+                pendBadge.textContent = `Pending sync (${acct.pendingOutboxCount})`;
+                metaDiv.appendChild(pendBadge);
+            }
+            const stamp = formatVaultSyncStamp(acct.lastSyncAt);
+            if (stamp) {
+                const timeSpan = document.createElement("span");
+                timeSpan.className = "muted small";
+                timeSpan.textContent = `Synced ${stamp}`;
+                metaDiv.appendChild(timeSpan);
+            }
+            info.appendChild(metaDiv);
+
+            const actions = document.createElement("div");
+            actions.className = "vault-switcher-actions";
+
+            if (!isCurrentSession) {
+                const switchBtn = document.createElement("button");
+                switchBtn.type = "button";
+                switchBtn.className = "btn btn-filled btn-sm vault-switch-btn";
+                switchBtn.textContent = "Switch";
+                switchBtn.addEventListener("click", () => {
+                    closeModal();
+                    logout({ targetAccountKey: acct.accountKey });
+                });
+                actions.appendChild(switchBtn);
+            }
+
+            const forgetBtn = document.createElement("button");
+            forgetBtn.type = "button";
+            forgetBtn.className = "btn btn-danger btn-sm vault-forget-btn";
+            forgetBtn.textContent = "Forget";
+            forgetBtn.addEventListener("click", async () => {
+                const label = acct.accountEmail || acct.username || acct.accountKey;
+                const confirmed = await showConfirm(
+                    `Remove the encrypted offline vault for ${label} from this browser? Your notes in Google Drive are not affected.`,
+                    "Forget vault"
+                );
+                if (!confirmed) return;
+                try {
+                    await forgetDevice(acct.accountKey);
+                } catch (e) {
+                    console.error("Failed to forget account vault", e);
+                    await showAlert("Could not remove this cached vault. Please try again.", "Error");
+                    return;
+                }
+                if (isCurrentSession) {
+                    state.trustedDevice = false;
+                    state.lastSyncAt = null;
+                    state.pendingOutboxCount = 0;
+                    if (state.mode === "offline") {
+                        closeModal();
+                        const remaining = await listTrustedAccounts().catch(() => []);
+                        if (remaining.length > 0) {
+                            logout();
+                        } else {
+                            logout({ forceLogin: true });
+                        }
+                        return;
+                    }
+                }
+                await renderList();
+            });
+            actions.appendChild(forgetBtn);
+
+            row.append(info, actions);
+            listEl.appendChild(row);
+        }
+    };
+
+    await renderList();
+
+    const modalPromise = buildModal({
+        title: "Switch Vault",
+        body,
+        buttons: [
+            { label: "Close", value: null, variant: "btn-tonal", isCancel: true },
+            {
+                label: "Add Another Account",
+                value: "add-account",
+                variant: "btn-filled",
+                primary: true,
+            },
+        ],
+    });
+
+    closeModal = () => {
+        const card = body.closest(".modal-card");
+        const cancelBtn = card && card.querySelector(".modal-actions .btn");
+        if (cancelBtn) cancelBtn.click();
+    };
+
+    const result = await modalPromise;
+    if (result === "add-account") {
+        logout({ forceLogin: true });
+    }
+}
+
 // Left vertical menu pane that slides in from the left. Rendered into
 // #overlay-root so it floats above the current page.
 export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing } = {}) {
@@ -441,6 +618,18 @@ export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing } 
         },
     });
 
+    addItem({
+        id: "menu-switch-vault",
+        action: "switch-vault",
+        label: "Switch Vault",
+        title: "Switch between trusted vaults or sign in with another Google account",
+        onClick: async () => {
+            close();
+            if (typeof confirmLeave === "function" && !(await confirmLeave())) return;
+            await openVaultSwitcherModal();
+        },
+    });
+
     // Shown on both mobile and PC whenever this browser holds a trusted offline vault.
     if (state.trustedDevice) {
         addItem({
@@ -456,8 +645,9 @@ export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing } 
                     "Forget this device"
                 );
                 if (!confirmed) return;
+                const acctKey = state.activeAccountKey;
                 try {
-                    await forgetDevice();
+                    await withStatus("Forgetting device...", () => forgetDevice(acctKey));
                 } catch (e) {
                     console.error("Failed to forget device", e);
                     await showAlert("Could not clear local offline data. Please try again.", "Error");
@@ -465,8 +655,14 @@ export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing } 
                 }
                 state.trustedDevice = false;
                 state.lastSyncAt = null;
+                state.pendingOutboxCount = 0;
                 if (state.mode === "offline") {
-                    logout({ forceLogin: true });
+                    const remaining = await listTrustedAccounts().catch(() => []);
+                    if (remaining.length > 0) {
+                        logout();
+                    } else {
+                        logout({ forceLogin: true });
+                    }
                 } else {
                     await flashStatus("Device forgotten");
                 }

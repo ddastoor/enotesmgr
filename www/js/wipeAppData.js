@@ -73,13 +73,15 @@ export async function wipeAppData() {
         return;
     }
 
-    // Also clear any local offline vault stored in IndexedDB on this device.
+    // Also clear only the active account's local offline vault in IndexedDB,
+    // preserving any other isolated accounts cached on this browser.
+    const acctKeyToForget = state.activeAccountKey;
     try {
-        await forgetDevice();
+        await forgetDevice(acctKeyToForget);
     } catch (e) {
         console.error("Failed to clear local offline vault during wipe", e);
     }
 
     await showAlert("You have to setup your eNotes Manager again", "App data wiped");
-    logout({ forceLogin: true, forgetDevice: true }); // drops the session and returns to the login screen
+    logout({ forceLogin: true }); // drops the session and returns to the login screen
 }

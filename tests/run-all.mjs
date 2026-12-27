@@ -6,10 +6,10 @@
 //   node tests/run-all.mjs --jobs 1        # one suite at a time, output shown live
 //
 // Suites: verify, crypto, runner, cli, sensitive, cli-options, cli-transfer, cli-regression, cli-rotate, totp,
-// phase2-utils, phase3-wave1, phase3-wave2, app-core, features, framing, password-rules, recovery-lockout,
+// phase2-utils, phase3-wave1, phase3-wave2, phase3-wave3, app-core, features, framing, password-rules, recovery-lockout,
 // data-safety, cli-roundtrip, sensitive-notes, cli-matrix, media-parity, new-user, transfer, rotate, lifecycle,
 // google-signin, fonts, settings, readonly-edit, offline-trusted, totp-browser, phase2-security,
-// phase2-productivity, phase3-wave1-browser, phase3-wave2-browser. The browser suites run against the app in
+// phase2-productivity, phase3-wave1-browser, phase3-wave2-browser, phase3-wave3-browser. The browser suites run against the app in
 // ./www served by ./serve.py on a free local port, with Google sign-in stubbed and Google Drive faked in
 // memory - no real Google account is ever used.
 //
@@ -50,6 +50,7 @@ const NODE_SUITES = [
     { name: "phase2-utils", desc: "Phase 2 utilities: wordlist, pwgen, templates, exported HTML CSP", args: [path.join(TESTS, "phase2-utils.test.mjs")] },
     { name: "phase3-wave1", desc: "Phase 3 Wave 1 pure libs: multi-algo TOTP, QR capacity, smartNote parsers/tokenizer, mediaCapture helpers", args: [path.join(TESTS, "phase3-wave1.test.mjs")] },
     { name: "phase3-wave2", desc: "Phase 3 Wave 2 pure libs & CLI Trash rotation: diff, expiry & .ics, breachAudit & HIBP k-Anonymity, deadDrop WASM round-trip, CLI -m rotate with Trash/", args: [path.join(TESTS, "phase3-wave2.test.mjs")] },
+    { name: "phase3-wave3", desc: "Phase 3 Wave 3 pure libs: IDB v3 multi-account isolation & offline outbox, WebAuthn PRF HKDF/AES-GCM wrap, encrypted backup & restore, password manager CSV importer", args: [path.join(TESTS, "phase3-wave3.test.mjs")] },
 ];
 const BROWSER_SUITES = [
     { name: "app-core", desc: "setup, unlock, notes, recovery, timeout, CSP, popup" },
@@ -76,6 +77,7 @@ const BROWSER_SUITES = [
     { name: "phase2-productivity", desc: "Phase 2 productivity: in-note Find, Quick-Copy, secret masking, password generator, writing tools, Note Info/Pin/Tags/Revisions, Search upgrades, hygiene, font size, online nudge" },
     { name: "phase3-wave1-browser", file: "phase3-wave1.test.cjs", desc: "Phase 3 Wave 1 UI: desktop split sidebar, smart links & login combo, QR transfer & Wi-Fi QR, live 2FA, card grouping & Luhn check, [[wiki-links]] & backlinks, camera EXIF-strip scan, voice memo recorder" },
     { name: "phase3-wave2-browser", file: "phase3-wave2.test.cjs", desc: "Phase 3 Wave 2 UI: 30-day Encrypted Trash, Revision Diff, Expiry Radar & safe .ics export, Emergency Paper Recovery Sheet & Shoulder-Surfing Mode, Local & HIBP Password Audit, offline Dead Drop HTML share" },
+    { name: "phase3-wave3-browser", file: "phase3-wave3.test.cjs", desc: "Phase 3 Wave 3 UI: multi-account/multi-vault switcher, WebAuthn PRF passkey unlock & hardware 2FA, encrypted offline edit outbox with conflict diff resolution, full encrypted backup/restore & local CSV import" },
 ];
 
 // --- what to run --------------------------------------------------------------
@@ -116,7 +118,7 @@ const EXPECTED_SECONDS = {
     "cli-rotate [resume]": 43, "cli-rotate [settings-and-rest]": 27,
     "lifecycle [uploads-media-sensitive]": 112, "lifecycle [rich-sensitive]": 106, "lifecycle [uploads-media]": 85, "lifecycle [mixed]": 80,
     "lifecycle [uploads-files-sensitive]": 79, "lifecycle [rich]": 73, "lifecycle [uploads-files]": 65,
-    "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "phase2-security": 95, "phase2-productivity": 95, "phase3-wave1-browser": 85, "phase3-wave2-browser": 85, "rotate [uploads-files]": 79,
+    "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "phase2-security": 95, "phase2-productivity": 95, "phase3-wave3-browser": 95, "phase3-wave1-browser": 85, "phase3-wave2-browser": 85, "rotate [uploads-files]": 79,
     "cli-options [mixed:offline]": 79, "readonly-edit": 70, "cli-transfer [import-errors]": 69, "totp-browser": 65,
     "cli-options [sensitive:offline]": 64, "cli-options [mixed:sensitive]": 58, "sensitive-notes": 57,
     "cli-matrix": 55, "cli-options [sensitive:sensitive]": 54, "transfer": 51, "cli-transfer [import]": 50,
@@ -132,7 +134,7 @@ const EXPECTED_SECONDS = {
     "cli-regression [none:sensitive]": 19, "cli-regression [sensitive:sensitive]": 19,
     "cli-regression [sensitive:off]": 18, "settings [fail-cancel]": 18, "cli-options [none:online]": 17,
     "settings [loading]": 17, "cli-roundtrip": 15, "cli-options [mixed:offline-notes]": 14, "runner": 12, "totp": 12,
-    "phase3-wave2": 12,
+    "phase3-wave2": 12, "phase3-wave3": 12,
     "fonts": 10, "cli-options [mixed:mirror]": 9, "cli-options [clash:sensitive]": 9, "password-rules": 9,
     "cli-options [sensitive:offline-notes]": 8, "cli-options [none:offline-notes]": 7,
     "cli-options [sensitive:mirror]": 7, "phase2-utils": 6, "phase3-wave1": 6, "cli-options [clash:offline-notes]": 5, "google-signin": 5,

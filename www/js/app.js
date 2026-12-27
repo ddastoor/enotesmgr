@@ -13,6 +13,9 @@ import { requestAccessTokenWithHint } from "./lib/google.js";
 import { clearClipboardOnLogout } from "./lib/clipboard.js";
 import {
     isLocalVaultSupported,
+    getActiveAccountKey,
+    setActiveAccountKey,
+    listTrustedAccounts,
     getTrustedDeviceMeta,
     isTrustedVaultExpired,
     forgetDevice,
@@ -94,9 +97,19 @@ export function applyTheme() {
 // ---- Trusted device routing helper -----------------------------------------
 
 async function routeAfterVaultCheck(gen, fallbackNotice = "", { skipPlainLogin = false } = {}) {
+    let acctKey = null;
     let meta = null;
     try {
-        meta = await getTrustedDeviceMeta();
+        acctKey = await getActiveAccountKey();
+        meta = await getTrustedDeviceMeta(acctKey);
+        if (!meta || !meta.configCipher) {
+            const accounts = await listTrustedAccounts();
+            if (accounts.length > 0) {
+                acctKey = accounts[0].accountKey;
+                await setActiveAccountKey(acctKey);
+                meta = await getTrustedDeviceMeta(acctKey);
+            }
+        }
     } catch (e) {
         console.error("Failed to read trusted device metadata", e);
     }
@@ -111,7 +124,7 @@ async function routeAfterVaultCheck(gen, fallbackNotice = "", { skipPlainLogin =
     if (isTrustedVaultExpired(meta)) {
         const ttlDays = meta.ttlDays;
         try {
-            await forgetDevice();
+            await forgetDevice(acctKey);
         } catch (e) {
             console.error("Failed to clear expired offline vault", e);
         }
@@ -122,6 +135,7 @@ async function routeAfterVaultCheck(gen, fallbackNotice = "", { skipPlainLogin =
         return;
     }
 
+    state.activeAccountKey = acctKey || "primary";
     navigate("masterPassword", { mode: "offline" });
 }
 
@@ -134,6 +148,7 @@ export function logout(options = {}) {
     const opts = options || {};
     const gen = ++navGen;
     logoutGen++;
+    const prevAccountKey = state.activeAccountKey;
 
     // Best-effort clipboard wipe if a secret countdown is active.
     clearClipboardOnLogout().catch(() => {});
@@ -175,11 +190,25 @@ export function logout(options = {}) {
 
     const noticeParams = opts.notice ? { notice: opts.notice } : {};
     if (opts.forgetDevice) {
-        forgetDevice()
+        const keyToForget = opts.accountKey || prevAccountKey;
+        forgetDevice(keyToForget)
             .catch((e) => console.error("Failed to forget device on logout", e))
             .finally(() => {
                 if (gen !== navGen) return;
                 navigate("login", noticeParams);
+            });
+        return;
+    }
+    if (opts.targetAccountKey && isLocalVaultSupported()) {
+        setActiveAccountKey(opts.targetAccountKey)
+            .catch((e) => console.error("Failed to switch active account on logout", e))
+            .finally(() => {
+                if (gen !== navGen) return;
+                if (opts.forceLogin) {
+                    navigate("login", noticeParams);
+                } else {
+                    routeAfterVaultCheck(gen, opts.notice || "");
+                }
             });
         return;
     }

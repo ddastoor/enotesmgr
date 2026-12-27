@@ -6,6 +6,7 @@ import { loadUserInfo, ensureFolders, isNewUser, existingData } from "../flow.js
 import { cryptoReady } from "../crypto/crypto.js";
 import {
     isLocalVaultSupported,
+    listTrustedAccounts,
     getTrustedDeviceMeta,
     isTrustedVaultExpired,
 } from "../lib/localVault.js";
@@ -40,22 +41,33 @@ export function render(container, params = {}) {
     loginBtn.addEventListener("click", () => onLogin(loginBtn));
 
     if (isLocalVaultSupported() && !(params && params.skipOfflineCheck)) {
-        getTrustedDeviceMeta()
-            .then((meta) => {
-                if (gen !== renderGen || !card.isConnected) return;
-                if (!meta || !meta.configCipher || isTrustedVaultExpired(meta)) return;
-                if (card.querySelector("#login-back-offline")) return;
-                const backBtn = document.createElement("button");
-                backBtn.id = "login-back-offline";
-                backBtn.type = "button";
-                backBtn.className = "btn btn-tonal full-width";
-                backBtn.textContent = "Unlock offline on this device";
-                backBtn.addEventListener("click", () => {
-                    navigate("masterPassword", { mode: "offline" });
-                });
-                card.appendChild(backBtn);
-            })
-            .catch(() => {});
+        (async () => {
+            let hasValidOffline = false;
+            const meta = await getTrustedDeviceMeta();
+            if (meta && meta.configCipher && !isTrustedVaultExpired(meta)) {
+                hasValidOffline = true;
+            } else {
+                const accounts = await listTrustedAccounts();
+                for (const acct of accounts) {
+                    const m = await getTrustedDeviceMeta(acct.accountKey).catch(() => null);
+                    if (m && m.configCipher && !isTrustedVaultExpired(m)) {
+                        hasValidOffline = true;
+                        break;
+                    }
+                }
+            }
+            if (gen !== renderGen || !card.isConnected || !hasValidOffline) return;
+            if (card.querySelector("#login-back-offline")) return;
+            const backBtn = document.createElement("button");
+            backBtn.id = "login-back-offline";
+            backBtn.type = "button";
+            backBtn.className = "btn btn-tonal full-width";
+            backBtn.textContent = "Unlock offline on this device";
+            backBtn.addEventListener("click", () => {
+                navigate("masterPassword", { mode: "offline" });
+            });
+            card.appendChild(backBtn);
+        })().catch(() => {});
     }
 }
 

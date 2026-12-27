@@ -71,6 +71,10 @@ import {
     resetFailedTotpAttempts,
     resolveMaxOfflineFileMb,
     resolveMaxOfflineFileBytes,
+    enqueueOfflineOutboxOp,
+    listOfflineOutboxOps,
+    countOfflineOutboxOps,
+    removeOfflineOutboxOp,
 } from "../lib/localVault.js";
 import { computeTotp, verifyTotp } from "../lib/totp.js";
 import { renderQrSvg, MAX_QR_UTF8_BYTES } from "../lib/qr.js";
@@ -887,10 +891,18 @@ function optionLabel(e, activeName = current ? current.name : shownSelection) {
     return `${pinned ? "\u2605 " : ""}${displayName}${sens ? " \u{1F512}" : ""}`;
 }
 
+function canOfflineWrite() {
+    return state.mode === "offline" && Boolean(
+        state.offlineOutboxEnabled || (state.settingsJson && state.settingsJson.offline_edit_outbox)
+    );
+}
+
 async function refreshEntries(selectedName = "") {
     try {
         if (state.mode === "offline") {
-            cachedManifest = await withStatus("Loading...", () => readDecryptedManifest(filePassword()));
+            cachedManifest = await withStatus("Loading...", () =>
+                readDecryptedManifest(filePassword(), state.activeAccountKey)
+            );
             const list = (cachedManifest && Array.isArray(cachedManifest.entries)) ? cachedManifest.entries : [];
             if (cachedManifest && typeof cachedManifest.syncedAt === "number" && !state.lastSyncAt) {
                 state.lastSyncAt = cachedManifest.syncedAt;
@@ -904,7 +916,11 @@ async function refreshEntries(selectedName = "") {
                 skipReason: f.skipReason || null,
                 localKey: f.localKey || null,
                 size: typeof f.size === "number" ? f.size : null,
+                modifiedTime: f.modifiedTime || null,
+                md5Checksum: f.md5Checksum || null,
+                pendingOfflineSync: Boolean(f.pendingOfflineSync),
             }));
+            state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(() => 0);
             updateOfflineBar();
         } else {
             const files = await withStatus("Loading...", () => listChildren(state.folders.entries));
@@ -1042,6 +1058,10 @@ async function loadNote(entry) {
                 cached: false,
                 localKey: entry.localKey || null,
                 approxBytes: typeof entry.size === "number" ? entry.size : null,
+                baseModifiedTime: entry.modifiedTime || null,
+                baseMd5Checksum: entry.md5Checksum || null,
+                baseContentHash: null,
+                pendingOfflineSync: Boolean(entry.pendingOfflineSync),
             };
             state.currentNoteId = current.id;
             sensitiveHiddenAt = null;
@@ -1069,7 +1089,9 @@ async function loadNote(entry) {
         let stored;
         let cipherByteLength = null;
         if (state.mode === "offline") {
-            const cipher = await withStatus("Loading...", () => readCachedEntryCipher(entry.localKey));
+            const cipher = await withStatus("Loading...", () =>
+                readCachedEntryCipher(entry.localKey, state.activeAccountKey)
+            );
             if (cipher === null) {
                 const sel = document.getElementById("file-select");
                 if (sel) sel.value = shownSelection;
@@ -1123,6 +1145,10 @@ async function loadNote(entry) {
             cached: entry.cached !== false,
             localKey: entry.localKey || null,
             approxBytes: typeof entry.size === "number" ? entry.size : (cipherByteLength ?? utf8Encoder.encode(content).byteLength),
+            baseModifiedTime: entry.modifiedTime || null,
+            baseMd5Checksum: entry.md5Checksum || null,
+            baseContentHash: null,
+            pendingOfflineSync: Boolean(entry.pendingOfflineSync),
         };
         state.currentNoteId = current.id;
         sensitiveHiddenAt = null;
@@ -1138,6 +1164,7 @@ async function loadNote(entry) {
         } else {
             savedContentHtml = content;
             await snapshotContentHash();
+            current.baseContentHash = savedContentHash;
         }
         dirty = false;
         disarmUnsavedGuards();
@@ -1200,7 +1227,7 @@ function sealContent(content, note) {
 async function fetchNoteContent(note) {
     let cipher;
     if (state.mode === "offline") {
-        cipher = await readCachedEntryCipher(note.localKey);
+        cipher = await readCachedEntryCipher(note.localKey, state.activeAccountKey);
         if (cipher === null) throw new Error("Cached note not found");
     } else {
         cipher = await downloadText(note.id);
@@ -1239,10 +1266,74 @@ function askNewNotePassword(name) {
         });
 }
 
-// Create a sensitive note in Drive: the content is locked with the note
-// password, then encrypted with the file password like every note, so it is
-// never stored without the note password. Then show it like New / Upload do.
+// Create a sensitive note in Drive (or enqueue in the encrypted offline outbox):
+// the content is locked with the note password, then encrypted with the file
+// password like every note, so it is never stored without the note password.
 async function createSensitiveNote(name, content, meta, notePassword, status) {
+    if (state.mode === "offline") {
+        if (!canOfflineWrite()) return;
+        const tempId = `offline-${crypto.randomUUID()}`;
+        const queued = await withStatus(status, async () => {
+            const sealed = sealContent(content, { sensitive: true, notePassword });
+            return enqueueOfflineOutboxOp(
+                {
+                    type: "create",
+                    targetId: tempId,
+                    tempId,
+                    name,
+                    sealedContent: sealed,
+                    isSensitive: true,
+                    appProperties: meta,
+                    updatedAt: Date.now(),
+                },
+                filePassword(),
+                state.activeAccountKey
+            );
+        });
+        const entryObj = {
+            id: tempId,
+            name,
+            meta,
+            appProperties: meta,
+            cached: true,
+            localKey: queued.entry.localKey,
+            size: queued.entry.size,
+            modifiedTime: queued.entry.modifiedTime,
+            md5Checksum: null,
+            pendingOfflineSync: true,
+        };
+        entries.push(entryObj);
+        sortEntries();
+        current = {
+            id: tempId,
+            name,
+            meta,
+            sensitive: true,
+            notePassword,
+            cached: true,
+            localKey: queued.entry.localKey,
+            approxBytes: queued.entry.size,
+            baseModifiedTime: null,
+            baseMd5Checksum: null,
+            baseContentHash: null,
+            pendingOfflineSync: true,
+        };
+        state.currentNoteId = current.id;
+        state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(() => state.pendingOutboxCount + 1);
+        updateOfflineBar();
+        rebuildSelect(name);
+        sensitiveHiddenAt = null;
+        displayNote(meta, content);
+        recordRecentNote(current.id);
+        savedContentHtml = content;
+        await snapshotContentHash();
+        dirty = false;
+        disarmUnsavedGuards();
+        setEditMode(true);
+        document.getElementById("editor").focus();
+        return;
+    }
+
     let cipherBytes = 0;
     const created = await withStatus(status, async () => {
         const cipher = encryptData(sealContent(content, { sensitive: true, notePassword }), filePassword());
@@ -1286,7 +1377,7 @@ async function createSensitiveNote(name, content, meta, notePassword, status) {
 
 // "New" sensitive rich text note: same as New, plus the note's own password.
 async function onNewSensitive() {
-    if (state.mode === "offline") return;
+    if (state.mode === "offline" && !canOfflineWrite()) return;
     const entered = await showPrompt("Enter a name for the new sensitive note:", { title: "New sensitive note" });
     if (!entered) return;
     const name = stripExtension(entered.trim());
@@ -1345,12 +1436,15 @@ async function onUploadSensitiveFile(e) {
     }
 }
 
-// Returns true if it actually wrote to Drive, false if it was a no-op
-// (content unchanged) so callers can react (e.g. flash "Nothing to save..").
+// Returns true if it actually wrote to Drive (or encrypted offline outbox), false
+// if it was a no-op (content unchanged) so callers can react (e.g. flash "Nothing to save..").
 async function saveCurrentNote() {
-    if (!current || isMediaType(current.meta) || state.mode !== "online") return false;
+    if (!current || isMediaType(current.meta)) return false;
+    const isOfflineSave = canOfflineWrite();
+    if (state.mode !== "online" && !isOfflineSave) return false;
+
     const content = readEditorContent();
-    // Skip the Drive round trip entirely if the content is byte-for-byte what we
+    // Skip the write round trip entirely if the content is byte-for-byte what we
     // last loaded/saved (compared via SHA-256 of the content only).
     const hash = await sha256Hex(content);
     if (hash === savedContentHash) {
@@ -1362,6 +1456,76 @@ async function saveCurrentNote() {
     // Content changed: encrypt the content alone and update the file's metadata
     // (appProperties) with a refreshed DateTimeModified.
     const meta = { ...current.meta, DateTimeModified: nowStamp() };
+
+    if (isOfflineSave) {
+        const queued = await withStatus("Saving offline...", async () => {
+            const fp = filePassword();
+            const acctKey = state.activeAccountKey;
+            const existingOps = await listOfflineOutboxOps(fp, acctKey).catch(() => []);
+            const priorForNote = existingOps.filter((x) => x.op && x.op.targetId === current.id);
+            const hasPriorCreate = priorForNote.some((x) => x.op.type === "create");
+            const firstPrior = priorForNote[0] ? priorForNote[0].op : null;
+
+            const payloadFields = current.sensitive
+                ? { sealedContent: sealContent(content, current), isSensitive: true }
+                : { contentHtml: content, isSensitive: false };
+
+            const opPayload = hasPriorCreate
+                ? {
+                    type: "create",
+                    targetId: current.id,
+                    tempId: (firstPrior && firstPrior.tempId) || current.id,
+                    name: current.name,
+                    ...payloadFields,
+                    appProperties: meta,
+                    updatedAt: Date.now(),
+                }
+                : {
+                    type: "update",
+                    targetId: current.id,
+                    name: current.name,
+                    ...payloadFields,
+                    appProperties: meta,
+                    baseModifiedTime: firstPrior?.baseModifiedTime ?? current.baseModifiedTime ?? null,
+                    baseMd5Checksum: firstPrior?.baseMd5Checksum ?? current.baseMd5Checksum ?? null,
+                    baseContentHash: firstPrior?.baseContentHash ?? current.baseContentHash ?? savedContentHash ?? null,
+                    updatedAt: Date.now(),
+                };
+
+            // Enqueue the replacement op BEFORE removing superseded ops so an interruption never loses data.
+            const res = await enqueueOfflineOutboxOp(opPayload, fp, acctKey);
+            for (const prev of priorForNote) {
+                await removeOfflineOutboxOp(prev.opId).catch(() => {});
+            }
+            return res;
+        });
+
+        current.meta = meta;
+        current.localKey = queued.entry.localKey;
+        current.approxBytes = queued.entry.size;
+        current.pendingOfflineSync = true;
+        const listed = entries.find((x) => x.id === current.id);
+        if (listed) {
+            listed.meta = meta;
+            listed.appProperties = meta;
+            listed.localKey = queued.entry.localKey;
+            listed.size = queued.entry.size;
+            listed.pendingOfflineSync = true;
+        }
+        if (!current.sensitive && !isMediaType(meta)) {
+            notePlainTextCache.set(current.id, htmlToPlainText(content));
+            if (state.ramNoteTexts) state.ramNoteTexts.set(current.id, content);
+        }
+        savedContentHash = hash;
+        savedContentHtml = content;
+        dirty = false;
+        disarmUnsavedGuards();
+        state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(() => state.pendingOutboxCount);
+        updateOfflineBar();
+        renderSidebar();
+        return true;
+    }
+
     let cipherBytes = current.approxBytes ?? null;
     await withStatus("Saving...", async () => {
         // (A sensitive note is locked with its own password first.)
@@ -1387,7 +1551,8 @@ async function saveCurrentNote() {
 }
 
 async function onSave() {
-    if (!current || !editMode || isMediaType(current.meta) || state.mode !== "online") return;
+    if (!current || !editMode || isMediaType(current.meta)) return;
+    if (state.mode !== "online" && !canOfflineWrite()) return;
     try {
         const saved = await saveCurrentNote();
         if (!saved) await flashStatus("Nothing to save..", 600);
@@ -1432,7 +1597,7 @@ async function confirmLeaveIfDirty(msg = "You have unsaved changes. Save before 
 
 // --- New / Upload / Rename / Delete -----------------------------------------
 async function onNew() {
-    if (state.mode === "offline") return;
+    if (state.mode === "offline" && !canOfflineWrite()) return;
     const entered = await showPrompt("Enter a name for the new note:", { title: "New note" });
     if (!entered) return;
     const name = stripExtension(entered.trim());
@@ -1450,6 +1615,68 @@ async function onNew() {
             CreationMethod: "new",
             FileType: "richtext",
         };
+        if (state.mode === "offline") {
+            const tempId = `offline-${crypto.randomUUID()}`;
+            const queued = await withStatus("Creating offline...", () =>
+                enqueueOfflineOutboxOp(
+                    {
+                        type: "create",
+                        targetId: tempId,
+                        tempId,
+                        name,
+                        contentHtml: "",
+                        isSensitive: false,
+                        appProperties: meta,
+                        updatedAt: Date.now(),
+                    },
+                    filePassword(),
+                    state.activeAccountKey
+                )
+            );
+            entries.push({
+                id: tempId,
+                name,
+                meta,
+                appProperties: meta,
+                cached: true,
+                localKey: queued.entry.localKey,
+                size: queued.entry.size,
+                modifiedTime: queued.entry.modifiedTime,
+                md5Checksum: null,
+                pendingOfflineSync: true,
+            });
+            sortEntries();
+            current = {
+                id: tempId,
+                name,
+                meta,
+                sensitive: false,
+                notePassword: null,
+                cached: true,
+                localKey: queued.entry.localKey,
+                approxBytes: queued.entry.size,
+                baseModifiedTime: null,
+                baseMd5Checksum: null,
+                baseContentHash: null,
+                pendingOfflineSync: true,
+            };
+            state.currentNoteId = current.id;
+            notePlainTextCache.set(tempId, "");
+            if (state.ramNoteTexts) state.ramNoteTexts.set(tempId, "");
+            state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(() => state.pendingOutboxCount + 1);
+            updateOfflineBar();
+            rebuildSelect(name);
+            sensitiveHiddenAt = null;
+            displayNote(meta, "");
+            recordRecentNote(current.id);
+            savedContentHtml = "";
+            await snapshotContentHash();
+            dirty = false;
+            disarmUnsavedGuards();
+            setEditMode(true);
+            document.getElementById("editor").focus();
+            return;
+        }
         let cipherBytes = 0;
         const created = await withStatus("Creating...", async () => {
             const cipher = encryptData("", filePassword());
@@ -1609,7 +1836,12 @@ async function onRename() {
             await renameFile(current.id, name);
             if (state.mode === "online" && state.trustedDevice) {
                 state.lastSyncAt = Date.now();
-                await cacheRenamedNote({ filePassword: filePassword(), id: current.id, name }).catch(() => {});
+                await cacheRenamedNote({
+                    accountKey: state.activeAccountKey,
+                    filePassword: filePassword(),
+                    id: current.id,
+                    name,
+                }).catch(() => {});
             }
         });
         const entry = entries.find((x) => x.id === current.id);
@@ -1652,7 +1884,11 @@ async function onDelete() {
                 await moveFile(deletedId, trashId, state.folders.entries);
                 if (state.mode === "online" && state.trustedDevice) {
                     state.lastSyncAt = Date.now();
-                    await cacheDeletedNote({ filePassword: filePassword(), id: deletedId }).catch(() => {});
+                    await cacheDeletedNote({
+                        accountKey: state.activeAccountKey,
+                        filePassword: filePassword(),
+                        id: deletedId,
+                    }).catch(() => {});
                 }
             });
         } else {
@@ -1660,7 +1896,11 @@ async function onDelete() {
                 await deleteFile(deletedId);
                 if (state.mode === "online" && state.trustedDevice) {
                     state.lastSyncAt = Date.now();
-                    await cacheDeletedNote({ filePassword: filePassword(), id: deletedId }).catch(() => {});
+                    await cacheDeletedNote({
+                        accountKey: state.activeAccountKey,
+                        filePassword: filePassword(),
+                        id: deletedId,
+                    }).catch(() => {});
                 }
             });
         }
@@ -2158,7 +2398,10 @@ function setEditMode(enabled) {
     const fmtControls = document.getElementById("editor-format-controls");
     const toggleBtn = document.getElementById("btn-edit-toggle");
 
-    const canEdit = state.mode === "online" && Boolean(current && !isMediaType(current.meta));
+    const offlineWritable = canOfflineWrite();
+    const canEdit =
+        (state.mode === "online" || offlineWritable) &&
+        Boolean(current && !isMediaType(current.meta) && !(state.mode === "offline" && current.cached === false));
     editMode = Boolean(enabled) && canEdit;
 
     if (editMode) {
@@ -2193,10 +2436,10 @@ function setEditMode(enabled) {
     }
     if (toggleBtn) {
         toggleBtn.setAttribute("aria-pressed", String(editMode));
-        toggleBtn.classList.toggle("is-offline", state.mode === "offline");
+        toggleBtn.classList.toggle("is-offline", state.mode === "offline" && !offlineWritable);
         toggleBtn.classList.toggle("is-editing", editMode);
-        toggleBtn.disabled = !current || isMediaType(current.meta);
-        if (state.mode === "offline") {
+        toggleBtn.disabled = !current || isMediaType(current.meta) || (state.mode === "offline" && current.cached === false);
+        if (state.mode === "offline" && !offlineWritable) {
             toggleBtn.textContent = "🔒 Read-Only (Offline)";
         } else if (editMode) {
             toggleBtn.textContent = "✏️ Editing · Done";
@@ -2275,7 +2518,7 @@ function revertUnsavedChanges() {
 
 async function onToggleEdit() {
     if (!current || isMediaType(current.meta)) return;
-    if (state.mode === "offline") {
+    if (state.mode === "offline" && !canOfflineWrite()) {
         const ok = await showConfirm(
             "Offline / cached mode is read-only. Connect & Sync with Google Drive to edit notes?",
             "Read-Only (Offline)"
@@ -2283,6 +2526,7 @@ async function onToggleEdit() {
         if (ok) await onConnectAndSync();
         return;
     }
+    if (state.mode === "offline" && current.cached === false) return;
     if (!editMode) {
         setEditMode(true);
         const editor = document.getElementById("editor");
@@ -2336,12 +2580,15 @@ function updateOfflineBar() {
     if (state.mode === "offline") {
         const ts = state.lastSyncAt ?? (cachedManifest && cachedManifest.syncedAt) ?? null;
         const timeStr = formatLastSync(ts);
+        const pendingPart = state.pendingOutboxCount > 0
+            ? ` · Pending sync (${state.pendingOutboxCount})`
+            : "";
         const isOnline = typeof navigator !== "undefined" ? navigator.onLine !== false : true;
         if (!isOnline) {
-            status.textContent = `Offline (no internet) · Last synced ${timeStr}`;
+            status.textContent = `Offline (no internet) · Last synced ${timeStr}${pendingPart}`;
             bar.classList.remove("is-online-nudge");
         } else {
-            status.textContent = `Back online · Last synced ${timeStr} — tap Connect & Sync Google`;
+            status.textContent = `Back online · Last synced ${timeStr}${pendingPart} — tap Connect & Sync Google`;
             bar.classList.add("is-online-nudge");
         }
         bar.hidden = false;
@@ -2355,6 +2602,7 @@ async function writeThroughUpsert(id, name, meta, cipher) {
     if (state.mode !== "online" || !state.trustedDevice) return;
     state.lastSyncAt = Date.now();
     await cacheUpsertedNote({
+        accountKey: state.activeAccountKey,
         filePassword: filePassword(),
         entry: {
             id,
@@ -2368,9 +2616,291 @@ async function writeThroughUpsert(id, name, meta, cipher) {
     }).catch(() => {});
 }
 
+async function showOutboxConflictModal({
+    noteName,
+    remoteHtml,
+    localHtml,
+    remoteModifiedTime,
+    localUpdatedAt,
+    isSensitive = false,
+}) {
+    const body = document.createElement("div");
+    body.id = "outbox-conflict-modal";
+    body.className = "modal-text outbox-conflict-modal";
+
+    const intro = document.createElement("p");
+    intro.className = "outbox-conflict-intro";
+    intro.textContent = `"${noteName}" was edited both in Google Drive (Cloud) and offline on this device. Choose how to resolve this conflict:`;
+    body.appendChild(intro);
+
+    const metaRow = document.createElement("div");
+    metaRow.className = "outbox-conflict-meta muted small";
+    metaRow.textContent =
+        `Cloud modified: ${formatDateTime(remoteModifiedTime)} · Local offline edit: ${formatDateTime(localUpdatedAt)}`;
+    body.appendChild(metaRow);
+
+    if (typeof remoteHtml === "string" && typeof localHtml === "string") {
+        const diffResult = computeLineDiff(htmlToDiffLines(remoteHtml), htmlToDiffLines(localHtml));
+
+        const legend = document.createElement("div");
+        legend.className = "diff-summary";
+        const delBadge = document.createElement("span");
+        delBadge.className = "diff-stat-del";
+        delBadge.textContent = `-${diffResult.removed} Cloud`;
+        const sep1 = document.createTextNode(" · ");
+        const addBadge = document.createElement("span");
+        addBadge.className = "diff-stat-add";
+        addBadge.textContent = `+${diffResult.added} Local (Offline)`;
+        const sep2 = document.createTextNode(" · ");
+        const sameBadge = document.createElement("span");
+        sameBadge.className = "muted";
+        sameBadge.textContent = `${diffResult.unchanged} unchanged`;
+        legend.append(delBadge, sep1, addBadge, sep2, sameBadge);
+        body.appendChild(legend);
+
+        const linesEl = document.createElement("div");
+        linesEl.className = "diff-lines";
+        linesEl.setAttribute("role", "region");
+        linesEl.setAttribute("aria-label", "Conflict line differences");
+
+        if (diffResult.lines.length === 0) {
+            const emptyRow = document.createElement("div");
+            emptyRow.className = "diff-empty muted small";
+            emptyRow.textContent = "Both versions are empty.";
+            linesEl.appendChild(emptyRow);
+        } else {
+            for (const item of diffResult.lines) {
+                const row = document.createElement("div");
+                row.className = `diff-line diff-line-${item.type}`;
+                row.dataset.diffType = item.type;
+
+                const oldNum = document.createElement("span");
+                oldNum.className = "diff-gutter";
+                oldNum.textContent = item.oldLine != null ? String(item.oldLine) : "";
+
+                const newNum = document.createElement("span");
+                newNum.className = "diff-gutter";
+                newNum.textContent = item.newLine != null ? String(item.newLine) : "";
+
+                const sign = document.createElement("span");
+                sign.className = "diff-sign";
+                sign.textContent = item.type === "add" ? "+" : item.type === "del" ? "-" : " ";
+
+                const text = document.createElement("span");
+                text.className = "diff-text";
+                text.textContent = item.text || " ";
+
+                row.append(oldNum, newNum, sign, text);
+                linesEl.appendChild(row);
+            }
+        }
+        body.appendChild(linesEl);
+    } else if (isSensitive) {
+        const sensNotice = document.createElement("p");
+        sensNotice.className = "muted small";
+        sensNotice.textContent = "This sensitive note is double-encrypted with its own note password. Choose whether to overwrite Google Drive with your offline edit, keep the Cloud version, or save your offline edit as a separate copy.";
+        body.appendChild(sensNotice);
+    }
+
+    return buildModal({
+        title: `Sync Conflict: ${noteName}`,
+        body,
+        buttons: [
+            { label: "Keep Cloud", value: "cloud", variant: "btn-tonal" },
+            { label: "Save Mine as Copy", value: "copy", variant: "btn-tonal" },
+            { label: "Keep Mine", value: "local", variant: "btn-filled", primary: true },
+        ],
+    });
+}
+
+async function flushOfflineOutboxBeforeSync({ fp, acctKey, openId, openName }) {
+    const outboxOps = await listOfflineOutboxOps(fp, acctKey);
+    if (!outboxOps || outboxOps.length === 0) {
+        return { openId, openName, flushedCount: 0 };
+    }
+
+    const remoteEntries = await withStatus("Checking offline changes...", () =>
+        listChildrenForSync(state.folders.entries)
+    );
+    const remoteById = new Map(remoteEntries.map((r) => [r.id, r]));
+    const remoteNamesLower = new Set(remoteEntries.map((r) => String(r.name || "").toLowerCase()));
+
+    const pickUniqueCopyName = (baseName) => {
+        const clean = String(baseName || "Untitled").trim() || "Untitled";
+        let candidate = `${clean} (offline copy)`;
+        let n = 2;
+        while (remoteNamesLower.has(candidate.toLowerCase())) {
+            candidate = `${clean} (offline copy ${n++})`;
+        }
+        remoteNamesLower.add(candidate.toLowerCase());
+        return candidate;
+    };
+
+    const pickUniqueCreateName = (baseName) => {
+        const clean = String(baseName || "Untitled").trim() || "Untitled";
+        if (!remoteNamesLower.has(clean.toLowerCase())) {
+            remoteNamesLower.add(clean.toLowerCase());
+            return clean;
+        }
+        return pickUniqueCopyName(clean);
+    };
+
+    let nextOpenId = openId;
+    let nextOpenName = openName;
+    let flushedCount = 0;
+
+    for (const { opId, op } of outboxOps) {
+        const stamp = nowStamp();
+        const isSensitive = Boolean(op.isSensitive);
+        const layer1 = isSensitive ? op.sealedContent : (op.contentHtml ?? "");
+        const localCipher = encryptData(layer1, fp);
+        const baseMeta = {
+            DateTimeCreated: (op.appProperties && op.appProperties.DateTimeCreated) || stamp,
+            DateTimeModified: (op.appProperties && op.appProperties.DateTimeModified) || stamp,
+            CreationMethod: (op.appProperties && op.appProperties.CreationMethod) || "new",
+            FileType: (op.appProperties && op.appProperties.FileType) || "richtext",
+            ...(isSensitive ? { Sensitive: "yes" } : {}),
+        };
+
+        if (op.type === "create") {
+            const finalName = pickUniqueCreateName(op.name);
+            const uploaded = await withStatus(`Syncing "${finalName}"...`, () =>
+                upsertTextFile(finalName, localCipher, state.folders.entries, {
+                    create: baseMeta,
+                    update: { ...baseMeta, DateTimeModified: stamp },
+                })
+            );
+            if (nextOpenId === op.targetId || (op.tempId && nextOpenId === op.tempId)) {
+                nextOpenId = uploaded.id;
+                nextOpenName = finalName;
+            }
+            await removeOfflineOutboxOp(opId);
+            flushedCount++;
+            continue;
+        }
+
+        // op.type === "update"
+        const remote = remoteById.get(op.targetId) || remoteEntries.find((r) => r.name === op.name);
+        if (!remote) {
+            const finalName = pickUniqueCreateName(op.name);
+            const uploaded = await withStatus(`Syncing "${finalName}"...`, () =>
+                upsertTextFile(finalName, localCipher, state.folders.entries, {
+                    create: baseMeta,
+                    update: { ...baseMeta, DateTimeModified: stamp },
+                })
+            );
+            if (nextOpenId === op.targetId) {
+                nextOpenId = uploaded.id;
+                nextOpenName = finalName;
+            }
+            await removeOfflineOutboxOp(opId);
+            flushedCount++;
+            continue;
+        }
+
+        const remoteCipher = await withStatus(`Checking "${remote.name}"...`, () => downloadText(remote.id));
+        const remoteStored = decryptData(remoteCipher, fp);
+
+        const timeChanged = Boolean(
+            op.baseModifiedTime && remote.modifiedTime && remote.modifiedTime !== op.baseModifiedTime
+        );
+        const md5Changed = Boolean(
+            op.baseMd5Checksum && remote.md5Checksum && remote.md5Checksum !== op.baseMd5Checksum
+        );
+
+        let diverged = timeChanged || md5Changed;
+        let remoteHtmlForDiff = null;
+        let localHtmlForDiff = null;
+
+        if (!isSensitive && !isSensitiveContent(remoteStored)) {
+            const remoteContent = remote.appProperties && remote.appProperties.FileType
+                ? remoteStored
+                : parseNote(remoteStored).content;
+            const localContent = op.contentHtml ?? "";
+            const [remoteHash, localHash] = await Promise.all([
+                sha256Hex(remoteContent),
+                sha256Hex(localContent),
+            ]);
+            if (remoteHash === localHash) {
+                // Cloud already has identical content; drop redundant outbox op cleanly.
+                await removeOfflineOutboxOp(opId);
+                flushedCount++;
+                continue;
+            }
+            if (op.baseContentHash) {
+                diverged = remoteHash !== op.baseContentHash;
+            }
+            remoteHtmlForDiff = remoteContent;
+            localHtmlForDiff = localContent;
+        } else if (
+            isSensitive &&
+            isSensitiveContent(remoteStored) &&
+            current &&
+            current.id === remote.id &&
+            current.notePassword
+        ) {
+            try {
+                remoteHtmlForDiff = decryptData(unwrapSensitive(remoteStored), current.notePassword);
+                localHtmlForDiff = decryptData(unwrapSensitive(op.sealedContent), current.notePassword);
+            } catch (_) {
+                remoteHtmlForDiff = null;
+                localHtmlForDiff = null;
+            }
+        }
+
+        if (!diverged) {
+            await withStatus(`Syncing "${remote.name}"...`, () =>
+                upsertTextFile(remote.name, localCipher, state.folders.entries, {
+                    update: { ...baseMeta, DateTimeModified: stamp },
+                })
+            );
+            await removeOfflineOutboxOp(opId);
+            flushedCount++;
+            continue;
+        }
+
+        // Remote note diverged while offline -> open conflict resolution diff modal.
+        const resolution = await showOutboxConflictModal({
+            noteName: remote.name || op.name,
+            remoteHtml: remoteHtmlForDiff,
+            localHtml: localHtmlForDiff,
+            remoteModifiedTime: remote.modifiedTime,
+            localUpdatedAt: op.updatedAt,
+            isSensitive,
+        });
+
+        if (resolution === "local") {
+            await withStatus(`Updating "${remote.name}"...`, () =>
+                upsertTextFile(remote.name, localCipher, state.folders.entries, {
+                    update: { ...baseMeta, DateTimeModified: stamp },
+                })
+            );
+        } else if (resolution === "copy") {
+            const copyName = pickUniqueCopyName(remote.name || op.name);
+            await withStatus(`Saving "${copyName}"...`, () =>
+                upsertTextFile(copyName, localCipher, state.folders.entries, {
+                    create: { ...baseMeta, DateTimeCreated: stamp, DateTimeModified: stamp },
+                    update: { ...baseMeta, DateTimeModified: stamp },
+                })
+            );
+        }
+        // "cloud": leave Drive note untouched and drop local op.
+        await removeOfflineOutboxOp(opId);
+        flushedCount++;
+    }
+
+    return { openId: nextOpenId, openName: nextOpenName, flushedCount };
+}
+
 async function onConnectAndSync() {
     if (state.mode !== "offline" || connecting) return;
+    if (current && editMode && (await hasUnsavedChanges())) {
+        if (!(await confirmLeaveIfDirty("You have unsaved offline changes. Save to the offline outbox before syncing?"))) {
+            return;
+        }
+    }
     connecting = true;
+    const acctKey = state.activeAccountKey;
     try {
         // 1. Obtain Google OAuth token hinted with the offline vault's account.
         let token;
@@ -2430,7 +2960,7 @@ async function onConnectAndSync() {
         let driveConfigCipher = null;
         let driveSettingsCipher = null;
         try {
-            meta = await getTrustedDeviceMeta();
+            meta = await getTrustedDeviceMeta(acctKey);
             await withStatus("Verifying vault...", async () => {
                 configFiles = await findChildren(state.folders.config, CONFIG_FILE_NAME);
                 const settingsFile = await findChild(state.folders.config, SETTINGS_FILE_NAME);
@@ -2452,7 +2982,7 @@ async function onConnectAndSync() {
         }
 
         if (!configFiles || configFiles.length === 0 || !driveConfigCipher) {
-            await forgetDevice().catch(() => {});
+            await forgetDevice(acctKey).catch(() => {});
             await showAlert(
                 "Your eNotesMgr configuration file was not found on Google Drive. This device's offline cache has been cleared — please sign in again.",
                 "Vault not found"
@@ -2468,7 +2998,7 @@ async function onConnectAndSync() {
             try {
                 driveSettings = JSON.parse(decryptData(driveSettingsCipher, filePassword()));
             } catch (_) {
-                await forgetDevice().catch(() => {});
+                await forgetDevice(acctKey).catch(() => {});
                 await showAlert(
                     "Your vault encryption key changed on Google Drive. Please sign in again.",
                     "Encryption key changed"
@@ -2483,7 +3013,7 @@ async function onConnectAndSync() {
         const driveEpoch = typeof driveSettings?.device_epoch === "number" ? driveSettings.device_epoch : 0;
         const localEpoch = meta && typeof meta.deviceEpoch === "number" ? meta.deviceEpoch : 0;
         if (driveEpoch > localEpoch) {
-            await forgetDevice().catch(() => {});
+            await forgetDevice(acctKey).catch(() => {});
             await showAlert(
                 "This device was revoked from another session. Offline data on this device has been cleared.",
                 "Device revoked"
@@ -2523,7 +3053,7 @@ async function onConnectAndSync() {
                     continue;
                 }
                 if (remoteConfig.file_password !== filePassword()) {
-                    await forgetDevice().catch(() => {});
+                    await forgetDevice(acctKey).catch(() => {});
                     await showAlert(
                         "Your vault encryption key changed on Google Drive. Please sign in again.",
                         "Encryption key changed"
@@ -2566,10 +3096,10 @@ async function onConnectAndSync() {
                         digits: totpDigits,
                     });
                     if (valid) {
-                        await resetFailedTotpAttempts().catch(() => {});
+                        await resetFailedTotpAttempts(acctKey).catch(() => {});
                         return { ok: true };
                     }
-                    const res = await recordFailedTotpAttempt().catch(() => ({ attempts: 0, lockedOut: false }));
+                    const res = await recordFailedTotpAttempt(acctKey).catch(() => ({ attempts: 0, lockedOut: false }));
                     if (res.lockedOut) {
                         lockedOut = true;
                         return { abort: true };
@@ -2596,17 +3126,37 @@ async function onConnectAndSync() {
             state.totpVerified = true;
         }
 
-        // 5. Sync from Drive, switch to online mode, update theme/UI, and refresh open view.
+        // 5. Flush encrypted offline edit outbox BEFORE pulling fresh state from Drive.
         const effectiveSettings = driveSettings || state.settingsJson;
-        const prevOpenId = current ? current.id : null;
-        const prevOpenName = current ? current.name : "";
+        let prevOpenId = current ? current.id : null;
+        let prevOpenName = current ? current.name : "";
         const prevOpenSensitive = current ? Boolean(current.sensitive) : false;
         const prevOpenCached = current ? current.cached !== false : true;
 
         try {
+            const flushResult = await flushOfflineOutboxBeforeSync({
+                fp: filePassword(),
+                acctKey,
+                openId: prevOpenId,
+                openName: prevOpenName,
+            });
+            prevOpenId = flushResult.openId;
+            prevOpenName = flushResult.openName;
+        } catch (flushErr) {
+            console.error("Offline outbox flush failed", flushErr);
+            state.accessToken = null;
+            state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => state.pendingOutboxCount);
+            updateOfflineBar();
+            await showAlert("Could not upload your pending offline edits. Staying in offline mode.", "Sync failed");
+            return;
+        }
+
+        // 6. Sync from Drive, switch to online mode, update theme/UI, and refresh open view.
+        try {
             await withStatus("Syncing with Google Drive...", async () => {
                 const remoteEntries = await listChildrenForSync(state.folders.entries);
                 await syncVaultFromDrive({
+                    accountKey: acctKey,
                     filePassword: filePassword(),
                     configCipher: driveConfigCipher,
                     settingsCipher: driveSettingsCipher,
@@ -2628,7 +3178,10 @@ async function onConnectAndSync() {
 
         state.mode = "online";
         state.trustedDevice = true;
+        state.activeAccountKey = acctKey;
         state.settingsJson = effectiveSettings;
+        state.offlineOutboxEnabled = Boolean(effectiveSettings && effectiveSettings.offline_edit_outbox);
+        state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
         state.lastSyncAt = Date.now();
         applyTheme();
         applyNoteFontSize();
@@ -2787,6 +3340,7 @@ function formatDateTime(value) {
 
 function updateButtons() {
     const isOffline = state.mode === "offline";
+    const offlineWritable = canOfflineWrite();
     const isDummy = !current;
     const isMedia = Boolean(current && isMediaType(current.meta));
     const showRichTools = !isDummy && !isMedia && !(isOffline && current.cached === false);
@@ -2811,17 +3365,30 @@ function updateButtons() {
     if (!tbRefresh) return;
 
     if (isOffline) {
-        tbNew.disabled = true;
+        tbNew.disabled = !offlineWritable;
+        tbNewSensitive.disabled = !offlineWritable;
         tbUpload.disabled = true;
-        tbNewSensitive.disabled = true;
         tbUploadSensitive.disabled = true;
-        tbSave.disabled = true;
         tbRename.disabled = true;
         tbDelete.disabled = true;
+        if (offlineWritable) {
+            tbUpload.title = "Available online";
+            tbUploadSensitive.title = "Available online";
+            tbRename.title = "Available online";
+            tbDelete.title = "Available online";
+            tbSave.disabled = isDummy || isMedia || current.cached === false || !editMode;
+        } else {
+            tbSave.disabled = true;
+        }
         tbRefresh.disabled = isDummy;
         tbDownload.disabled = isDummy || current.cached === false;
         return;
     }
+
+    tbUpload.title = "Upload";
+    tbUploadSensitive.title = "Upload a file as a SENSITIVE note (protected by an extra password of its own)";
+    tbRename.title = "Rename the current note";
+    tbDelete.title = "Delete the current note";
 
     tbNew.disabled = false;
     tbUpload.disabled = false;
@@ -4060,6 +4627,7 @@ async function persistSettingsJson(nextSettings, { silent = false } = {}) {
     if (state.trustedDevice && isLocalVaultSupported()) {
         try {
             await cacheUpdatedSettings({
+                accountKey: state.activeAccountKey,
                 filePassword: filePassword(),
                 settingsCipher: cipher,
                 settingsJson: cleaned,
@@ -4909,9 +5477,9 @@ async function runRamContentSearch(query, onProgress) {
                     if (typeof onProgress === "function") onProgress({ done: i + 1, total: candidates.length });
                     continue;
                 }
-                cipher = await readCachedEntryCipher(e.localKey);
+                cipher = await readCachedEntryCipher(e.localKey, state.activeAccountKey);
             } else if (e.cached && e.localKey) {
-                cipher = await readCachedEntryCipher(e.localKey);
+                cipher = await readCachedEntryCipher(e.localKey, state.activeAccountKey);
             } else {
                 cipher = await downloadText(e.id);
             }
@@ -5770,9 +6338,9 @@ async function collectNormalNoteTextsForBacklinks({ excludeId = null, cacheOnly 
             let cipher = null;
             if (state.mode === "offline") {
                 if (e.cached === false || !e.localKey) continue;
-                cipher = await readCachedEntryCipher(e.localKey);
+                cipher = await readCachedEntryCipher(e.localKey, state.activeAccountKey);
             } else if (e.cached && e.localKey) {
-                cipher = await readCachedEntryCipher(e.localKey);
+                cipher = await readCachedEntryCipher(e.localKey, state.activeAccountKey);
             } else if (!cacheOnly) {
                 cipher = await downloadText(e.id);
             }

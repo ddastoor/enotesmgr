@@ -1,16 +1,23 @@
-// Encrypted offline read-only local vault backed by IndexedDB.
+// Encrypted offline local vault backed by IndexedDB (v3).
 // Security invariants:
-// - device_meta["primary"] NEVER stores plaintext note names, note metadata, or OAuth tokens.
-// - vault_manifest["primary"] holds only a single ciphertext blob encrypted with file_password
+// - device_meta[accountKey] NEVER stores plaintext note names, note metadata, or OAuth tokens.
+// - vault_manifest[accountKey] holds only a single ciphertext blob encrypted with file_password
 //   via encryptVerified(), containing note names, appProperties, sync metadata, and localKey UUIDs.
-// - vault_entries[localKey] stores Drive base64 ciphertext verbatim; sensitive notes stay double-encrypted.
-// - device_key["primary"] holds a non-extractable AES-256-GCM WebCrypto CryptoKey used to wrap
-//   device_meta configCipher/settingsCipher and vault_manifest cipher at rest.
+// - vault_entries[localKey] stores Drive base64 ciphertext verbatim tagged with accountKey
+//   (untagged v2 entries belong to "primary"); sensitive notes stay double-encrypted.
+// - device_key[accountKey] holds a per-account non-extractable AES-256-GCM WebCrypto CryptoKey
+//   used to wrap device_meta configCipher/settingsCipher, vault_manifest cipher, webauthn_keys
+//   records, and offline_outbox cipher blobs at rest.
+// - vault_prefs["prefs"] tracks { activeAccountKey: "primary" | "acct:<uuid>" }.
+// - webauthn_keys[accountKey] holds per-account passkey PRF records wrapped with device_key[accountKey].
+// - offline_outbox[opId] holds queued offline note create/update ops encrypted with file_password
+//   AND wrapped with device_key[accountKey] (zero plaintext in IndexedDB).
 
 import { encryptVerified, decryptData } from "../crypto/crypto.js";
 
 export const DB_NAME = "enotesmgr-vault";
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
+export const DEFAULT_ACCOUNT_KEY = "primary";
 export const DEFAULT_OFFLINE_MAX_FILE_MB = 25;
 export const MAX_OFFLINE_FILE_BYTES = DEFAULT_OFFLINE_MAX_FILE_MB * 1024 * 1024;
 export const DEFAULT_OFFLINE_TTL_DAYS = 30;
@@ -21,14 +28,36 @@ const STORE_META = "device_meta";
 const STORE_MANIFEST = "vault_manifest";
 const STORE_ENTRIES = "vault_entries";
 const STORE_KEY = "device_key";
-const PRIMARY_KEY = "primary";
+const STORE_PREFS = "vault_prefs";
+const STORE_WEBAUTHN = "webauthn_keys";
+const STORE_OUTBOX = "offline_outbox";
+const PREFS_KEY = "prefs";
+const OUTBOX_ACCOUNT_INDEX = "by_account";
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 
+let lastOutboxSeq = 0;
+
 function utf8ByteLength(str) {
     return utf8Encoder.encode(str).byteLength;
+}
+
+function normalizeAccountKey(accountKey) {
+    if (typeof accountKey === "string" && accountKey.trim()) {
+        return accountKey.trim();
+    }
+    return DEFAULT_ACCOUNT_KEY;
+}
+
+function isEntryOwnedByAccount(rec, accountKey) {
+    if (!rec || typeof rec !== "object") return false;
+    const owner =
+        typeof rec.accountKey === "string" && rec.accountKey.trim()
+            ? rec.accountKey.trim()
+            : DEFAULT_ACCOUNT_KEY;
+    return owner === accountKey;
 }
 
 export function resolveMaxOfflineFileMb(settingsJson) {
@@ -139,6 +168,18 @@ function openDb() {
             if (!db.objectStoreNames.contains(STORE_KEY)) {
                 db.createObjectStore(STORE_KEY);
             }
+            if (!db.objectStoreNames.contains(STORE_PREFS)) {
+                db.createObjectStore(STORE_PREFS);
+            }
+            if (!db.objectStoreNames.contains(STORE_WEBAUTHN)) {
+                db.createObjectStore(STORE_WEBAUTHN);
+            }
+            if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
+                const outboxStore = db.createObjectStore(STORE_OUTBOX, { keyPath: "opId" });
+                if (outboxStore && typeof outboxStore.createIndex === "function") {
+                    outboxStore.createIndex(OUTBOX_ACCOUNT_INDEX, "accountKey", { unique: false });
+                }
+            }
         };
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error || new Error("Failed to open local vault database"));
@@ -179,6 +220,172 @@ async function runTx(storeNames, mode, fn) {
     });
 }
 
+async function getAllStoreEntries(store) {
+    const keys = await reqToPromise(store.getAllKeys());
+    if (!Array.isArray(keys) || keys.length === 0) return [];
+    const values = await Promise.all(keys.map((key) => reqToPromise(store.get(key))));
+    return keys.map((key, idx) => ({ key, value: values[idx] }));
+}
+
+async function getAllStoreValues(store) {
+    if (typeof store.getAll === "function") {
+        const vals = await reqToPromise(store.getAll());
+        return Array.isArray(vals) ? vals : [];
+    }
+    const keys = await reqToPromise(store.getAllKeys());
+    if (!Array.isArray(keys) || keys.length === 0) return [];
+    return Promise.all(keys.map((key) => reqToPromise(store.get(key))));
+}
+
+async function getOutboxRecordsForAccount(store, accountKey) {
+    const acctKey = normalizeAccountKey(accountKey);
+    if (
+        typeof store.index === "function" &&
+        store.indexNames &&
+        typeof store.indexNames.contains === "function" &&
+        store.indexNames.contains(OUTBOX_ACCOUNT_INDEX)
+    ) {
+        const idx = store.index(OUTBOX_ACCOUNT_INDEX);
+        if (idx && typeof idx.getAll === "function") {
+            const rows = await reqToPromise(idx.getAll(acctKey));
+            return Array.isArray(rows) ? rows.filter(Boolean) : [];
+        }
+    }
+    const all = await getAllStoreValues(store);
+    return all.filter((rec) => rec && rec.accountKey === acctKey);
+}
+
+// ---- Multi-account preference helpers --------------------------------------
+
+async function readActiveAccountKey(db) {
+    if (!db.objectStoreNames.contains(STORE_PREFS)) return DEFAULT_ACCOUNT_KEY;
+    const tx = db.transaction(STORE_PREFS, "readonly");
+    const done = txDone(tx);
+    const rec = await reqToPromise(tx.objectStore(STORE_PREFS).get(PREFS_KEY));
+    await done;
+    if (rec && typeof rec.activeAccountKey === "string" && rec.activeAccountKey.trim()) {
+        return rec.activeAccountKey.trim();
+    }
+    return DEFAULT_ACCOUNT_KEY;
+}
+
+async function writeActiveAccountKey(db, accountKey) {
+    if (!db.objectStoreNames.contains(STORE_PREFS)) return;
+    const key = normalizeAccountKey(accountKey);
+    const tx = db.transaction(STORE_PREFS, "readwrite");
+    const done = txDone(tx);
+    tx.objectStore(STORE_PREFS).put({ activeAccountKey: key }, PREFS_KEY);
+    await done;
+}
+
+async function resolveAccountKey(db, accountKey) {
+    if (typeof accountKey === "string" && accountKey.trim()) {
+        return accountKey.trim();
+    }
+    return readActiveAccountKey(db);
+}
+
+export async function getActiveAccountKey() {
+    if (!isLocalVaultSupported()) return DEFAULT_ACCOUNT_KEY;
+    return withDb((db) => readActiveAccountKey(db));
+}
+
+export async function setActiveAccountKey(accountKey) {
+    const key = normalizeAccountKey(accountKey);
+    if (!isLocalVaultSupported()) return key;
+    await withDb((db) => writeActiveAccountKey(db, key));
+    return key;
+}
+
+export async function resolveAccountKeyForEmail(email) {
+    if (!isLocalVaultSupported()) return DEFAULT_ACCOUNT_KEY;
+    return withDb(async (db) => {
+        const tx = db.transaction(STORE_META, "readonly");
+        const done = txDone(tx);
+        const all = await getAllStoreEntries(tx.objectStore(STORE_META));
+        await done;
+
+        if (typeof email === "string" && email.trim()) {
+            for (const { key, value } of all) {
+                if (value && sameEmail(value.accountEmail, email)) {
+                    return key;
+                }
+            }
+        }
+        if (all.length === 0) {
+            return DEFAULT_ACCOUNT_KEY;
+        }
+        return `acct:${generateLocalKey()}`;
+    });
+}
+
+export async function listTrustedAccounts() {
+    if (!isLocalVaultSupported()) return [];
+    return withDb(async (db) => {
+        const activeKey = await readActiveAccountKey(db);
+        const hasWebAuthnStore = db.objectStoreNames.contains(STORE_WEBAUTHN);
+        const hasOutboxStore = db.objectStoreNames.contains(STORE_OUTBOX);
+        const readStores = [STORE_META];
+        if (hasWebAuthnStore) readStores.push(STORE_WEBAUTHN);
+        if (hasOutboxStore) readStores.push(STORE_OUTBOX);
+
+        const tx = db.transaction(readStores, "readonly");
+        const done = txDone(tx);
+        const metaEntries = await getAllStoreEntries(tx.objectStore(STORE_META));
+        const webauthnKeys = hasWebAuthnStore
+            ? new Set(await reqToPromise(tx.objectStore(STORE_WEBAUTHN).getAllKeys()))
+            : new Set();
+        const outboxRecs = hasOutboxStore
+            ? await getAllStoreValues(tx.objectStore(STORE_OUTBOX))
+            : [];
+        await done;
+
+        const outboxCounts = new Map();
+        for (const rec of outboxRecs) {
+            if (!rec || typeof rec.accountKey !== "string") continue;
+            outboxCounts.set(rec.accountKey, (outboxCounts.get(rec.accountKey) || 0) + 1);
+        }
+
+        const accounts = [];
+        for (const { key, value } of metaEntries) {
+            if (!value || typeof value !== "object") continue;
+            accounts.push({
+                accountKey: key,
+                accountEmail: value.accountEmail ?? null,
+                username: value.username ?? null,
+                fullName: value.fullName ?? null,
+                lastSyncAt: typeof value.lastSyncAt === "number" ? value.lastSyncAt : null,
+                totpEnabledHint: Boolean(value.totpEnabledHint),
+                ttlDays:
+                    typeof value.ttlDays === "number" && Number.isFinite(value.ttlDays) && value.ttlDays >= 0
+                        ? value.ttlDays
+                        : DEFAULT_OFFLINE_TTL_DAYS,
+                maxFileMb:
+                    typeof value.maxFileMb === "number" && Number.isFinite(value.maxFileMb) && value.maxFileMb >= 0
+                        ? value.maxFileMb
+                        : DEFAULT_OFFLINE_MAX_FILE_MB,
+                offlineOutboxEnabled: Boolean(value.offlineOutboxEnabled),
+                hasWebAuthn: webauthnKeys.has(key),
+                pendingOutboxCount: outboxCounts.get(key) || 0,
+            });
+        }
+
+        accounts.sort((a, b) => {
+            const aActive = a.accountKey === activeKey ? 0 : 1;
+            const bActive = b.accountKey === activeKey ? 0 : 1;
+            if (aActive !== bActive) return aActive - bActive;
+            const aPrimary = a.accountKey === DEFAULT_ACCOUNT_KEY ? 0 : 1;
+            const bPrimary = b.accountKey === DEFAULT_ACCOUNT_KEY ? 0 : 1;
+            if (aPrimary !== bPrimary) return aPrimary - bPrimary;
+            const timeDiff = (b.lastSyncAt || 0) - (a.lastSyncAt || 0);
+            if (timeDiff !== 0) return timeDiff;
+            return a.accountKey.localeCompare(b.accountKey);
+        });
+
+        return accounts;
+    });
+}
+
 // ---- Non-extractable WebCrypto AES-GCM device wrapping key -----------------
 
 function hasSubtleCrypto() {
@@ -210,23 +417,25 @@ function base64ToBytes(b64) {
     return out;
 }
 
-async function getExistingDeviceWrapKey(db) {
+async function getExistingDeviceWrapKey(db, accountKey = DEFAULT_ACCOUNT_KEY) {
     if (!db.objectStoreNames.contains(STORE_KEY)) return null;
+    const acctKey = normalizeAccountKey(accountKey);
     const tx = db.transaction(STORE_KEY, "readonly");
     const done = txDone(tx);
-    const key = await reqToPromise(tx.objectStore(STORE_KEY).get(PRIMARY_KEY));
+    const key = await reqToPromise(tx.objectStore(STORE_KEY).get(acctKey));
     await done;
     return key || null;
 }
 
-let keyInitPromise = null;
+const keyInitPromises = new Map();
 
-async function getOrCreateDeviceWrapKey(db) {
-    if (keyInitPromise) {
-        return keyInitPromise;
+async function getOrCreateDeviceWrapKey(db, accountKey = DEFAULT_ACCOUNT_KEY) {
+    const acctKey = normalizeAccountKey(accountKey);
+    if (keyInitPromises.has(acctKey)) {
+        return keyInitPromises.get(acctKey);
     }
     const p = (async () => {
-        const existing = await getExistingDeviceWrapKey(db);
+        const existing = await getExistingDeviceWrapKey(db, acctKey);
         if (existing) return existing;
         const key = await globalThis.crypto.subtle.generateKey(
             { name: "AES-GCM", length: 256 },
@@ -235,27 +444,27 @@ async function getOrCreateDeviceWrapKey(db) {
         );
         const tx = db.transaction(STORE_KEY, "readwrite");
         const done = txDone(tx);
-        tx.objectStore(STORE_KEY).put(key, PRIMARY_KEY);
+        tx.objectStore(STORE_KEY).put(key, acctKey);
         await done;
         return key;
     })();
-    keyInitPromise = p;
+    keyInitPromises.set(acctKey, p);
     try {
         return await p;
     } finally {
-        if (keyInitPromise === p) {
-            keyInitPromise = null;
+        if (keyInitPromises.get(acctKey) === p) {
+            keyInitPromises.delete(acctKey);
         }
     }
 }
 
-async function wrapLocalBlob(db, text) {
+async function wrapLocalBlob(db, text, accountKey = DEFAULT_ACCOUNT_KEY) {
     if (text == null) return null;
-    if (!hasSubtleCrypto()) return text;
+    if (!hasSubtleCrypto() || !db.objectStoreNames.contains(STORE_KEY)) return text;
     if (typeof text !== "string") {
         throw new Error("wrapLocalBlob expects a string");
     }
-    const key = await getOrCreateDeviceWrapKey(db);
+    const key = await getOrCreateDeviceWrapKey(db, accountKey);
     const iv = new Uint8Array(12);
     globalThis.crypto.getRandomValues(iv);
     const ctBuf = await globalThis.crypto.subtle.encrypt(
@@ -271,7 +480,7 @@ async function wrapLocalBlob(db, text) {
     };
 }
 
-async function unwrapLocalBlob(db, blob) {
+async function unwrapLocalBlob(db, blob, accountKey = DEFAULT_ACCOUNT_KEY) {
     if (blob == null) return null;
     if (typeof blob === "string") return blob;
     if (typeof blob === "object" && blob.wrapped === true) {
@@ -281,7 +490,7 @@ async function unwrapLocalBlob(db, blob) {
         if (typeof blob.iv !== "string" || typeof blob.ct !== "string") {
             throw new Error("Corrupted wrapped local vault blob");
         }
-        const key = await getExistingDeviceWrapKey(db);
+        const key = await getExistingDeviceWrapKey(db, accountKey);
         if (!key) {
             throw new Error("Missing device wrapping key");
         }
@@ -297,22 +506,23 @@ async function unwrapLocalBlob(db, blob) {
     throw new Error("Invalid local vault blob format");
 }
 
-async function readRawDeviceMeta(db) {
+async function readRawDeviceMeta(db, accountKey) {
+    const acctKey = await resolveAccountKey(db, accountKey);
     const tx = db.transaction(STORE_META, "readonly");
     const done = txDone(tx);
-    const rec = await reqToPromise(tx.objectStore(STORE_META).get(PRIMARY_KEY));
+    const rec = await reqToPromise(tx.objectStore(STORE_META).get(acctKey));
     await done;
     return rec || null;
 }
 
-async function wrapMetaBlobs(db, record) {
+async function wrapMetaBlobs(db, record, accountKey = DEFAULT_ACCOUNT_KEY) {
     const configCipher =
         typeof record.configCipher === "string"
-            ? await wrapLocalBlob(db, record.configCipher)
+            ? await wrapLocalBlob(db, record.configCipher, accountKey)
             : record.configCipher ?? null;
     const settingsCipher =
         typeof record.settingsCipher === "string"
-            ? await wrapLocalBlob(db, record.settingsCipher)
+            ? await wrapLocalBlob(db, record.settingsCipher, accountKey)
             : record.settingsCipher ?? null;
     return {
         ...record,
@@ -332,6 +542,7 @@ function buildDeviceMetaRecord({
     failedMasterAttempts,
     failedTotpAttempts,
     totpEnabledHint,
+    offlineOutboxEnabled,
     configCipher,
     settingsCipher,
     updatedAt,
@@ -354,13 +565,16 @@ function buildDeviceMetaRecord({
             typeof deviceEpoch === "number" && Number.isFinite(deviceEpoch) && deviceEpoch >= 0
                 ? deviceEpoch
                 : 0,
-        failedMasterAttempts: Number.isInteger(failedMasterAttempts) && failedMasterAttempts >= 0
-            ? failedMasterAttempts
-            : 0,
-        failedTotpAttempts: Number.isInteger(failedTotpAttempts) && failedTotpAttempts >= 0
-            ? failedTotpAttempts
-            : 0,
+        failedMasterAttempts:
+            Number.isInteger(failedMasterAttempts) && failedMasterAttempts >= 0
+                ? failedMasterAttempts
+                : 0,
+        failedTotpAttempts:
+            Number.isInteger(failedTotpAttempts) && failedTotpAttempts >= 0
+                ? failedTotpAttempts
+                : 0,
         totpEnabledHint: Boolean(totpEnabledHint),
+        offlineOutboxEnabled: Boolean(offlineOutboxEnabled),
         configCipher: configCipher ?? null,
         settingsCipher: settingsCipher ?? null,
         updatedAt: typeof updatedAt === "number" ? updatedAt : Date.now(),
@@ -376,27 +590,54 @@ function sameEmail(a, b) {
     );
 }
 
-export async function getTrustedDeviceMeta() {
+export async function getTrustedDeviceMeta(accountKey) {
     if (!isLocalVaultSupported()) return null;
     return withDb(async (db) => {
-        const raw = await readRawDeviceMeta(db);
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const raw = await readRawDeviceMeta(db, acctKey);
         if (!raw) return null;
-        const configCipher = await unwrapLocalBlob(db, raw.configCipher);
-        const settingsCipher = await unwrapLocalBlob(db, raw.settingsCipher);
+        const configCipher = await unwrapLocalBlob(db, raw.configCipher, acctKey);
+        const settingsCipher = await unwrapLocalBlob(db, raw.settingsCipher, acctKey);
         return {
             ...raw,
+            accountKey: acctKey,
             deviceEpoch: typeof raw.deviceEpoch === "number" ? raw.deviceEpoch : 0,
             maxFileMb:
                 typeof raw.maxFileMb === "number" && Number.isFinite(raw.maxFileMb) && raw.maxFileMb >= 0
                     ? raw.maxFileMb
                     : DEFAULT_OFFLINE_MAX_FILE_MB,
+            offlineOutboxEnabled: Boolean(raw.offlineOutboxEnabled),
             configCipher,
             settingsCipher,
         };
     });
 }
 
-export async function getCachedVaultStats() {
+export async function hasTrustedVault(accountKey) {
+    if (!isLocalVaultSupported()) return false;
+    return withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const raw = await readRawDeviceMeta(db, acctKey);
+        return Boolean(raw && raw.configCipher);
+    });
+}
+
+export async function isDeviceEpochRevoked(remoteEpochOrSettings, accountKey) {
+    if (!isLocalVaultSupported()) return false;
+    const remoteEpoch =
+        typeof remoteEpochOrSettings === "number" && Number.isFinite(remoteEpochOrSettings)
+            ? remoteEpochOrSettings
+            : typeof remoteEpochOrSettings?.device_epoch === "number" &&
+                Number.isFinite(remoteEpochOrSettings.device_epoch)
+                ? remoteEpochOrSettings.device_epoch
+                : 0;
+    const raw = await withDb((db) => readRawDeviceMeta(db, accountKey));
+    if (!raw) return false;
+    const localEpoch = typeof raw.deviceEpoch === "number" ? raw.deviceEpoch : 0;
+    return remoteEpoch > localEpoch;
+}
+
+export async function getCachedVaultStats(accountKey) {
     if (!isLocalVaultSupported()) {
         return {
             trusted: false,
@@ -409,23 +650,18 @@ export async function getCachedVaultStats() {
         };
     }
     return withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
         const tx = db.transaction([STORE_META, STORE_ENTRIES], "readonly");
         const done = txDone(tx);
-        const metaReq = reqToPromise(tx.objectStore(STORE_META).get(PRIMARY_KEY));
-        const entriesStore = tx.objectStore(STORE_ENTRIES);
-        const entriesReq =
-            typeof entriesStore.getAll === "function"
-                ? reqToPromise(entriesStore.getAll())
-                : reqToPromise(entriesStore.getAllKeys()).then((keys) =>
-                      Promise.all((keys || []).map((key) => reqToPromise(entriesStore.get(key))))
-                  );
+        const metaReq = reqToPromise(tx.objectStore(STORE_META).get(acctKey));
+        const entriesReq = getAllStoreValues(tx.objectStore(STORE_ENTRIES));
         const [meta, entries] = await Promise.all([metaReq, entriesReq]);
         await done;
 
         let cachedEntryCount = 0;
         let totalBytes = 0;
         for (const rec of entries || []) {
-            if (!rec) continue;
+            if (!rec || !isEntryOwnedByAccount(rec, acctKey)) continue;
             cachedEntryCount++;
             if (typeof rec.cipher === "string") {
                 totalBytes += utf8ByteLength(rec.cipher);
@@ -434,6 +670,7 @@ export async function getCachedVaultStats() {
 
         return {
             trusted: Boolean(meta),
+            accountKey: acctKey,
             lastSyncAt: meta && typeof meta.lastSyncAt === "number" ? meta.lastSyncAt : null,
             ttlDays:
                 meta && typeof meta.ttlDays === "number" && Number.isFinite(meta.ttlDays) && meta.ttlDays >= 0
@@ -444,16 +681,33 @@ export async function getCachedVaultStats() {
                     ? meta.maxFileMb
                     : DEFAULT_OFFLINE_MAX_FILE_MB,
             deviceEpoch: meta && typeof meta.deviceEpoch === "number" ? meta.deviceEpoch : 0,
+            offlineOutboxEnabled: Boolean(meta && meta.offlineOutboxEnabled),
             cachedEntryCount,
             totalBytes,
         };
     });
 }
 
-export async function isDeviceTrustedFor(email) {
+export async function isDeviceTrustedFor(email, accountKey) {
     if (typeof email !== "string" || !email.trim()) return false;
-    const meta = await getTrustedDeviceMeta();
-    return Boolean(meta && meta.configCipher && sameEmail(meta.accountEmail, email));
+    if (!isLocalVaultSupported()) return false;
+    if (typeof accountKey === "string" && accountKey.trim()) {
+        const meta = await getTrustedDeviceMeta(accountKey.trim());
+        return Boolean(meta && meta.configCipher && sameEmail(meta.accountEmail, email));
+    }
+    return withDb(async (db) => {
+        const tx = db.transaction(STORE_META, "readonly");
+        const done = txDone(tx);
+        const all = await getAllStoreEntries(tx.objectStore(STORE_META));
+        await done;
+        for (const { key, value } of all) {
+            if (value && sameEmail(value.accountEmail, email) && value.configCipher) {
+                const cfg = await unwrapLocalBlob(db, value.configCipher, key).catch(() => null);
+                if (cfg) return true;
+            }
+        }
+        return false;
+    });
 }
 
 export function isTrustedVaultExpired(meta, nowMs = Date.now()) {
@@ -467,13 +721,98 @@ export function isTrustedVaultExpired(meta, nowMs = Date.now()) {
     return nowMs - meta.lastSyncAt > ttlDays * MS_PER_DAY;
 }
 
-export async function forgetDevice() {
+async function purgeAccountStores(db, acctKey) {
+    const hasKeyStore = db.objectStoreNames.contains(STORE_KEY);
+    const hasWebAuthnStore = db.objectStoreNames.contains(STORE_WEBAUTHN);
+    const hasOutboxStore = db.objectStoreNames.contains(STORE_OUTBOX);
+
+    const entryKeysToDelete = [];
+    const outboxIdsToDelete = [];
+    {
+        const readStores = [STORE_ENTRIES];
+        if (hasOutboxStore) readStores.push(STORE_OUTBOX);
+        const rtx = db.transaction(readStores, "readonly");
+        const rdone = txDone(rtx);
+        const entries = await getAllStoreValues(rtx.objectStore(STORE_ENTRIES));
+        for (const rec of entries) {
+            if (rec && rec.localKey && isEntryOwnedByAccount(rec, acctKey)) {
+                entryKeysToDelete.push(rec.localKey);
+            }
+        }
+        if (hasOutboxStore) {
+            const outboxRecs = await getOutboxRecordsForAccount(rtx.objectStore(STORE_OUTBOX), acctKey);
+            for (const op of outboxRecs) {
+                if (op && op.opId) outboxIdsToDelete.push(op.opId);
+            }
+        }
+        await rdone;
+    }
+
+    const writeStores = [STORE_META, STORE_MANIFEST, STORE_ENTRIES];
+    if (hasKeyStore) writeStores.push(STORE_KEY);
+    if (hasWebAuthnStore) writeStores.push(STORE_WEBAUTHN);
+    if (hasOutboxStore) writeStores.push(STORE_OUTBOX);
+
+    const wtx = db.transaction(writeStores, "readwrite");
+    const wdone = txDone(wtx);
+    wtx.objectStore(STORE_META).delete(acctKey);
+    wtx.objectStore(STORE_MANIFEST).delete(acctKey);
+    if (hasKeyStore) {
+        wtx.objectStore(STORE_KEY).delete(acctKey);
+    }
+    if (hasWebAuthnStore) {
+        wtx.objectStore(STORE_WEBAUTHN).delete(acctKey);
+    }
+    const entriesStore = wtx.objectStore(STORE_ENTRIES);
+    for (const localKey of entryKeysToDelete) {
+        entriesStore.delete(localKey);
+    }
+    if (hasOutboxStore) {
+        const outboxStore = wtx.objectStore(STORE_OUTBOX);
+        for (const opId of outboxIdsToDelete) {
+            outboxStore.delete(opId);
+        }
+    }
+    await wdone;
+}
+
+export async function forgetDevice(accountKey) {
+    if (!isLocalVaultSupported()) return;
+    await withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const activeKey = await readActiveAccountKey(db);
+
+        await purgeAccountStores(db, acctKey);
+
+        if (db.objectStoreNames.contains(STORE_PREFS) && activeKey === acctKey) {
+            const mtx = db.transaction(STORE_META, "readonly");
+            const mdone = txDone(mtx);
+            const remaining = await getAllStoreEntries(mtx.objectStore(STORE_META));
+            await mdone;
+
+            let nextActive = DEFAULT_ACCOUNT_KEY;
+            if (remaining.length > 0) {
+                const hasPrimary = remaining.some((r) => r.key === DEFAULT_ACCOUNT_KEY);
+                if (hasPrimary) {
+                    nextActive = DEFAULT_ACCOUNT_KEY;
+                } else {
+                    remaining.sort((a, b) => (b.value?.lastSyncAt || 0) - (a.value?.lastSyncAt || 0));
+                    nextActive = remaining[0].key;
+                }
+            }
+            await writeActiveAccountKey(db, nextActive);
+        }
+    });
+}
+
+export async function forgetAllDevices() {
     if (!isLocalVaultSupported()) return;
     await withDb(async (db) => {
         const storeNames = [STORE_META, STORE_MANIFEST, STORE_ENTRIES];
-        if (db.objectStoreNames.contains(STORE_KEY)) {
-            storeNames.push(STORE_KEY);
-        }
+        if (db.objectStoreNames.contains(STORE_KEY)) storeNames.push(STORE_KEY);
+        if (db.objectStoreNames.contains(STORE_PREFS)) storeNames.push(STORE_PREFS);
+        if (db.objectStoreNames.contains(STORE_WEBAUTHN)) storeNames.push(STORE_WEBAUTHN);
+        if (db.objectStoreNames.contains(STORE_OUTBOX)) storeNames.push(STORE_OUTBOX);
         const tx = db.transaction(storeNames, "readwrite");
         const done = txDone(tx);
         for (const name of storeNames) {
@@ -483,14 +822,19 @@ export async function forgetDevice() {
     });
 }
 
-export async function recordFailedMasterAttempt() {
+export async function recordFailedMasterAttempt(accountKey) {
     if (!isLocalVaultSupported()) return { attempts: 0, wiped: false };
-    const raw = await withDb((db) => readRawDeviceMeta(db));
+    const resolved = await withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const raw = await readRawDeviceMeta(db, acctKey);
+        return { acctKey, raw };
+    });
+    const { acctKey, raw } = resolved;
     if (!raw) return { attempts: 0, wiped: false };
     const attempts =
         (Number.isInteger(raw.failedMasterAttempts) ? raw.failedMasterAttempts : 0) + 1;
     if (attempts >= MAX_FAILED_MASTER_ATTEMPTS) {
-        await forgetDevice();
+        await forgetDevice(acctKey);
         return { attempts, wiped: true };
     }
     const updated = buildDeviceMetaRecord({
@@ -499,14 +843,17 @@ export async function recordFailedMasterAttempt() {
         updatedAt: Date.now(),
     });
     await runTx(STORE_META, "readwrite", (tx) => {
-        tx.objectStore(STORE_META).put(updated, PRIMARY_KEY);
+        tx.objectStore(STORE_META).put(updated, acctKey);
     });
     return { attempts, wiped: false };
 }
 
-export async function resetFailedMasterAttempts() {
+export async function resetFailedMasterAttempts(accountKey) {
     if (!isLocalVaultSupported()) return;
-    const raw = await withDb((db) => readRawDeviceMeta(db));
+    const { acctKey, raw } = await withDb(async (db) => {
+        const key = await resolveAccountKey(db, accountKey);
+        return { acctKey: key, raw: await readRawDeviceMeta(db, key) };
+    });
     if (!raw || raw.failedMasterAttempts === 0) return;
     const updated = buildDeviceMetaRecord({
         ...raw,
@@ -514,13 +861,16 @@ export async function resetFailedMasterAttempts() {
         updatedAt: Date.now(),
     });
     await runTx(STORE_META, "readwrite", (tx) => {
-        tx.objectStore(STORE_META).put(updated, PRIMARY_KEY);
+        tx.objectStore(STORE_META).put(updated, acctKey);
     });
 }
 
-export async function recordFailedTotpAttempt() {
+export async function recordFailedTotpAttempt(accountKey) {
     if (!isLocalVaultSupported()) return { attempts: 0, lockedOut: false };
-    const raw = await withDb((db) => readRawDeviceMeta(db));
+    const { acctKey, raw } = await withDb(async (db) => {
+        const key = await resolveAccountKey(db, accountKey);
+        return { acctKey: key, raw: await readRawDeviceMeta(db, key) };
+    });
     if (!raw) return { attempts: 0, lockedOut: false };
     const attempts =
         (Number.isInteger(raw.failedTotpAttempts) ? raw.failedTotpAttempts : 0) + 1;
@@ -530,14 +880,17 @@ export async function recordFailedTotpAttempt() {
         updatedAt: Date.now(),
     });
     await runTx(STORE_META, "readwrite", (tx) => {
-        tx.objectStore(STORE_META).put(updated, PRIMARY_KEY);
+        tx.objectStore(STORE_META).put(updated, acctKey);
     });
     return { attempts, lockedOut: attempts >= MAX_FAILED_TOTP_ATTEMPTS };
 }
 
-export async function resetFailedTotpAttempts() {
+export async function resetFailedTotpAttempts(accountKey) {
     if (!isLocalVaultSupported()) return;
-    const raw = await withDb((db) => readRawDeviceMeta(db));
+    const { acctKey, raw } = await withDb(async (db) => {
+        const key = await resolveAccountKey(db, accountKey);
+        return { acctKey: key, raw: await readRawDeviceMeta(db, key) };
+    });
     if (!raw || raw.failedTotpAttempts === 0) return;
     const updated = buildDeviceMetaRecord({
         ...raw,
@@ -545,7 +898,25 @@ export async function resetFailedTotpAttempts() {
         updatedAt: Date.now(),
     });
     await runTx(STORE_META, "readwrite", (tx) => {
-        tx.objectStore(STORE_META).put(updated, PRIMARY_KEY);
+        tx.objectStore(STORE_META).put(updated, acctKey);
+    });
+}
+
+export async function resetFailedAttempts(accountKey) {
+    if (!isLocalVaultSupported()) return;
+    const { acctKey, raw } = await withDb(async (db) => {
+        const key = await resolveAccountKey(db, accountKey);
+        return { acctKey: key, raw: await readRawDeviceMeta(db, key) };
+    });
+    if (!raw || (raw.failedMasterAttempts === 0 && raw.failedTotpAttempts === 0)) return;
+    const updated = buildDeviceMetaRecord({
+        ...raw,
+        failedMasterAttempts: 0,
+        failedTotpAttempts: 0,
+        updatedAt: Date.now(),
+    });
+    await runTx(STORE_META, "readwrite", (tx) => {
+        tx.objectStore(STORE_META).put(updated, acctKey);
     });
 }
 
@@ -555,14 +926,21 @@ export async function saveTrustedConfigAndSettings({
     fullName,
     configCipher,
     settingsCipher,
+    settingsJson,
     ttlDays,
     maxFileMb,
     deviceEpoch,
     totpEnabled,
+    offlineOutboxEnabled,
     lastSyncAt,
+    accountKey,
 }) {
     const now = Date.now();
-    const existing = await getTrustedDeviceMeta().catch(() => null);
+    const acctKey =
+        typeof accountKey === "string" && accountKey.trim()
+            ? accountKey.trim()
+            : await getActiveAccountKey();
+    const existing = await getTrustedDeviceMeta(acctKey).catch(() => null);
     const sameAccount = Boolean(existing && sameEmail(existing.accountEmail, accountEmail));
     const record = buildDeviceMetaRecord({
         accountEmail: accountEmail ?? (sameAccount ? existing.accountEmail : null),
@@ -598,6 +976,12 @@ export async function saveTrustedConfigAndSettings({
             typeof totpEnabled === "boolean"
                 ? totpEnabled
                 : Boolean(sameAccount && existing.totpEnabledHint),
+        offlineOutboxEnabled:
+            typeof offlineOutboxEnabled === "boolean"
+                ? offlineOutboxEnabled
+                : settingsJson !== undefined && settingsJson !== null
+                    ? Boolean(settingsJson.offline_edit_outbox)
+                    : Boolean(sameAccount && existing.offlineOutboxEnabled),
         configCipher: configCipher ?? (sameAccount ? existing.configCipher : null),
         settingsCipher:
             settingsCipher !== undefined
@@ -608,13 +992,13 @@ export async function saveTrustedConfigAndSettings({
         updatedAt: now,
     });
     await withDb(async (db) => {
-        const storedRecord = await wrapMetaBlobs(db, record);
+        const storedRecord = await wrapMetaBlobs(db, record, acctKey);
         const tx = db.transaction(STORE_META, "readwrite");
         const done = txDone(tx);
-        tx.objectStore(STORE_META).put(storedRecord, PRIMARY_KEY);
+        tx.objectStore(STORE_META).put(storedRecord, acctKey);
         await done;
     });
-    return record;
+    return { ...record, accountKey: acctKey };
 }
 
 function normalizeManifest(manifest) {
@@ -626,40 +1010,46 @@ function normalizeManifest(manifest) {
     };
 }
 
-export async function readDecryptedManifest(filePassword) {
+export async function readDecryptedManifest(filePassword, accountKey) {
     if (!isLocalVaultSupported()) return null;
     const cipherStr = await withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
         const tx = db.transaction(STORE_MANIFEST, "readonly");
         const done = txDone(tx);
-        const rec = await reqToPromise(tx.objectStore(STORE_MANIFEST).get(PRIMARY_KEY));
+        const rec = await reqToPromise(tx.objectStore(STORE_MANIFEST).get(acctKey));
         await done;
         if (!rec || rec.cipher == null) return null;
-        return unwrapLocalBlob(db, rec.cipher);
+        return unwrapLocalBlob(db, rec.cipher, acctKey);
     });
     if (typeof cipherStr !== "string") return null;
     const plain = decryptData(cipherStr, filePassword);
     return normalizeManifest(JSON.parse(plain));
 }
 
-export async function writeEncryptedManifest(manifest, filePassword) {
+export async function writeEncryptedManifest(manifest, filePassword, accountKey) {
     const payload = normalizeManifest(manifest);
     const cipher = encryptVerified(JSON.stringify(payload), filePassword);
     await withDb(async (db) => {
-        const wrappedCipher = await wrapLocalBlob(db, cipher);
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const wrappedCipher = await wrapLocalBlob(db, cipher, acctKey);
         const tx = db.transaction(STORE_MANIFEST, "readwrite");
         const done = txDone(tx);
-        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedCipher }, PRIMARY_KEY);
+        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedCipher }, acctKey);
         await done;
     });
     return payload;
 }
 
-export async function readCachedEntryCipher(localKey) {
+export async function readCachedEntryCipher(localKey, accountKey) {
     if (!localKey || typeof localKey !== "string" || !isLocalVaultSupported()) return null;
     const rec = await runTx(STORE_ENTRIES, "readonly", (tx) =>
         reqToPromise(tx.objectStore(STORE_ENTRIES).get(localKey))
     );
-    return rec && typeof rec.cipher === "string" ? rec.cipher : null;
+    if (!rec || typeof rec.cipher !== "string") return null;
+    if (typeof accountKey === "string" && accountKey.trim()) {
+        if (!isEntryOwnedByAccount(rec, accountKey.trim())) return null;
+    }
+    return rec.cipher;
 }
 
 function isCacheEntryUnchanged(prev, curr) {
@@ -673,16 +1063,27 @@ function isCacheEntryUnchanged(prev, curr) {
     return true;
 }
 
-async function getAllStoredEntryKeys() {
-    const keys = await runTx(STORE_ENTRIES, "readonly", (tx) =>
-        reqToPromise(tx.objectStore(STORE_ENTRIES).getAllKeys())
-    );
-    return new Set(keys);
+async function getStoredEntryKeysForAccount(accountKey) {
+    const acctKey = normalizeAccountKey(accountKey);
+    return withDb(async (db) => {
+        const tx = db.transaction(STORE_ENTRIES, "readonly");
+        const done = txDone(tx);
+        const entries = await getAllStoreValues(tx.objectStore(STORE_ENTRIES));
+        await done;
+        const keys = new Set();
+        for (const rec of entries) {
+            if (rec && rec.localKey && isEntryOwnedByAccount(rec, acctKey)) {
+                keys.add(rec.localKey);
+            }
+        }
+        return keys;
+    });
 }
 
-async function putSingleEntry(localKey, cipher) {
+async function putSingleEntry(localKey, cipher, accountKey = DEFAULT_ACCOUNT_KEY) {
+    const acctKey = normalizeAccountKey(accountKey);
     await runTx(STORE_ENTRIES, "readwrite", (tx) => {
-        tx.objectStore(STORE_ENTRIES).put({ localKey, cipher });
+        tx.objectStore(STORE_ENTRIES).put({ localKey, cipher, accountKey: acctKey });
     });
 }
 
@@ -699,14 +1100,22 @@ export async function syncVaultFromDrive({
     onProgress,
     totpEnabled,
     maxFileBytes,
+    accountKey,
 }) {
-    const existingMeta = await withDb((db) => readRawDeviceMeta(db));
+    const { acctKey, existingMeta } = await withDb(async (db) => {
+        const key = await resolveAccountKey(db, accountKey);
+        return { acctKey: key, existingMeta: await readRawDeviceMeta(db, key) };
+    });
+
     const switchedAccount = Boolean(
-        existingMeta && existingMeta.accountEmail && accountEmail &&
+        existingMeta &&
+        existingMeta.accountEmail &&
+        accountEmail &&
         !sameEmail(existingMeta.accountEmail, accountEmail)
     );
     if (switchedAccount) {
-        await forgetDevice();
+        // Only purge this specific accountKey slot; never touch other accounts' vaults.
+        await withDb((db) => purgeAccountStores(db, acctKey));
     }
 
     const effectiveMaxBytes = resolveEffectiveMaxFileBytes({
@@ -718,7 +1127,7 @@ export async function syncVaultFromDrive({
     let prevManifest = null;
     if (!switchedAccount) {
         try {
-            prevManifest = await readDecryptedManifest(filePassword);
+            prevManifest = await readDecryptedManifest(filePassword, acctKey);
         } catch (_) {
             prevManifest = null;
         }
@@ -731,7 +1140,8 @@ export async function syncVaultFromDrive({
         }
     }
 
-    const existingKeys = await getAllStoredEntryKeys();
+    // Only collect localKeys owned by acctKey (untagged v2 entries belong to "primary").
+    const existingKeys = await getStoredEntryKeysForAccount(acctKey);
     const list = Array.isArray(entriesList) ? entriesList : [];
     const newEntries = [];
     const keptLocalKeys = new Set();
@@ -812,7 +1222,7 @@ export async function syncVaultFromDrive({
         // Write under a fresh localKey before committing the new manifest so an
         // interrupted sync never corrupts entries referenced by the prior manifest.
         const localKey = generateLocalKey();
-        await putSingleEntry(localKey, cipher);
+        await putSingleEntry(localKey, cipher, acctKey);
         keptLocalKeys.add(localKey);
         syncedCount++;
         newEntries.push({
@@ -843,6 +1253,12 @@ export async function syncVaultFromDrive({
                 : DEFAULT_OFFLINE_MAX_FILE_MB;
     const deviceEpoch =
         typeof settingsJson?.device_epoch === "number" ? settingsJson.device_epoch : 0;
+    const offlineOutboxEnabled =
+        settingsJson !== undefined && settingsJson !== null
+            ? Boolean(settingsJson.offline_edit_outbox)
+            : !switchedAccount && existingMeta
+                ? Boolean(existingMeta.offlineOutboxEnabled)
+                : false;
 
     const manifest = normalizeManifest({
         schemaVersion: 1,
@@ -863,12 +1279,13 @@ export async function syncVaultFromDrive({
         failedMasterAttempts: 0,
         failedTotpAttempts: 0,
         totpEnabledHint: resolvedTotp,
+        offlineOutboxEnabled,
         configCipher,
         settingsCipher: settingsCipher ?? null,
         updatedAt: now,
     });
 
-    // Count deleted notes from prior manifest and remove every unreferenced localKey from IDB.
+    // Count deleted notes from prior manifest and remove ONLY unreferenced localKeys owned by acctKey.
     let removedCount = 0;
     for (const [prevId] of prevById) {
         if (!currentIds.has(prevId)) removedCount++;
@@ -880,28 +1297,38 @@ export async function syncVaultFromDrive({
     }
 
     await withDb(async (db) => {
-        const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher);
-        const storedMeta = await wrapMetaBlobs(db, metaRecord);
+        const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher, acctKey);
+        const storedMeta = await wrapMetaBlobs(db, metaRecord, acctKey);
         const tx = db.transaction([STORE_META, STORE_MANIFEST, STORE_ENTRIES], "readwrite");
         const done = txDone(tx);
         const entriesStore = tx.objectStore(STORE_ENTRIES);
         for (const staleKey of keysToDelete) {
             entriesStore.delete(staleKey);
         }
-        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, PRIMARY_KEY);
-        tx.objectStore(STORE_META).put(storedMeta, PRIMARY_KEY);
+        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
+        tx.objectStore(STORE_META).put(storedMeta, acctKey);
         await done;
     });
 
-    return { manifest, syncedCount, skippedLargeCount, removedCount };
+    return { manifest, syncedCount, skippedLargeCount, removedCount, accountKey: acctKey };
 }
 
-export async function cacheUpsertedNote({ filePassword, entry, cipher, settingsJson, maxFileBytes }) {
+export async function cacheUpsertedNote({
+    filePassword,
+    entry,
+    cipher,
+    settingsJson,
+    maxFileBytes,
+    accountKey,
+}) {
     if (!isLocalVaultSupported() || !entry || !entry.id) return null;
-    const rawMeta = await withDb((db) => readRawDeviceMeta(db));
+    const { acctKey, rawMeta } = await withDb(async (db) => {
+        const key = await resolveAccountKey(db, accountKey);
+        return { acctKey: key, rawMeta: await readRawDeviceMeta(db, key) };
+    });
     if (!rawMeta) return null;
 
-    let manifest = await readDecryptedManifest(filePassword);
+    let manifest = await readDecryptedManifest(filePassword, acctKey);
     const now = Date.now();
     if (!manifest) {
         manifest = normalizeManifest({
@@ -960,29 +1387,32 @@ export async function cacheUpsertedNote({ filePassword, entry, cipher, settingsJ
     const nextMeta = buildDeviceMetaRecord({ ...rawMeta, lastSyncAt: now, updatedAt: now });
 
     await withDb(async (db) => {
-        const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher);
-        const storedMeta = await wrapMetaBlobs(db, nextMeta);
+        const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher, acctKey);
+        const storedMeta = await wrapMetaBlobs(db, nextMeta, acctKey);
         const tx = db.transaction([STORE_META, STORE_MANIFEST, STORE_ENTRIES], "readwrite");
         const done = txDone(tx);
         const entriesStore = tx.objectStore(STORE_ENTRIES);
         if (tooLarge) {
             if (oldLocalKey) entriesStore.delete(oldLocalKey);
         } else {
-            entriesStore.put({ localKey: newLocalKey, cipher });
+            entriesStore.put({ localKey: newLocalKey, cipher, accountKey: acctKey });
         }
-        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, PRIMARY_KEY);
-        tx.objectStore(STORE_META).put(storedMeta, PRIMARY_KEY);
+        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
+        tx.objectStore(STORE_META).put(storedMeta, acctKey);
         await done;
     });
 
     return updatedEntry;
 }
 
-export async function cacheRenamedNote({ filePassword, id, name }) {
+export async function cacheRenamedNote({ filePassword, id, name, accountKey }) {
     if (!isLocalVaultSupported() || !id) return null;
-    const rawMeta = await withDb((db) => readRawDeviceMeta(db));
+    const { acctKey, rawMeta } = await withDb(async (db) => {
+        const key = await resolveAccountKey(db, accountKey);
+        return { acctKey: key, rawMeta: await readRawDeviceMeta(db, key) };
+    });
     if (!rawMeta) return null;
-    const manifest = await readDecryptedManifest(filePassword);
+    const manifest = await readDecryptedManifest(filePassword, acctKey);
     if (!manifest) return null;
 
     const idx = manifest.entries.findIndex((e) => e && e.id === id);
@@ -1002,23 +1432,26 @@ export async function cacheRenamedNote({ filePassword, id, name }) {
     const nextMeta = buildDeviceMetaRecord({ ...rawMeta, lastSyncAt: now, updatedAt: now });
 
     await withDb(async (db) => {
-        const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher);
-        const storedMeta = await wrapMetaBlobs(db, nextMeta);
+        const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher, acctKey);
+        const storedMeta = await wrapMetaBlobs(db, nextMeta, acctKey);
         const tx = db.transaction([STORE_META, STORE_MANIFEST], "readwrite");
         const done = txDone(tx);
-        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, PRIMARY_KEY);
-        tx.objectStore(STORE_META).put(storedMeta, PRIMARY_KEY);
+        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
+        tx.objectStore(STORE_META).put(storedMeta, acctKey);
         await done;
     });
 
     return updatedEntry;
 }
 
-export async function cacheDeletedNote({ filePassword, id }) {
+export async function cacheDeletedNote({ filePassword, id, accountKey }) {
     if (!isLocalVaultSupported() || !id) return false;
-    const rawMeta = await withDb((db) => readRawDeviceMeta(db));
+    const { acctKey, rawMeta } = await withDb(async (db) => {
+        const key = await resolveAccountKey(db, accountKey);
+        return { acctKey: key, rawMeta: await readRawDeviceMeta(db, key) };
+    });
     if (!rawMeta) return false;
-    const manifest = await readDecryptedManifest(filePassword);
+    const manifest = await readDecryptedManifest(filePassword, acctKey);
     if (!manifest) return false;
 
     const idx = manifest.entries.findIndex((e) => e && e.id === id);
@@ -1037,15 +1470,15 @@ export async function cacheDeletedNote({ filePassword, id }) {
     const nextMeta = buildDeviceMetaRecord({ ...rawMeta, lastSyncAt: now, updatedAt: now });
 
     await withDb(async (db) => {
-        const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher);
-        const storedMeta = await wrapMetaBlobs(db, nextMeta);
+        const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher, acctKey);
+        const storedMeta = await wrapMetaBlobs(db, nextMeta, acctKey);
         const tx = db.transaction([STORE_META, STORE_MANIFEST, STORE_ENTRIES], "readwrite");
         const done = txDone(tx);
         if (removedLocalKey) {
             tx.objectStore(STORE_ENTRIES).delete(removedLocalKey);
         }
-        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, PRIMARY_KEY);
-        tx.objectStore(STORE_META).put(storedMeta, PRIMARY_KEY);
+        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
+        tx.objectStore(STORE_META).put(storedMeta, acctKey);
         await done;
     });
 
@@ -1057,9 +1490,14 @@ export async function cacheUpdatedSettings({
     settingsCipher,
     settingsJson,
     totpEnabled,
+    accountKey,
 }) {
     if (!isLocalVaultSupported()) return null;
-    const meta = await getTrustedDeviceMeta();
+    const acctKey =
+        typeof accountKey === "string" && accountKey.trim()
+            ? accountKey.trim()
+            : await getActiveAccountKey();
+    const meta = await getTrustedDeviceMeta(acctKey);
     if (!meta) return null;
 
     const now = Date.now();
@@ -1071,10 +1509,14 @@ export async function cacheUpdatedSettings({
             ? settingsJson.device_epoch
             : meta.deviceEpoch;
     const resolvedTotp = resolveTotpEnabled(totpEnabled, settingsJson, meta.totpEnabledHint);
+    const offlineOutboxEnabled =
+        settingsJson !== undefined && settingsJson !== null
+            ? Boolean(settingsJson.offline_edit_outbox)
+            : Boolean(meta.offlineOutboxEnabled);
 
     let manifestCipher = null;
     if (filePassword) {
-        const manifest = await readDecryptedManifest(filePassword);
+        const manifest = await readDecryptedManifest(filePassword, acctKey);
         if (manifest) {
             const nextManifest = normalizeManifest({
                 ...manifest,
@@ -1092,26 +1534,27 @@ export async function cacheUpdatedSettings({
         maxFileMb,
         deviceEpoch,
         totpEnabledHint: resolvedTotp,
+        offlineOutboxEnabled,
         lastSyncAt: now,
         updatedAt: now,
     });
 
     await withDb(async (db) => {
         const wrappedManifestCipher = manifestCipher
-            ? await wrapLocalBlob(db, manifestCipher)
+            ? await wrapLocalBlob(db, manifestCipher, acctKey)
             : null;
-        const storedMeta = await wrapMetaBlobs(db, nextMeta);
+        const storedMeta = await wrapMetaBlobs(db, nextMeta, acctKey);
         const stores = wrappedManifestCipher ? [STORE_META, STORE_MANIFEST] : [STORE_META];
         const tx = db.transaction(stores, "readwrite");
         const done = txDone(tx);
         if (wrappedManifestCipher) {
-            tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, PRIMARY_KEY);
+            tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
         }
-        tx.objectStore(STORE_META).put(storedMeta, PRIMARY_KEY);
+        tx.objectStore(STORE_META).put(storedMeta, acctKey);
         await done;
     });
 
-    return nextMeta;
+    return { ...nextMeta, accountKey: acctKey };
 }
 
 export async function cacheUpdatedConfig({
@@ -1120,9 +1563,14 @@ export async function cacheUpdatedConfig({
     settingsCipher,
     settingsJson,
     totpEnabled,
+    accountKey,
 }) {
     if (!isLocalVaultSupported()) return null;
-    const meta = await getTrustedDeviceMeta();
+    const acctKey =
+        typeof accountKey === "string" && accountKey.trim()
+            ? accountKey.trim()
+            : await getActiveAccountKey();
+    const meta = await getTrustedDeviceMeta(acctKey);
     if (!meta) return null;
 
     const now = Date.now();
@@ -1135,10 +1583,14 @@ export async function cacheUpdatedConfig({
             ? settingsJson.device_epoch
             : meta.deviceEpoch;
     const resolvedTotp = resolveTotpEnabled(totpEnabled, settingsJson, meta.totpEnabledHint);
+    const offlineOutboxEnabled =
+        settingsJson !== undefined && settingsJson !== null
+            ? Boolean(settingsJson.offline_edit_outbox)
+            : Boolean(meta.offlineOutboxEnabled);
 
     let manifestCipher = null;
     if (filePassword) {
-        const manifest = await readDecryptedManifest(filePassword);
+        const manifest = await readDecryptedManifest(filePassword, acctKey);
         if (manifest) {
             const nextManifest = normalizeManifest({
                 ...manifest,
@@ -1157,24 +1609,331 @@ export async function cacheUpdatedConfig({
         maxFileMb,
         deviceEpoch,
         totpEnabledHint: resolvedTotp,
+        offlineOutboxEnabled,
         lastSyncAt: now,
         updatedAt: now,
     });
 
     await withDb(async (db) => {
         const wrappedManifestCipher = manifestCipher
-            ? await wrapLocalBlob(db, manifestCipher)
+            ? await wrapLocalBlob(db, manifestCipher, acctKey)
             : null;
-        const storedMeta = await wrapMetaBlobs(db, nextMeta);
+        const storedMeta = await wrapMetaBlobs(db, nextMeta, acctKey);
         const stores = wrappedManifestCipher ? [STORE_META, STORE_MANIFEST] : [STORE_META];
         const tx = db.transaction(stores, "readwrite");
         const done = txDone(tx);
         if (wrappedManifestCipher) {
-            tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, PRIMARY_KEY);
+            tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
         }
-        tx.objectStore(STORE_META).put(storedMeta, PRIMARY_KEY);
+        tx.objectStore(STORE_META).put(storedMeta, acctKey);
         await done;
     });
 
-    return nextMeta;
+    return { ...nextMeta, accountKey: acctKey };
+}
+
+// ---- Encrypted Offline Edit Outbox CRUD (Bonus B) --------------------------
+
+export async function enqueueOfflineOutboxOp(op, filePassword, accountKey) {
+    if (!isLocalVaultSupported()) {
+        throw new Error("IndexedDB is not supported in this environment");
+    }
+    if (!op || typeof op !== "object") {
+        throw new Error("enqueueOfflineOutboxOp requires an operation object");
+    }
+    if (op.type !== "create" && op.type !== "update") {
+        throw new Error(`Unsupported offline outbox operation type: ${op.type}`);
+    }
+    if (typeof filePassword !== "string" || !filePassword.length) {
+        throw new Error("enqueueOfflineOutboxOp requires filePassword");
+    }
+
+    const { acctKey, rawMeta } = await withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
+            throw new Error("Offline outbox store is unavailable (database upgrade required)");
+        }
+        const key = await resolveAccountKey(db, accountKey);
+        return { acctKey: key, rawMeta: await readRawDeviceMeta(db, key) };
+    });
+
+    const now = Date.now();
+    const opId = generateLocalKey();
+    const updatedAt = typeof op.updatedAt === "number" ? op.updatedAt : now;
+    const targetId = op.targetId || op.tempId || `offline-${opId}`;
+
+    const normalizedOp = {
+        type: op.type,
+        targetId,
+        ...(op.tempId !== undefined ? { tempId: op.tempId } : {}),
+        name: op.name ?? "",
+        ...(op.contentHtml !== undefined ? { contentHtml: op.contentHtml } : {}),
+        ...(op.sealedContent !== undefined ? { sealedContent: op.sealedContent } : {}),
+        isSensitive: Boolean(op.isSensitive),
+        ...(op.appProperties !== undefined ? { appProperties: op.appProperties } : {}),
+        ...(op.baseModifiedTime !== undefined ? { baseModifiedTime: op.baseModifiedTime } : {}),
+        ...(op.baseMd5Checksum !== undefined ? { baseMd5Checksum: op.baseMd5Checksum } : {}),
+        ...(op.baseContentHash !== undefined ? { baseContentHash: op.baseContentHash } : {}),
+        updatedAt,
+    };
+
+    // Inner encryption with file_password (same verified format as vault_manifest).
+    const opInnerCipher = encryptVerified(JSON.stringify(normalizedOp), filePassword);
+
+    // Determine note payload for immediate offline cache update (sensitive notes remain double-encrypted).
+    const noteLayerPlaintext =
+        typeof normalizedOp.sealedContent === "string" && normalizedOp.sealedContent.length > 0
+            ? normalizedOp.sealedContent
+            : typeof normalizedOp.contentHtml === "string"
+                ? normalizedOp.contentHtml
+                : null;
+    const entryCipher =
+        noteLayerPlaintext !== null ? encryptVerified(noteLayerPlaintext, filePassword) : null;
+
+    // Read existing manifest (let decryption error propagate if filePassword is wrong).
+    let manifest = await readDecryptedManifest(filePassword, acctKey);
+    if (!manifest) {
+        manifest = normalizeManifest({
+            schemaVersion: 1,
+            syncedAt: now,
+            totpEnabled: Boolean(rawMeta && rawMeta.totpEnabledHint),
+            entries: [],
+        });
+    }
+
+    let idx = manifest.entries.findIndex((e) => e && e.id === targetId);
+    if (idx < 0 && normalizedOp.tempId) {
+        idx = manifest.entries.findIndex((e) => e && e.id === normalizedOp.tempId);
+    }
+    const existing = idx >= 0 ? manifest.entries[idx] : null;
+    const localKey =
+        entryCipher !== null
+            ? (existing && existing.localKey ? existing.localKey : generateLocalKey())
+            : (existing ? existing.localKey : null);
+
+    const updatedEntry = {
+        id: targetId,
+        name: op.name !== undefined ? op.name : (existing ? existing.name : ""),
+        appProperties:
+            op.appProperties !== undefined
+                ? op.appProperties
+                : existing
+                    ? existing.appProperties
+                    : { FileType: "note" },
+        modifiedTime: new Date(updatedAt).toISOString(),
+        size: entryCipher !== null ? utf8ByteLength(entryCipher) : (existing ? existing.size : 0),
+        md5Checksum: existing ? existing.md5Checksum : null,
+        cached: entryCipher !== null ? true : Boolean(existing && existing.cached),
+        skipReason: entryCipher !== null ? null : (existing ? existing.skipReason : null),
+        localKey,
+        pendingOfflineSync: true,
+    };
+
+    const nextEntries = manifest.entries.slice();
+    if (idx >= 0) nextEntries[idx] = updatedEntry;
+    else nextEntries.push(updatedEntry);
+
+    const nextManifest = normalizeManifest({
+        ...manifest,
+        entries: nextEntries,
+    });
+    const manifestCipher = encryptVerified(JSON.stringify(nextManifest), filePassword);
+
+    const seq = await withDb(async (db) => {
+        const wrappedOpCipher = await wrapLocalBlob(db, opInnerCipher, acctKey);
+        const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher, acctKey);
+
+        // Compute strictly increasing seq >= Date.now() so rapid edits preserve FIFO ordering.
+        const rtx = db.transaction(STORE_OUTBOX, "readonly");
+        const rdone = txDone(rtx);
+        const existingOps = await getOutboxRecordsForAccount(rtx.objectStore(STORE_OUTBOX), acctKey);
+        await rdone;
+        let maxSeq = lastOutboxSeq;
+        for (const rec of existingOps) {
+            if (rec && typeof rec.seq === "number" && rec.seq > maxSeq) {
+                maxSeq = rec.seq;
+            }
+        }
+        const nextSeq = now > maxSeq ? now : maxSeq + 1;
+        lastOutboxSeq = nextSeq;
+
+        const wtx = db.transaction([STORE_OUTBOX, STORE_MANIFEST, STORE_ENTRIES], "readwrite");
+        const wdone = txDone(wtx);
+        wtx.objectStore(STORE_OUTBOX).put({
+            opId,
+            accountKey: acctKey,
+            seq: nextSeq,
+            createdAt: now,
+            cipher: wrappedOpCipher,
+        });
+        wtx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
+        if (entryCipher !== null && localKey) {
+            wtx.objectStore(STORE_ENTRIES).put({
+                localKey,
+                cipher: entryCipher,
+                accountKey: acctKey,
+            });
+        }
+        await wdone;
+        return nextSeq;
+    });
+
+    return { opId, accountKey: acctKey, seq, createdAt: now, op: normalizedOp, entry: updatedEntry };
+}
+
+export async function listOfflineOutboxOps(filePassword, accountKey) {
+    if (!isLocalVaultSupported()) return [];
+    if (typeof filePassword !== "string" || !filePassword.length) {
+        throw new Error("listOfflineOutboxOps requires filePassword");
+    }
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_OUTBOX)) return [];
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const tx = db.transaction(STORE_OUTBOX, "readonly");
+        const done = txDone(tx);
+        const records = await getOutboxRecordsForAccount(tx.objectStore(STORE_OUTBOX), acctKey);
+        await done;
+
+        records.sort((a, b) => {
+            const seqDiff = (a.seq || 0) - (b.seq || 0);
+            if (seqDiff !== 0) return seqDiff;
+            const timeDiff = (a.createdAt || 0) - (b.createdAt || 0);
+            if (timeDiff !== 0) return timeDiff;
+            return String(a.opId || "").localeCompare(String(b.opId || ""));
+        });
+
+        const result = [];
+        for (const rec of records) {
+            const innerCipher = await unwrapLocalBlob(db, rec.cipher, acctKey);
+            const plain = decryptData(innerCipher, filePassword);
+            result.push({
+                opId: rec.opId,
+                seq: rec.seq,
+                createdAt: rec.createdAt,
+                op: JSON.parse(plain),
+            });
+        }
+        return result;
+    });
+}
+
+export async function countOfflineOutboxOps(accountKey) {
+    if (!isLocalVaultSupported()) return 0;
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_OUTBOX)) return 0;
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const tx = db.transaction(STORE_OUTBOX, "readonly");
+        const done = txDone(tx);
+        const records = await getOutboxRecordsForAccount(tx.objectStore(STORE_OUTBOX), acctKey);
+        await done;
+        return records.length;
+    });
+}
+
+export async function removeOfflineOutboxOp(opId) {
+    if (!isLocalVaultSupported() || !opId || typeof opId !== "string") return false;
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_OUTBOX)) return false;
+        const tx = db.transaction(STORE_OUTBOX, "readwrite");
+        const done = txDone(tx);
+        tx.objectStore(STORE_OUTBOX).delete(opId);
+        await done;
+        return true;
+    });
+}
+
+export async function clearOfflineOutbox(accountKey) {
+    if (!isLocalVaultSupported()) return 0;
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_OUTBOX)) return 0;
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const rtx = db.transaction(STORE_OUTBOX, "readonly");
+        const rdone = txDone(rtx);
+        const records = await getOutboxRecordsForAccount(rtx.objectStore(STORE_OUTBOX), acctKey);
+        await rdone;
+        if (records.length === 0) return 0;
+
+        const wtx = db.transaction(STORE_OUTBOX, "readwrite");
+        const wdone = txDone(wtx);
+        const store = wtx.objectStore(STORE_OUTBOX);
+        for (const rec of records) {
+            if (rec && rec.opId) store.delete(rec.opId);
+        }
+        await wdone;
+        return records.length;
+    });
+}
+
+// ---- WebAuthn PRF Key Record CRUD (#7) -------------------------------------
+
+export async function saveWebAuthnKeyRecord(record, accountKey) {
+    if (!isLocalVaultSupported()) {
+        throw new Error("IndexedDB is not supported in this environment");
+    }
+    if (!record || typeof record !== "object") {
+        throw new Error("saveWebAuthnKeyRecord requires a record object");
+    }
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_WEBAUTHN)) {
+            throw new Error("WebAuthn keys store is unavailable (database upgrade required)");
+        }
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const wrapped = await wrapLocalBlob(db, JSON.stringify(record), acctKey);
+        const tx = db.transaction(STORE_WEBAUTHN, "readwrite");
+        const done = txDone(tx);
+        tx.objectStore(STORE_WEBAUTHN).put(
+            {
+                schemaVersion: 1,
+                accountKey: acctKey,
+                updatedAt: Date.now(),
+                cipher: wrapped,
+            },
+            acctKey
+        );
+        await done;
+        return record;
+    });
+}
+
+export async function loadWebAuthnKeyRecord(accountKey) {
+    if (!isLocalVaultSupported()) return null;
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_WEBAUTHN)) return null;
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const tx = db.transaction(STORE_WEBAUTHN, "readonly");
+        const done = txDone(tx);
+        const raw = await reqToPromise(tx.objectStore(STORE_WEBAUTHN).get(acctKey));
+        await done;
+        if (!raw) return null;
+        if (raw.cipher != null) {
+            const jsonStr = await unwrapLocalBlob(db, raw.cipher, acctKey);
+            return JSON.parse(jsonStr);
+        }
+        return raw;
+    });
+}
+
+export async function deleteWebAuthnKeyRecord(accountKey) {
+    if (!isLocalVaultSupported()) return false;
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_WEBAUTHN)) return false;
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const tx = db.transaction(STORE_WEBAUTHN, "readwrite");
+        const done = txDone(tx);
+        tx.objectStore(STORE_WEBAUTHN).delete(acctKey);
+        await done;
+        return true;
+    });
+}
+
+export async function hasWebAuthnKeyRecord(accountKey) {
+    if (!isLocalVaultSupported()) return false;
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_WEBAUTHN)) return false;
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const tx = db.transaction(STORE_WEBAUTHN, "readonly");
+        const done = txDone(tx);
+        const raw = await reqToPromise(tx.objectStore(STORE_WEBAUTHN).get(acctKey));
+        await done;
+        return Boolean(raw);
+    });
 }

@@ -1,4 +1,4 @@
-import { navigate, logout, applyTheme, applyNoteFontSize } from "../app.js";
+import { navigate, logout, applyTheme, applyNoteFontSize, suspendSessionTimer, resumeSessionTimer } from "../app.js";
 import {
     state,
     filePassword,
@@ -18,9 +18,13 @@ import {
     listChildren,
     listChildrenForSync,
     downloadText,
+    createTextFile,
+    updateTextFile,
     upsertTextFile,
+    findTrashFolder,
+    listTrash,
 } from "../drive.js";
-import { appMetaProps } from "../lib/meta.js";
+import { nowStamp, appMetaProps } from "../lib/meta.js";
 import { encryptVerified, decryptData } from "../crypto/crypto.js";
 import {
     withStatus,
@@ -42,6 +46,9 @@ import { copySecretWithAutoClear } from "../lib/clipboard.js";
 import { validateMasterPassword } from "./setup.js";
 import {
     isLocalVaultSupported,
+    resolveAccountKeyForEmail,
+    setActiveAccountKey,
+    listTrustedAccounts,
     getTrustedDeviceMeta,
     getCachedVaultStats,
     readDecryptedManifest,
@@ -52,7 +59,24 @@ import {
     cacheUpdatedConfig,
     resolveTtlDays,
     resolveMaxOfflineFileMb,
+    saveWebAuthnKeyRecord,
+    loadWebAuthnKeyRecord,
+    deleteWebAuthnKeyRecord,
+    countOfflineOutboxOps,
 } from "../lib/localVault.js";
+import { isWebAuthnSupported, enrollWebAuthnPrf } from "../lib/webauthn.js";
+import {
+    buildEncryptedBackupPayload,
+    parseEncryptedBackupPayload,
+    verifyBackupMasterPassword,
+    planBackupRestore,
+    buildBackupFilename,
+} from "../lib/vaultBackup.js";
+import {
+    parsePasswordManagerCsv,
+    formatEntryAsNoteHtml,
+    formatCombinedEntriesAsNoteHtml,
+} from "../lib/csvImport.js";
 import { isSensitiveContent } from "../lib/sensitiveNote.js";
 import { runLocalPasswordAudit, runHibpBreachCheck } from "../lib/breachAudit.js";
 import { openRecoverySheetModal } from "./menu.js";
@@ -236,6 +260,13 @@ export function render(container) {
                             <option value="0">No limit</option>
                         </select>
                     </div>
+                    <div class="setting-row">
+                        <label class="checkbox-row">
+                            <input id="set-offline-outbox" type="checkbox" />
+                            <span>Allow encrypted offline note editing (syncs when reconnected)</span>
+                        </label>
+                        <p class="settings-hint">Queues new and edited text notes in an encrypted local outbox while offline. Conflicts are resolved with a colored line diff on Connect &amp; Sync.</p>
+                    </div>
                     <div id="set-trust-status" class="settings-status-row"></div>
                     <div class="settings-btn-row">
                         <button id="btn-trust-sync" type="button" class="btn btn-tonal"></button>
@@ -253,6 +284,23 @@ export function render(container) {
                     </div>
                 </div>
 
+                <div id="set-webauthn-section" class="settings-section">
+                    <h2 class="settings-section-title">Passkey / Fingerprint (WebAuthn PRF)</h2>
+                    <div id="webauthn-status" class="settings-status-row"></div>
+                    <div class="setting-row">
+                        <label class="field-label" for="set-webauthn-mode">Passkey Mode</label>
+                        <p class="settings-hint">Quick-Unlock lets you unlock this device's offline vault with a passkey, fingerprint, or hardware key (your Master Password always remains as fallback). Hardware 2FA requires your passkey after entering your Master Password.</p>
+                        <select id="set-webauthn-mode" class="text-input">
+                            <option value="unlock">Biometric / Passkey Quick-Unlock</option>
+                            <option value="2fa">Hardware 2FA after Master Password</option>
+                        </select>
+                    </div>
+                    <div class="settings-btn-row">
+                        <button id="btn-webauthn-enable" type="button" class="btn btn-tonal" disabled>Enable Passkey / Fingerprint</button>
+                        <button id="btn-webauthn-disable" type="button" class="btn btn-danger" hidden>Remove Passkey</button>
+                    </div>
+                </div>
+
                 <div id="set-account-security-section" class="settings-section">
                     <h2 class="settings-section-title">Account &amp; Lost-Phone Security</h2>
                     <p class="settings-hint">Change your master password at any time, print an emergency paper recovery sheet, or remotely revoke offline access on lost or stolen devices.</p>
@@ -261,6 +309,18 @@ export function render(container) {
                         <button id="btn-paper-recovery-sheet" type="button" class="btn btn-tonal">Emergency Recovery Sheet</button>
                         <button id="btn-revoke-devices" type="button" class="btn btn-danger">Lost Phone? Revoke All Trusted Devices</button>
                     </div>
+                </div>
+
+                <div id="set-backup-import-section" class="settings-section">
+                    <h2 class="settings-section-title">Encrypted Backup &amp; CSV Import</h2>
+                    <p class="settings-hint">Download or restore a full encrypted vault backup (.enotesmgr-backup.json), or import passwords from Chrome, Bitwarden, 1Password, or KeePass CSVs locally in RAM.</p>
+                    <div class="settings-btn-row">
+                        <button id="btn-backup-export" type="button" class="btn btn-tonal">Download Full Encrypted Backup</button>
+                        <button id="btn-backup-restore" type="button" class="btn btn-tonal">Restore Encrypted Backup</button>
+                        <button id="btn-csv-import" type="button" class="btn btn-tonal">Import Passwords from CSV</button>
+                    </div>
+                    <input id="backup-restore-input" type="file" accept=".json,.enotesmgr-backup.json" hidden />
+                    <input id="csv-import-input" type="file" accept=".csv,text/csv" hidden />
                 </div>
 
                 <div id="set-hygiene-section" class="settings-section">
@@ -311,15 +371,25 @@ export function render(container) {
         shoulderSurfingDefaultCheckbox: container.querySelector("#set-shoulder-surfing-default"),
         ttlSelect: container.querySelector("#set-offline-ttl"),
         offlineMaxMbSelect: container.querySelector("#set-offline-max-mb"),
+        offlineOutboxCheckbox: container.querySelector("#set-offline-outbox"),
         trustStatus: container.querySelector("#set-trust-status"),
         trustSyncBtn: container.querySelector("#btn-trust-sync"),
         forgetBtn: container.querySelector("#btn-forget-device"),
         totpStatus: container.querySelector("#set-totp-status"),
         totpEnableBtn: container.querySelector("#btn-totp-enable"),
         totpDisableBtn: container.querySelector("#btn-totp-disable"),
+        webauthnStatus: container.querySelector("#webauthn-status"),
+        webauthnModeSelect: container.querySelector("#set-webauthn-mode"),
+        webauthnEnableBtn: container.querySelector("#btn-webauthn-enable"),
+        webauthnDisableBtn: container.querySelector("#btn-webauthn-disable"),
         changeMasterPwdBtn: container.querySelector("#btn-change-master-pwd"),
         paperRecoverySheetBtn: container.querySelector("#btn-paper-recovery-sheet"),
         revokeDevicesBtn: container.querySelector("#btn-revoke-devices"),
+        backupExportBtn: container.querySelector("#btn-backup-export"),
+        backupRestoreBtn: container.querySelector("#btn-backup-restore"),
+        backupRestoreInput: container.querySelector("#backup-restore-input"),
+        csvImportBtn: container.querySelector("#btn-csv-import"),
+        csvImportInput: container.querySelector("#csv-import-input"),
         hygieneRecovery: container.querySelector("#hygiene-recovery"),
         hygieneTotp: container.querySelector("#hygiene-totp"),
         hygieneOffline: container.querySelector("#hygiene-offline"),
@@ -334,7 +404,7 @@ export function render(container) {
 
     const generation = ++loadGeneration;
 
-    const refreshHygieneUi = async ({ fetchRecovery = false, trustedForCurrent = null } = {}) => {
+    const refreshHygieneUi = async ({ fetchRecovery = false, trustedForCurrent = null, accountKey = null } = {}) => {
         if (generation !== loadGeneration || !refs.hygieneTotp.isConnected) return;
         const totpEnabled = Boolean(state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.enabled);
         refs.hygieneTotp.textContent = totpEnabled ? "Enabled" : "Not enabled";
@@ -363,7 +433,8 @@ export function render(container) {
             return;
         }
         try {
-            const stats = await getCachedVaultStats();
+            const targetKey = accountKey || state.activeAccountKey;
+            const stats = await getCachedVaultStats(targetKey);
             if (generation !== loadGeneration || !refs.hygieneOffline.isConnected) return;
             const isTrustedThisAccount = trustedForCurrent !== null
                 ? Boolean(trustedForCurrent)
@@ -394,31 +465,80 @@ export function render(container) {
         refs.hygieneTotp.textContent = enabled ? "Enabled" : "Not enabled";
     };
 
+    const refreshWebAuthnUi = async (trustedForCurrent = Boolean(state.trustedDevice), acctKey = state.activeAccountKey) => {
+        if (generation !== loadGeneration || !refs.webauthnStatus.isConnected) return;
+        const supported = isWebAuthnSupported();
+        if (!supported) {
+            refs.webauthnStatus.textContent = "Not supported in this browser";
+            refs.webauthnEnableBtn.disabled = true;
+            refs.webauthnModeSelect.disabled = true;
+            refs.webauthnDisableBtn.hidden = true;
+            return;
+        }
+        let record = null;
+        if (trustedForCurrent && vaultSupported) {
+            try {
+                record = await loadWebAuthnKeyRecord(acctKey);
+            } catch (_) {
+                record = null;
+            }
+        }
+        if (generation !== loadGeneration || !refs.webauthnStatus.isConnected) return;
+
+        if (record && record.mode === "2fa") {
+            refs.webauthnStatus.textContent = "Enabled (Hardware 2FA)";
+            refs.webauthnModeSelect.value = "2fa";
+        } else if (record && record.mode === "unlock") {
+            refs.webauthnStatus.textContent = "Enabled (Quick Unlock)";
+            refs.webauthnModeSelect.value = "unlock";
+        } else {
+            refs.webauthnStatus.textContent = "Not enabled";
+        }
+
+        const canEnroll = state.mode === "online" && Boolean(trustedForCurrent) && supported;
+        refs.webauthnEnableBtn.disabled = !canEnroll;
+        refs.webauthnEnableBtn.title = !trustedForCurrent
+            ? "Trust this device first to enable Passkey / Fingerprint unlock"
+            : "";
+        refs.webauthnModeSelect.disabled = !canEnroll;
+        refs.webauthnDisableBtn.hidden = !record;
+        refs.webauthnDisableBtn.disabled = !record;
+    };
+
     const refreshOfflineUi = async () => {
         if (!vaultSupported) {
             refs.trustStatus.textContent = "Offline storage (IndexedDB) is not available in this browser.";
             refs.trustSyncBtn.textContent = "Trust this device & Sync";
             refs.trustSyncBtn.disabled = true;
             refs.forgetBtn.hidden = true;
-            await refreshHygieneUi();
+            await refreshWebAuthnUi(false, state.activeAccountKey);
+            await refreshHygieneUi({ trustedForCurrent: false });
             return;
         }
+        let accounts = [];
+        let matchedAcct = null;
         let meta = null;
         try {
-            meta = await getTrustedDeviceMeta();
+            accounts = await listTrustedAccounts();
+            if (state.userEmail) {
+                matchedAcct = accounts.find(
+                    (a) => a.accountEmail && a.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
+                ) || null;
+            }
+            if (matchedAcct) {
+                meta = await getTrustedDeviceMeta(matchedAcct.accountKey);
+            }
         } catch (_) {}
         if (generation !== loadGeneration || !refs.trustStatus.isConnected) return;
 
-        const hasTrustedMeta = Boolean(meta && meta.configCipher);
-        const isSameAccount = Boolean(
-            hasTrustedMeta &&
-            meta.accountEmail &&
-            state.userEmail &&
-            meta.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
-        );
+        const isSameAccount = Boolean(meta && meta.configCipher);
         const trustedForCurrent = Boolean(state.trustedDevice || isSameAccount);
-        if (isSameAccount && typeof meta.lastSyncAt === "number") {
-            state.lastSyncAt = meta.lastSyncAt;
+        const effectiveAcctKey = matchedAcct ? matchedAcct.accountKey : state.activeAccountKey;
+        if (isSameAccount) {
+            state.activeAccountKey = effectiveAcctKey;
+            if (typeof meta.lastSyncAt === "number") {
+                state.lastSyncAt = meta.lastSyncAt;
+            }
         }
 
         if (trustedForCurrent) {
@@ -427,20 +547,21 @@ export function render(container) {
                 ? `Trusted on this device — last synced ${stamp}`
                 : "Trusted on this device";
             refs.trustSyncBtn.textContent = "Sync Now";
-        } else if (hasTrustedMeta && meta.accountEmail) {
-            refs.trustStatus.textContent = `Not trusted for this account (another account ${meta.accountEmail} is cached on this device).`;
+        } else if (accounts.length > 0) {
+            refs.trustStatus.textContent = `Not trusted for this account (${accounts.length} other trusted account${accounts.length === 1 ? "" : "s"} saved on this browser).`;
             refs.trustSyncBtn.textContent = "Trust this device & Sync";
         } else {
             refs.trustStatus.textContent = "Not trusted on this device";
             refs.trustSyncBtn.textContent = "Trust this device & Sync";
         }
 
-        refs.forgetBtn.hidden = !(state.trustedDevice || hasTrustedMeta);
+        refs.forgetBtn.hidden = !trustedForCurrent;
         refs.forgetBtn.disabled = false;
         if (state.mode === "offline") {
             refs.trustSyncBtn.disabled = true;
         }
-        await refreshHygieneUi({ trustedForCurrent });
+        await refreshWebAuthnUi(trustedForCurrent, effectiveAcctKey);
+        await refreshHygieneUi({ trustedForCurrent, accountKey: effectiveAcctKey });
     };
 
     // Populate fields immediately and, when online, refresh from Drive.
@@ -452,9 +573,22 @@ export function render(container) {
     refs.forgetBtn.addEventListener("click", () => onForgetDevice(refreshOfflineUi));
     refs.totpEnableBtn.addEventListener("click", () => onEnableTotp(refreshTotpUi, refreshOfflineUi));
     refs.totpDisableBtn.addEventListener("click", () => onDisableTotp(refreshTotpUi, refreshOfflineUi));
+    refs.webauthnEnableBtn.addEventListener("click", () => onEnableWebAuthn(refs, refreshOfflineUi));
+    refs.webauthnDisableBtn.addEventListener("click", () => onDisableWebAuthn(refreshOfflineUi));
     refs.changeMasterPwdBtn.addEventListener("click", () => onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi));
     refs.paperRecoverySheetBtn.addEventListener("click", () => openRecoverySheetModal());
     refs.revokeDevicesBtn.addEventListener("click", () => onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi));
+    refs.backupExportBtn.addEventListener("click", () => onBackupExport(refs));
+    refs.backupRestoreBtn.addEventListener("click", () => {
+        if (state.mode === "offline") return;
+        openSettingsFilePicker(refs.backupRestoreInput);
+    });
+    refs.backupRestoreInput.addEventListener("change", (e) => onBackupRestoreFile(e, refreshOfflineUi));
+    refs.csvImportBtn.addEventListener("click", () => {
+        if (state.mode === "offline") return;
+        openSettingsFilePicker(refs.csvImportInput);
+    });
+    refs.csvImportInput.addEventListener("change", (e) => onCsvImportFile(e, refreshOfflineUi));
     refs.auditPasswordsBtn.addEventListener("click", () => onRunLocalPasswordAudit(refs));
     refs.auditHibpBtn.addEventListener("click", () => onRunHibpBreachCheck(refs));
 
@@ -512,6 +646,8 @@ function populateFieldsFromSettings(refs, settingsObj) {
     refs.offlineMaxMbSelect.value = MAX_MB_OPTIONS.includes(maxMb)
         ? String(maxMb)
         : String(DEFAULT_OFFLINE_MAX_FILE_MB);
+
+    refs.offlineOutboxCheckbox.checked = cur.offline_edit_outbox === true;
 }
 
 async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, refreshHygieneUi) {
@@ -530,12 +666,18 @@ async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, r
         refs.shoulderSurfingDefaultCheckbox,
         refs.ttlSelect,
         refs.offlineMaxMbSelect,
+        refs.offlineOutboxCheckbox,
         refs.saveBtn,
         refs.trustSyncBtn,
         refs.totpEnableBtn,
         refs.totpDisableBtn,
+        refs.webauthnEnableBtn,
+        refs.webauthnModeSelect,
         refs.changeMasterPwdBtn,
         refs.revokeDevicesBtn,
+        refs.backupExportBtn,
+        refs.backupRestoreBtn,
+        refs.csvImportBtn,
         refs.auditHibpBtn,
     ];
 
@@ -584,6 +726,7 @@ async function onSave(refs) {
     const theme = refs.themeSelect.value === "Dark" ? "Dark" : "Light";
     const ttl = parseInt(refs.ttlSelect.value, 10);
     const maxMb = parseInt(refs.offlineMaxMbSelect.value, 10);
+    const offlineEditOutbox = Boolean(refs.offlineOutboxCheckbox.checked);
     const fontSize = FONT_SIZE_OPTIONS.includes(refs.fontSizeSelect.value) ? refs.fontSizeSelect.value : "Normal";
     const relockSec = parseInt(refs.sensitiveRelockSelect.value, 10);
     const bgLockRaw = refs.bgLockSelect.value;
@@ -610,6 +753,13 @@ async function onSave(refs) {
         delete nextSettings.offline_max_file_mb;
     } else if (Number.isInteger(maxMb) && maxMb >= 0) {
         nextSettings.offline_max_file_mb = maxMb;
+    }
+
+    // Omit offline_edit_outbox when false (default) to preserve default settings.json parity.
+    if (offlineEditOutbox) {
+        nextSettings.offline_edit_outbox = true;
+    } else {
+        delete nextSettings.offline_edit_outbox;
     }
 
     if (fontSize === "Normal" && prevSettings.note_font_size === undefined) {
@@ -684,9 +834,11 @@ async function onSave(refs) {
         });
         // Commit in-memory state ONLY after Drive write succeeds.
         state.settingsJson = nextSettings;
+        state.offlineOutboxEnabled = Boolean(nextSettings.offline_edit_outbox);
         applyTheme();
         applyNoteFontSize();
         if (state.trustedDevice && isLocalVaultSupported()) {
+            const acctKey = state.activeAccountKey;
             if (maxMbChanged) {
                 try {
                     await withStatus("Syncing offline vault...", async () => {
@@ -695,6 +847,7 @@ async function onSave(refs) {
                         const configCipher = await downloadText(cf.id);
                         const entriesList = await listChildrenForSync(state.folders.entries);
                         await syncVaultFromDrive({
+                            accountKey: acctKey,
                             filePassword: filePassword(),
                             configCipher,
                             settingsCipher: cipher,
@@ -712,6 +865,7 @@ async function onSave(refs) {
                     console.error("Failed to resync offline vault after file size limit change", syncErr);
                     try {
                         await cacheUpdatedSettings({
+                            accountKey: acctKey,
                             filePassword: filePassword(),
                             settingsCipher: cipher,
                             settingsJson: nextSettings,
@@ -724,6 +878,7 @@ async function onSave(refs) {
             } else {
                 try {
                     await cacheUpdatedSettings({
+                        accountKey: acctKey,
                         filePassword: filePassword(),
                         settingsCipher: cipher,
                         settingsJson: nextSettings,
@@ -750,23 +905,8 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
     refs.trustSyncBtn.disabled = true;
     refs.hygieneOffline.textContent = "Syncing...";
     try {
-        const existingMeta = await getTrustedDeviceMeta();
-        if (
-            existingMeta &&
-            existingMeta.accountEmail &&
-            state.userEmail &&
-            existingMeta.accountEmail.toLowerCase() !== state.userEmail.toLowerCase()
-        ) {
-            const replace = await showConfirm(
-                `This device currently stores an offline cache for ${existingMeta.accountEmail}. Replace it with ${state.userEmail}?`,
-                "Replace trusted device"
-            );
-            if (!replace) {
-                await refreshOfflineUi();
-                return;
-            }
-            await forgetDevice();
-        }
+        // Multi-account (#20): resolve an isolated per-account slot without replacing other accounts.
+        const acctKey = await resolveAccountKeyForEmail(state.userEmail);
 
         await withStatus("Syncing offline vault...", async () => {
             const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
@@ -778,6 +918,7 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
 
             const entriesList = await listChildrenForSync(state.folders.entries);
             await syncVaultFromDrive({
+                accountKey: acctKey,
                 filePassword: filePassword(),
                 configCipher,
                 settingsCipher,
@@ -791,8 +932,12 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
             });
         });
 
+        await setActiveAccountKey(acctKey);
+        state.activeAccountKey = acctKey;
         state.trustedDevice = true;
         state.lastSyncAt = Date.now();
+        state.offlineOutboxEnabled = Boolean(state.settingsJson && state.settingsJson.offline_edit_outbox);
+        state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
         await refreshOfflineUi();
         await flashStatus("Offline cache synced");
     } catch (e) {
@@ -813,8 +958,9 @@ async function onForgetDevice(refreshOfflineUi) {
     );
     if (!confirmed) return;
 
+    const acctKey = state.activeAccountKey;
     try {
-        await forgetDevice();
+        await withStatus("Forgetting device...", () => forgetDevice(acctKey));
     } catch (e) {
         console.error("Failed to forget device", e);
         await showAlert("Could not clear local offline data. Please try again.", "Error");
@@ -823,8 +969,14 @@ async function onForgetDevice(refreshOfflineUi) {
 
     state.trustedDevice = false;
     state.lastSyncAt = null;
+    state.pendingOutboxCount = 0;
     if (state.mode === "offline") {
-        logout({ forceLogin: true });
+        const remaining = await listTrustedAccounts().catch(() => []);
+        if (remaining.length > 0) {
+            logout();
+        } else {
+            logout({ forceLogin: true });
+        }
         return;
     }
     await refreshOfflineUi();
@@ -871,6 +1023,7 @@ async function onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi) {
     if (state.trustedDevice && isLocalVaultSupported()) {
         try {
             await cacheUpdatedConfig({
+                accountKey: state.activeAccountKey,
                 filePassword: filePassword(),
                 configCipher: newCipher,
             });
@@ -878,6 +1031,8 @@ async function onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi) {
         } catch (cacheErr) {
             console.error("Failed to update local offline config cache after master password change", cacheErr);
         }
+        // Remove local WebAuthn passkey record so stale credentials cannot linger after password change.
+        await deleteWebAuthnKeyRecord(state.activeAccountKey).catch(() => {});
     }
 
     await refreshOfflineUi();
@@ -918,19 +1073,25 @@ async function onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi) {
     }
 
     let isThisTrusted = Boolean(state.trustedDevice);
-    if (!isThisTrusted && isLocalVaultSupported() && state.userEmail) {
+    let targetAcctKey = state.activeAccountKey;
+    if (isLocalVaultSupported() && state.userEmail) {
         try {
-            const meta = await getTrustedDeviceMeta();
-            isThisTrusted = Boolean(
-                meta &&
-                meta.configCipher &&
-                meta.accountEmail &&
-                meta.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
+            const accounts = await listTrustedAccounts();
+            const match = accounts.find(
+                (a) => a.accountEmail && a.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
             );
+            if (match) {
+                targetAcctKey = match.accountKey;
+                const meta = await getTrustedDeviceMeta(targetAcctKey);
+                isThisTrusted = Boolean(meta && meta.configCipher);
+            }
         } catch (_) {}
     }
 
     if (isThisTrusted && isLocalVaultSupported()) {
+        // Always delete local WebAuthn passkey on device revocation so stale keys cannot linger.
+        await deleteWebAuthnKeyRecord(targetAcctKey).catch(() => {});
+
         const keepThis = await buildModal({
             title: "Keep this browser trusted?",
             body: Object.assign(document.createElement("div"), {
@@ -946,10 +1107,12 @@ async function onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi) {
         if (keepThis) {
             try {
                 await cacheUpdatedSettings({
+                    accountKey: targetAcctKey,
                     filePassword: filePassword(),
                     settingsCipher,
                     settingsJson: nextSettings,
                 });
+                state.activeAccountKey = targetAcctKey;
                 state.trustedDevice = true;
                 state.lastSyncAt = Date.now();
             } catch (cacheErr) {
@@ -957,12 +1120,13 @@ async function onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi) {
             }
         } else {
             try {
-                await forgetDevice();
+                await forgetDevice(targetAcctKey);
             } catch (forgetErr) {
                 console.error("Failed to forget current device after revocation", forgetErr);
             }
             state.trustedDevice = false;
             state.lastSyncAt = null;
+            state.pendingOutboxCount = 0;
         }
     }
 
@@ -1179,6 +1343,7 @@ async function onEnableTotp(refreshTotpUi, refreshOfflineUi) {
         if (state.trustedDevice && isLocalVaultSupported()) {
             try {
                 await cacheUpdatedSettings({
+                    accountKey: state.activeAccountKey,
                     filePassword: filePassword(),
                     settingsCipher: cipher,
                     settingsJson: nextSettings,
@@ -1250,6 +1415,7 @@ async function onDisableTotp(refreshTotpUi, refreshOfflineUi) {
         if (state.trustedDevice && isLocalVaultSupported()) {
             try {
                 await cacheUpdatedSettings({
+                    accountKey: state.activeAccountKey,
                     filePassword: filePassword(),
                     settingsCipher: cipher,
                     settingsJson: nextSettings,
@@ -1267,6 +1433,613 @@ async function onDisableTotp(refreshTotpUi, refreshOfflineUi) {
     } catch (e) {
         console.error("Failed to disable TOTP", e);
         await showAlert("Could not disable Two-Factor Auth. Please try again.", "Error");
+    }
+}
+
+// ---- WebAuthn PRF Passkey / Fingerprint / Hardware 2FA (#7) -----------------
+
+async function onEnableWebAuthn(refs, refreshOfflineUi) {
+    if (state.mode === "offline" || !state.trustedDevice || !isWebAuthnSupported()) return;
+
+    const verifiedMaster = await verifyMasterPasswordAgainstDrive("Enable Passkey / Fingerprint");
+    if (!verifiedMaster) return;
+
+    const mode = refs.webauthnModeSelect.value === "2fa" ? "2fa" : "unlock";
+    refs.webauthnEnableBtn.disabled = true;
+    try {
+        const emailBytes = new TextEncoder().encode(state.userEmail || "vault");
+        const digest = await crypto.subtle.digest("SHA-256", emailBytes);
+        const userIdBytes = new Uint8Array(digest);
+
+        let record;
+        suspendSessionTimer();
+        try {
+            record = await enrollWebAuthnPrf({
+                email: state.userEmail,
+                userIdBytes,
+                filePassword: filePassword(),
+                mode,
+            });
+        } finally {
+            resumeSessionTimer();
+        }
+
+        await saveWebAuthnKeyRecord(record, state.activeAccountKey);
+        await refreshOfflineUi();
+        await flashStatus(mode === "2fa" ? "Hardware 2FA passkey enabled" : "Passkey Quick-Unlock enabled");
+    } catch (err) {
+        console.error("WebAuthn PRF enrollment failed", err);
+        if (err && err.code === "PRF_UNSUPPORTED") {
+            await showAlert(err.message, "Passkey PRF Not Supported");
+        } else if (err && (err.name === "NotAllowedError" || err.code === "WEBAUTHN_CANCELLED")) {
+            await showAlert(
+                "Passkey registration was cancelled or timed out. You can try again anytime or continue using your Master Password.",
+                "Passkey Setup Cancelled"
+            );
+        } else {
+            await showAlert(
+                (err && err.message) || "Could not register passkey right now. Please try again.",
+                "Passkey Setup Failed"
+            );
+        }
+        await refreshOfflineUi();
+    }
+}
+
+async function onDisableWebAuthn(refreshOfflineUi) {
+    const confirmed = await showConfirm(
+        "Remove the registered passkey / fingerprint from this device? You can still unlock your vault with your Master Password.",
+        "Remove Passkey"
+    );
+    if (!confirmed) return;
+
+    try {
+        await deleteWebAuthnKeyRecord(state.activeAccountKey);
+        await refreshOfflineUi();
+        await flashStatus("Passkey removed");
+    } catch (e) {
+        console.error("Failed to remove WebAuthn key record", e);
+        await showAlert("Could not remove the passkey from this device. Please try again.", "Error");
+    }
+}
+
+// ---- Full Encrypted Backup & Local CSV Import (#6) --------------------------
+
+function openSettingsFilePicker(inputEl) {
+    if (!inputEl) return;
+    suspendSessionTimer();
+    let released = false;
+    const release = () => {
+        if (released) return;
+        released = true;
+        window.removeEventListener("focus", onFocusBack);
+        resumeSessionTimer();
+    };
+    const onFocusBack = () => setTimeout(release, 600);
+    window.addEventListener("focus", onFocusBack, { once: true });
+    inputEl.addEventListener("change", release, { once: true });
+    inputEl.value = "";
+    inputEl.click();
+}
+
+function triggerFileDownload(filename, contentStr, mime = "application/json") {
+    const blob = new Blob([contentStr], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function syncLocalVaultIfTrusted(refreshOfflineUi) {
+    if (!state.trustedDevice || !isLocalVaultSupported()) return;
+    try {
+        const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
+        if (!cf) return;
+        const configCipher = await downloadText(cf.id);
+        const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+        const settingsCipher = sf ? await downloadText(sf.id) : null;
+        const entriesList = await listChildrenForSync(state.folders.entries);
+        await syncVaultFromDrive({
+            accountKey: state.activeAccountKey,
+            filePassword: filePassword(),
+            configCipher,
+            settingsCipher,
+            settingsJson: state.settingsJson || DEFAULT_SETTINGS,
+            accountEmail: state.userEmail,
+            username: state.username,
+            fullName: state.fullName,
+            entriesList,
+            downloadFn: (id) => downloadText(id),
+            totpEnabled: Boolean(state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.enabled),
+        });
+        state.lastSyncAt = Date.now();
+        if (typeof refreshOfflineUi === "function") await refreshOfflineUi();
+    } catch (syncErr) {
+        console.error("Failed to refresh local offline cache after backup/import", syncErr);
+    }
+}
+
+async function onBackupExport(refs) {
+    if (state.mode === "offline") return;
+    refs.backupExportBtn.disabled = true;
+    try {
+        const { payload, filename, entryCount, trashCount } = await withStatus("Creating encrypted backup...", async () => {
+            const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
+            if (!cf) throw new Error("Missing config.json in Google Drive");
+            const configCipher = await downloadText(cf.id);
+
+            const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+            const settingsCipher = sf ? await downloadText(sf.id) : null;
+
+            const entryFiles = await listChildrenForSync(state.folders.entries);
+            const backupEntries = [];
+            for (const f of entryFiles) {
+                if (f.mimeType === "application/vnd.google-apps.folder") continue;
+                const cipher = await downloadText(f.id);
+                const item = { name: f.name, cipher };
+                if (f.appProperties) item.appProperties = f.appProperties;
+                if (f.modifiedTime) item.modifiedTime = f.modifiedTime;
+                backupEntries.push(item);
+            }
+
+            const trashFolderId = state.trashFolderId || (await findTrashFolder(state.folders.manager));
+            if (trashFolderId) state.trashFolderId = trashFolderId;
+            const trashFiles = trashFolderId ? await listTrash(trashFolderId) : [];
+            const backupTrash = [];
+            for (const f of trashFiles) {
+                const cipher = await downloadText(f.id);
+                const item = { name: f.name, cipher };
+                if (f.appProperties) item.appProperties = f.appProperties;
+                if (f.modifiedTime) item.modifiedTime = f.modifiedTime;
+                backupTrash.push(item);
+            }
+
+            const jsonStr = buildEncryptedBackupPayload({
+                accountEmailHint: state.userEmail || "",
+                configCipher,
+                settingsCipher,
+                entries: backupEntries,
+                trash: backupTrash,
+            });
+            return {
+                payload: jsonStr,
+                filename: buildBackupFilename(),
+                entryCount: backupEntries.length,
+                trashCount: backupTrash.length,
+            };
+        });
+
+        triggerFileDownload(filename, payload, "application/json");
+        await flashStatus(`Encrypted backup downloaded (${entryCount} notes, ${trashCount} trashed)`);
+    } catch (err) {
+        console.error("Encrypted backup export failed", err);
+        await showAlert("Could not download the encrypted backup right now. Please try again.", "Backup Failed");
+    } finally {
+        if (refs.backupExportBtn.isConnected && state.mode !== "offline") {
+            refs.backupExportBtn.disabled = false;
+        }
+    }
+}
+
+async function showBackupRestoreModeModal(parsedBackup, sameVaultKey) {
+    const body = document.createElement("div");
+    body.id = "backup-restore-modal";
+    body.className = "modal-text backup-restore-modal";
+
+    const info = document.createElement("p");
+    info.className = "muted small";
+    const parts = [
+        `${parsedBackup.counts.entries} active note${parsedBackup.counts.entries === 1 ? "" : "s"}`,
+        `${parsedBackup.counts.trash} trashed note${parsedBackup.counts.trash === 1 ? "" : "s"}`,
+    ];
+    if (parsedBackup.accountEmailHint) parts.push(`from ${parsedBackup.accountEmailHint}`);
+    if (parsedBackup.exportedAt) parts.push(`exported ${parsedBackup.exportedAt.slice(0, 10)}`);
+    info.textContent = `Verified backup: ${parts.join(" · ")}.`;
+    body.appendChild(info);
+
+    const keyNote = document.createElement("p");
+    keyNote.className = "muted small";
+    keyNote.textContent = sameVaultKey
+        ? "Same vault encryption key detected — encrypted note blobs will be uploaded verbatim without re-encryption."
+        : "Different vault encryption key detected — active notes will be re-encrypted locally in RAM for this vault's key (sensitive notes remain double-encrypted).";
+    body.appendChild(keyNote);
+
+    const modeWrap = document.createElement("div");
+    modeWrap.className = "radio-group";
+
+    const makeRadio = (id, value, titleText, descText, checked) => {
+        const label = document.createElement("label");
+        label.className = "radio-option";
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "backup-restore-mode";
+        radio.id = id;
+        radio.value = value;
+        radio.checked = checked;
+        const textWrap = document.createElement("div");
+        const strong = document.createElement("div");
+        strong.className = "radio-option-title";
+        strong.textContent = titleText;
+        const desc = document.createElement("div");
+        desc.className = "muted small";
+        desc.textContent = descText;
+        textWrap.append(strong, desc);
+        label.append(radio, textWrap);
+        return { label, radio };
+    };
+
+    const mergeOpt = makeRadio(
+        "backup-mode-merge",
+        "merge",
+        "Merge Missing Only",
+        "Restore notes that are missing from your vault and skip any note names that already exist.",
+        true
+    );
+    const overwriteOpt = makeRadio(
+        "backup-mode-overwrite",
+        "overwrite",
+        "Overwrite Matching Names",
+        "Restore missing notes and replace existing notes whose names match the backup.",
+        false
+    );
+    modeWrap.append(mergeOpt.label, overwriteOpt.label);
+    body.appendChild(modeWrap);
+
+    return buildModal({
+        title: "Restore Encrypted Backup",
+        body,
+        buttons: [
+            { label: "Cancel", value: null, variant: "btn-tonal", isCancel: true },
+            {
+                label: "Restore Backup",
+                variant: "btn-filled",
+                primary: true,
+                onClick: () => (overwriteOpt.radio.checked ? "overwrite" : "merge"),
+            },
+        ],
+    });
+}
+
+async function onBackupRestoreFile(e, refreshOfflineUi) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file || state.mode === "offline") return;
+
+    let parsed;
+    try {
+        const text = await file.text();
+        parsed = parseEncryptedBackupPayload(text);
+    } catch (err) {
+        await showAlert((err && err.message) || "Could not read backup file.", "Invalid Backup File");
+        return;
+    }
+
+    const backupMaster = await showPasswordPrompt(
+        "Enter the Master Password that protects this backup file:",
+        {
+            title: "Restore Encrypted Backup",
+            okLabel: "Verify Backup",
+        }
+    );
+    if (!backupMaster) return;
+
+    let verified;
+    try {
+        verified = await withStatus("Verifying backup...", () =>
+            verifyBackupMasterPassword(parsed, backupMaster)
+        );
+    } catch (err) {
+        await showAlert((err && err.message) || "Incorrect master password for this backup file.", "Restore Encrypted Backup");
+        return;
+    }
+
+    const currentFp = filePassword();
+    const sameVaultKey = verified.filePassword === currentFp;
+    const mode = await showBackupRestoreModeModal(parsed, sameVaultKey);
+    if (!mode) return;
+
+    try {
+        const summary = await withStatus("Restoring encrypted backup...", async () => {
+            const existing = await listChildren(state.folders.entries);
+            const plan = planBackupRestore({
+                parsedBackup: parsed,
+                existingEntryNames: existing,
+                mode,
+            });
+            const existingByName = new Map(existing.map((f) => [f.name, f]));
+
+            const prepareCipher = (item) => {
+                if (sameVaultKey) return item.cipher;
+                const inner = decryptData(item.cipher, verified.filePassword);
+                return encryptVerified(inner, currentFp);
+            };
+
+            let createdCount = 0;
+            let overwrittenCount = 0;
+            for (const item of plan.toCreate) {
+                const cipher = prepareCipher(item);
+                await createTextFile(item.name, cipher, state.folders.entries, item.appProperties || null);
+                createdCount++;
+            }
+            for (const item of plan.toOverwrite) {
+                const cipher = prepareCipher(item);
+                const match = existingByName.get(item.name);
+                if (match) {
+                    await updateTextFile(match.id, cipher, item.appProperties || null);
+                    overwrittenCount++;
+                } else {
+                    await createTextFile(item.name, cipher, state.folders.entries, item.appProperties || null);
+                    createdCount++;
+                }
+            }
+            return { createdCount, overwrittenCount, skippedCount: plan.skipped.length };
+        });
+
+        await syncLocalVaultIfTrusted(refreshOfflineUi);
+        await showAlert(
+            `Backup restore complete: ${summary.createdCount} created, ${summary.overwrittenCount} overwritten, ${summary.skippedCount} skipped.`,
+            "Backup Restored"
+        );
+    } catch (err) {
+        console.error("Backup restore failed", err);
+        await showAlert("Could not complete the backup restore. Please try again.", "Restore Failed");
+    }
+}
+
+const CSV_DIALECT_LABELS = {
+    chrome: "Chrome",
+    bitwarden: "Bitwarden",
+    "1password": "1Password",
+    keepass: "KeePass / KeePassXC",
+    generic: "Generic Password CSV",
+};
+
+async function showCsvImportModal(parsedCsv) {
+    const body = document.createElement("div");
+    body.id = "csv-import-modal";
+    body.className = "modal-text csv-import-modal";
+
+    const dialectLabel = CSV_DIALECT_LABELS[parsedCsv.dialect] || parsedCsv.dialect;
+    const summaryEl = document.createElement("div");
+    summaryEl.id = "csv-detected-format";
+    summaryEl.className = "csv-summary-bar";
+    summaryEl.textContent =
+        `Detected format: ${dialectLabel} · ${parsedCsv.entries.length} login${parsedCsv.entries.length === 1 ? "" : "s"} ready to import` +
+        (parsedCsv.skippedCount > 0 ? ` (${parsedCsv.skippedCount} skipped)` : "");
+    body.appendChild(summaryEl);
+
+    const modeWrap = document.createElement("div");
+    modeWrap.className = "radio-group csv-mode-group";
+
+    const makeModeRadio = (id, value, labelText, checked) => {
+        const label = document.createElement("label");
+        label.className = "radio-option";
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "csv-import-mode";
+        radio.id = id;
+        radio.value = value;
+        radio.checked = checked;
+        const span = document.createElement("span");
+        span.textContent = labelText;
+        label.append(radio, span);
+        return { label, radio };
+    };
+
+    const perNoteOpt = makeModeRadio("csv-mode-per-note", "per-note", "One encrypted note per login", true);
+    const combinedOpt = makeModeRadio("csv-mode-combined", "combined", "Single combined note", false);
+    modeWrap.append(perNoteOpt.label, combinedOpt.label);
+    body.appendChild(modeWrap);
+
+    const tableWrap = document.createElement("div");
+    tableWrap.className = "csv-preview-wrap";
+
+    const table = document.createElement("table");
+    table.className = "csv-preview-table";
+
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+
+    const thCheck = document.createElement("th");
+    const selectAllCb = document.createElement("input");
+    selectAllCb.type = "checkbox";
+    selectAllCb.id = "csv-select-all";
+    selectAllCb.checked = true;
+    selectAllCb.setAttribute("aria-label", "Select all rows");
+    thCheck.appendChild(selectAllCb);
+    headRow.appendChild(thCheck);
+
+    for (const colTitle of ["Title", "Username", "URL", "Password", "2FA"]) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = colTitle;
+        headRow.appendChild(th);
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    const rowCheckboxes = [];
+    parsedCsv.entries.forEach((entry, idx) => {
+        const tr = document.createElement("tr");
+        tr.dataset.csvIndex = String(idx);
+
+        const tdCheck = document.createElement("td");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "csv-row-checkbox";
+        cb.checked = true;
+        cb.setAttribute("aria-label", `Select ${entry.title || "row " + (idx + 1)}`);
+        tdCheck.appendChild(cb);
+        rowCheckboxes.push(cb);
+
+        const tdTitle = document.createElement("td");
+        tdTitle.textContent = entry.title || "Imported Note";
+
+        const tdUser = document.createElement("td");
+        tdUser.textContent = entry.username || "—";
+
+        const tdUrl = document.createElement("td");
+        tdUrl.textContent = entry.url || "—";
+
+        const tdPass = document.createElement("td");
+        tdPass.className = "csv-masked-pwd";
+        tdPass.textContent = entry.password ? "••••••••" : "—";
+
+        const tdTotp = document.createElement("td");
+        tdTotp.textContent = entry.totp ? "Yes" : "—";
+
+        tr.append(tdCheck, tdTitle, tdUser, tdUrl, tdPass, tdTotp);
+        tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    tableWrap.appendChild(table);
+    body.appendChild(tableWrap);
+
+    selectAllCb.addEventListener("change", () => {
+        const next = selectAllCb.checked;
+        rowCheckboxes.forEach((cb) => { cb.checked = next; });
+    });
+
+    const errEl = document.createElement("div");
+    errEl.id = "csv-import-error";
+    errEl.className = "inline-error";
+    body.appendChild(errEl);
+
+    return buildModal({
+        title: "Import Passwords from CSV",
+        body,
+        buttons: [
+            { label: "Cancel", value: null, variant: "btn-tonal", isCancel: true },
+            {
+                label: "Import Selected",
+                variant: "btn-filled",
+                primary: true,
+                onClick: () => {
+                    errEl.textContent = "";
+                    const selectedIndices = [];
+                    rowCheckboxes.forEach((cb, idx) => {
+                        if (cb.checked) selectedIndices.push(idx);
+                    });
+                    if (selectedIndices.length === 0) {
+                        errEl.textContent = "Select at least one entry to import.";
+                        return undefined;
+                    }
+                    return {
+                        mode: combinedOpt.radio.checked ? "combined" : "per-note",
+                        selectedIndices,
+                    };
+                },
+            },
+        ],
+    });
+}
+
+function scrubParsedCsvEntries(parsedCsv) {
+    if (!parsedCsv || !Array.isArray(parsedCsv.entries)) return;
+    for (const entry of parsedCsv.entries) {
+        if (!entry || typeof entry !== "object") continue;
+        entry.title = "";
+        entry.url = "";
+        entry.username = "";
+        entry.password = "";
+        entry.totp = "";
+        entry.notes = "";
+        entry.folder = "";
+    }
+    parsedCsv.entries.length = 0;
+}
+
+async function onCsvImportFile(e, refreshOfflineUi) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file || state.mode === "offline") return;
+
+    let parsedCsv = null;
+    try {
+        const text = await file.text();
+        parsedCsv = parsePasswordManagerCsv(text);
+    } catch (err) {
+        await showAlert((err && err.message) || "Could not parse the selected CSV file.", "CSV Import Error");
+        return;
+    }
+
+    if (!parsedCsv.entries || parsedCsv.entries.length === 0) {
+        await showAlert("No importable login entries were found in this CSV file.", "CSV Import");
+        return;
+    }
+
+    try {
+        const selection = await showCsvImportModal(parsedCsv);
+        if (!selection) return;
+
+        const selectedEntries = selection.selectedIndices.map((i) => parsedCsv.entries[i]).filter(Boolean);
+        if (selectedEntries.length === 0) return;
+
+        const createdCount = await withStatus("Encrypting & importing passwords...", async () => {
+            const existing = await listChildren(state.folders.entries);
+            const usedLower = new Set(existing.map((f) => String(f.name || "").toLowerCase()));
+            const pickUniqueName = (base) => {
+                const clean = String(base || "Imported Note").trim() || "Imported Note";
+                let candidate = clean;
+                let n = 2;
+                while (usedLower.has(candidate.toLowerCase())) {
+                    candidate = `${clean} (${n++})`;
+                }
+                usedLower.add(candidate.toLowerCase());
+                return candidate;
+            };
+
+            const fp = filePassword();
+            if (selection.mode === "combined") {
+                const noteName = pickUniqueName("Imported Passwords");
+                const html = formatCombinedEntriesAsNoteHtml(selectedEntries, noteName);
+                const stamp = nowStamp();
+                const meta = {
+                    DateTimeCreated: stamp,
+                    DateTimeModified: stamp,
+                    CreationMethod: "new",
+                    FileType: "richtext",
+                };
+                const cipher = encryptVerified(html, fp);
+                await createTextFile(noteName, cipher, state.folders.entries, meta);
+                return 1;
+            }
+
+            let count = 0;
+            for (const entry of selectedEntries) {
+                const noteName = pickUniqueName(entry.title || "Imported Note");
+                const html = formatEntryAsNoteHtml(entry);
+                const stamp = nowStamp();
+                const meta = {
+                    DateTimeCreated: stamp,
+                    DateTimeModified: stamp,
+                    CreationMethod: "new",
+                    FileType: "richtext",
+                };
+                const cipher = encryptVerified(html, fp);
+                await createTextFile(noteName, cipher, state.folders.entries, meta);
+                count++;
+            }
+            return count;
+        });
+
+        await syncLocalVaultIfTrusted(refreshOfflineUi);
+        await showAlert(
+            selection.mode === "combined"
+                ? `Imported ${selectedEntries.length} login(s) into 1 encrypted note.`
+                : `Imported ${createdCount} encrypted note(s) into your vault.`,
+            "CSV Import Complete"
+        );
+    } catch (err) {
+        console.error("CSV import failed", err);
+        await showAlert("Could not import the CSV file right now. Please try again.", "CSV Import Failed");
+    } finally {
+        scrubParsedCsvEntries(parsedCsv);
     }
 }
 
@@ -1295,7 +2068,7 @@ async function collectNotesForAudit() {
     let skippedSensitive = 0;
 
     if (state.mode === "offline") {
-        const manifest = await readDecryptedManifest(fp);
+        const manifest = await readDecryptedManifest(fp, state.activeAccountKey);
         const list = manifest && Array.isArray(manifest.entries) ? manifest.entries : [];
         for (const f of list) {
             const props = f.appProperties || {};
@@ -1312,7 +2085,7 @@ async function collectNotesForAudit() {
             }
             if (f.cached === false || !f.localKey) continue;
             try {
-                const cipher = await readCachedEntryCipher(f.localKey);
+                const cipher = await readCachedEntryCipher(f.localKey, state.activeAccountKey);
                 if (typeof cipher !== "string") continue;
                 const stored = decryptData(cipher, fp);
                 if (isSensitiveContent(stored)) {

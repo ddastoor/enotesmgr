@@ -20,20 +20,14 @@ const DEFAULT_EMAIL = "tester@gmail.com";
 
 async function dumpVaultIdb(page) {
     return page.evaluate(async () => {
-        const openReq = indexedDB.open("enotesmgr-vault", 2);
+        const openReq = indexedDB.open("enotesmgr-vault");
         const db = await new Promise((resolve, reject) => {
-            openReq.onupgradeneeded = () => {
-                const d = openReq.result;
-                if (!d.objectStoreNames.contains("device_meta")) d.createObjectStore("device_meta");
-                if (!d.objectStoreNames.contains("vault_manifest")) d.createObjectStore("vault_manifest");
-                if (!d.objectStoreNames.contains("vault_entries")) d.createObjectStore("vault_entries", { keyPath: "localKey" });
-                if (!d.objectStoreNames.contains("device_key")) d.createObjectStore("device_key");
-            };
             openReq.onsuccess = () => resolve(openReq.result);
             openReq.onerror = () => reject(openReq.error);
         });
         try {
             const readStore = (name) => new Promise((resolve, reject) => {
+                if (!db.objectStoreNames.contains(name)) return resolve([]);
                 const tx = db.transaction(name, "readonly");
                 const store = tx.objectStore(name);
                 const out = [];
@@ -67,7 +61,7 @@ async function dumpVaultIdb(page) {
 async function setDeviceLastSyncAt(page, ts) {
     await page.evaluate(async (newTs) => {
         const db = await new Promise((resolve, reject) => {
-            const req = indexedDB.open("enotesmgr-vault", 2);
+            const req = indexedDB.open("enotesmgr-vault");
             req.onsuccess = () => resolve(req.result);
             req.onerror = () => reject(req.error);
         });

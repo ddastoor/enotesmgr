@@ -717,10 +717,10 @@ const isVaultEmpty = (d) =>
     {
         const ki = dumpV2.device_key_info;
         ok(
-            dumpV2.version === 2 &&
+            dumpV2.version >= 2 &&
             ki.exists && ki.isCryptoKey && ki.extractable === false &&
             ki.algorithm === "AES-GCM" && ki.exportRejected === true,
-            "IndexedDB v2 device_key['primary'] is a non-extractable AES-GCM CryptoKey (exportKey rejects)"
+            "IndexedDB device_key['primary'] is a non-extractable AES-GCM CryptoKey (exportKey rejects)"
         );
         const rawMeta = dumpV2.device_meta[0] && dumpV2.device_meta[0].value;
         const rawMan = dumpV2.vault_manifest[0] && dumpV2.vault_manifest[0].value;
