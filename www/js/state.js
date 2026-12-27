@@ -42,6 +42,11 @@ export const state = {
     // Wave 4 pending deep-link / shortcut / Web Share Target intent (RAM-only;
     // preserved across login/unlock until consumed by main.js or cleared on logout).
     pendingIntent: null,
+
+    // Wave 5 session-scoped intrusion alerts (populated on legitimate unlock when
+    // failed unlock events exist, cleared on dismiss or logout).
+    intrusionAlerts: [],
+    intrusionScopeKey: null,
 };
 
 export function filePassword() {
@@ -80,6 +85,8 @@ export function resetState() {
     state.offlineOutboxEnabled = false;
     state.pendingOutboxCount = 0;
     state.pendingIntent = null;
+    state.intrusionAlerts = [];
+    state.intrusionScopeKey = null;
 }
 
 export const DEFAULT_SETTINGS = { session_timeout_seconds: 300, app_theme: "Light" };
@@ -90,7 +97,7 @@ export const ONE_RECOVERY_LEFT_MARKER = "one-or-no-recovery-files-left-dont-ask-
 
 export const DEFAULT_OFFLINE_TTL_DAYS = 30;
 export const DEFAULT_OFFLINE_MAX_FILE_MB = 25;
-export const MAX_FAILED_MASTER_ATTEMPTS = 10;
+export const MAX_FAILED_MASTER_ATTEMPTS = 5;
 export const MAX_FAILED_TOTP_ATTEMPTS = 5;
 export const DEFAULT_SENSITIVE_RELOCK_SECONDS = 30;
 export const DEFAULT_TRASH_DAYS = 30;

@@ -608,7 +608,7 @@ console.log("localVault helpers and encrypted IndexedDB flow");
         await V.cacheDeletedNote({ filePassword: fp, id: "id4" });
         ok((await V.readCachedEntryCipher(up.localKey)) === null, "cacheDeletedNote removes vault_entries blob and manifest entry");
 
-        // Brute-force TOTP lockout (5) and master password auto-wipe (10)
+        // Brute-force TOTP lockout (5) and master password auto-wipe (default 5 + explicit 10)
         for (let i = 1; i <= 5; i++) {
             const r = await V.recordFailedTotpAttempt();
             if (i < 5) ok(r.attempts === i && !r.lockedOut, `TOTP failure ${i}/5 not locked out`);
@@ -617,16 +617,42 @@ console.log("localVault helpers and encrypted IndexedDB flow");
         await V.resetFailedTotpAttempts();
         ok((await V.getTrustedDeviceMeta()).failedTotpAttempts === 0, "resetFailedTotpAttempts resets counter");
 
-        for (let i = 1; i <= 10; i++) {
+        for (let i = 1; i <= 5; i++) {
             const r = await V.recordFailedMasterAttempt();
-            if (i < 10) ok(r.attempts === i && !r.wiped, `master failure ${i}/10 not wiped`);
-            else ok(r.attempts === 10 && r.wiped, "master failure 10/10 auto-wipes device");
+            if (i < 5) ok(r.attempts === i && !r.wiped && r.threshold === 5, `master failure ${i}/5 (default) not wiped`);
+            else ok(r.attempts === 5 && r.wiped && r.threshold === 5, "master failure 5/5 (default) auto-wipes device");
         }
         ok(
             (await V.getTrustedDeviceMeta()) === null &&
             stores.get("vault_entries").data.size === 0 &&
             stores.get("device_key").data.size === 0,
-            "auto-wipe clears all stores including device_key"
+            "default 5-attempt auto-wipe clears all stores including device_key"
+        );
+
+        // Explicit threshold: 10 wipes at 10 (never earlier)
+        await V.clearLockoutState("primary");
+        await V.syncVaultFromDrive({
+            filePassword: fp,
+            configCipher: cfgCipher,
+            settingsCipher: setCipher,
+            settingsJson: { offline_cache_ttl_days: 14, totp_enabled: true, max_failed_attempts: 10 },
+            accountEmail: "Alice@Example.com",
+            username: "Alice",
+            fullName: "Alice Example",
+            entriesList: [entries[0]],
+            maxFileBytes: testMaxBytes,
+            downloadFn: async (id) => blobs[id],
+        });
+        for (let i = 1; i <= 10; i++) {
+            const r = await V.recordFailedMasterAttempt("primary", { threshold: 10 });
+            if (i < 10) ok(r.attempts === i && !r.wiped && r.threshold === 10, `master failure ${i}/10 (threshold 10) not wiped`);
+            else ok(r.attempts === 10 && r.wiped && r.threshold === 10, "master failure 10/10 (threshold 10) auto-wipes device");
+        }
+        ok(
+            (await V.getTrustedDeviceMeta()) === null &&
+            stores.get("vault_entries").data.size === 0 &&
+            stores.get("device_key").data.size === 0,
+            "explicit threshold=10 auto-wipe clears all stores including device_key"
         );
 
         // Phase 1 plain-string legacy format: readable without device_key and auto-migrates to wrapped on next write

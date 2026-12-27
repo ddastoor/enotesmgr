@@ -200,7 +200,7 @@ async function wrapWithKey(key, text) {
 // ============================================================================
 console.log("1. IDB v2 -> v3 lossless upgrade & legacy compatibility");
 {
-    ok(V.DB_VERSION === 3, "DB_VERSION bumped to 3");
+    ok(V.DB_VERSION === 4, "DB_VERSION bumped to 4");
     ok(V.DEFAULT_ACCOUNT_KEY === "primary", 'DEFAULT_ACCOUNT_KEY is "primary"');
 
     const fpA = "alice-v2-file-password";
@@ -289,8 +289,8 @@ console.log("1. IDB v2 -> v3 lossless upgrade & legacy compatibility");
     globalThis.indexedDB = mockV2Upgrade.idb;
     try {
         const activeKey = await V.getActiveAccountKey();
-        ok(activeKey === "primary", 'v2 -> v3 upgrade defaults activeAccountKey to "primary"');
-        ok(mockV2Upgrade.getVersion() === 3, "IDB upgraded from version 2 to version 3");
+        ok(activeKey === "primary", 'v2 -> v4 upgrade defaults activeAccountKey to "primary"');
+        ok(mockV2Upgrade.getVersion() === 4, "IDB upgraded from version 2 to version 4");
         ok(
             mockV2Upgrade.stores.has("vault_prefs") &&
                 mockV2Upgrade.stores.has("webauthn_keys") &&
@@ -653,19 +653,52 @@ console.log("2. #20 Multi-account isolation, independent device_key, GC & forget
             acctB
         );
 
-        // 10 failed master attempts on Bob auto-wipes ONLY Bob, preserving Alice
-        let bobWiped = false;
-        for (let i = 1; i <= 10; i++) {
+        // Default 5 failed master attempts on Bob auto-wipes ONLY Bob, preserving Alice
+        let bobWiped5 = false;
+        for (let i = 1; i <= 5; i++) {
             const res = await V.recordFailedMasterAttempt(acctB);
-            if (i === 10) bobWiped = res.wiped;
+            if (i < 5 && res.wiped) bobWiped5 = false;
+            if (i === 5) bobWiped5 = res.wiped && res.threshold === 5;
         }
         ok(
-            bobWiped &&
+            bobWiped5 &&
                 (await V.getTrustedDeviceMeta(acctB)) === null &&
                 (await V.getTrustedDeviceMeta(acctA))?.accountEmail === "Alice@Example.com" &&
                 (await V.getActiveAccountKey()) === "primary",
-            "10 failed master attempts on Account B auto-wipes ONLY Account B and preserves Account A"
+            "5 failed master attempts (default) on Account B auto-wipes ONLY Account B and preserves Account A"
         );
+
+        // Explicit threshold: 10 wipes Bob at 10 (not 5), still preserving Alice
+        await V.clearLockoutState(acctB);
+        await V.syncVaultFromDrive({
+            accountKey: acctB,
+            filePassword: fpB,
+            configCipher: cfgB,
+            settingsCipher: setB,
+            settingsJson: { offline_cache_ttl_days: 7, offline_edit_outbox: false, device_epoch: 1, max_failed_attempts: 10 },
+            accountEmail: "Bob@Work.com",
+            username: "Bob",
+            fullName: "Bob B",
+            entriesList: [
+                { id: "b1", name: "bob-one", modifiedTime: "2026-02-02T00:00:00Z", md5Checksum: "mb1" },
+            ],
+            downloadFn: async () => b1Cipher,
+        });
+        let bobWiped10 = false;
+        let prematureBobWipe = false;
+        for (let i = 1; i <= 10; i++) {
+            const res = await V.recordFailedMasterAttempt(acctB, { threshold: 10 });
+            if (i < 10 && res.wiped) prematureBobWipe = true;
+            if (i === 10) bobWiped10 = res.wiped && res.threshold === 10;
+        }
+        ok(
+            !prematureBobWipe &&
+                bobWiped10 &&
+                (await V.getTrustedDeviceMeta(acctB)) === null &&
+                (await V.getTrustedDeviceMeta(acctA))?.accountEmail === "Alice@Example.com",
+            "explicit threshold=10 on Account B auto-wipes ONLY at attempt 10 and preserves Account A"
+        );
+        await V.clearLockoutState(acctB);
 
         // Re-sync Bob with WebAuthn + outbox, then verify explicit forgetDevice(acctB)
         await V.syncVaultFromDrive({

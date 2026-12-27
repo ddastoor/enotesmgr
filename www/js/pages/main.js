@@ -37,6 +37,7 @@ import {
     ensureTrashFolder,
     moveFile,
     listTrash,
+    deleteConfigAuxJson,
 } from "../drive.js";
 import { ensureFolders } from "../flow.js";
 import { requestAccessTokenWithHint } from "../lib/google.js";
@@ -76,7 +77,10 @@ import {
     listOfflineOutboxOps,
     countOfflineOutboxOps,
     removeOfflineOutboxOp,
+    GLOBAL_LOCKOUT_SCOPE,
+    acknowledgeIntrusionEvents,
 } from "../lib/localVault.js";
+import { LOCKOUT_FILE_NAME } from "../lib/lockout.js";
 import { computeTotp, verifyTotp } from "../lib/totp.js";
 import { renderQrSvg, MAX_QR_UTF8_BYTES } from "../lib/qr.js";
 import {
@@ -656,6 +660,7 @@ export function render(container) {
     window.addEventListener("enotesmgr:intent", intentEventHandler);
 
     updateOfflineBar();
+    renderIntrusionAlertBanner(container);
     applyShoulderSurfingUi({ skipRebuild: true });
     setEditMode(false);
     refreshEntries().then(() => {
@@ -663,6 +668,120 @@ export function render(container) {
         entriesLoaded = true;
         processPendingIntent();
     });
+}
+
+function formatIntrusionTime(iso) {
+    if (!iso) return "unknown time";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    try {
+        return d.toLocaleString();
+    } catch (_) {
+        return String(iso);
+    }
+}
+
+function renderIntrusionAlertBanner(container) {
+    if (!container || !Array.isArray(state.intrusionAlerts) || state.intrusionAlerts.length === 0) {
+        return;
+    }
+    const existing = container.querySelector("#intrusion-alert-banner");
+    if (existing) existing.remove();
+
+    const offlineBar = container.querySelector("#offline-bar");
+    if (!offlineBar || !offlineBar.parentNode) return;
+
+    const alerts = state.intrusionAlerts.slice();
+    const count = alerts.length;
+    const lastEvent = alerts[alerts.length - 1];
+    const lastTime = formatIntrusionTime(lastEvent && lastEvent.at);
+
+    const banner = document.createElement("div");
+    banner.id = "intrusion-alert-banner";
+    banner.className = "intrusion-alert-banner";
+    banner.setAttribute("role", "alert");
+
+    const topRow = document.createElement("div");
+    topRow.className = "intrusion-alert-top";
+
+    const msgEl = document.createElement("span");
+    msgEl.className = "intrusion-alert-text";
+    msgEl.textContent = `\u26A0\uFE0F Security Alert: ${count} failed unlock attempt(s) detected (last: ${lastTime})`;
+
+    const actions = document.createElement("div");
+    actions.className = "intrusion-alert-actions";
+
+    const detailsBtn = document.createElement("button");
+    detailsBtn.id = "btn-intrusion-details";
+    detailsBtn.type = "button";
+    detailsBtn.className = "btn btn-tonal btn-sm";
+    detailsBtn.textContent = "Details";
+    detailsBtn.setAttribute("aria-expanded", "false");
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.id = "btn-intrusion-dismiss";
+    dismissBtn.type = "button";
+    dismissBtn.className = "btn btn-tonal btn-sm";
+    dismissBtn.textContent = "Dismiss";
+
+    actions.append(detailsBtn, dismissBtn);
+    topRow.append(msgEl, actions);
+
+    const detailsList = document.createElement("ul");
+    detailsList.id = "intrusion-details-list";
+    detailsList.className = "intrusion-details-list";
+    detailsList.hidden = true;
+
+    for (let i = alerts.length - 1; i >= 0; i--) {
+        const ev = alerts[i];
+        if (!ev) continue;
+        const li = document.createElement("li");
+        li.className = "intrusion-detail-item";
+
+        const sourceBadge = document.createElement("span");
+        sourceBadge.className = "intrusion-source-badge";
+        sourceBadge.textContent = String(ev.source || "online");
+
+        const timeSpan = document.createElement("span");
+        timeSpan.className = "intrusion-detail-time";
+        timeSpan.textContent = formatIntrusionTime(ev.at);
+
+        li.append(sourceBadge, timeSpan);
+        if (ev.deviceHint) {
+            const hintSpan = document.createElement("span");
+            hintSpan.className = "intrusion-detail-hint";
+            hintSpan.textContent = `(${ev.deviceHint})`;
+            li.appendChild(hintSpan);
+        }
+        detailsList.appendChild(li);
+    }
+
+    detailsBtn.addEventListener("click", () => {
+        detailsList.hidden = !detailsList.hidden;
+        detailsBtn.setAttribute("aria-expanded", String(!detailsList.hidden));
+    });
+
+    dismissBtn.addEventListener("click", async () => {
+        dismissBtn.disabled = true;
+        try {
+            const scopes = new Set([GLOBAL_LOCKOUT_SCOPE]);
+            if (state.activeAccountKey) scopes.add(state.activeAccountKey);
+            if (state.intrusionScopeKey) scopes.add(state.intrusionScopeKey);
+            for (const scope of scopes) {
+                await acknowledgeIntrusionEvents(scope).catch(() => {});
+            }
+            if (state.mode === "online" && state.folders && state.folders.config) {
+                await deleteConfigAuxJson(state.folders.config, LOCKOUT_FILE_NAME).catch(() => {});
+            }
+        } finally {
+            state.intrusionAlerts = [];
+            state.intrusionScopeKey = null;
+            if (banner.isConnected) banner.remove();
+        }
+    });
+
+    banner.append(topRow, detailsList);
+    offlineBar.insertAdjacentElement("afterend", banner);
 }
 
 export function teardown() {

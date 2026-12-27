@@ -1,4 +1,4 @@
-// Encrypted offline local vault backed by IndexedDB (v3).
+// Encrypted offline local vault backed by IndexedDB (v4).
 // Security invariants:
 // - device_meta[accountKey] NEVER stores plaintext note names, note metadata, or OAuth tokens.
 // - vault_manifest[accountKey] holds only a single ciphertext blob encrypted with file_password
@@ -6,23 +6,35 @@
 // - vault_entries[localKey] stores Drive base64 ciphertext verbatim tagged with accountKey
 //   (untagged v2 entries belong to "primary"); sensitive notes stay double-encrypted.
 // - device_key[accountKey] holds a per-account non-extractable AES-256-GCM WebCrypto CryptoKey
-//   used to wrap device_meta configCipher/settingsCipher, vault_manifest cipher, webauthn_keys
-//   records, and offline_outbox cipher blobs at rest.
+//   used to wrap device_meta configCipher/settingsCipher/duressCipher, vault_manifest cipher,
+//   webauthn_keys records, and offline_outbox cipher blobs at rest.
 // - vault_prefs["prefs"] tracks { activeAccountKey: "primary" | "acct:<uuid>" }.
 // - webauthn_keys[accountKey] holds per-account passkey PRF records wrapped with device_key[accountKey].
 // - offline_outbox[opId] holds queued offline note create/update ops encrypted with file_password
 //   AND wrapped with device_key[accountKey] (zero plaintext in IndexedDB).
+// - lockout_state[scopeKey] stores per-scope brute-force cooldown, lockout flags, and intrusion
+//   events (survives forgetDevice cache wipes; cleared only by clearLockoutState or
+//   forgetAllDevices({ clearLockout: true })).
 
 import { encryptVerified, decryptData } from "../crypto/crypto.js";
+import {
+    DEFAULT_MAX_FAILED_ATTEMPTS,
+    resolveMaxFailedAttempts,
+    createEmptyLockoutRecord,
+    normalizeLockoutRecord,
+    applyFailedAttempt,
+} from "./lockout.js";
 
 export const DB_NAME = "enotesmgr-vault";
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 export const DEFAULT_ACCOUNT_KEY = "primary";
 export const DEFAULT_OFFLINE_MAX_FILE_MB = 25;
 export const MAX_OFFLINE_FILE_BYTES = DEFAULT_OFFLINE_MAX_FILE_MB * 1024 * 1024;
 export const DEFAULT_OFFLINE_TTL_DAYS = 30;
-export const MAX_FAILED_MASTER_ATTEMPTS = 10;
+export { DEFAULT_MAX_FAILED_ATTEMPTS };
+export const MAX_FAILED_MASTER_ATTEMPTS = DEFAULT_MAX_FAILED_ATTEMPTS;
 export const MAX_FAILED_TOTP_ATTEMPTS = 5;
+export const GLOBAL_LOCKOUT_SCOPE = "global_online";
 
 const STORE_META = "device_meta";
 const STORE_MANIFEST = "vault_manifest";
@@ -31,7 +43,10 @@ const STORE_KEY = "device_key";
 const STORE_PREFS = "vault_prefs";
 const STORE_WEBAUTHN = "webauthn_keys";
 const STORE_OUTBOX = "offline_outbox";
+const STORE_LOCKOUT = "lockout_state";
 const PREFS_KEY = "prefs";
+const PREF_DURESS_PREFIX = "duress_cipher:";
+const PREF_OVERRIDE_AUTH_PREFIX = "override_auth:";
 const OUTBOX_ACCOUNT_INDEX = "by_account";
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
@@ -179,6 +194,9 @@ function openDb() {
                 if (outboxStore && typeof outboxStore.createIndex === "function") {
                     outboxStore.createIndex(OUTBOX_ACCOUNT_INDEX, "accountKey", { unique: false });
                 }
+            }
+            if (!db.objectStoreNames.contains(STORE_LOCKOUT)) {
+                db.createObjectStore(STORE_LOCKOUT);
             }
         };
         req.onsuccess = () => resolve(req.result);
@@ -365,6 +383,10 @@ export async function listTrustedAccounts() {
                         ? value.maxFileMb
                         : DEFAULT_OFFLINE_MAX_FILE_MB,
                 offlineOutboxEnabled: Boolean(value.offlineOutboxEnabled),
+                maxFailedAttempts: resolveMaxFailedAttempts({
+                    max_failed_attempts: value.maxFailedAttempts,
+                }),
+                overrideAuthorized: Boolean(value.overrideAuthorized),
                 hasWebAuthn: webauthnKeys.has(key),
                 pendingOutboxCount: outboxCounts.get(key) || 0,
             });
@@ -524,10 +546,15 @@ async function wrapMetaBlobs(db, record, accountKey = DEFAULT_ACCOUNT_KEY) {
         typeof record.settingsCipher === "string"
             ? await wrapLocalBlob(db, record.settingsCipher, accountKey)
             : record.settingsCipher ?? null;
+    const duressCipher =
+        typeof record.duressCipher === "string"
+            ? await wrapLocalBlob(db, record.duressCipher, accountKey)
+            : record.duressCipher ?? null;
     return {
         ...record,
         configCipher,
         settingsCipher,
+        duressCipher,
     };
 }
 
@@ -539,10 +566,13 @@ function buildDeviceMetaRecord({
     ttlDays,
     maxFileMb,
     deviceEpoch,
+    maxFailedAttempts,
     failedMasterAttempts,
     failedTotpAttempts,
     totpEnabledHint,
     offlineOutboxEnabled,
+    duressCipher,
+    overrideAuthorized,
     configCipher,
     settingsCipher,
     updatedAt,
@@ -565,6 +595,9 @@ function buildDeviceMetaRecord({
             typeof deviceEpoch === "number" && Number.isFinite(deviceEpoch) && deviceEpoch >= 0
                 ? deviceEpoch
                 : 0,
+        maxFailedAttempts: resolveMaxFailedAttempts({
+            max_failed_attempts: maxFailedAttempts,
+        }),
         failedMasterAttempts:
             Number.isInteger(failedMasterAttempts) && failedMasterAttempts >= 0
                 ? failedMasterAttempts
@@ -575,6 +608,8 @@ function buildDeviceMetaRecord({
                 : 0,
         totpEnabledHint: Boolean(totpEnabledHint),
         offlineOutboxEnabled: Boolean(offlineOutboxEnabled),
+        duressCipher: duressCipher ?? null,
+        overrideAuthorized: Boolean(overrideAuthorized),
         configCipher: configCipher ?? null,
         settingsCipher: settingsCipher ?? null,
         updatedAt: typeof updatedAt === "number" ? updatedAt : Date.now(),
@@ -598,6 +633,7 @@ export async function getTrustedDeviceMeta(accountKey) {
         if (!raw) return null;
         const configCipher = await unwrapLocalBlob(db, raw.configCipher, acctKey);
         const settingsCipher = await unwrapLocalBlob(db, raw.settingsCipher, acctKey);
+        const duressCipher = await unwrapLocalBlob(db, raw.duressCipher, acctKey);
         return {
             ...raw,
             accountKey: acctKey,
@@ -606,7 +642,12 @@ export async function getTrustedDeviceMeta(accountKey) {
                 typeof raw.maxFileMb === "number" && Number.isFinite(raw.maxFileMb) && raw.maxFileMb >= 0
                     ? raw.maxFileMb
                     : DEFAULT_OFFLINE_MAX_FILE_MB,
+            maxFailedAttempts: resolveMaxFailedAttempts({
+                max_failed_attempts: raw.maxFailedAttempts,
+            }),
             offlineOutboxEnabled: Boolean(raw.offlineOutboxEnabled),
+            duressCipher,
+            overrideAuthorized: Boolean(raw.overrideAuthorized),
             configCipher,
             settingsCipher,
         };
@@ -644,6 +685,7 @@ export async function getCachedVaultStats(accountKey) {
             lastSyncAt: null,
             ttlDays: DEFAULT_OFFLINE_TTL_DAYS,
             maxFileMb: DEFAULT_OFFLINE_MAX_FILE_MB,
+            maxFailedAttempts: DEFAULT_MAX_FAILED_ATTEMPTS,
             deviceEpoch: 0,
             cachedEntryCount: 0,
             totalBytes: 0,
@@ -680,6 +722,9 @@ export async function getCachedVaultStats(accountKey) {
                 meta && typeof meta.maxFileMb === "number" && Number.isFinite(meta.maxFileMb) && meta.maxFileMb >= 0
                     ? meta.maxFileMb
                     : DEFAULT_OFFLINE_MAX_FILE_MB,
+            maxFailedAttempts: resolveMaxFailedAttempts({
+                max_failed_attempts: meta && meta.maxFailedAttempts,
+            }),
             deviceEpoch: meta && typeof meta.deviceEpoch === "number" ? meta.deviceEpoch : 0,
             offlineOutboxEnabled: Boolean(meta && meta.offlineOutboxEnabled),
             cachedEntryCount,
@@ -721,10 +766,89 @@ export function isTrustedVaultExpired(meta, nowMs = Date.now()) {
     return nowMs - meta.lastSyncAt > ttlDays * MS_PER_DAY;
 }
 
+async function readPrefRecord(db, prefKey) {
+    if (!db.objectStoreNames.contains(STORE_PREFS)) return null;
+    const tx = db.transaction(STORE_PREFS, "readonly");
+    const done = txDone(tx);
+    const rec = await reqToPromise(tx.objectStore(STORE_PREFS).get(prefKey));
+    await done;
+    return rec ?? null;
+}
+
+async function writePrefRecord(db, prefKey, value) {
+    if (!db.objectStoreNames.contains(STORE_PREFS)) return;
+    const tx = db.transaction(STORE_PREFS, "readwrite");
+    const done = txDone(tx);
+    tx.objectStore(STORE_PREFS).put(value, prefKey);
+    await done;
+}
+
+async function deletePrefRecord(db, prefKey) {
+    if (!db.objectStoreNames.contains(STORE_PREFS)) return;
+    const tx = db.transaction(STORE_PREFS, "readwrite");
+    const done = txDone(tx);
+    tx.objectStore(STORE_PREFS).delete(prefKey);
+    await done;
+}
+
+async function readRawLockoutRecord(db, scopeKey) {
+    if (!db.objectStoreNames.contains(STORE_LOCKOUT)) return null;
+    const tx = db.transaction(STORE_LOCKOUT, "readonly");
+    const done = txDone(tx);
+    const rec = await reqToPromise(tx.objectStore(STORE_LOCKOUT).get(scopeKey));
+    await done;
+    return rec || null;
+}
+
+async function writeRawLockoutRecord(db, scopeKey, record) {
+    if (!db.objectStoreNames.contains(STORE_LOCKOUT)) return;
+    const normalized = normalizeLockoutRecord(record);
+    const tx = db.transaction(STORE_LOCKOUT, "readwrite");
+    const done = txDone(tx);
+    tx.objectStore(STORE_LOCKOUT).put(normalized, scopeKey);
+    await done;
+}
+
+async function resetLockoutCounterPreservingEvents(db, scopeKey, nowMs = Date.now()) {
+    if (!db.objectStoreNames.contains(STORE_LOCKOUT)) return;
+    const existing = await readRawLockoutRecord(db, scopeKey);
+    if (!existing) return;
+    const norm = normalizeLockoutRecord(existing);
+    if (norm.failedAttempts === 0 && !norm.locked && norm.cooldownUntil === 0) return;
+    await writeRawLockoutRecord(db, scopeKey, {
+        ...norm,
+        failedAttempts: 0,
+        locked: false,
+        lockedAt: null,
+        cooldownUntil: 0,
+        updatedAt: nowMs,
+    });
+}
+
+function resolveEffectiveThreshold(explicitThreshold, meta) {
+    if (
+        typeof explicitThreshold === "number" &&
+        Number.isInteger(explicitThreshold) &&
+        explicitThreshold > 0
+    ) {
+        return explicitThreshold;
+    }
+    if (
+        meta &&
+        typeof meta.maxFailedAttempts === "number" &&
+        Number.isInteger(meta.maxFailedAttempts) &&
+        meta.maxFailedAttempts > 0
+    ) {
+        return meta.maxFailedAttempts;
+    }
+    return DEFAULT_MAX_FAILED_ATTEMPTS;
+}
+
 async function purgeAccountStores(db, acctKey) {
     const hasKeyStore = db.objectStoreNames.contains(STORE_KEY);
     const hasWebAuthnStore = db.objectStoreNames.contains(STORE_WEBAUTHN);
     const hasOutboxStore = db.objectStoreNames.contains(STORE_OUTBOX);
+    const hasPrefsStore = db.objectStoreNames.contains(STORE_PREFS);
 
     const entryKeysToDelete = [];
     const outboxIdsToDelete = [];
@@ -748,10 +872,13 @@ async function purgeAccountStores(db, acctKey) {
         await rdone;
     }
 
+    // Intentionally excludes STORE_LOCKOUT so brute-force cooldowns, lockout flags,
+    // and intrusion events survive offline cache wipes.
     const writeStores = [STORE_META, STORE_MANIFEST, STORE_ENTRIES];
     if (hasKeyStore) writeStores.push(STORE_KEY);
     if (hasWebAuthnStore) writeStores.push(STORE_WEBAUTHN);
     if (hasOutboxStore) writeStores.push(STORE_OUTBOX);
+    if (hasPrefsStore) writeStores.push(STORE_PREFS);
 
     const wtx = db.transaction(writeStores, "readwrite");
     const wdone = txDone(wtx);
@@ -762,6 +889,9 @@ async function purgeAccountStores(db, acctKey) {
     }
     if (hasWebAuthnStore) {
         wtx.objectStore(STORE_WEBAUTHN).delete(acctKey);
+    }
+    if (hasPrefsStore) {
+        wtx.objectStore(STORE_PREFS).delete(PREF_DURESS_PREFIX + acctKey);
     }
     const entriesStore = wtx.objectStore(STORE_ENTRIES);
     for (const localKey of entryKeysToDelete) {
@@ -805,7 +935,7 @@ export async function forgetDevice(accountKey) {
     });
 }
 
-export async function forgetAllDevices() {
+export async function forgetAllDevices({ clearLockout = false } = {}) {
     if (!isLocalVaultSupported()) return;
     await withDb(async (db) => {
         const storeNames = [STORE_META, STORE_MANIFEST, STORE_ENTRIES];
@@ -813,6 +943,9 @@ export async function forgetAllDevices() {
         if (db.objectStoreNames.contains(STORE_PREFS)) storeNames.push(STORE_PREFS);
         if (db.objectStoreNames.contains(STORE_WEBAUTHN)) storeNames.push(STORE_WEBAUTHN);
         if (db.objectStoreNames.contains(STORE_OUTBOX)) storeNames.push(STORE_OUTBOX);
+        if (clearLockout === true && db.objectStoreNames.contains(STORE_LOCKOUT)) {
+            storeNames.push(STORE_LOCKOUT);
+        }
         const tx = db.transaction(storeNames, "readwrite");
         const done = txDone(tx);
         for (const name of storeNames) {
@@ -822,46 +955,110 @@ export async function forgetAllDevices() {
     });
 }
 
-export async function recordFailedMasterAttempt(accountKey) {
-    if (!isLocalVaultSupported()) return { attempts: 0, wiped: false };
+export async function recordFailedMasterAttempt(
+    accountKey,
+    { threshold, nowMs, source = "offline", deviceHint = "" } = {}
+) {
+    const fallbackThreshold = resolveEffectiveThreshold(threshold, null);
+    if (!isLocalVaultSupported()) {
+        return {
+            attempts: 0,
+            threshold: fallbackThreshold,
+            wiped: false,
+            cooldownMs: 0,
+            lockoutRecord: createEmptyLockoutRecord(),
+        };
+    }
     const resolved = await withDb(async (db) => {
         const acctKey = await resolveAccountKey(db, accountKey);
         const raw = await readRawDeviceMeta(db, acctKey);
-        return { acctKey, raw };
+        const existingLockout = normalizeLockoutRecord(await readRawLockoutRecord(db, acctKey));
+        return { acctKey, raw, existingLockout };
     });
-    const { acctKey, raw } = resolved;
-    if (!raw) return { attempts: 0, wiped: false };
-    const attempts =
-        (Number.isInteger(raw.failedMasterAttempts) ? raw.failedMasterAttempts : 0) + 1;
-    if (attempts >= MAX_FAILED_MASTER_ATTEMPTS) {
-        await forgetDevice(acctKey);
-        return { attempts, wiped: true };
+    const { acctKey, raw, existingLockout } = resolved;
+    if (!raw) {
+        return {
+            attempts: 0,
+            threshold: fallbackThreshold,
+            wiped: false,
+            cooldownMs: 0,
+            lockoutRecord: existingLockout,
+        };
     }
+
+    const effectiveThreshold = resolveEffectiveThreshold(threshold, raw);
+    const now = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const metaAttempts =
+        Number.isInteger(raw.failedMasterAttempts) && raw.failedMasterAttempts >= 0
+            ? raw.failedMasterAttempts
+            : 0;
+    const baseLockout = {
+        ...existingLockout,
+        failedAttempts: Math.max(existingLockout.failedAttempts, metaAttempts),
+    };
+    const { record: lockoutRecord, cooldownMs } = applyFailedAttempt(baseLockout, {
+        source,
+        threshold: effectiveThreshold,
+        nowMs: now,
+        deviceHint,
+    });
+    const attempts = lockoutRecord.failedAttempts;
+
+    if (attempts >= effectiveThreshold) {
+        await withDb((db) => writeRawLockoutRecord(db, acctKey, lockoutRecord));
+        await forgetDevice(acctKey);
+        return {
+            attempts,
+            threshold: effectiveThreshold,
+            wiped: true,
+            cooldownMs,
+            lockoutRecord,
+        };
+    }
+
     const updated = buildDeviceMetaRecord({
         ...raw,
         failedMasterAttempts: attempts,
-        updatedAt: Date.now(),
+        updatedAt: now,
     });
-    await runTx(STORE_META, "readwrite", (tx) => {
+    await withDb(async (db) => {
+        const hasLockoutStore = db.objectStoreNames.contains(STORE_LOCKOUT);
+        const stores = hasLockoutStore ? [STORE_META, STORE_LOCKOUT] : [STORE_META];
+        const tx = db.transaction(stores, "readwrite");
+        const done = txDone(tx);
         tx.objectStore(STORE_META).put(updated, acctKey);
+        if (hasLockoutStore) {
+            tx.objectStore(STORE_LOCKOUT).put(lockoutRecord, acctKey);
+        }
+        await done;
     });
-    return { attempts, wiped: false };
+    return {
+        attempts,
+        threshold: effectiveThreshold,
+        wiped: false,
+        cooldownMs,
+        lockoutRecord,
+    };
 }
 
 export async function resetFailedMasterAttempts(accountKey) {
     if (!isLocalVaultSupported()) return;
-    const { acctKey, raw } = await withDb(async (db) => {
-        const key = await resolveAccountKey(db, accountKey);
-        return { acctKey: key, raw: await readRawDeviceMeta(db, key) };
-    });
-    if (!raw || raw.failedMasterAttempts === 0) return;
-    const updated = buildDeviceMetaRecord({
-        ...raw,
-        failedMasterAttempts: 0,
-        updatedAt: Date.now(),
-    });
-    await runTx(STORE_META, "readwrite", (tx) => {
-        tx.objectStore(STORE_META).put(updated, acctKey);
+    const now = Date.now();
+    await withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const raw = await readRawDeviceMeta(db, acctKey);
+        if (raw && raw.failedMasterAttempts !== 0) {
+            const updated = buildDeviceMetaRecord({
+                ...raw,
+                failedMasterAttempts: 0,
+                updatedAt: now,
+            });
+            const tx = db.transaction(STORE_META, "readwrite");
+            const done = txDone(tx);
+            tx.objectStore(STORE_META).put(updated, acctKey);
+            await done;
+        }
+        await resetLockoutCounterPreservingEvents(db, acctKey, now);
     });
 }
 
@@ -904,19 +1101,23 @@ export async function resetFailedTotpAttempts(accountKey) {
 
 export async function resetFailedAttempts(accountKey) {
     if (!isLocalVaultSupported()) return;
-    const { acctKey, raw } = await withDb(async (db) => {
-        const key = await resolveAccountKey(db, accountKey);
-        return { acctKey: key, raw: await readRawDeviceMeta(db, key) };
-    });
-    if (!raw || (raw.failedMasterAttempts === 0 && raw.failedTotpAttempts === 0)) return;
-    const updated = buildDeviceMetaRecord({
-        ...raw,
-        failedMasterAttempts: 0,
-        failedTotpAttempts: 0,
-        updatedAt: Date.now(),
-    });
-    await runTx(STORE_META, "readwrite", (tx) => {
-        tx.objectStore(STORE_META).put(updated, acctKey);
+    const now = Date.now();
+    await withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const raw = await readRawDeviceMeta(db, acctKey);
+        if (raw && (raw.failedMasterAttempts !== 0 || raw.failedTotpAttempts !== 0)) {
+            const updated = buildDeviceMetaRecord({
+                ...raw,
+                failedMasterAttempts: 0,
+                failedTotpAttempts: 0,
+                updatedAt: now,
+            });
+            const tx = db.transaction(STORE_META, "readwrite");
+            const done = txDone(tx);
+            tx.objectStore(STORE_META).put(updated, acctKey);
+            await done;
+        }
+        await resetLockoutCounterPreservingEvents(db, acctKey, now);
     });
 }
 
@@ -929,9 +1130,12 @@ export async function saveTrustedConfigAndSettings({
     settingsJson,
     ttlDays,
     maxFileMb,
+    maxFailedAttempts,
     deviceEpoch,
     totpEnabled,
     offlineOutboxEnabled,
+    duressCipher,
+    overrideAuthorized,
     lastSyncAt,
     accountKey,
 }) {
@@ -942,6 +1146,35 @@ export async function saveTrustedConfigAndSettings({
             : await getActiveAccountKey();
     const existing = await getTrustedDeviceMeta(acctKey).catch(() => null);
     const sameAccount = Boolean(existing && sameEmail(existing.accountEmail, accountEmail));
+
+    let fallbackDuress = null;
+    let fallbackOverrideAuth = false;
+    if (!existing) {
+        const prefState = await withDb(async (db) => {
+            const dRec = await readPrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+            const oRec = await readPrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
+            const unwrappedDuress =
+                dRec && dRec.cipher != null
+                    ? await unwrapLocalBlob(db, dRec.cipher, acctKey).catch(() => null)
+                    : null;
+            return {
+                duress: unwrappedDuress,
+                overrideAuth: Boolean(oRec && oRec.authorized),
+            };
+        });
+        fallbackDuress = prefState.duress;
+        fallbackOverrideAuth = prefState.overrideAuth;
+    }
+
+    const resolvedMaxFailedAttempts =
+        typeof maxFailedAttempts === "number"
+            ? resolveMaxFailedAttempts({ max_failed_attempts: maxFailedAttempts })
+            : settingsJson !== undefined && settingsJson !== null
+                ? resolveMaxFailedAttempts(settingsJson)
+                : sameAccount && existing
+                    ? resolveMaxFailedAttempts({ max_failed_attempts: existing.maxFailedAttempts })
+                    : DEFAULT_MAX_FAILED_ATTEMPTS;
+
     const record = buildDeviceMetaRecord({
         accountEmail: accountEmail ?? (sameAccount ? existing.accountEmail : null),
         username: username ?? (sameAccount ? existing.username : null),
@@ -970,6 +1203,7 @@ export async function saveTrustedConfigAndSettings({
                 : sameAccount && typeof existing.deviceEpoch === "number"
                     ? existing.deviceEpoch
                     : 0,
+        maxFailedAttempts: resolvedMaxFailedAttempts,
         failedMasterAttempts: sameAccount ? existing.failedMasterAttempts : 0,
         failedTotpAttempts: sameAccount ? existing.failedTotpAttempts : 0,
         totpEnabledHint:
@@ -982,6 +1216,18 @@ export async function saveTrustedConfigAndSettings({
                 : settingsJson !== undefined && settingsJson !== null
                     ? Boolean(settingsJson.offline_edit_outbox)
                     : Boolean(sameAccount && existing.offlineOutboxEnabled),
+        duressCipher:
+            duressCipher !== undefined
+                ? duressCipher
+                : sameAccount
+                    ? existing.duressCipher ?? null
+                    : fallbackDuress,
+        overrideAuthorized:
+            typeof overrideAuthorized === "boolean"
+                ? overrideAuthorized
+                : sameAccount
+                    ? Boolean(existing.overrideAuthorized)
+                    : fallbackOverrideAuth,
         configCipher: configCipher ?? (sameAccount ? existing.configCipher : null),
         settingsCipher:
             settingsCipher !== undefined
@@ -997,6 +1243,9 @@ export async function saveTrustedConfigAndSettings({
         const done = txDone(tx);
         tx.objectStore(STORE_META).put(storedRecord, acctKey);
         await done;
+        if (fallbackDuress !== null) {
+            await deletePrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+        }
     });
     return { ...record, accountKey: acctKey };
 }
@@ -1115,7 +1364,25 @@ export async function syncVaultFromDrive({
     );
     if (switchedAccount) {
         // Only purge this specific accountKey slot; never touch other accounts' vaults.
-        await withDb((db) => purgeAccountStores(db, acctKey));
+        await withDb(async (db) => {
+            await purgeAccountStores(db, acctKey);
+            await deletePrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
+        });
+    }
+
+    let fallbackDuressRaw = null;
+    let fallbackOverrideAuth = false;
+    if (!existingMeta && !switchedAccount) {
+        const prefState = await withDb(async (db) => {
+            const dRec = await readPrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+            const oRec = await readPrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
+            return {
+                duressRaw: dRec && dRec.cipher != null ? dRec.cipher : null,
+                overrideAuth: Boolean(oRec && oRec.authorized),
+            };
+        });
+        fallbackDuressRaw = prefState.duressRaw;
+        fallbackOverrideAuth = prefState.overrideAuth;
     }
 
     const effectiveMaxBytes = resolveEffectiveMaxFileBytes({
@@ -1251,6 +1518,12 @@ export async function syncVaultFromDrive({
             : !switchedAccount && existingMeta && typeof existingMeta.maxFileMb === "number"
                 ? existingMeta.maxFileMb
                 : DEFAULT_OFFLINE_MAX_FILE_MB;
+    const maxFailedAttempts =
+        settingsJson !== undefined && settingsJson !== null
+            ? resolveMaxFailedAttempts(settingsJson)
+            : !switchedAccount && existingMeta
+                ? resolveMaxFailedAttempts({ max_failed_attempts: existingMeta.maxFailedAttempts })
+                : DEFAULT_MAX_FAILED_ATTEMPTS;
     const deviceEpoch =
         typeof settingsJson?.device_epoch === "number" ? settingsJson.device_epoch : 0;
     const offlineOutboxEnabled =
@@ -1259,6 +1532,14 @@ export async function syncVaultFromDrive({
             : !switchedAccount && existingMeta
                 ? Boolean(existingMeta.offlineOutboxEnabled)
                 : false;
+    const preservedDuressCipher =
+        !switchedAccount && existingMeta
+            ? existingMeta.duressCipher ?? null
+            : fallbackDuressRaw;
+    const preservedOverrideAuthorized =
+        !switchedAccount && existingMeta
+            ? Boolean(existingMeta.overrideAuthorized)
+            : fallbackOverrideAuth;
 
     const manifest = normalizeManifest({
         schemaVersion: 1,
@@ -1276,10 +1557,13 @@ export async function syncVaultFromDrive({
         ttlDays,
         maxFileMb,
         deviceEpoch,
+        maxFailedAttempts,
         failedMasterAttempts: 0,
         failedTotpAttempts: 0,
         totpEnabledHint: resolvedTotp,
         offlineOutboxEnabled,
+        duressCipher: preservedDuressCipher,
+        overrideAuthorized: preservedOverrideAuthorized,
         configCipher,
         settingsCipher: settingsCipher ?? null,
         updatedAt: now,
@@ -1308,6 +1592,10 @@ export async function syncVaultFromDrive({
         tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
         tx.objectStore(STORE_META).put(storedMeta, acctKey);
         await done;
+        if (fallbackDuressRaw !== null) {
+            await deletePrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+        }
+        await resetLockoutCounterPreservingEvents(db, acctKey, now);
     });
 
     return { manifest, syncedCount, skippedLargeCount, removedCount, accountKey: acctKey };
@@ -1504,6 +1792,10 @@ export async function cacheUpdatedSettings({
     const ttlDays = resolveTtlDays(settingsJson);
     const maxFileMb =
         settingsJson !== undefined ? resolveMaxOfflineFileMb(settingsJson) : meta.maxFileMb;
+    const maxFailedAttempts =
+        settingsJson !== undefined && settingsJson !== null
+            ? resolveMaxFailedAttempts(settingsJson)
+            : resolveMaxFailedAttempts({ max_failed_attempts: meta.maxFailedAttempts });
     const deviceEpoch =
         typeof settingsJson?.device_epoch === "number"
             ? settingsJson.device_epoch
@@ -1532,9 +1824,12 @@ export async function cacheUpdatedSettings({
         settingsCipher: settingsCipher !== undefined ? settingsCipher : meta.settingsCipher,
         ttlDays,
         maxFileMb,
+        maxFailedAttempts,
         deviceEpoch,
         totpEnabledHint: resolvedTotp,
         offlineOutboxEnabled,
+        duressCipher: meta.duressCipher ?? null,
+        overrideAuthorized: Boolean(meta.overrideAuthorized),
         lastSyncAt: now,
         updatedAt: now,
     });
@@ -1578,6 +1873,10 @@ export async function cacheUpdatedConfig({
         settingsJson !== undefined ? resolveTtlDays(settingsJson) : meta.ttlDays;
     const maxFileMb =
         settingsJson !== undefined ? resolveMaxOfflineFileMb(settingsJson) : meta.maxFileMb;
+    const maxFailedAttempts =
+        settingsJson !== undefined && settingsJson !== null
+            ? resolveMaxFailedAttempts(settingsJson)
+            : resolveMaxFailedAttempts({ max_failed_attempts: meta.maxFailedAttempts });
     const deviceEpoch =
         typeof settingsJson?.device_epoch === "number"
             ? settingsJson.device_epoch
@@ -1607,9 +1906,12 @@ export async function cacheUpdatedConfig({
         settingsCipher: settingsCipher !== undefined ? settingsCipher : meta.settingsCipher,
         ttlDays,
         maxFileMb,
+        maxFailedAttempts,
         deviceEpoch,
         totpEnabledHint: resolvedTotp,
         offlineOutboxEnabled,
+        duressCipher: meta.duressCipher ?? null,
+        overrideAuthorized: Boolean(meta.overrideAuthorized),
         lastSyncAt: now,
         updatedAt: now,
     });
@@ -1937,3 +2239,223 @@ export async function hasWebAuthnKeyRecord(accountKey) {
         return Boolean(raw);
     });
 }
+
+// ---- Brute-Force Lockout State CRUD (Wave 5) -------------------------------
+
+export async function getLockoutState(scopeKey) {
+    if (!isLocalVaultSupported()) return createEmptyLockoutRecord();
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_LOCKOUT)) {
+            return createEmptyLockoutRecord();
+        }
+        const key = await resolveAccountKey(db, scopeKey);
+        const raw = await readRawLockoutRecord(db, key);
+        return normalizeLockoutRecord(raw);
+    });
+}
+
+export async function saveLockoutState(record, scopeKey) {
+    const normalized = normalizeLockoutRecord(record);
+    if (!isLocalVaultSupported()) return normalized;
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_LOCKOUT)) {
+            return normalized;
+        }
+        const key = await resolveAccountKey(db, scopeKey);
+        await writeRawLockoutRecord(db, key, normalized);
+        return normalized;
+    });
+}
+
+export async function clearLockoutState(scopeKey) {
+    if (!isLocalVaultSupported()) return false;
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_LOCKOUT)) return false;
+        const key = await resolveAccountKey(db, scopeKey);
+        const tx = db.transaction(STORE_LOCKOUT, "readwrite");
+        const done = txDone(tx);
+        tx.objectStore(STORE_LOCKOUT).delete(key);
+        await done;
+        return true;
+    });
+}
+
+export async function recordLockoutFailure(
+    scopeKey,
+    {
+        source = "online",
+        threshold = DEFAULT_MAX_FAILED_ATTEMPTS,
+        nowMs = Date.now(),
+        deviceHint = "",
+    } = {}
+) {
+    if (!isLocalVaultSupported()) {
+        const res = applyFailedAttempt(createEmptyLockoutRecord(), {
+            source,
+            threshold,
+            nowMs,
+            deviceHint,
+        });
+        return {
+            ...res,
+            scopeKey: normalizeAccountKey(scopeKey),
+        };
+    }
+    return withDb(async (db) => {
+        const key = await resolveAccountKey(db, scopeKey);
+        const existing = await readRawLockoutRecord(db, key);
+        const res = applyFailedAttempt(existing, {
+            source,
+            threshold,
+            nowMs,
+            deviceHint,
+        });
+        if (db.objectStoreNames.contains(STORE_LOCKOUT)) {
+            await writeRawLockoutRecord(db, key, res.record);
+        }
+        return {
+            ...res,
+            scopeKey: key,
+        };
+    });
+}
+
+export async function acknowledgeIntrusionEvents(scopeKey) {
+    if (!isLocalVaultSupported()) return createEmptyLockoutRecord();
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_LOCKOUT)) {
+            return createEmptyLockoutRecord();
+        }
+        const key = await resolveAccountKey(db, scopeKey);
+        const existing = await readRawLockoutRecord(db, key);
+        if (!existing) return createEmptyLockoutRecord();
+        const normalized = normalizeLockoutRecord(existing);
+        const updated = {
+            ...normalized,
+            failedEvents: [],
+            updatedAt: Date.now(),
+        };
+        await writeRawLockoutRecord(db, key, updated);
+        return updated;
+    });
+}
+
+// ---- Panic / Duress Cipher & Local Override Key Authorization (Wave 5) -----
+
+export async function saveDuressCipher(cipher, accountKey) {
+    if (!isLocalVaultSupported()) {
+        throw new Error("IndexedDB is not supported in this environment");
+    }
+    if (typeof cipher !== "string" || cipher.trim().length === 0) {
+        throw new Error("saveDuressCipher requires a non-empty ciphertext string");
+    }
+    return withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const wrapped = await wrapLocalBlob(db, cipher, acctKey);
+        const raw = await readRawDeviceMeta(db, acctKey);
+        const now = Date.now();
+        if (raw) {
+            const updated = buildDeviceMetaRecord({
+                ...raw,
+                duressCipher: wrapped,
+                updatedAt: now,
+            });
+            const tx = db.transaction(STORE_META, "readwrite");
+            const done = txDone(tx);
+            tx.objectStore(STORE_META).put(updated, acctKey);
+            await done;
+            await deletePrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+            return true;
+        }
+        if (db.objectStoreNames.contains(STORE_PREFS)) {
+            await writePrefRecord(db, PREF_DURESS_PREFIX + acctKey, {
+                schemaVersion: 1,
+                cipher: wrapped,
+                updatedAt: now,
+            });
+            return true;
+        }
+        return false;
+    });
+}
+
+export async function loadDuressCipher(accountKey) {
+    if (!isLocalVaultSupported()) return null;
+    return withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const raw = await readRawDeviceMeta(db, acctKey);
+        if (raw && raw.duressCipher != null) {
+            return unwrapLocalBlob(db, raw.duressCipher, acctKey);
+        }
+        const prefRec = await readPrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+        if (prefRec && prefRec.cipher != null) {
+            return unwrapLocalBlob(db, prefRec.cipher, acctKey);
+        }
+        return null;
+    });
+}
+
+export async function deleteDuressCipher(accountKey) {
+    if (!isLocalVaultSupported()) return false;
+    return withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const raw = await readRawDeviceMeta(db, acctKey);
+        if (raw && raw.duressCipher != null) {
+            const updated = buildDeviceMetaRecord({
+                ...raw,
+                duressCipher: null,
+                updatedAt: Date.now(),
+            });
+            const tx = db.transaction(STORE_META, "readwrite");
+            const done = txDone(tx);
+            tx.objectStore(STORE_META).put(updated, acctKey);
+            await done;
+        }
+        await deletePrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+        return true;
+    });
+}
+
+export async function setOverrideAuthorized(authorized, accountKey) {
+    const flag = Boolean(authorized);
+    if (!isLocalVaultSupported()) return flag;
+    return withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const raw = await readRawDeviceMeta(db, acctKey);
+        const now = Date.now();
+        if (raw) {
+            const updated = buildDeviceMetaRecord({
+                ...raw,
+                overrideAuthorized: flag,
+                updatedAt: now,
+            });
+            const tx = db.transaction(STORE_META, "readwrite");
+            const done = txDone(tx);
+            tx.objectStore(STORE_META).put(updated, acctKey);
+            await done;
+        }
+        if (flag) {
+            await writePrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey, {
+                authorized: true,
+                updatedAt: now,
+            });
+        } else {
+            await deletePrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
+        }
+        return flag;
+    });
+}
+
+export async function isOverrideAuthorized(accountKey) {
+    if (!isLocalVaultSupported()) return false;
+    return withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const raw = await readRawDeviceMeta(db, acctKey);
+        if (raw && typeof raw.overrideAuthorized === "boolean") {
+            return raw.overrideAuthorized;
+        }
+        const prefRec = await readPrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
+        return Boolean(prefRec && prefRec.authorized);
+    });
+}
+

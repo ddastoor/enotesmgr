@@ -393,3 +393,77 @@ export async function downloadRevisionText(fileId, revisionId) {
     );
     return res.text();
 }
+
+// --- Auxiliary Config JSON helpers (lazy Config/lockout.json, Config/override.json) ---
+
+// Read an optional auxiliary JSON file inside configFolderId via findChild
+// (NEVER creates any file or folder) and download its text via downloadText.
+// Returns { id, text } if found, or null if absent.
+export async function readConfigAuxJson(configFolderId, filename) {
+    if (!configFolderId || !filename) return null;
+    const existing = await findChild(configFolderId, filename);
+    if (!existing || !existing.id) return null;
+    const text = await downloadText(existing.id);
+    return { id: existing.id, text };
+}
+
+// Create or overwrite an auxiliary JSON file inside configFolderId via
+// upsertTextFile, keeping upsertIdCache accurate (including recovery if a
+// cached file id was deleted externally and Drive returns 404).
+export async function writeConfigAuxJson(configFolderId, filename, text, metaProps = {}) {
+    if (!configFolderId) throw new Error("Missing configFolderId for writeConfigAuxJson");
+    if (!filename) throw new Error("Missing filename for writeConfigAuxJson");
+    const content = typeof text === "string" ? text : String(text);
+    const key = upsertKey(configFolderId, filename);
+    const hadCachedId = upsertIdCache.has(key);
+    try {
+        return await upsertTextFile(filename, content, configFolderId, metaProps);
+    } catch (err) {
+        if (hadCachedId && err && err.status === 404) {
+            upsertIdCache.delete(key);
+            return upsertTextFile(filename, content, configFolderId, metaProps);
+        }
+        throw err;
+    }
+}
+
+// Find ALL matching files named filename inside configFolderId (handling rare
+// Drive duplicates cleanly), delete them via deleteFile, and invalidate
+// upsertIdCache. Returns the number of files deleted.
+export async function deleteConfigAuxJson(configFolderId, filename) {
+    if (!configFolderId || !filename) return 0;
+    const key = upsertKey(configFolderId, filename);
+    const cachedId = upsertIdCache.get(key);
+    const matches = await findChildren(configFolderId, filename);
+    const ids = [];
+    const seen = new Set();
+    for (const f of matches) {
+        if (f && f.id && !seen.has(f.id)) {
+            seen.add(f.id);
+            ids.push(f.id);
+        }
+    }
+    if (cachedId && !seen.has(cachedId)) {
+        seen.add(cachedId);
+        ids.push(cachedId);
+    }
+    let deleted = 0;
+    try {
+        for (const id of ids) {
+            try {
+                await deleteFile(id);
+                deleted++;
+            } catch (err) {
+                if (err && err.status === 404) {
+                    invalidateCachedFileId(id);
+                    continue;
+                }
+                throw err;
+            }
+        }
+    } finally {
+        upsertIdCache.delete(key);
+    }
+    return deleted;
+}
+

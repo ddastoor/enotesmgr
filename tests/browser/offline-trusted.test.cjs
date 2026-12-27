@@ -650,17 +650,45 @@ const isVaultEmpty = (d) =>
     drive.offline = false;
     drive.gisOffline = false;
 
-    console.log("8. Brute-force 10-attempt auto-wipe on trusted local unlock");
-    let warningsOk = true;
-    for (let attempt = 1; attempt <= 10; attempt++) {
-        await page.fill("#mp-input", "WrongPass" + attempt);
+    console.log("8. Brute-force configurable auto-wipe on trusted local unlock (default 5 & configured 10)");
+    // Install a shiftable clock helper on the page so progressive cooldowns settle deterministically without sleeps.
+    const installClockShift = async () => {
+        await page.evaluate(() => {
+            if (!window.__origDateNow) {
+                window.__origDateNow = Date.now.bind(Date);
+                window.__clockShiftMs = 0;
+                Date.now = () => window.__origDateNow() + (window.__clockShiftMs || 0);
+            }
+        });
+    };
+    const advanceClockPastCooldown = async (ms = 35_000) => {
+        await page.evaluate((delta) => {
+            window.__clockShiftMs = (window.__clockShiftMs || 0) + delta;
+        }, ms);
+        await page.waitForFunction(() => {
+            const btn = document.getElementById("mp-unlock");
+            const banner = document.getElementById("mp-cooldown-banner");
+            return Boolean(btn && !btn.disabled && !banner);
+        }, null, { timeout: 5000 });
+    };
+
+    // 8a. Default threshold (5 attempts)
+    await installClockShift();
+    let warnings5Ok = true;
+    for (let attempt = 1; attempt <= 5; attempt++) {
+        await page.fill("#mp-input", "WrongPass5_" + attempt);
         await page.click("#mp-unlock");
-        if (attempt < 10) {
+        if (attempt < 5) {
             await page.waitForFunction(() => document.getElementById("mp-error").textContent.includes("Wrong"));
             const errText = (await page.textContent("#mp-error")).trim();
-            if (attempt >= 7) {
-                const rem = 10 - attempt;
-                if (!errText.includes(`${rem} attempts remaining`)) warningsOk = false;
+            const rem = 5 - attempt;
+            if (rem <= 3) {
+                const expectedWord = rem === 1 ? "1 attempt remaining" : `${rem} attempts remaining`;
+                if (!errText.includes(expectedWord)) warnings5Ok = false;
+            }
+            if (attempt >= 3) {
+                await page.waitForSelector("#mp-cooldown-banner");
+                await advanceClockPastCooldown(35_000);
             }
         } else {
             await modal(page, "Offline vault cleared").waitFor();
@@ -668,12 +696,65 @@ const isVaultEmpty = (d) =>
             await page.waitForSelector("#login-btn");
         }
     }
-    const wipeNotice = (await page.locator("#login-notice").count()) ? await page.textContent("#login-notice") : "";
-    ok(warningsOk, "brute-force attempts 7-9 displayed remaining-attempts warnings");
+    const wipeNotice5 = (await page.locator("#login-notice").count()) ? await page.textContent("#login-notice") : "";
+    ok(warnings5Ok, "default threshold 5: brute-force attempts 2-4 displayed remaining-attempts warnings");
     ok(
-        wipeNotice.includes("10 failed unlock attempts") && isVaultEmpty(await dumpVaultIdb(page)),
-        "brute-force attempt 10 wiped IndexedDB and routed to Login"
+        wipeNotice5.includes("5 failed unlock attempts") && isVaultEmpty(await dumpVaultIdb(page)),
+        "default threshold 5: brute-force attempt 5 wiped IndexedDB and routed to Login"
     );
+
+    // 8b. Configure threshold = 10 in Settings and verify wipe occurs at 10 (not 5)
+    await page.reload(); // fresh clock
+    await page.waitForSelector("#login-btn");
+    await login(page);
+    await page.check("#mp-trust-device");
+    await unlockInput(page, MASTER_PW);
+    await onMain(page);
+    await status();
+    if (await page.locator("#btn-intrusion-dismiss").count()) {
+        await page.click("#btn-intrusion-dismiss");
+        await page.waitForFunction(() => !document.getElementById("intrusion-alert-banner"));
+    }
+    await page.click("#btn-settings");
+    await page.waitForFunction(() => !document.getElementById("set-max-failed-attempts").disabled);
+    await page.selectOption("#set-max-failed-attempts", "10");
+    await page.click("#set-save");
+    await onMain(page);
+    await status();
+    await page.click("#btn-logout");
+    await page.waitForSelector("#mp-offline-badge");
+
+    await installClockShift();
+    let warnings10Ok = true;
+    for (let attempt = 1; attempt <= 10; attempt++) {
+        await page.fill("#mp-input", "WrongPass10_" + attempt);
+        await page.click("#mp-unlock");
+        if (attempt < 10) {
+            await page.waitForFunction(() => document.getElementById("mp-error").textContent.includes("Wrong"));
+            const errText = (await page.textContent("#mp-error")).trim();
+            const rem = 10 - attempt;
+            if (rem <= 3) {
+                const expectedWord = rem === 1 ? "1 attempt remaining" : `${rem} attempts remaining`;
+                if (!errText.includes(expectedWord)) warnings10Ok = false;
+            }
+            if (attempt >= 3) {
+                await page.waitForSelector("#mp-cooldown-banner");
+                await advanceClockPastCooldown(35_000);
+            }
+        } else {
+            await modal(page, "Offline vault cleared").waitFor();
+            await clickModal(page, "Offline vault cleared", "OK");
+            await page.waitForSelector("#login-btn");
+        }
+    }
+    const wipeNotice10 = (await page.locator("#login-notice").count()) ? await page.textContent("#login-notice") : "";
+    ok(warnings10Ok, "configured threshold 10: brute-force attempts 7-9 displayed remaining-attempts warnings");
+    ok(
+        wipeNotice10.includes("10 failed unlock attempts") && isVaultEmpty(await dumpVaultIdb(page)),
+        "configured threshold 10: brute-force attempt 10 wiped IndexedDB and routed to Login"
+    );
+    await page.reload();
+    await page.waitForSelector("#login-btn");
 
     console.log("9. Forget this device (Trusted Unlock, Settings, Menu) & Wipe all App Data");
     // 9a. Forget from Trusted Unlock

@@ -23,6 +23,8 @@ import {
     upsertTextFile,
     findTrashFolder,
     listTrash,
+    writeConfigAuxJson,
+    deleteConfigAuxJson,
 } from "../drive.js";
 import { nowStamp, appMetaProps } from "../lib/meta.js";
 import { encryptVerified, decryptData } from "../crypto/crypto.js";
@@ -63,7 +65,21 @@ import {
     loadWebAuthnKeyRecord,
     deleteWebAuthnKeyRecord,
     countOfflineOutboxOps,
+    saveDuressCipher,
+    loadDuressCipher,
+    deleteDuressCipher,
+    setOverrideAuthorized,
 } from "../lib/localVault.js";
+import {
+    DEFAULT_MAX_FAILED_ATTEMPTS,
+    VALID_LOCKOUT_THRESHOLDS,
+    OVERRIDE_FILE_NAME,
+    resolveMaxFailedAttempts,
+    generateOverrideKey,
+    buildOverrideKeyFileContent,
+    createOverrideVerifier,
+    createDuressVerifier,
+} from "../lib/lockout.js";
 import { isWebAuthnSupported, enrollWebAuthnPrf } from "../lib/webauthn.js";
 import {
     buildEncryptedBackupPayload,
@@ -309,6 +325,40 @@ export function render(container) {
                         <button id="btn-paper-recovery-sheet" type="button" class="btn btn-tonal">Emergency Recovery Sheet</button>
                         <button id="btn-revoke-devices" type="button" class="btn btn-danger">Lost Phone? Revoke All Trusted Devices</button>
                     </div>
+
+                    <div class="setting-row settings-subrow">
+                        <label class="field-label" for="set-max-failed-attempts">Brute-Force Lockout Threshold</label>
+                        <p class="settings-hint">Lock the vault (and wipe local offline data) after this many consecutive failed Master Password attempts.</p>
+                        <select id="set-max-failed-attempts" class="text-input">
+                            <option value="3">3 attempts</option>
+                            <option value="5">5 attempts (default)</option>
+                            <option value="10">10 attempts</option>
+                        </select>
+                    </div>
+
+                    <div id="set-override-key-box" class="settings-subbox">
+                        <div class="field-label">Local Override Key</div>
+                        <div id="override-key-status" class="settings-status-row"></div>
+                        <p class="settings-hint">A 32-character offline key (or .key file) that clears brute-force lockouts without consuming Recovery Codes. It never contains your Master Password or vault key.</p>
+                        <div class="settings-btn-row">
+                            <button id="btn-override-generate" type="button" class="btn btn-tonal">Generate Override Key</button>
+                            <button id="btn-override-remove" type="button" class="btn btn-danger" hidden>Remove Override Key</button>
+                        </div>
+                        <label class="checkbox-row settings-subcheck">
+                            <input id="set-require-override-new-device" type="checkbox" disabled />
+                            <span>Require Override Key once on untrusted / new browsers</span>
+                        </label>
+                    </div>
+
+                    <div id="set-duress-box" class="settings-subbox">
+                        <div class="field-label">Panic / Duress Password (This Device)</div>
+                        <div id="duress-status" class="settings-status-row"></div>
+                        <p class="settings-hint">Entering this password on unlock silently wipes local offline notes and passkeys on this device without touching Google Drive.</p>
+                        <div class="settings-btn-row">
+                            <button id="btn-duress-set" type="button" class="btn btn-tonal" disabled>Set Panic / Duress Password</button>
+                            <button id="btn-duress-remove" type="button" class="btn btn-danger" hidden>Remove Panic Password</button>
+                        </div>
+                    </div>
                 </div>
 
                 <div id="set-backup-import-section" class="settings-section">
@@ -389,6 +439,14 @@ export function render(container) {
         changeMasterPwdBtn: container.querySelector("#btn-change-master-pwd"),
         paperRecoverySheetBtn: container.querySelector("#btn-paper-recovery-sheet"),
         revokeDevicesBtn: container.querySelector("#btn-revoke-devices"),
+        maxFailedAttemptsSelect: container.querySelector("#set-max-failed-attempts"),
+        overrideKeyStatus: container.querySelector("#override-key-status"),
+        overrideGenerateBtn: container.querySelector("#btn-override-generate"),
+        overrideRemoveBtn: container.querySelector("#btn-override-remove"),
+        requireOverrideNewDeviceCheckbox: container.querySelector("#set-require-override-new-device"),
+        duressStatus: container.querySelector("#duress-status"),
+        duressSetBtn: container.querySelector("#btn-duress-set"),
+        duressRemoveBtn: container.querySelector("#btn-duress-remove"),
         backupExportBtn: container.querySelector("#btn-backup-export"),
         backupRestoreBtn: container.querySelector("#btn-backup-restore"),
         backupRestoreInput: container.querySelector("#backup-restore-input"),
@@ -407,6 +465,7 @@ export function render(container) {
     };
 
     const generation = ++loadGeneration;
+    const wave5State = { hasOverrideKey: false };
 
     const refreshHygieneUi = async ({ fetchRecovery = false, trustedForCurrent = null, accountKey = null } = {}) => {
         if (generation !== loadGeneration || !refs.hygieneTotp.isConnected) return;
@@ -509,6 +568,73 @@ export function render(container) {
         refs.webauthnDisableBtn.disabled = !record;
     };
 
+    const refreshOverrideKeyUi = async ({ fetchDrive = true } = {}) => {
+        if (generation !== loadGeneration || !refs.overrideKeyStatus.isConnected) return;
+        if (state.mode === "offline") {
+            wave5State.hasOverrideKey = false;
+            refs.overrideKeyStatus.textContent = "Status: Available online";
+            refs.overrideGenerateBtn.textContent = "Generate Override Key";
+            refs.overrideGenerateBtn.disabled = true;
+            refs.overrideRemoveBtn.hidden = true;
+            refs.requireOverrideNewDeviceCheckbox.disabled = true;
+            refs.requireOverrideNewDeviceCheckbox.checked = Boolean(
+                state.settingsJson && state.settingsJson.require_override_on_new_device === true
+            );
+            return;
+        }
+        if (fetchDrive && state.folders && state.folders.config) {
+            try {
+                const found = await findChild(state.folders.config, OVERRIDE_FILE_NAME);
+                if (generation !== loadGeneration || !refs.overrideKeyStatus.isConnected) return;
+                wave5State.hasOverrideKey = Boolean(found);
+            } catch (_) {
+                if (generation !== loadGeneration || !refs.overrideKeyStatus.isConnected) return;
+            }
+        }
+        const configured = Boolean(wave5State.hasOverrideKey);
+        refs.overrideKeyStatus.textContent = configured ? "Status: Configured" : "Status: Not configured";
+        refs.overrideGenerateBtn.textContent = configured ? "Rotate Override Key" : "Generate Override Key";
+        refs.overrideGenerateBtn.disabled = false;
+        refs.overrideRemoveBtn.hidden = !configured;
+        refs.overrideRemoveBtn.disabled = !configured;
+        refs.requireOverrideNewDeviceCheckbox.disabled = !configured;
+        if (!configured) {
+            refs.requireOverrideNewDeviceCheckbox.checked = false;
+        } else {
+            refs.requireOverrideNewDeviceCheckbox.checked = Boolean(
+                state.settingsJson && state.settingsJson.require_override_on_new_device === true
+            );
+        }
+    };
+
+    const refreshDuressUi = async (trustedForCurrent = Boolean(state.trustedDevice), acctKey = state.activeAccountKey) => {
+        if (generation !== loadGeneration || !refs.duressStatus.isConnected) return;
+        if (!vaultSupported) {
+            refs.duressStatus.textContent = "Unsupported in this browser";
+            refs.duressSetBtn.disabled = true;
+            refs.duressRemoveBtn.hidden = true;
+            return;
+        }
+        let existingCipher = null;
+        if (trustedForCurrent) {
+            try {
+                existingCipher = await loadDuressCipher(acctKey);
+            } catch (_) {
+                existingCipher = null;
+            }
+        }
+        if (generation !== loadGeneration || !refs.duressStatus.isConnected) return;
+        const hasDuress = Boolean(existingCipher);
+        refs.duressStatus.textContent = hasDuress ? "Status: Set on this device" : "Status: Not set";
+        refs.duressSetBtn.textContent = hasDuress ? "Change Panic / Duress Password" : "Set Panic / Duress Password";
+        refs.duressSetBtn.disabled = !trustedForCurrent;
+        refs.duressSetBtn.title = !trustedForCurrent
+            ? "Trust this device first to set a Panic / Duress Password"
+            : "";
+        refs.duressRemoveBtn.hidden = !hasDuress;
+        refs.duressRemoveBtn.disabled = !hasDuress;
+    };
+
     const refreshOfflineUi = async () => {
         if (!vaultSupported) {
             refs.trustStatus.textContent = "Offline storage (IndexedDB) is not available in this browser.";
@@ -516,6 +642,7 @@ export function render(container) {
             refs.trustSyncBtn.disabled = true;
             refs.forgetBtn.hidden = true;
             await refreshWebAuthnUi(false, state.activeAccountKey);
+            await refreshDuressUi(false, state.activeAccountKey);
             await refreshHygieneUi({ trustedForCurrent: false });
             return;
         }
@@ -565,14 +692,15 @@ export function render(container) {
             refs.trustSyncBtn.disabled = true;
         }
         await refreshWebAuthnUi(trustedForCurrent, effectiveAcctKey);
+        await refreshDuressUi(trustedForCurrent, effectiveAcctKey);
         await refreshHygieneUi({ trustedForCurrent, accountKey: effectiveAcctKey });
     };
 
     // Populate fields immediately and, when online, refresh from Drive.
-    loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, refreshHygieneUi);
+    loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, refreshHygieneUi, refreshOverrideKeyUi, wave5State);
 
     refs.cancelBtn.addEventListener("click", () => navigate("main"));
-    refs.saveBtn.addEventListener("click", () => onSave(refs));
+    refs.saveBtn.addEventListener("click", () => onSave(refs, wave5State));
     refs.trustSyncBtn.addEventListener("click", () => onTrustOrSync(refs, refreshOfflineUi));
     refs.forgetBtn.addEventListener("click", () => onForgetDevice(refreshOfflineUi));
     refs.totpEnableBtn.addEventListener("click", () => onEnableTotp(refreshTotpUi, refreshOfflineUi));
@@ -582,6 +710,14 @@ export function render(container) {
     refs.changeMasterPwdBtn.addEventListener("click", () => onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi));
     refs.paperRecoverySheetBtn.addEventListener("click", () => openRecoverySheetModal());
     refs.revokeDevicesBtn.addEventListener("click", () => onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi));
+    refs.overrideGenerateBtn.addEventListener("click", () =>
+        onGenerateOverrideKey(wave5State, refreshOverrideKeyUi)
+    );
+    refs.overrideRemoveBtn.addEventListener("click", () =>
+        onRemoveOverrideKey(wave5State, refreshOverrideKeyUi, refreshOfflineUi)
+    );
+    refs.duressSetBtn.addEventListener("click", () => onSetDuressPassword(refreshOfflineUi));
+    refs.duressRemoveBtn.addEventListener("click", () => onRemoveDuressPassword(refreshOfflineUi));
     refs.backupExportBtn.addEventListener("click", () => onBackupExport(refs));
     refs.backupRestoreBtn.addEventListener("click", () => {
         if (state.mode === "offline") return;
@@ -652,9 +788,19 @@ function populateFieldsFromSettings(refs, settingsObj) {
         : String(DEFAULT_OFFLINE_MAX_FILE_MB);
 
     refs.offlineOutboxCheckbox.checked = cur.offline_edit_outbox === true;
+    refs.maxFailedAttemptsSelect.value = String(resolveMaxFailedAttempts(cur));
+    refs.requireOverrideNewDeviceCheckbox.checked = cur.require_override_on_new_device === true;
 }
 
-async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, refreshHygieneUi) {
+async function loadSettings(
+    refs,
+    generation,
+    refreshTotpUi,
+    refreshOfflineUi,
+    refreshHygieneUi,
+    refreshOverrideKeyUi,
+    wave5State
+) {
     populateFieldsFromSettings(refs, state.settingsJson);
     refreshTotpUi();
 
@@ -679,6 +825,10 @@ async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, r
         refs.webauthnModeSelect,
         refs.changeMasterPwdBtn,
         refs.revokeDevicesBtn,
+        refs.maxFailedAttemptsSelect,
+        refs.overrideGenerateBtn,
+        refs.overrideRemoveBtn,
+        refs.requireOverrideNewDeviceCheckbox,
         refs.backupExportBtn,
         refs.backupRestoreBtn,
         refs.csvImportBtn,
@@ -687,6 +837,7 @@ async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, r
 
     if (state.mode === "offline") {
         for (const c of onlineControls) c.disabled = true;
+        await refreshOverrideKeyUi({ fetchDrive: false });
         await refreshOfflineUi();
         return;
     }
@@ -713,13 +864,17 @@ async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, r
     } finally {
         if (generation === loadGeneration) {
             for (const c of onlineControls) c.disabled = false;
+            const hasOverride = Boolean(wave5State && wave5State.hasOverrideKey);
+            refs.requireOverrideNewDeviceCheckbox.disabled = !hasOverride;
+            refs.overrideRemoveBtn.disabled = !hasOverride;
             if (!isLocalVaultSupported()) refs.trustSyncBtn.disabled = true;
             await refreshOfflineUi();
+            await refreshOverrideKeyUi({ fetchDrive: true });
         }
     }
 }
 
-async function onSave(refs) {
+async function onSave(refs, wave5State) {
     if (state.mode === "offline") return;
     refs.err.textContent = "";
     const value = parseInt(refs.timeoutInput.value, 10);
@@ -738,6 +893,11 @@ async function onSave(refs) {
     const stripGalleryExif = Boolean(refs.stripGalleryExifCheckbox.checked);
     const trashDays = parseInt(refs.trashDaysSelect.value, 10);
     const shoulderSurfingDefault = Boolean(refs.shoulderSurfingDefaultCheckbox.checked);
+    const maxFailedAttempts = parseInt(refs.maxFailedAttemptsSelect.value, 10);
+    const requireOverrideNewDevice = Boolean(
+        refs.requireOverrideNewDeviceCheckbox.checked &&
+        (!wave5State || wave5State.hasOverrideKey)
+    );
 
     const prevSettings = state.settingsJson || {};
     const prevMaxMb = resolveMaxOfflineFileMb(prevSettings);
@@ -810,6 +970,22 @@ async function onSave(refs) {
         nextSettings.shoulder_surfing_default = true;
     } else {
         delete nextSettings.shoulder_surfing_default;
+    }
+
+    // Omit Wave 5 lockout keys when at their defaults (5 / false) to preserve settings.json parity.
+    if (
+        maxFailedAttempts === DEFAULT_MAX_FAILED_ATTEMPTS ||
+        !VALID_LOCKOUT_THRESHOLDS.includes(maxFailedAttempts)
+    ) {
+        delete nextSettings.max_failed_attempts;
+    } else {
+        nextSettings.max_failed_attempts = maxFailedAttempts;
+    }
+
+    if (requireOverrideNewDevice) {
+        nextSettings.require_override_on_new_device = true;
+    } else {
+        delete nextSettings.require_override_on_new_device;
     }
 
     if (
@@ -1167,21 +1343,31 @@ async function onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi) {
     }
 }
 
-// ---- Two-Factor Auth (TOTP) actions -----------------------------------------
+// ---- Wave 5: Local Override Key & Panic / Duress Password actions -----------
 
-async function verifyMasterPasswordAgainstDrive(title) {
+async function promptAndVerifyMasterPassword(title) {
     const pwd = await showPasswordPrompt("Enter your master password to continue:", {
         title,
         okLabel: "Continue",
     });
-    if (!pwd) return false;
+    if (!pwd) return null;
 
     let ok = false;
     try {
         ok = await withStatus("Verifying...", async () => {
+            const expectedFp = filePassword();
+            if (state.mode === "offline") {
+                const meta = await getTrustedDeviceMeta(state.activeAccountKey);
+                if (!meta || !meta.configCipher) return false;
+                try {
+                    const parsed = JSON.parse(decryptData(meta.configCipher, pwd));
+                    return Boolean(parsed && parsed.file_password === expectedFp);
+                } catch (_) {
+                    return false;
+                }
+            }
             const configFiles = (await listChildren(state.folders.config))
                 .filter((f) => f.name === CONFIG_FILE_NAME);
-            const expectedFp = filePassword();
             for (const f of configFiles) {
                 try {
                     const parsed = JSON.parse(decryptData(await downloadText(f.id), pwd));
@@ -1193,14 +1379,224 @@ async function verifyMasterPasswordAgainstDrive(title) {
     } catch (e) {
         console.error("Failed to verify master password", e);
         await showAlert("Could not verify your master password. Please try again.", "Error");
-        return false;
+        return null;
     }
 
     if (!ok) {
         await showAlert("Incorrect master password.", title);
-        return false;
+        return null;
     }
-    return true;
+    return pwd;
+}
+
+async function showOverrideKeyModal(overrideKey) {
+    const body = document.createElement("div");
+    body.id = "override-key-modal";
+    body.className = "modal-text override-key-modal";
+
+    const intro = document.createElement("p");
+    intro.className = "muted small";
+    intro.textContent =
+        "Save this Local Override Key offline now. It will not be shown again. Use it (or the downloaded .key file) to clear brute-force lockouts without burning Recovery Codes. It never contains your Master Password or vault key.";
+
+    const keyBox = document.createElement("code");
+    keyBox.id = "override-key-display";
+    keyBox.className = "override-key-display";
+    keyBox.textContent = overrideKey;
+
+    const actions = document.createElement("div");
+    actions.className = "override-key-actions";
+
+    const copyBtn = document.createElement("button");
+    copyBtn.id = "btn-override-copy-key";
+    copyBtn.type = "button";
+    copyBtn.className = "btn btn-tonal";
+    copyBtn.textContent = "Copy Key";
+    copyBtn.addEventListener("click", async () => {
+        const copied = await copySecretWithAutoClear(overrideKey, {
+            label: "Local Override Key copied",
+            seconds: 30,
+        });
+        if (!copyBtn.isConnected) return;
+        if (copied) {
+            copyBtn.textContent = "Copied!";
+            setTimeout(() => {
+                if (copyBtn.isConnected) copyBtn.textContent = "Copy Key";
+            }, 1800);
+        } else {
+            copyBtn.textContent = "Copy failed";
+        }
+    });
+
+    const downloadBtn = document.createElement("button");
+    downloadBtn.id = "btn-override-download-key";
+    downloadBtn.type = "button";
+    downloadBtn.className = "btn btn-filled";
+    downloadBtn.textContent = "Download .key file";
+    downloadBtn.addEventListener("click", () => {
+        const content = buildOverrideKeyFileContent(overrideKey);
+        triggerFileDownload("enotesmgr-override-key.key", content, "text/plain");
+    });
+
+    actions.append(copyBtn, downloadBtn);
+    body.append(intro, keyBox, actions);
+
+    await buildModal({
+        title: "Local Override Key",
+        body,
+        buttons: [
+            { label: "Done", value: true, primary: true, variant: "btn-filled", isCancel: true },
+        ],
+    });
+}
+
+async function onGenerateOverrideKey(wave5State, refreshOverrideKeyUi) {
+    if (state.mode === "offline") return;
+
+    const title = wave5State.hasOverrideKey ? "Rotate Local Override Key" : "Generate Local Override Key";
+    const verifiedMaster = await verifyMasterPasswordAgainstDrive(title);
+    if (!verifiedMaster) return;
+
+    let generatedKey;
+    try {
+        await withStatus("Generating Override Key...", async () => {
+            generatedKey = generateOverrideKey();
+            const verifierCipher = await createOverrideVerifier(generatedKey);
+            await writeConfigAuxJson(
+                state.folders.config,
+                OVERRIDE_FILE_NAME,
+                verifierCipher,
+                appMetaProps("override")
+            );
+            if (isLocalVaultSupported()) {
+                await setOverrideAuthorized(true, state.activeAccountKey).catch(() => {});
+                if (state.userEmail) {
+                    await setOverrideAuthorized(true, "email:" + state.userEmail.trim().toLowerCase()).catch(() => {});
+                }
+            }
+        });
+    } catch (e) {
+        console.error("Failed to generate Local Override Key", e);
+        await showAlert("Could not generate your Local Override Key right now. Please try again.", "Error");
+        return;
+    }
+
+    wave5State.hasOverrideKey = true;
+    await refreshOverrideKeyUi({ fetchDrive: false });
+    await showOverrideKeyModal(generatedKey);
+}
+
+async function onRemoveOverrideKey(wave5State, refreshOverrideKeyUi, refreshOfflineUi) {
+    if (state.mode === "offline" || !wave5State.hasOverrideKey) return;
+
+    const confirmed = await showConfirm(
+        "Remove your Local Override Key from Google Drive? Lockout recovery will still work with your Recovery Codes, and new-device Override Key gating will be turned off.",
+        "Remove Override Key"
+    );
+    if (!confirmed) return;
+
+    const verifiedMaster = await verifyMasterPasswordAgainstDrive("Remove Local Override Key");
+    if (!verifiedMaster) return;
+
+    try {
+        await withStatus("Removing Override Key...", async () => {
+            await deleteConfigAuxJson(state.folders.config, OVERRIDE_FILE_NAME);
+            if (state.settingsJson && state.settingsJson.require_override_on_new_device) {
+                const nextSettings = { ...state.settingsJson };
+                delete nextSettings.require_override_on_new_device;
+                const cipher = encryptVerified(JSON.stringify(nextSettings), filePassword());
+                await upsertTextFile(SETTINGS_FILE_NAME, cipher, state.folders.config, appMetaProps("settings"));
+                state.settingsJson = nextSettings;
+                if (state.trustedDevice && isLocalVaultSupported()) {
+                    await cacheUpdatedSettings({
+                        accountKey: state.activeAccountKey,
+                        filePassword: filePassword(),
+                        settingsCipher: cipher,
+                        settingsJson: nextSettings,
+                    }).catch(() => {});
+                }
+            }
+        });
+    } catch (e) {
+        console.error("Failed to remove Local Override Key", e);
+        await showAlert("Could not remove your Local Override Key. Please try again.", "Error");
+        return;
+    }
+
+    wave5State.hasOverrideKey = false;
+    await refreshOverrideKeyUi({ fetchDrive: false });
+    await refreshOfflineUi();
+    await flashStatus("Local Override Key removed");
+}
+
+async function onSetDuressPassword(refreshOfflineUi) {
+    if (!isLocalVaultSupported()) return;
+
+    const verifiedMaster = await promptAndVerifyMasterPassword("Set Panic / Duress Password");
+    if (!verifiedMaster) return;
+
+    const panicPwd = await showPasswordPrompt(
+        "Choose a Panic / Duress password (at least 4 characters, different from your Master Password). Entering it at unlock silently wipes all local offline vault data on this device.",
+        {
+            title: "Set Panic / Duress Password",
+            confirm: true,
+            okLabel: "Save Panic Password",
+            validate: (val) => {
+                if (val.length < 4) {
+                    return "Panic password must be at least 4 characters.";
+                }
+                if (/^\d{16}$/.test(val)) {
+                    return "Panic password cannot be a 16-digit recovery code.";
+                }
+                if (val === verifiedMaster) {
+                    return "Panic password must differ from your Master Password.";
+                }
+                return null;
+            },
+        }
+    );
+    if (!panicPwd) return;
+
+    try {
+        await withStatus("Saving panic password...", async () => {
+            const cipher = await createDuressVerifier(panicPwd);
+            await saveDuressCipher(cipher, state.activeAccountKey);
+        });
+    } catch (e) {
+        console.error("Failed to save Panic / Duress password", e);
+        await showAlert("Could not save the Panic / Duress password. Please try again.", "Error");
+        return;
+    }
+
+    await refreshOfflineUi();
+    await flashStatus("Panic / Duress password set");
+}
+
+async function onRemoveDuressPassword(refreshOfflineUi) {
+    if (!isLocalVaultSupported()) return;
+
+    const confirmed = await showConfirm(
+        "Remove the Panic / Duress password from this device?",
+        "Remove Panic Password"
+    );
+    if (!confirmed) return;
+
+    try {
+        await deleteDuressCipher(state.activeAccountKey);
+    } catch (e) {
+        console.error("Failed to remove Panic / Duress password", e);
+        await showAlert("Could not remove the Panic / Duress password. Please try again.", "Error");
+        return;
+    }
+
+    await refreshOfflineUi();
+    await flashStatus("Panic password removed");
+}
+
+// ---- Two-Factor Auth (TOTP) actions -----------------------------------------
+
+async function verifyMasterPasswordAgainstDrive(title) {
+    return Boolean(await promptAndVerifyMasterPassword(title));
 }
 
 async function showTotpEnrollmentModal(secret, uri) {

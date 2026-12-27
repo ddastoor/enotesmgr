@@ -4132,4 +4132,202 @@ svg.privacy-curtain-icon {
     color: var(--accent);
 }
 
+/* Wave 5: Brute-Force Lockout, Cooldown Banner, Intrusion Alert & Settings Controls */
+.mp-cooldown-banner {
+    margin: 10px 0 4px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(182, 134, 46, 0.5);
+    background: #fdf0d8;
+    color: #6b4708;
+    font-size: 0.9rem;
+    font-weight: 700;
+    text-align: center;
+    line-height: 1.4;
+}
+
+:root[data-theme="dark"] .mp-cooldown-banner {
+    background: #4a3612;
+    color: #ffd98f;
+    border-color: rgba(255, 217, 143, 0.45);
+}
+
+.mp-lockout-card {
+    border: 1.5px solid rgba(209, 67, 67, 0.45);
+}
+
+:root[data-theme="dark"] .mp-lockout-card {
+    border-color: rgba(248, 113, 113, 0.45);
+}
+
+.mp-lockout-keyfile-btn {
+    margin-top: 8px;
+}
+
+.mp-lockout-recovery-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 12px;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+}
+
+.mp-lockout-verified-note {
+    margin: 0 0 4px;
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--on-surface);
+}
+
+.mp-override-keyfile-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.intrusion-alert-banner {
+    margin: 8px 0 4px;
+    padding: 10px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(209, 67, 67, 0.45);
+    background: #fdecec;
+    color: #7f1d1d;
+    font-size: 0.9rem;
+    line-height: 1.4;
+}
+
+:root[data-theme="dark"] .intrusion-alert-banner {
+    background: #451a1a;
+    color: #fecaca;
+    border-color: rgba(248, 113, 113, 0.45);
+}
+
+.intrusion-alert-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.intrusion-alert-text {
+    font-weight: 700;
+    flex: 1 1 220px;
+}
+
+.intrusion-alert-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.intrusion-details-list {
+    margin: 10px 0 2px;
+    padding: 8px 10px;
+    list-style: none;
+    border-radius: var(--radius-sm);
+    background: rgba(255, 255, 255, 0.55);
+    border: 1px solid rgba(209, 67, 67, 0.25);
+    max-height: 180px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+:root[data-theme="dark"] .intrusion-details-list {
+    background: rgba(0, 0, 0, 0.28);
+    border-color: rgba(248, 113, 113, 0.28);
+}
+
+.intrusion-detail-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.84rem;
+}
+
+.intrusion-source-badge {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    background: rgba(209, 67, 67, 0.16);
+    color: #991b1b;
+}
+
+:root[data-theme="dark"] .intrusion-source-badge {
+    background: rgba(248, 113, 113, 0.22);
+    color: #fca5a5;
+}
+
+.intrusion-detail-time {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.82rem;
+}
+
+.intrusion-detail-hint {
+    font-size: 0.8rem;
+    opacity: 0.85;
+}
+
+.settings-subrow {
+    margin-top: 14px;
+}
+
+.settings-subbox {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+}
+
+.settings-subcheck {
+    margin-top: 10px;
+}
+
+.override-key-modal {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.override-key-display {
+    display: block;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--accent-deep);
+    background: var(--surface-2);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.96rem;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    word-break: break-all;
+    text-align: center;
+    user-select: all;
+    color: var(--on-surface);
+}
+
+:root[data-theme="dark"] .override-key-display {
+    border-color: var(--accent);
+}
+
+.override-key-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    justify-content: center;
+}
+
+
 

@@ -4,7 +4,6 @@ import {
     CONFIG_FILE_NAME,
     SETTINGS_FILE_NAME,
     DEFAULT_SETTINGS,
-    MAX_FAILED_MASTER_ATTEMPTS,
     MAX_FAILED_TOTP_ATTEMPTS,
 } from "../state.js";
 import {
@@ -14,6 +13,8 @@ import {
     downloadText,
     upsertTextFile,
     deleteFile,
+    writeConfigAuxJson,
+    deleteConfigAuxJson,
 } from "../drive.js";
 import { appMetaProps } from "../lib/meta.js";
 import { cryptoReady, decryptData, encryptVerified } from "../crypto/crypto.js";
@@ -27,6 +28,22 @@ import {
     buildModal,
 } from "../lib/dialogs.js";
 import { verifyTotp } from "../lib/totp.js";
+import { clearClipboardOnLogout } from "../lib/clipboard.js";
+import {
+    DEFAULT_MAX_FAILED_ATTEMPTS,
+    LOCKOUT_FILE_NAME,
+    OVERRIDE_FILE_NAME,
+    MAX_INTRUSION_EVENTS,
+    resolveMaxFailedAttempts,
+    getRemainingCooldownMs,
+    formatCooldown,
+    createEmptyLockoutRecord,
+    mergeLockoutRecords,
+    serializeDriveLockout,
+    parseDriveLockout,
+    verifyOverrideKey,
+    verifyDuressPassword,
+} from "../lib/lockout.js";
 import {
     isLocalVaultSupported,
     getActiveAccountKey,
@@ -47,6 +64,14 @@ import {
     loadWebAuthnKeyRecord,
     deleteWebAuthnKeyRecord,
     countOfflineOutboxOps,
+    GLOBAL_LOCKOUT_SCOPE,
+    getLockoutState,
+    saveLockoutState,
+    clearLockoutState,
+    recordLockoutFailure,
+    loadDuressCipher,
+    isOverrideAuthorized,
+    setOverrideAuthorized,
 } from "../lib/localVault.js";
 import { isWebAuthnSupported, assertWebAuthnPrf } from "../lib/webauthn.js";
 import { listRecoveryFiles, findRecoveryFile } from "../recovery.js";
@@ -55,6 +80,7 @@ import { promptResetPassword } from "./resetMasterPassword.js";
 
 let backGuard = null;
 let offlineEscHandler = null;
+let cooldownTimer = null;
 let renderGen = 0;
 let submitting = false;
 
@@ -62,9 +88,207 @@ function hasOpenOverlay() {
     return Boolean(document.querySelector("#overlay-root > .modal-backdrop, #overlay-root > .drawer-backdrop"));
 }
 
+function clearCooldownTimer() {
+    if (cooldownTimer) {
+        clearInterval(cooldownTimer);
+        cooldownTimer = null;
+    }
+}
+
+function emailOverrideAuthScope(email) {
+    return typeof email === "string" && email.trim()
+        ? "email:" + email.trim().toLowerCase()
+        : null;
+}
+
+async function findTrustedAccountForCurrentEmail() {
+    if (!isLocalVaultSupported() || !state.userEmail) {
+        return { accountKey: null, meta: null };
+    }
+    try {
+        const accounts = await listTrustedAccounts();
+        const match = accounts.find(
+            (a) => a.accountEmail && a.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
+        );
+        if (match) {
+            const meta = await getTrustedDeviceMeta(match.accountKey);
+            return { accountKey: match.accountKey, meta };
+        }
+    } catch (_) {
+        /* ignore */
+    }
+    return { accountKey: null, meta: null };
+}
+
+function applyCooldownUi(record, { bannerHost, insertBeforeEl = null, controlsToDisable = [], gen }) {
+    clearCooldownTimer();
+    const removeExistingBanner = () => {
+        const existing = bannerHost
+            ? bannerHost.querySelector("#mp-cooldown-banner")
+            : document.getElementById("mp-cooldown-banner");
+        if (existing) existing.remove();
+    };
+    const setDisabled = (disabled) => {
+        for (const el of controlsToDisable) {
+            if (el && el.isConnected) el.disabled = disabled;
+        }
+    };
+
+    const remaining = getRemainingCooldownMs(record, Date.now());
+    if (remaining <= 0) {
+        removeExistingBanner();
+        setDisabled(false);
+        return false;
+    }
+
+    setDisabled(true);
+    let banner = bannerHost ? bannerHost.querySelector("#mp-cooldown-banner") : null;
+    if (!banner && bannerHost) {
+        banner = document.createElement("div");
+        banner.id = "mp-cooldown-banner";
+        banner.className = "mp-cooldown-banner";
+        banner.setAttribute("role", "status");
+        banner.setAttribute("aria-live", "polite");
+        if (insertBeforeEl && insertBeforeEl.parentNode === bannerHost) {
+            bannerHost.insertBefore(banner, insertBeforeEl);
+        } else {
+            bannerHost.appendChild(banner);
+        }
+    }
+    if (banner) {
+        banner.textContent = `Too many failed attempts. Try again in ${formatCooldown(remaining)}.`;
+    }
+
+    cooldownTimer = setInterval(() => {
+        if (gen !== renderGen || (bannerHost && !bannerHost.isConnected)) {
+            clearCooldownTimer();
+            return;
+        }
+        const left = getRemainingCooldownMs(record, Date.now());
+        if (left <= 0) {
+            clearCooldownTimer();
+            removeExistingBanner();
+            setDisabled(false);
+            return;
+        }
+        if (banner && banner.isConnected) {
+            banner.textContent = `Too many failed attempts. Try again in ${formatCooldown(left)}.`;
+        }
+    }, 250);
+
+    return true;
+}
+
+// Silently shred local account data if enteredPassword matches the device's
+// Panic / Duress password. NEVER touches remote Drive files or logs an alert.
+async function tryDuressWipe(enteredPassword, acctKey, accountEmail = "") {
+    if (!isLocalVaultSupported() || !enteredPassword || !acctKey) return false;
+    let duressCipher = null;
+    try {
+        duressCipher = await loadDuressCipher(acctKey);
+    } catch (_) {
+        return false;
+    }
+    if (!duressCipher) return false;
+
+    let matched = false;
+    try {
+        matched = await verifyDuressPassword(duressCipher, enteredPassword);
+    } catch (_) {
+        matched = false;
+    }
+    if (!matched) return false;
+
+    const emailScope = emailOverrideAuthScope(accountEmail || state.userEmail);
+    try { await forgetDevice(acctKey); } catch (_) {}
+    try { await clearLockoutState(acctKey); } catch (_) {}
+    try { await clearLockoutState(GLOBAL_LOCKOUT_SCOPE); } catch (_) {}
+    try { await setOverrideAuthorized(false, acctKey); } catch (_) {}
+    if (emailScope) {
+        try { await setOverrideAuthorized(false, emailScope); } catch (_) {}
+    }
+    try { await clearClipboardOnLogout(); } catch (_) {}
+
+    clearCooldownTimer();
+    removeBackGuard();
+    removeOfflineEscHandler();
+    logout({ forceLogin: true, notice: "Session expired. Please sign in with Google." });
+    return true;
+}
+
+async function appendIntrusionEventOnly(scopeKey, source) {
+    if (!isLocalVaultSupported() || !scopeKey) return;
+    try {
+        const cur = await getLockoutState(scopeKey);
+        const ev = { at: new Date(Date.now()).toISOString(), source: source || "totp" };
+        const nextEvents = [...cur.failedEvents, ev].slice(-MAX_INTRUSION_EVENTS);
+        await saveLockoutState({ ...cur, failedEvents: nextEvents, updatedAt: Date.now() }, scopeKey);
+    } catch (_) {
+        /* non-fatal */
+    }
+}
+
+async function persistOnlineLockoutToDrive(record) {
+    if (!state.folders || !state.folders.config) return;
+    try {
+        await writeConfigAuxJson(
+            state.folders.config,
+            LOCKOUT_FILE_NAME,
+            serializeDriveLockout(record),
+            appMetaProps("lockout")
+        );
+    } catch (e) {
+        console.error("Failed to persist lockout.json to Drive", e);
+    }
+}
+
+async function clearActiveLockoutPreservingEvents({
+    mergedRecord,
+    existingAcctKey = null,
+    lockoutFileExisted = false,
+}) {
+    const now = Date.now();
+    const events = Array.isArray(mergedRecord?.failedEvents) ? mergedRecord.failedEvents : [];
+    const cleared = {
+        ...mergedRecord,
+        failedAttempts: 0,
+        locked: false,
+        lockedAt: null,
+        cooldownUntil: 0,
+        failedEvents: events,
+        updatedAt: now,
+    };
+
+    if (isLocalVaultSupported()) {
+        if (events.length > 0) {
+            await saveLockoutState(cleared, GLOBAL_LOCKOUT_SCOPE).catch(() => {});
+        } else {
+            await clearLockoutState(GLOBAL_LOCKOUT_SCOPE).catch(() => {});
+        }
+        if (existingAcctKey) {
+            if (events.length > 0) {
+                await saveLockoutState(cleared, existingAcctKey).catch(() => {});
+            } else {
+                await clearLockoutState(existingAcctKey).catch(() => {});
+            }
+        }
+    }
+
+    if (state.folders && state.folders.config && lockoutFileExisted) {
+        if (events.length > 0) {
+            await persistOnlineLockoutToDrive(cleared);
+        } else {
+            await deleteConfigAuxJson(state.folders.config, LOCKOUT_FILE_NAME).catch(() => {});
+        }
+    }
+
+    return cleared;
+}
+
 export function render(container, params = {}) {
     const gen = ++renderGen;
     submitting = false;
+    clearCooldownTimer();
     removeBackGuard();
     removeOfflineEscHandler();
 
@@ -86,13 +310,332 @@ export function render(container, params = {}) {
 export function teardown() {
     renderGen++;
     submitting = false;
+    clearCooldownTimer();
     removeBackGuard();
     removeOfflineEscHandler();
+}
+
+// ---- Privacy-Safe Lockout Screen (#mp-lockout-card) -------------------------
+
+function renderLockoutCard(container, gen, ctx) {
+    clearCooldownTimer();
+    removeOfflineEscHandler();
+    if (gen !== renderGen || !container.isConnected) return;
+
+    const isOnline = ctx.mode === "online";
+    container.textContent = "";
+
+    const pageDiv = document.createElement("div");
+    pageDiv.className = "page page-centered unlock-page";
+
+    const card = document.createElement("div");
+    card.id = "mp-lockout-card";
+    card.className = "auth-card mp-lockout-card";
+
+    const heading = document.createElement("h2");
+    heading.className = "page-heading";
+    heading.textContent = "Vault Locked";
+
+    const desc = document.createElement("p");
+    desc.className = "muted";
+    desc.textContent = isOnline
+        ? "Too many failed unlock attempts. Enter a Recovery Code or your Local Override Key to unlock."
+        : "Too many failed unlock attempts. Sign in with Google and enter a Recovery Code or your Local Override Key to unlock.";
+
+    const inputWrap = document.createElement("div");
+    inputWrap.className = "mp-input-wrap";
+
+    const input = document.createElement("input");
+    input.id = "mp-lockout-override-input";
+    input.type = "text";
+    input.className = "text-input";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.placeholder = "16-digit Recovery Code or 32-char Override Key";
+    inputWrap.appendChild(input);
+
+    const errEl = document.createElement("div");
+    errEl.id = "mp-lockout-error";
+    errEl.className = "inline-error";
+
+    const submitBtn = document.createElement("button");
+    submitBtn.id = "btn-lockout-override-submit";
+    submitBtn.type = "button";
+    submitBtn.className = "btn btn-filled full-width";
+    submitBtn.textContent = "Unlock Lockout";
+
+    card.append(heading, desc, inputWrap, errEl, submitBtn);
+
+    const controlsToDisable = [submitBtn];
+    let loadKeyFileBtn = null;
+    let keyFileInput = null;
+    if (isOnline && ctx.overrideFile) {
+        loadKeyFileBtn = document.createElement("button");
+        loadKeyFileBtn.id = "btn-lockout-load-keyfile";
+        loadKeyFileBtn.type = "button";
+        loadKeyFileBtn.className = "btn btn-tonal full-width mp-lockout-keyfile-btn";
+        loadKeyFileBtn.textContent = "Load .key file";
+
+        keyFileInput = document.createElement("input");
+        keyFileInput.id = "mp-lockout-keyfile-input";
+        keyFileInput.type = "file";
+        keyFileInput.accept = ".key,.txt";
+        keyFileInput.hidden = true;
+
+        controlsToDisable.push(loadKeyFileBtn);
+        card.append(loadKeyFileBtn, keyFileInput);
+    }
+
+    const recoveryActionsHost = document.createElement("div");
+    recoveryActionsHost.id = "mp-lockout-recovery-actions";
+    recoveryActionsHost.className = "mp-lockout-recovery-actions";
+    recoveryActionsHost.hidden = true;
+    card.appendChild(recoveryActionsHost);
+
+    const secondaryWrap = document.createElement("div");
+    secondaryWrap.className = "mp-secondary-actions";
+    if (isOnline) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.id = "mp-lockout-cancel";
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn-link";
+        cancelBtn.textContent = "Sign out";
+        cancelBtn.addEventListener("click", () => exitToLogin());
+        secondaryWrap.appendChild(cancelBtn);
+    } else {
+        const signInBtn = document.createElement("button");
+        signInBtn.id = "mp-lockout-google-signin";
+        signInBtn.type = "button";
+        signInBtn.className = "btn-link";
+        signInBtn.textContent = "Sign in with Google";
+        signInBtn.addEventListener("click", () => navigate("login"));
+        secondaryWrap.appendChild(signInBtn);
+    }
+    card.appendChild(secondaryWrap);
+
+    pageDiv.appendChild(card);
+    container.appendChild(pageDiv);
+
+    const refreshLockoutCooldown = () =>
+        applyCooldownUi(ctx.merged, {
+            bannerHost: card,
+            insertBeforeEl: errEl,
+            controlsToDisable,
+            gen,
+        });
+
+    refreshLockoutCooldown();
+    setTimeout(() => { if (input.isConnected) input.focus(); }, 0);
+
+    const recordLockoutScreenFailure = async (source, message) => {
+        if (isOnline) {
+            if (isLocalVaultSupported()) {
+                const curLocal = await getLockoutState(GLOBAL_LOCKOUT_SCOPE).catch(() => createEmptyLockoutRecord());
+                const synced = mergeLockoutRecords(curLocal, ctx.merged);
+                await saveLockoutState(synced, GLOBAL_LOCKOUT_SCOPE).catch(() => {});
+            }
+            const failRes = await recordLockoutFailure(GLOBAL_LOCKOUT_SCOPE, {
+                source,
+                threshold: ctx.threshold || DEFAULT_MAX_FAILED_ATTEMPTS,
+                nowMs: Date.now(),
+            });
+            const nextRec = {
+                ...failRes.record,
+                locked: true,
+                lockedAt: ctx.merged.lockedAt || failRes.record.lockedAt || new Date(Date.now()).toISOString(),
+            };
+            if (isLocalVaultSupported()) {
+                await saveLockoutState(nextRec, GLOBAL_LOCKOUT_SCOPE).catch(() => {});
+            }
+            ctx.merged = nextRec;
+            ctx.driveLockout = nextRec;
+            ctx.lockoutFileExisted = true;
+            await persistOnlineLockoutToDrive(nextRec);
+        }
+        if (gen !== renderGen || !errEl.isConnected) return;
+        errEl.textContent = message;
+        refreshLockoutCooldown();
+    };
+
+    const verifyAndApplyOverrideCandidate = async (rawCandidate) => {
+        if (!ctx.overrideFile) {
+            await recordLockoutScreenFailure(
+                "override",
+                "No Local Override Key is configured for this account. Enter a 16-digit Recovery Code instead."
+            );
+            return;
+        }
+        let overrideCipher = ctx.overrideCipher;
+        if (!overrideCipher) {
+            try {
+                overrideCipher = await withStatus("Loading Override Key...", () => downloadText(ctx.overrideFile.id));
+                ctx.overrideCipher = overrideCipher;
+            } catch (e) {
+                console.error("Failed to download override.json", e);
+                errEl.textContent = "Could not load your Local Override Key from Google Drive. Please try again.";
+                return;
+            }
+        }
+        let valid = false;
+        try {
+            valid = await withStatus("Verifying Override Key...", () => verifyOverrideKey(overrideCipher, rawCandidate));
+        } catch (e) {
+            console.error("Override key verification error", e);
+            valid = false;
+        }
+        if (gen !== renderGen) return;
+        if (!valid) {
+            await recordLockoutScreenFailure("override", "Invalid Local Override Key.");
+            return;
+        }
+
+        // Valid Override Key: clear lockout while preserving failedEvents for Intrusion Alert!
+        await clearActiveLockoutPreservingEvents({
+            mergedRecord: ctx.merged,
+            existingAcctKey: ctx.existingAcctKey,
+            lockoutFileExisted: Boolean(ctx.lockoutFileExisted || ctx.lockoutFile),
+        });
+        if (isLocalVaultSupported()) {
+            if (ctx.existingAcctKey) {
+                await setOverrideAuthorized(true, ctx.existingAcctKey).catch(() => {});
+            }
+            const emailScope = emailOverrideAuthScope(state.userEmail);
+            if (emailScope) {
+                await setOverrideAuthorized(true, emailScope).catch(() => {});
+            }
+        }
+        if (gen !== renderGen || !container.isConnected) return;
+        renderOnline(container, gen);
+    };
+
+    const submitLockoutUnlock = async (explicitCandidate = null) => {
+        if (submitting) return;
+        if (refreshLockoutCooldown()) return;
+        errEl.textContent = "";
+        recoveryActionsHost.hidden = true;
+        recoveryActionsHost.textContent = "";
+
+        if (!isOnline) {
+            errEl.textContent = "Sign in with Google first to verify a Recovery Code or Local Override Key.";
+            return;
+        }
+
+        const raw = explicitCandidate !== null ? String(explicitCandidate) : input.value.trim();
+        if (!raw) return;
+
+        submitting = true;
+        try {
+            if (explicitCandidate === null && /^\d{16}$/.test(raw)) {
+                let recoveryFiles;
+                try {
+                    recoveryFiles = await withStatus("Checking...", () => listRecoveryFiles());
+                } catch (e) {
+                    console.error(e);
+                    errEl.textContent = "Something went wrong. Please try again.";
+                    return;
+                }
+                if (gen !== renderGen) return;
+                if (recoveryFiles.length === 0) {
+                    errEl.textContent = "No recovery codes found on this account.";
+                    return;
+                }
+                let found;
+                try {
+                    found = await withStatus("Verifying...", () => findRecoveryFile(raw, recoveryFiles));
+                } catch (e) {
+                    console.error(e);
+                    errEl.textContent = "Something went wrong. Please try again.";
+                    return;
+                }
+                if (gen !== renderGen) return;
+                if (!found) {
+                    await recordLockoutScreenFailure("recovery", "Invalid recovery code");
+                    return;
+                }
+
+                // Valid recovery code verified non-destructively: offer explicit Keep vs Reset choice.
+                const verifiedNote = document.createElement("p");
+                verifiedNote.className = "mp-lockout-verified-note";
+                verifiedNote.textContent = "Recovery code verified. Choose how to proceed:";
+
+                const keepBtn = document.createElement("button");
+                keepBtn.id = "btn-lockout-clear-keep";
+                keepBtn.type = "button";
+                keepBtn.className = "btn btn-filled full-width";
+                keepBtn.textContent = "Clear Lockout (Keep Password)";
+                keepBtn.addEventListener("click", async () => {
+                    keepBtn.disabled = true;
+                    resetBtn.disabled = true;
+                    await clearActiveLockoutPreservingEvents({
+                        mergedRecord: ctx.merged,
+                        existingAcctKey: ctx.existingAcctKey,
+                        lockoutFileExisted: Boolean(ctx.lockoutFileExisted || ctx.lockoutFile),
+                    });
+                    if (gen !== renderGen || !container.isConnected) return;
+                    renderOnline(container, gen);
+                });
+
+                const resetBtn = document.createElement("button");
+                resetBtn.id = "btn-lockout-reset-pwd";
+                resetBtn.type = "button";
+                resetBtn.className = "btn btn-tonal full-width";
+                resetBtn.textContent = "Reset Master Password";
+                resetBtn.addEventListener("click", async () => {
+                    keepBtn.disabled = true;
+                    resetBtn.disabled = true;
+                    await completeRecoveryCodeReset(found, recoveryFiles, {
+                        clearLockoutOnSuccess: true,
+                        existingAcctKey: ctx.existingAcctKey,
+                        lockoutFileExisted: Boolean(ctx.lockoutFileExisted || ctx.lockoutFile),
+                    });
+                });
+
+                recoveryActionsHost.textContent = "";
+                recoveryActionsHost.append(verifiedNote, keepBtn, resetBtn);
+                recoveryActionsHost.hidden = false;
+                return;
+            }
+
+            await verifyAndApplyOverrideCandidate(raw);
+        } finally {
+            submitting = false;
+        }
+    };
+
+    submitBtn.addEventListener("click", () => submitLockoutUnlock());
+    input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") submitLockoutUnlock();
+    });
+
+    if (loadKeyFileBtn && keyFileInput) {
+        loadKeyFileBtn.addEventListener("click", () => {
+            if (submitting || refreshLockoutCooldown()) return;
+            keyFileInput.value = "";
+            keyFileInput.click();
+        });
+        keyFileInput.addEventListener("change", async () => {
+            const file = keyFileInput.files && keyFileInput.files[0];
+            keyFileInput.value = "";
+            if (!file) return;
+            try {
+                const text = await file.text();
+                await submitLockoutUnlock(text);
+            } catch (e) {
+                console.error("Failed to read .key file", e);
+                if (errEl.isConnected) errEl.textContent = "Could not read the selected .key file.";
+            }
+        });
+    }
+
+    if (isOnline) {
+        installBackGuard();
+    }
 }
 
 // ---- Online mode render -----------------------------------------------------
 
 function renderOnline(container, gen) {
+    clearCooldownTimer();
     const trustOptInHtml = isLocalVaultSupported()
         ? `
                 <label class="trust-optin">
@@ -123,9 +666,13 @@ ${trustOptInHtml}
             </div>
         </div>`;
 
+    const card = container.querySelector(".auth-card");
     const input = container.querySelector("#mp-input");
     const err = container.querySelector("#mp-error");
     const trustCb = container.querySelector("#mp-trust-device");
+    const unlockBtn = container.querySelector("#mp-unlock");
+    const goBtn = container.querySelector("#mp-go");
+    const onlineControlsToDisable = [unlockBtn, goBtn];
 
     let wasTrustedForThisAccount = false;
     let userToggledTrust = false;
@@ -146,6 +693,80 @@ ${trustOptInHtml}
         }
     }
 
+    const onlineLockoutCtx = {
+        mode: "online",
+        container,
+        card,
+        err,
+        controlsToDisable: onlineControlsToDisable,
+        gen,
+        existingAcctKey: null,
+        existingMeta: null,
+        threshold: DEFAULT_MAX_FAILED_ATTEMPTS,
+        lockoutFile: null,
+        lockoutFileExisted: false,
+        overrideFile: null,
+        overrideCipher: null,
+        driveLockout: null,
+        merged: createEmptyLockoutRecord(),
+        initialized: false,
+    };
+
+    const onlineLockoutReady = (async () => {
+        let localRec = isLocalVaultSupported()
+            ? await getLockoutState(GLOBAL_LOCKOUT_SCOPE).catch(() => createEmptyLockoutRecord())
+            : createEmptyLockoutRecord();
+
+        const { accountKey, meta } = await findTrustedAccountForCurrentEmail();
+        onlineLockoutCtx.existingAcctKey = accountKey;
+        onlineLockoutCtx.existingMeta = meta;
+        if (meta && meta.configCipher) {
+            onlineLockoutCtx.threshold = resolveMaxFailedAttempts({
+                max_failed_attempts: meta.maxFailedAttempts,
+            });
+            const acctRec = await getLockoutState(accountKey).catch(() => createEmptyLockoutRecord());
+            localRec = mergeLockoutRecords(localRec, acctRec);
+        }
+
+        let driveLockout = null;
+        if (state.folders && state.folders.config) {
+            try {
+                const cfgChildren = await listChildren(state.folders.config);
+                const lf = cfgChildren.find((f) => f.name === LOCKOUT_FILE_NAME) || null;
+                const of = cfgChildren.find((f) => f.name === OVERRIDE_FILE_NAME) || null;
+                onlineLockoutCtx.lockoutFile = lf;
+                onlineLockoutCtx.lockoutFileExisted = Boolean(lf);
+                onlineLockoutCtx.overrideFile = of;
+                if (lf) {
+                    const txt = await downloadText(lf.id);
+                    driveLockout = parseDriveLockout(txt);
+                }
+            } catch (e) {
+                console.error("Failed to inspect Drive lockout/override state", e);
+            }
+        }
+        onlineLockoutCtx.driveLockout = driveLockout;
+        onlineLockoutCtx.merged = mergeLockoutRecords(localRec, driveLockout);
+        onlineLockoutCtx.initialized = true;
+
+        if (gen !== renderGen || !container.isConnected) return onlineLockoutCtx;
+
+        if (onlineLockoutCtx.merged.locked) {
+            renderLockoutCard(container, gen, onlineLockoutCtx);
+            return onlineLockoutCtx;
+        }
+        if (getRemainingCooldownMs(onlineLockoutCtx.merged, Date.now()) > 0) {
+            applyCooldownUi(onlineLockoutCtx.merged, {
+                bannerHost: card,
+                insertBeforeEl: err,
+                controlsToDisable: onlineControlsToDisable,
+                gen,
+            });
+        }
+        return onlineLockoutCtx;
+    })();
+    onlineLockoutCtx.readyPromise = onlineLockoutReady;
+
     setTimeout(() => { if (input.isConnected) input.focus(); }, 0);
 
     const getTrustState = () => ({
@@ -153,9 +774,9 @@ ${trustOptInHtml}
         userToggled: userToggledTrust,
         initDone: trustInitDone,
     });
-    const doSubmit = () => submitOnline(input, err, trustCb, getTrustState);
-    container.querySelector("#mp-unlock").addEventListener("click", doSubmit);
-    container.querySelector("#mp-go").addEventListener("click", doSubmit);
+    const doSubmit = () => submitOnline(input, err, trustCb, getTrustState, onlineLockoutCtx);
+    unlockBtn.addEventListener("click", doSubmit);
+    goBtn.addEventListener("click", doSubmit);
     input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") doSubmit();
     });
@@ -167,6 +788,7 @@ ${trustOptInHtml}
 // ---- Trusted local (offline) mode render ------------------------------------
 
 async function renderOffline(container, gen) {
+    clearCooldownTimer();
     removeOfflineEscHandler();
     let accounts = [];
     let activeKey = "primary";
@@ -201,6 +823,28 @@ async function renderOffline(container, gen) {
     }
 
     state.activeAccountKey = activeKey;
+
+    const threshold = resolveMaxFailedAttempts({ max_failed_attempts: meta.maxFailedAttempts });
+    let localLockout = createEmptyLockoutRecord();
+    try {
+        localLockout = await getLockoutState(activeKey);
+    } catch (_) {
+        localLockout = createEmptyLockoutRecord();
+    }
+    if (gen !== renderGen || !container.isConnected) return;
+
+    if (localLockout.locked) {
+        renderLockoutCard(container, gen, {
+            mode: "offline",
+            merged: localLockout,
+            threshold,
+            existingAcctKey: activeKey,
+            overrideFile: null,
+            lockoutFile: null,
+            lockoutFileExisted: false,
+        });
+        return;
+    }
 
     let waRecord = null;
     try {
@@ -291,6 +935,20 @@ async function renderOffline(container, gen) {
     const input = container.querySelector("#mp-input");
     const err = container.querySelector("#mp-error");
     const unlockBtn = container.querySelector("#mp-unlock");
+    const goBtn = container.querySelector("#mp-go");
+    const offlineControlsToDisable = [unlockBtn, goBtn];
+
+    const offlineLockoutCtx = {
+        mode: "offline",
+        container,
+        card,
+        err,
+        controlsToDisable: offlineControlsToDisable,
+        gen,
+        activeKey,
+        threshold,
+        merged: localLockout,
+    };
 
     // WebAuthn PRF Biometric / Passkey Quick-Unlock (#7) — Master Password above stays canonical fallback.
     if (waRecord && waRecord.mode === "unlock" && isWebAuthnSupported()) {
@@ -299,17 +957,27 @@ async function renderOffline(container, gen) {
         waBtn.type = "button";
         waBtn.className = "btn btn-tonal full-width mp-webauthn-btn";
         waBtn.textContent = "🔑 Unlock with Passkey / Fingerprint";
+        offlineControlsToDisable.push(waBtn);
         waBtn.addEventListener("click", () => {
-            submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen);
+            submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen, offlineLockoutCtx);
         });
         unlockBtn.insertAdjacentElement("afterend", waBtn);
     }
 
+    if (getRemainingCooldownMs(localLockout, Date.now()) > 0) {
+        applyCooldownUi(localLockout, {
+            bannerHost: card,
+            insertBeforeEl: err,
+            controlsToDisable: offlineControlsToDisable,
+            gen,
+        });
+    }
+
     setTimeout(() => { if (input.isConnected) input.focus(); }, 0);
 
-    const doSubmit = () => submitOffline(input, err, gen, activeKey);
+    const doSubmit = () => submitOffline(input, err, gen, activeKey, offlineLockoutCtx);
     unlockBtn.addEventListener("click", doSubmit);
-    container.querySelector("#mp-go").addEventListener("click", doSubmit);
+    goBtn.addEventListener("click", doSubmit);
     input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") doSubmit();
     });
@@ -356,11 +1024,13 @@ async function renderOffline(container, gen) {
 
 // Leaving the online unlock screen in any way other than a successful unlock invalidates auth.
 function exitToLogin() {
+    clearCooldownTimer();
     removeBackGuard();
     logout();
 }
 
 function installBackGuard() {
+    if (backGuard) return;
     history.pushState({ mp: true }, "");
     backGuard = () => exitToLogin();
     window.addEventListener("popstate", backGuard);
@@ -386,7 +1056,7 @@ function removeOfflineEscHandler() {
     }
 }
 
-// ---- Shared TOTP & WebAuthn 2FA verification steps --------------------------
+// ---- Shared TOTP, WebAuthn 2FA & New-Device Override Key gates --------------
 
 // Returns "ok" when verified, "cancelled" if the user cancelled the prompt, or
 // "locked_out" when MAX_FAILED_TOTP_ATTEMPTS invalid codes were submitted.
@@ -418,8 +1088,10 @@ async function verifyTotpStep(totpCfg, { isOffline, accountKey } = {}) {
             if (isOffline) {
                 const rec = await recordFailedTotpAttempt(accountKey);
                 attempts = rec.attempts;
+                await appendIntrusionEventOnly(accountKey, "totp");
             } else {
                 attempts = ++onlineAttempts;
+                await appendIntrusionEventOnly(GLOBAL_LOCKOUT_SCOPE, "totp");
             }
 
             if (attempts >= MAX_FAILED_TOTP_ATTEMPTS) {
@@ -493,9 +1165,128 @@ async function verifyWebAuthn2faStep(waRecord, expectedEmail) {
     return res === true;
 }
 
+// Optional New-Device Override Key gate when settings.require_override_on_new_device === true.
+// Returns true when verified, false when cancelled.
+async function verifyNewDeviceOverrideStep(overrideCipher) {
+    const body = document.createElement("div");
+    body.id = "mp-new-device-override-modal";
+    body.className = "modal-text";
+
+    const msg = document.createElement("p");
+    msg.textContent =
+        "This account requires your 32-character Local Override Key (or .key file) once to authorize this untrusted browser.";
+    body.appendChild(msg);
+
+    const input = document.createElement("input");
+    input.id = "mp-new-device-override-input";
+    input.type = "text";
+    input.className = "text-input";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.placeholder = "Enter 32-char Local Override Key";
+    body.appendChild(input);
+
+    const keyFileRow = document.createElement("div");
+    keyFileRow.className = "mp-override-keyfile-row";
+
+    const loadKeyBtn = document.createElement("button");
+    loadKeyBtn.id = "btn-new-device-load-keyfile";
+    loadKeyBtn.type = "button";
+    loadKeyBtn.className = "btn btn-tonal btn-sm";
+    loadKeyBtn.textContent = "Load .key file";
+
+    const keyFileInput = document.createElement("input");
+    keyFileInput.id = "mp-new-device-keyfile-input";
+    keyFileInput.type = "file";
+    keyFileInput.accept = ".key,.txt";
+    keyFileInput.hidden = true;
+
+    keyFileRow.append(loadKeyBtn, keyFileInput);
+    body.appendChild(keyFileRow);
+
+    const errEl = document.createElement("div");
+    errEl.id = "mp-new-device-override-error";
+    errEl.className = "inline-error";
+    body.appendChild(errEl);
+
+    setTimeout(() => { if (input.isConnected) input.focus(); }, 0);
+
+    let verifying = false;
+    let pendingFileText = null;
+    const onVerify = () => {
+        if (verifying) return undefined;
+        const candidate = pendingFileText !== null ? pendingFileText : input.value.trim();
+        pendingFileText = null;
+        if (!candidate) {
+            errEl.textContent = "Please enter your Local Override Key or load a .key file.";
+            input.focus();
+            return undefined;
+        }
+        verifying = true;
+        errEl.textContent = "";
+        return (async () => {
+            try {
+                const ok = await verifyOverrideKey(overrideCipher, candidate);
+                if (ok) return true;
+                verifying = false;
+                errEl.textContent = "Invalid Local Override Key. Please try again.";
+                input.focus();
+                return undefined;
+            } catch (e) {
+                verifying = false;
+                errEl.textContent = "Could not verify Local Override Key. Please try again.";
+                return undefined;
+            }
+        })();
+    };
+
+    const modalPromise = buildModal({
+        title: "New Device Authorization",
+        body,
+        buttons: [
+            { label: "Cancel", value: false, variant: "btn-tonal", isCancel: true },
+            { label: "Verify & Authorize", variant: "btn-filled", primary: true, onClick: onVerify },
+        ],
+    });
+
+    const clickVerifyBtn = () => {
+        const card = input.closest(".modal-card");
+        const okBtn = card && card.querySelectorAll(".modal-actions .btn")[1];
+        if (okBtn && !okBtn.disabled) okBtn.click();
+    };
+
+    input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            clickVerifyBtn();
+        }
+    });
+
+    loadKeyBtn.addEventListener("click", () => {
+        if (verifying) return;
+        keyFileInput.value = "";
+        keyFileInput.click();
+    });
+    keyFileInput.addEventListener("change", async () => {
+        const file = keyFileInput.files && keyFileInput.files[0];
+        keyFileInput.value = "";
+        if (!file) return;
+        try {
+            pendingFileText = await file.text();
+            clickVerifyBtn();
+        } catch (_) {
+            pendingFileText = null;
+            errEl.textContent = "Could not read the selected .key file.";
+        }
+    });
+
+    const res = await modalPromise;
+    return res === true;
+}
+
 // ---- Online submission ------------------------------------------------------
 
-async function submitOnline(input, err, trustCb, getTrustState) {
+async function submitOnline(input, err, trustCb, getTrustState, onlineLockoutCtx) {
     if (submitting) return;
     err.textContent = "";
     const value = input.value;
@@ -503,13 +1294,32 @@ async function submitOnline(input, err, trustCb, getTrustState) {
 
     submitting = true;
     try {
+        if (onlineLockoutCtx && onlineLockoutCtx.readyPromise) {
+            await onlineLockoutCtx.readyPromise;
+        }
+        if (onlineLockoutCtx && onlineLockoutCtx.gen !== renderGen) return;
+
+        if (onlineLockoutCtx && onlineLockoutCtx.merged && onlineLockoutCtx.merged.locked) {
+            renderLockoutCard(onlineLockoutCtx.container, onlineLockoutCtx.gen, onlineLockoutCtx);
+            return;
+        }
+        if (onlineLockoutCtx && onlineLockoutCtx.merged) {
+            const inCooldown = applyCooldownUi(onlineLockoutCtx.merged, {
+                bannerHost: onlineLockoutCtx.card,
+                insertBeforeEl: err,
+                controlsToDisable: onlineLockoutCtx.controlsToDisable,
+                gen: onlineLockoutCtx.gen,
+            });
+            if (inCooldown) return;
+        }
+
         // Exactly 16 digits (numbers only) means a recovery code. Anything with a
         // non-digit character — or any other length — is treated as a master password.
         const isRecoveryCode = /^\d{16}$/.test(value);
         if (isRecoveryCode) {
-            await handleRecoveryCode(value, err);
+            await handleRecoveryCode(value, err, onlineLockoutCtx);
         } else {
-            await handleMasterPassword(value, err, trustCb, getTrustState);
+            await handleMasterPassword(value, err, trustCb, getTrustState, onlineLockoutCtx);
         }
     } finally {
         submitting = false;
@@ -598,7 +1408,70 @@ async function pickConfigToUse(opened) {
     return byAge[0];
 }
 
-async function handleMasterPassword(masterPassword, err, trustCb, getTrustState) {
+async function recordOnlineFailureAndUpdateUi(onlineLockoutCtx, { source, err, baseErrorMessage, appendRemaining = false }) {
+    const threshold = (onlineLockoutCtx && onlineLockoutCtx.threshold) || DEFAULT_MAX_FAILED_ATTEMPTS;
+    if (isLocalVaultSupported() && onlineLockoutCtx && onlineLockoutCtx.merged) {
+        const curLocal = await getLockoutState(GLOBAL_LOCKOUT_SCOPE).catch(() => createEmptyLockoutRecord());
+        const synced = mergeLockoutRecords(curLocal, onlineLockoutCtx.merged);
+        if (
+            synced.failedAttempts !== curLocal.failedAttempts ||
+            synced.locked !== curLocal.locked ||
+            synced.cooldownUntil !== curLocal.cooldownUntil ||
+            synced.failedEvents.length !== curLocal.failedEvents.length
+        ) {
+            await saveLockoutState(synced, GLOBAL_LOCKOUT_SCOPE).catch(() => {});
+        }
+    }
+
+    const failRes = await recordLockoutFailure(GLOBAL_LOCKOUT_SCOPE, {
+        source,
+        threshold,
+        nowMs: Date.now(),
+    });
+    const nextRec = failRes.record;
+
+    if (onlineLockoutCtx) {
+        onlineLockoutCtx.merged = nextRec;
+        onlineLockoutCtx.driveLockout = nextRec;
+        onlineLockoutCtx.lockoutFileExisted = true;
+    }
+
+    await persistOnlineLockoutToDrive(nextRec);
+
+    if (failRes.thresholdReached || nextRec.locked) {
+        if (onlineLockoutCtx && onlineLockoutCtx.existingAcctKey) {
+            try {
+                await forgetDevice(onlineLockoutCtx.existingAcctKey);
+            } catch (_) {}
+            onlineLockoutCtx.existingAcctKey = null;
+            onlineLockoutCtx.existingMeta = null;
+        }
+        if (onlineLockoutCtx && onlineLockoutCtx.container && onlineLockoutCtx.container.isConnected) {
+            renderLockoutCard(onlineLockoutCtx.container, onlineLockoutCtx.gen, onlineLockoutCtx);
+        }
+        return;
+    }
+
+    if (err && err.isConnected) {
+        if (appendRemaining && nextRec.failedAttempts >= 2) {
+            const rem = Math.max(0, threshold - nextRec.failedAttempts);
+            err.textContent = `${baseErrorMessage} (${rem} ${rem === 1 ? "attempt" : "attempts"} remaining before lockout).`;
+        } else {
+            err.textContent = baseErrorMessage;
+        }
+    }
+
+    if (failRes.cooldownMs > 0 && onlineLockoutCtx && onlineLockoutCtx.card && onlineLockoutCtx.card.isConnected) {
+        applyCooldownUi(nextRec, {
+            bannerHost: onlineLockoutCtx.card,
+            insertBeforeEl: err,
+            controlsToDisable: onlineLockoutCtx.controlsToDisable,
+            gen: onlineLockoutCtx.gen,
+        });
+    }
+}
+
+async function handleMasterPassword(masterPassword, err, trustCb, getTrustState, onlineLockoutCtx) {
     let cfg;
     let configCipher;
     let settings = { ...DEFAULT_SETTINGS };
@@ -650,7 +1523,18 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
         });
     } catch (e) {
         if (e.message === "DECRYPT_FAILED") {
-            err.textContent = "Decryption failed. Please check your master password";
+            const duressAcctKey =
+                (onlineLockoutCtx && onlineLockoutCtx.existingAcctKey) ||
+                (await findTrustedAccountForCurrentEmail()).accountKey;
+            if (duressAcctKey && (await tryDuressWipe(masterPassword, duressAcctKey))) {
+                return;
+            }
+            await recordOnlineFailureAndUpdateUi(onlineLockoutCtx, {
+                source: "online",
+                err,
+                baseErrorMessage: "Decryption failed. Please check your master password",
+                appendRemaining: true,
+            });
         } else if (e.message === "NO_CONFIG") {
             err.textContent = "Your config file is missing. Enter one of your recovery codes to restore access to your notes.";
         } else if (e.message === "SETTINGS_LOAD_FAILED") {
@@ -684,6 +1568,50 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
         typeof settings?.device_epoch === "number" &&
         (existingMeta.deviceEpoch || 0) < settings.device_epoch
     );
+
+    // Optional New-Device Local Override Key gate BEFORE granting access on untrusted browsers.
+    const emailScope = emailOverrideAuthScope(state.userEmail);
+    const overrideAuthScope = existingAcctKey || emailScope || "primary";
+    let overrideAuthorizedNow = false;
+    if (settings && settings.require_override_on_new_device === true) {
+        let overrideFile = onlineLockoutCtx ? onlineLockoutCtx.overrideFile : null;
+        if (!overrideFile && state.folders && state.folders.config) {
+            overrideFile = await findChild(state.folders.config, OVERRIDE_FILE_NAME).catch(() => null);
+            if (onlineLockoutCtx) onlineLockoutCtx.overrideFile = overrideFile;
+        }
+        if (overrideFile) {
+            let alreadyAuthorized = Boolean(trustedForThis && !revokedRemotely);
+            if (!alreadyAuthorized && isLocalVaultSupported()) {
+                alreadyAuthorized =
+                    (await isOverrideAuthorized(overrideAuthScope).catch(() => false)) ||
+                    (emailScope ? await isOverrideAuthorized(emailScope).catch(() => false) : false);
+            }
+            if (!alreadyAuthorized) {
+                let overrideCipher = onlineLockoutCtx ? onlineLockoutCtx.overrideCipher : null;
+                if (!overrideCipher) {
+                    try {
+                        overrideCipher = await withStatus("Loading security check...", () =>
+                            downloadText(overrideFile.id)
+                        );
+                        if (onlineLockoutCtx) onlineLockoutCtx.overrideCipher = overrideCipher;
+                    } catch (dlErr) {
+                        console.error("Failed to download override.json", dlErr);
+                        err.textContent = "Could not load your Local Override Key from Google Drive. Please try again.";
+                        return;
+                    }
+                }
+                const overrideOk = await verifyNewDeviceOverrideStep(overrideCipher);
+                if (!overrideOk) return;
+                overrideAuthorizedNow = true;
+                if (isLocalVaultSupported()) {
+                    await setOverrideAuthorized(true, overrideAuthScope).catch(() => {});
+                    if (emailScope && emailScope !== overrideAuthScope) {
+                        await setOverrideAuthorized(true, emailScope).catch(() => {});
+                    }
+                }
+            }
+        }
+    }
 
     // TOTP gate BEFORE assigning state.configJson / state.settingsJson.
     const totpEnabled = Boolean(settings && settings.totp && settings.totp.enabled);
@@ -721,6 +1649,24 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
         }
     }
 
+    // Legitimate unlock succeeded: collect any failed-attempt intrusion events
+    // (including surviving local offline wipe events) and clear active lockouts.
+    let combinedLockout = onlineLockoutCtx
+        ? onlineLockoutCtx.merged
+        : createEmptyLockoutRecord();
+    let localAcctScopeForEvents = existingAcctKey;
+    if (isLocalVaultSupported()) {
+        const freshGlobal = await getLockoutState(GLOBAL_LOCKOUT_SCOPE).catch(() => createEmptyLockoutRecord());
+        combinedLockout = mergeLockoutRecords(combinedLockout, freshGlobal);
+        if (!localAcctScopeForEvents) {
+            localAcctScopeForEvents = await getActiveAccountKey().catch(() => "primary");
+        }
+        if (localAcctScopeForEvents) {
+            const acctLockout = await getLockoutState(localAcctScopeForEvents).catch(() => createEmptyLockoutRecord());
+            combinedLockout = mergeLockoutRecords(combinedLockout, acctLockout);
+        }
+    }
+
     state.mode = "online";
     state.configJson = cfg;
     state.settingsJson = settings;
@@ -728,6 +1674,20 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
     state.shoulderSurfing = Boolean(settings && settings.shoulder_surfing_default === true);
     state.offlineOutboxEnabled = Boolean(settings && settings.offline_edit_outbox);
     state.pendingOutboxCount = 0;
+
+    if (combinedLockout.failedEvents.length > 0) {
+        state.intrusionAlerts = combinedLockout.failedEvents;
+        state.intrusionScopeKey = localAcctScopeForEvents || GLOBAL_LOCKOUT_SCOPE;
+    } else {
+        state.intrusionAlerts = [];
+        state.intrusionScopeKey = null;
+    }
+
+    await clearActiveLockoutPreservingEvents({
+        mergedRecord: combinedLockout,
+        existingAcctKey: localAcctScopeForEvents,
+        lockoutFileExisted: Boolean(onlineLockoutCtx && onlineLockoutCtx.lockoutFileExisted),
+    });
 
     // Handle optional trusted-device offline cache sync or removal (isolated per account).
     if (isLocalVaultSupported()) {
@@ -760,6 +1720,9 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
                         totpEnabled,
                     });
                 });
+                if (overrideAuthorizedNow) {
+                    await setOverrideAuthorized(true, acctKey).catch(() => {});
+                }
                 await setActiveAccountKey(acctKey);
                 state.activeAccountKey = acctKey;
                 state.trustedDevice = true;
@@ -794,6 +1757,7 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
         }
     }
 
+    clearCooldownTimer();
     removeBackGuard();
     applyTheme();
     applyNoteFontSize();
@@ -803,9 +1767,34 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
 
 // ---- Offline submission (Master Password & WebAuthn PRF) --------------------
 
-async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen) {
+async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen, offlineLockoutCtx) {
     if (submitting) return;
     err.textContent = "";
+    const curLockout = await getLockoutState(activeKey).catch(() => createEmptyLockoutRecord());
+    if (curLockout.locked) {
+        if (offlineLockoutCtx && offlineLockoutCtx.container) {
+            renderLockoutCard(offlineLockoutCtx.container, gen, {
+                mode: "offline",
+                merged: curLockout,
+                threshold: offlineLockoutCtx.threshold,
+                existingAcctKey: activeKey,
+                overrideFile: null,
+                lockoutFile: null,
+                lockoutFileExisted: false,
+            });
+        }
+        return;
+    }
+    if (offlineLockoutCtx) {
+        const inCooldown = applyCooldownUi(curLockout, {
+            bannerHost: offlineLockoutCtx.card,
+            insertBeforeEl: err,
+            controlsToDisable: offlineLockoutCtx.controlsToDisable,
+            gen,
+        });
+        if (inCooldown) return;
+    }
+
     submitting = true;
     try {
         let assertion;
@@ -852,8 +1841,6 @@ async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen) {
             return;
         }
 
-        await resetFailedMasterAttempts(activeKey).catch(() => {});
-
         // Cross-check TOTP integrity across settings, metadata hint, and manifest.
         const totpRequired = Boolean(
             (settings && settings.totp && settings.totp.enabled) ||
@@ -876,6 +1863,9 @@ async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen) {
             }
         }
 
+        const preResetLockout = await getLockoutState(activeKey).catch(() => createEmptyLockoutRecord());
+        await resetFailedMasterAttempts(activeKey).catch(() => {});
+
         state.mode = "offline";
         state.trustedDevice = true;
         state.activeAccountKey = activeKey;
@@ -889,7 +1879,15 @@ async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen) {
         state.shoulderSurfing = Boolean(state.settingsJson && state.settingsJson.shoulder_surfing_default === true);
         state.offlineOutboxEnabled = Boolean(meta.offlineOutboxEnabled || (state.settingsJson && state.settingsJson.offline_edit_outbox));
         state.pendingOutboxCount = await countOfflineOutboxOps(activeKey).catch(() => 0);
+        if (preResetLockout.failedEvents.length > 0) {
+            state.intrusionAlerts = preResetLockout.failedEvents;
+            state.intrusionScopeKey = activeKey;
+        } else {
+            state.intrusionAlerts = [];
+            state.intrusionScopeKey = null;
+        }
 
+        clearCooldownTimer();
         removeOfflineEscHandler();
         applyTheme();
         applyNoteFontSize();
@@ -899,7 +1897,7 @@ async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen) {
     }
 }
 
-async function submitOffline(input, err, gen, activeKeyParam) {
+async function submitOffline(input, err, gen, activeKeyParam, offlineLockoutCtx) {
     if (submitting) return;
     err.textContent = "";
     const pwd = input.value;
@@ -915,6 +1913,33 @@ async function submitOffline(input, err, gen, activeKeyParam) {
     submitting = true;
     try {
         const activeKey = activeKeyParam || (await getActiveAccountKey());
+        const currentLockout = await getLockoutState(activeKey).catch(() => createEmptyLockoutRecord());
+        if (gen !== renderGen) return;
+
+        if (currentLockout.locked) {
+            if (offlineLockoutCtx && offlineLockoutCtx.container) {
+                renderLockoutCard(offlineLockoutCtx.container, gen, {
+                    mode: "offline",
+                    merged: currentLockout,
+                    threshold: offlineLockoutCtx.threshold,
+                    existingAcctKey: activeKey,
+                    overrideFile: null,
+                    lockoutFile: null,
+                    lockoutFileExisted: false,
+                });
+            }
+            return;
+        }
+        if (offlineLockoutCtx) {
+            const inCooldown = applyCooldownUi(currentLockout, {
+                bannerHost: offlineLockoutCtx.card,
+                insertBeforeEl: err,
+                controlsToDisable: offlineLockoutCtx.controlsToDisable,
+                gen,
+            });
+            if (inCooldown) return;
+        }
+
         let meta = null;
         try {
             meta = await getTrustedDeviceMeta(activeKey);
@@ -954,26 +1979,50 @@ async function submitOffline(input, err, gen, activeKeyParam) {
         if (gen !== renderGen) return;
 
         if (!decryptOk) {
-            const { attempts, wiped } = await recordFailedMasterAttempt(activeKey);
+            if (await tryDuressWipe(pwd, activeKey, meta.accountEmail)) {
+                return;
+            }
+            const effectiveThreshold = resolveMaxFailedAttempts({
+                max_failed_attempts: meta.maxFailedAttempts,
+            });
+            const { attempts, threshold, wiped, cooldownMs, lockoutRecord } = await recordFailedMasterAttempt(
+                activeKey,
+                {
+                    threshold: effectiveThreshold,
+                    nowMs: Date.now(),
+                    source: "offline",
+                }
+            );
             if (gen !== renderGen) return;
+            if (offlineLockoutCtx) {
+                offlineLockoutCtx.merged = lockoutRecord;
+            }
             if (wiped) {
+                clearCooldownTimer();
                 await showAlert(
                     "Too many failed attempts. Offline data on this device was cleared. Please sign in with Google.",
                     "Offline vault cleared"
                 );
-                navigate("login", { notice: "Offline vault cleared after 10 failed unlock attempts." });
+                navigate("login", { notice: `Offline vault cleared after ${threshold} failed unlock attempts.` });
                 return;
             }
-            if (attempts >= 7) {
+            const remaining = Math.max(0, threshold - attempts);
+            if (remaining <= 3) {
                 err.textContent =
-                    `Wrong master password. ${MAX_FAILED_MASTER_ATTEMPTS - attempts} attempts remaining before offline data on this device is cleared.`;
+                    `Wrong master password. ${remaining} ${remaining === 1 ? "attempt" : "attempts"} remaining before offline data on this device is cleared.`;
             } else {
                 err.textContent = "Wrong master password.";
             }
+            if (cooldownMs > 0 && offlineLockoutCtx && offlineLockoutCtx.card && offlineLockoutCtx.card.isConnected) {
+                applyCooldownUi(lockoutRecord, {
+                    bannerHost: offlineLockoutCtx.card,
+                    insertBeforeEl: err,
+                    controlsToDisable: offlineLockoutCtx.controlsToDisable,
+                    gen,
+                });
+            }
             return;
         }
-
-        await resetFailedMasterAttempts(activeKey);
 
         // Fail-closed decryption of cached settings.json (when present).
         let settings = { ...DEFAULT_SETTINGS };
@@ -1039,6 +2088,9 @@ async function submitOffline(input, err, gen, activeKeyParam) {
             if (!ok2fa) return;
         }
 
+        const preResetLockout = await getLockoutState(activeKey).catch(() => createEmptyLockoutRecord());
+        await resetFailedMasterAttempts(activeKey);
+
         state.mode = "offline";
         state.trustedDevice = true;
         state.activeAccountKey = activeKey;
@@ -1052,7 +2104,15 @@ async function submitOffline(input, err, gen, activeKeyParam) {
         state.shoulderSurfing = Boolean(state.settingsJson && state.settingsJson.shoulder_surfing_default === true);
         state.offlineOutboxEnabled = Boolean(meta.offlineOutboxEnabled || (state.settingsJson && state.settingsJson.offline_edit_outbox));
         state.pendingOutboxCount = await countOfflineOutboxOps(activeKey).catch(() => 0);
+        if (preResetLockout.failedEvents.length > 0) {
+            state.intrusionAlerts = preResetLockout.failedEvents;
+            state.intrusionScopeKey = activeKey;
+        } else {
+            state.intrusionAlerts = [];
+            state.intrusionScopeKey = null;
+        }
 
+        clearCooldownTimer();
         removeOfflineEscHandler();
         applyTheme();
         applyNoteFontSize();
@@ -1064,7 +2124,7 @@ async function submitOffline(input, err, gen, activeKeyParam) {
 
 // ---- Recovery code reset (online only) --------------------------------------
 
-async function handleRecoveryCode(code, err) {
+async function handleRecoveryCode(code, err, onlineLockoutCtx) {
     // Are there any recovery files at all?
     let recoveryFiles;
     try {
@@ -1094,13 +2154,32 @@ async function handleRecoveryCode(code, err) {
         return;
     }
     if (!found) {
-        err.textContent = "Invalid recovery code";
+        await recordOnlineFailureAndUpdateUi(onlineLockoutCtx, {
+            source: "recovery",
+            err,
+            baseErrorMessage: "Invalid recovery code",
+            appendRemaining: false,
+        });
         return;
     }
+
+    await completeRecoveryCodeReset(found, recoveryFiles, {
+        clearLockoutOnSuccess: true,
+        existingAcctKey: onlineLockoutCtx ? onlineLockoutCtx.existingAcctKey : null,
+        lockoutFileExisted: Boolean(onlineLockoutCtx && onlineLockoutCtx.lockoutFileExisted),
+    });
+}
+
+async function completeRecoveryCodeReset(
+    found,
+    recoveryFiles,
+    { clearLockoutOnSuccess = true, existingAcctKey = null, lockoutFileExisted = false } = {}
+) {
     const { file: recoveryFile, recoveryJson } = found;
 
     // Code valid: ask user for a new master password. The reset page installs
     // its own exit guards, so release ours while it is shown.
+    clearCooldownTimer();
     removeBackGuard();
     const newMaster = await promptResetPassword();
     if (newMaster === null) {
@@ -1181,6 +2260,7 @@ async function handleRecoveryCode(code, err) {
     // If this device is trusted for this account, update the cached configCipher
     // (and settingsCipher/TOTP flag if disabled) so offline unlock uses the new master password,
     // and clear any local WebAuthn passkey record so stale credentials cannot linger.
+    let matchedAcctKey = existingAcctKey;
     if (isLocalVaultSupported() && state.userEmail) {
         try {
             const accounts = await listTrustedAccounts();
@@ -1188,6 +2268,7 @@ async function handleRecoveryCode(code, err) {
                 (a) => a.accountEmail && a.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
             );
             if (match) {
+                matchedAcctKey = match.accountKey;
                 await cacheUpdatedConfig({
                     accountKey: match.accountKey,
                     filePassword: recoveryJson.file_password,
@@ -1200,6 +2281,20 @@ async function handleRecoveryCode(code, err) {
             }
         } catch (cacheErr) {
             console.error("Failed to update local offline config cache after password reset", cacheErr);
+        }
+    }
+
+    // Clear active brute-force lockout / cooldown on successful recovery reset.
+    if (clearLockoutOnSuccess) {
+        if (isLocalVaultSupported()) {
+            const existingGlobal = await getLockoutState(GLOBAL_LOCKOUT_SCOPE).catch(() => createEmptyLockoutRecord());
+            await clearActiveLockoutPreservingEvents({
+                mergedRecord: existingGlobal,
+                existingAcctKey: matchedAcctKey,
+                lockoutFileExisted,
+            });
+        } else if (lockoutFileExisted && state.folders && state.folders.config) {
+            await deleteConfigAuxJson(state.folders.config, LOCKOUT_FILE_NAME).catch(() => {});
         }
     }
 

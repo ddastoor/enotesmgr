@@ -10,7 +10,14 @@ import { state, CONFIG_FILE_NAME } from "./state.js";
 import { listChildren, downloadText, deleteFile } from "./drive.js";
 import { decryptData } from "./crypto/crypto.js";
 import { showConfirm, showPasswordPrompt, showAlert, withStatus } from "./lib/dialogs.js";
-import { forgetDevice } from "./lib/localVault.js";
+import {
+    forgetDevice,
+    forgetAllDevices,
+    listTrustedAccounts,
+    clearLockoutState,
+    setOverrideAuthorized,
+    GLOBAL_LOCKOUT_SCOPE,
+} from "./lib/localVault.js";
 import { logout } from "./app.js";
 
 // The master password is never held in memory (only the file_password is), so we
@@ -73,11 +80,23 @@ export async function wipeAppData() {
         return;
     }
 
-    // Also clear only the active account's local offline vault in IndexedDB,
-    // preserving any other isolated accounts cached on this browser.
+    // Also clear the active account's local offline vault and lockout state in
+    // IndexedDB, preserving any other isolated accounts cached on this browser.
+    // When no other trusted accounts remain, wipe all stores including lockout_state.
     const acctKeyToForget = state.activeAccountKey;
+    const emailScope = state.userEmail ? "email:" + state.userEmail.trim().toLowerCase() : null;
     try {
         await forgetDevice(acctKeyToForget);
+        await clearLockoutState(acctKeyToForget);
+        await clearLockoutState(GLOBAL_LOCKOUT_SCOPE);
+        await setOverrideAuthorized(false, acctKeyToForget);
+        if (emailScope) {
+            await setOverrideAuthorized(false, emailScope);
+        }
+        const remaining = await listTrustedAccounts().catch(() => []);
+        if (remaining.length === 0) {
+            await forgetAllDevices({ clearLockout: true });
+        }
     } catch (e) {
         console.error("Failed to clear local offline vault during wipe", e);
     }

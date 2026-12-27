@@ -990,6 +990,11 @@ const ROTATION_STATE = "rotation.json";
 const SETTINGS_HEADER = "eNotesMgr settings v1";
 const SETTINGS_FORMAT = "eNotesMgr settings";
 const SETTINGS_FILE = "settings.enotes-settings";
+const OVERRIDE_HEADER = "eNotesMgr override v1";
+const OVERRIDE_FORMAT = "eNotesMgr override";
+const OVERRIDE_FILE = "override.enotesmgr-override";
+const OVERRIDE_DRIVE_NAME = "override.json";
+const LOCKOUT_DRIVE_NAME = "lockout.json";
 
 const rotationDirName = () => `${ROTATION_PREFIX}_${stamp()}`;
 const rotationDirTaken = (dir) => new Error(`A folder '${dir}' already exists here (a rotation started in this same minute). Nothing was done - wait a minute and run it again.`);
@@ -1024,6 +1029,28 @@ function readSettingsFile(p, master) {
     return rec.settings;
 }
 
+// Override Key config (Config/override.json), saved verbatim inside a
+// master-password-verified rotation file so it is checked and restored intact
+// (it is encrypted with the user's independent Override Key, not file_password).
+function writeOverrideFile(p, overrideData, master) {
+    const rec = {
+        format: OVERRIDE_FORMAT,
+        version: 1,
+        content: overrideData.content,
+        appProperties: overrideData.appProperties || null,
+    };
+    writeFileSync(p, `${OVERRIDE_HEADER}\n${encryptVerified(JSON.stringify(rec), master)}\n`, { mode: FILE_MODE });
+}
+function readOverrideFile(p, master) {
+    const text = readFileSync(p, "utf8");
+    if (!text.startsWith(OVERRIDE_HEADER + "\n")) throw new Error("not an override file");
+    const rec = JSON.parse(decryptData(text.slice(OVERRIDE_HEADER.length + 1).trim(), master));
+    if (rec.format !== OVERRIDE_FORMAT || rec.version !== 1 || typeof rec.content !== "string") {
+        throw new Error("not a version-1 override file");
+    }
+    return { content: rec.content, appProperties: rec.appProperties || null };
+}
+
 async function accountEmail(token) {
     return ((((await (await driveGet(`${DRIVE}/about?fields=user`, token)).json()).user) || {}).emailAddress) || "";
 }
@@ -1048,7 +1075,8 @@ async function driveDelete(id, token) {
 // Replace a file's content and merge appProperties into its metadata (the same multipart update the app uses).
 async function driveUpdate(id, content, appProperties, token) {
     const boundary = "enotes_boundary_" + Math.random().toString(36).slice(2);
-    const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ appProperties })}\r\n` +
+    const metadata = appProperties ? { appProperties } : {};
+    const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
         `--${boundary}\r\nContent-Type: text/plain\r\n\r\n${content}\r\n--${boundary}--`;
     const r = await fetch(`${DRIVE_UPLOAD}/files/${id}?uploadType=multipart&fields=id,name`, {
         method: "PATCH",
@@ -1086,7 +1114,8 @@ async function pickOptionalSubfolder(name, managerId, token) {
 
 // An account as a rotation sees it. { account, setUp: false } if it has no eNotesMgr data; otherwise its data
 // (found like every online mode) plus what the wipe would delete: the tree in use and any other, EMPTY,
-// 'eNotes Manager' trees. Anything else that holds files - another tree with files in it, a 2nd Entries
+// 'eNotes Manager' trees. Config/ may hold config.json, settings.json, and optional override.json / lockout.json;
+// none of those are unexpected. Anything else that holds files - another tree with files in it, a 2nd Entries
 // folder with notes... - is listed in `unexpected`: then the rotation deletes nothing (it would not be in
 // the transfer).
 async function rotationAccount(token) {
@@ -1129,10 +1158,31 @@ async function readAccountSettings(acc, filePassword, token) {
     return { settings: null, why: "the saved settings could not be read" };
 }
 
+// Optional Config/override.json (encrypted with the user's independent Override
+// Key, not file_password): downloaded verbatim so it can be restored intact
+// after key rotation. Returns { content, appProperties } or null if absent.
+async function readAccountOverride(acc, token) {
+    const found = Array.isArray(acc.files)
+        ? acc.files.filter((f) => f.parent === acc.configFolder.id && f.name === OVERRIDE_DRIVE_NAME)
+        : await findChildren(OVERRIDE_DRIVE_NAME, acc.configFolder.id, token, false);
+    if (!found.length) return null;
+    const ordered = [...found].sort((a, b) => {
+        const am = (a.appProperties && (a.appProperties.DateTimeModified || a.appProperties.DateTimeCreated)) || "";
+        const bm = (b.appProperties && (b.appProperties.DateTimeModified || b.appProperties.DateTimeCreated)) || "";
+        return bm.localeCompare(am);
+    });
+    for (const f of ordered) {
+        const content = await downloadText(f.id, token);
+        if (content) return { content, appProperties: f.appProperties || null };
+    }
+    return null;
+}
+
 const sameRec = (a, b) => a.name === b.name && a.content === b.content && sameProps(a.appProperties, b.appProperties) && !a.appProperties === !b.appProperties;
+const sameOverride = (a, b) => Boolean(a && b) && a.content === b.content && sameProps(a.appProperties, b.appProperties) && !a.appProperties === !b.appProperties;
 
 // Read everything back from the rotation folder with the master password and compare it with what was saved.
-function checkSaved(dir, master, recs, settings, trashRecs = []) {
+function checkSaved(dir, master, recs, settings, trashRecs = [], overrideData = null) {
     const tdir = join(dir, "transfer");
     const onDisk = readdirSync(tdir).sort();
     if (onDisk.length !== recs.length) throw new Error(`the transfer folder holds ${onDisk.length} file(s), not ${recs.length}`);
@@ -1153,6 +1203,9 @@ function checkSaved(dir, master, recs, settings, trashRecs = []) {
     }
     if (settings && JSON.stringify(readSettingsFile(join(dir, SETTINGS_FILE), master)) !== JSON.stringify(settings)) {
         throw new Error("the settings file does not hold the settings exactly");
+    }
+    if (overrideData && !sameOverride(readOverrideFile(join(dir, OVERRIDE_FILE), master), overrideData)) {
+        throw new Error("the override file does not hold override.json exactly");
     }
 }
 
@@ -1186,13 +1239,19 @@ function loadRotationFolder(dir, state, master) {
             throw new Error(`'${join(dir, SETTINGS_FILE)}' does not open with that password.`);
         }
     }
+    let overrideData = null;
+    if (state.override) {
+        try { overrideData = readOverrideFile(join(dir, OVERRIDE_FILE), master); } catch {
+            throw new Error(`'${join(dir, OVERRIDE_FILE)}' does not open with that password.`);
+        }
+    }
     // The old file password(s): from the backup's config.json copies.
     const oldKeys = new Set();
     const cdir = join(dir, "backup", "Config");
     for (const f of isDir(cdir) ? readdirSync(cdir).filter((x) => x.startsWith("config")) : []) {
         try { const fp = JSON.parse(decryptData(readFileSync(join(cdir, f), "utf8"), master)).file_password; if (fp) oldKeys.add(fp); } catch { /* another password's copy */ }
     }
-    return { recs, trashRecs, settings, oldKeys };
+    return { recs, trashRecs, settings, overrideData, oldKeys };
 }
 
 function stopAfterWipe(dir, why) {
@@ -1219,8 +1278,9 @@ async function confirmWipe(account) {
     return answer === wipePhrase(account);
 }
 
-// After the wipe: the user sets the account up again in the app; put the notes, trashed notes, and settings back.
-async function finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs = []) {
+// After the wipe: the user sets the account up again in the app; put the notes, trashed notes, settings,
+// and optional Config/override.json back (stale Config/lockout.json is never carried over).
+async function finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs = [], overrideData = null) {
     console.log(`\nNow, in the app (in your browser):` +
         `\n  1. Log out (or reload the page) and log in again with the same Google account, ${state.account}.` +
         "\n  2. It asks you to set eNotesMgr up: choose your master password (the same one or a new one)." +
@@ -1253,7 +1313,7 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         if (acc.unexpected.length) throw new Error(`it also holds data that is not in the saved copy (${acc.unexpected.join("; ")}), so it is not deleted.`);
         if (!(await confirmWipe(state.account))) return stopAfterWipe(dir, "not deleted");
         await wipeAccount(acc, token, dir, state);
-        return finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs);
+        return finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs, overrideData);
     }
     const newMaster = await promptHidden(`Master password you chose when setting ${state.account} up again (hidden): `);
     const filePassword = await pickFilePassword(acc.configFiles, acc.existing.length ? acc.existing : acc.trashed, token, { master: newMaster });
@@ -1297,8 +1357,27 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         }
         console.log("  settings put back (theme, session timeout)");
     }
+    if (overrideData) {
+        const found = await findChildren(OVERRIDE_DRIVE_NAME, acc.configFolder.id, token, false);
+        try {
+            if (found.length) {
+                for (const f of found) {
+                    const cur = await downloadText(f.id, token);
+                    if (cur !== overrideData.content || !sameProps(f.appProperties, overrideData.appProperties)) {
+                        await driveUpdate(f.id, overrideData.content, overrideData.appProperties || null, token);
+                    }
+                }
+            } else {
+                await driveCreate(OVERRIDE_DRIVE_NAME, overrideData.content, acc.configFolder.id, overrideData.appProperties || null, token);
+            }
+        } catch (err) {
+            return stopAfterWipe(dir, `override.json could not be saved: ${err.message}`);
+        }
+        console.log("  override.json put back (verbatim)");
+    }
 
-    // Check it all in Drive: every note (and any trashed notes) there exactly, opening with the new file password; the settings too.
+    // Check it all in Drive: every note (and any trashed notes) there exactly, opening with the new file password;
+    // the settings and optional override.json too.
     console.log("Checking every note in Google Drive...");
     const now = await listChildren(acc.entriesFolder.id, token);
     const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1336,6 +1415,16 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         }
         if (JSON.stringify(back) !== JSON.stringify(settings)) return stopAfterWipe(dir, "the settings are not back exactly");
     }
+    if (overrideData) {
+        let backOverride = null;
+        for (const f of await findAllConfirmed(OVERRIDE_DRIVE_NAME, acc.configFolder.id, token, false)) {
+            try {
+                const txt = await downloadText(f.id, token);
+                if (txt === overrideData.content) { backOverride = txt; break; }
+            } catch { /* next */ }
+        }
+        if (backOverride !== overrideData.content) return stopAfterWipe(dir, "override.json is not back verbatim");
+    }
     state.phase = "done";
     writeRotationState(dir, state);
     console.log(`\nRotation finished for ${state.account}:` +
@@ -1343,6 +1432,7 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         `\n  - all ${recs.length} note(s) are back, exactly as they were` +
         (trashRecs.length ? `\n  - all ${trashRecs.length} trashed note(s) are back in Trash under the new file password` : "") +
         (settings ? "\n  - your settings are back" : "\n  - settings: the app's defaults (none were carried over)") +
+        (overrideData ? "\n  - your Override Key config (Config/override.json) is back verbatim" : "") +
         "\n  - your recovery codes are the NEW ones the app gave you; the old codes no longer work" +
         `\nThe backup and the saved notes are in '${join(process.cwd(), dir)}', locked with the master password of before the rotation:` +
         "\ndelete that folder when you are happy with the result.\nReload the app to see your notes.");
@@ -1351,9 +1441,10 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
 async function resumeRotation({ dir, state }) {
     console.log(`Continuing the rotation of ${state.account} in '${dir}' (it stopped after deleting the account's data).`);
     const master = await promptHidden("Master password the notes were saved with (the one the account had when the rotation started) (hidden): ");
-    const { recs, trashRecs, settings, oldKeys } = loadRotationFolder(dir, state, master);
-    console.log(`  ${recs.length} note(s)` + (trashRecs.length ? `, ${trashRecs.length} trashed note(s)` : "") + (settings ? " and your settings" : "") + " are ready to be put back.");
-    return finishSafely(dir, state, master, oldKeys, recs, settings, trashRecs);
+    const { recs, trashRecs, settings, overrideData, oldKeys } = loadRotationFolder(dir, state, master);
+    console.log(`  ${recs.length} note(s)` + (trashRecs.length ? `, ${trashRecs.length} trashed note(s)` : "") +
+        (settings ? " and your settings" : "") + (overrideData ? " (+ override.json)" : "") + " are ready to be put back.");
+    return finishSafely(dir, state, master, oldKeys, recs, settings, trashRecs, overrideData);
 }
 
 async function runRotate() {
@@ -1386,6 +1477,8 @@ async function runRotate() {
             "It stops here to keep it safe. Nothing was done.");
     }
     const { settings, why } = await readAccountSettings(acc, oldFilePassword, token);
+    const overrideData = await readAccountOverride(acc, token);
+    const hasLockout = acc.files.some((f) => f.parent === acc.configFolder.id && f.name === LOCKOUT_DRIVE_NAME);
 
     const dir = rotationDirName();
     try { mkdirSync(dir, { mode: DIR_MODE }); } catch (err) { throw err.code === "EEXIST" ? rotationDirTaken(dir) : err; }
@@ -1398,6 +1491,7 @@ async function runRotate() {
         notes: acc.existing.length,
         ...(acc.trashed.length ? { trashed: acc.trashed.length } : {}),
         settings: !!settings,
+        ...(overrideData ? { override: true } : {}),
     };
     writeRotationState(dir, state);
     console.log("Rotation folder: " + join(process.cwd(), dir));
@@ -1407,6 +1501,9 @@ async function runRotate() {
         const n = await replicateTreeLocal(acc.manager.id, join(dir, "backup"), token);
         if (n !== acc.files.length) throw new Error(`the backup holds ${n} file(s), not ${acc.files.length}`);
         console.log(`   ${n} file(s) backed up into '${join(dir, "backup")}'.`);
+        if (hasLockout) {
+            console.log("   (Config/lockout.json backed up; stale lockout state will not be carried over to the rotated account)");
+        }
 
         console.log(`2. Saving every note${acc.trashed.length ? " (including trashed)" : ""}${settings ? " and your settings" : ""}, locked with your master password...`);
         mkdirSync(join(dir, "transfer"), { mode: DIR_MODE });
@@ -1420,13 +1517,17 @@ async function runRotate() {
         }
         if (settings) writeSettingsFile(join(dir, SETTINGS_FILE), settings, master);
         else console.log(`   (settings: ${why} - after the rotation they are the app's defaults)`);
+        if (overrideData) {
+            writeOverrideFile(join(dir, OVERRIDE_FILE), overrideData, master);
+            console.log("   Config/override.json saved for verbatim restore.");
+        }
         console.log(`   ${ex.done} note(s)` + (ex.sensitive ? ` (${ex.sensitive} sensitive)` : "") + ` saved into '${join(dir, "transfer")}'.`);
         if (acc.trashed.length) {
             console.log(`   ${exTrash.done} trashed note(s)` + (exTrash.sensitive ? ` (${exTrash.sensitive} sensitive)` : "") + ` saved into '${join(dir, "trash")}'.`);
         }
 
         console.log("3. Checking: reading everything back...");
-        checkSaved(dir, master, ex.recs, settings, exTrash.recs);
+        checkSaved(dir, master, ex.recs, settings, exTrash.recs, overrideData);
         recs = ex.recs.map((x) => x.rec);
         trashRecs = exTrash.recs.map((x) => x.rec);
         console.log("   Every note" + (settings ? " and the settings" : "") + " opens again, exactly as saved.");
@@ -1454,13 +1555,13 @@ async function runRotate() {
         throw new Error(`could not delete the data (${err.message}). Your notes are safe: in Google Drive and in '${join(process.cwd(), dir)}'. ` +
             "Run -m rotate again here to try again.");
     }
-    return finishSafely(dir, state, master, new Set([oldFilePassword]), recs, settings, trashRecs);
+    return finishSafely(dir, state, master, new Set([oldFilePassword]), recs, settings, trashRecs, overrideData);
 }
 
 // After the wipe nothing may end without saying how to finish: any error ends with the way to continue.
-async function finishSafely(dir, state, master, oldKeys, recs, settings, trashRecs = []) {
+async function finishSafely(dir, state, master, oldKeys, recs, settings, trashRecs = [], overrideData = null) {
     try {
-        return await finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs);
+        return await finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs, overrideData);
     } catch (err) {
         console.error("\nRotation stopped: " + (err && err.message ? err.message : err));
         return stopAfterWipe(dir);
