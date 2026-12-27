@@ -577,6 +577,116 @@ const SENS_PW = "SensPass1";
     await status();
     ok(!(await editorText()).includes("IDLE_DIRTY"), "auto-logout dropped unsaved dirty edits");
 
+    console.log("9b. Layout real estate & automatic vertical/horizontal scrollbars (desktop + mobile)");
+    for (const cfg of [
+        { label: "desktop 1280x720", viewport: { width: 1280, height: 720 }, mobile: false },
+        { label: "mobile 390x844", viewport: { width: 390, height: 844 }, mobile: true },
+        { label: "mobile 360x700", viewport: { width: 360, height: 700 }, mobile: true },
+    ]) {
+        const vpErrors = [];
+        const vp = await newPage(browser, {
+            viewport: cfg.viewport,
+            ...(cfg.mobile ? { isMobile: true, hasTouch: true } : {}),
+        });
+        vp.on("pageerror", (e) => vpErrors.push(e.message));
+        await login(vp);
+        await unlockInput(vp, MASTER_PW);
+        await onMain(vp);
+        await vp.selectOption("#file-select", "smart");
+        await status(vp);
+        await vp.click("#btn-edit-toggle");
+        await vp.waitForFunction(() => document.getElementById("editor-wrap").classList.contains("is-editing"));
+
+        const baseMetrics = await vp.evaluate(() => {
+            const ed = document.getElementById("editor");
+            const fmt = document.getElementById("editor-format-controls");
+            const compactBtn = fmt.querySelector(".fmt-btn-compact");
+            const regularBtn = fmt.querySelector(".fmt-btn:not(.fmt-btn-compact)");
+            const cs = getComputedStyle(ed);
+            const edRect = ed.getBoundingClientRect();
+            const fmtRect = fmt.getBoundingClientRect();
+            const compactRect = compactBtn.getBoundingClientRect();
+            const regularRect = regularBtn.getBoundingClientRect();
+            return {
+                overflowX: cs.overflowX,
+                overflowY: cs.overflowY,
+                edHeight: edRect.height,
+                fmtHeight: fmtRect.height,
+                fmtScrollWidth: fmt.scrollWidth,
+                fmtClientWidth: fmt.clientWidth,
+                compactSmaller: compactRect.width < regularRect.width && compactRect.height < regularRect.height,
+                docScrollWidth: document.documentElement.scrollWidth,
+                innerWidth: window.innerWidth,
+            };
+        });
+        ok(
+            baseMetrics.overflowX === "auto" && baseMetrics.overflowY === "auto",
+            `${cfg.label}: #editor has overflowX/overflowY === "auto" (got ${baseMetrics.overflowX}/${baseMetrics.overflowY})`
+        );
+        ok(
+            baseMetrics.edHeight >= 320,
+            `${cfg.label}: Edit mode #editor height >= 320px (got ${Math.round(baseMetrics.edHeight)}px)`
+        );
+        ok(
+            baseMetrics.docScrollWidth <= baseMetrics.innerWidth,
+            `${cfg.label}: no horizontal page overflow (${baseMetrics.docScrollWidth} <= ${baseMetrics.innerWidth})`
+        );
+        if (cfg.mobile) {
+            ok(
+                baseMetrics.fmtHeight <= 56 && baseMetrics.fmtScrollWidth > baseMetrics.fmtClientWidth,
+                `${cfg.label}: .editor-format-controls is a compact single horizontal scrolling row (height ${Math.round(baseMetrics.fmtHeight)}px, scroll ${baseMetrics.fmtScrollWidth} > client ${baseMetrics.fmtClientWidth})`
+            );
+            ok(
+                baseMetrics.compactSmaller,
+                `${cfg.label}: Undo/Redo .fmt-btn-compact buttons stay noticeably smaller than regular .fmt-btn buttons`
+            );
+        }
+
+        // Vertical auto-scroll: 50 lines stay bounded inside #editor and scroll vertically.
+        const vScroll = await vp.evaluate(async () => {
+            const ed = document.getElementById("editor");
+            ed.innerHTML = Array.from({ length: 50 }, (_, i) => `<div>Line ${i + 1}: Encrypted note content for vertical scroll test</div>`).join("");
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const before = {
+                scrollHeight: ed.scrollHeight,
+                clientHeight: ed.clientHeight,
+                innerHeight: window.innerHeight,
+            };
+            ed.scrollTop = 200;
+            return { ...before, scrollTopAfter: ed.scrollTop };
+        });
+        ok(
+            vScroll.scrollHeight > vScroll.clientHeight &&
+            vScroll.clientHeight <= vScroll.innerHeight &&
+            vScroll.scrollTopAfter > 0,
+            `${cfg.label}: 50 lines trigger bounded vertical auto-scroll (scrollHeight ${vScroll.scrollHeight} > clientHeight ${vScroll.clientHeight} <= ${vScroll.innerHeight}, scrollTop=${Math.round(vScroll.scrollTopAfter)})`
+        );
+
+        // Horizontal auto-scroll: 180-char unbreakable token scrolls inside #editor without widening the page.
+        const hScroll = await vp.evaluate(async () => {
+            const ed = document.getElementById("editor");
+            ed.innerHTML = `<div>${"W".repeat(180)}</div>`;
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const before = {
+                scrollWidth: ed.scrollWidth,
+                clientWidth: ed.clientWidth,
+                docScrollWidth: document.documentElement.scrollWidth,
+                innerWidth: window.innerWidth,
+            };
+            ed.scrollLeft = 120;
+            return { ...before, scrollLeftAfter: ed.scrollLeft };
+        });
+        ok(
+            hScroll.scrollWidth > hScroll.clientWidth &&
+            hScroll.docScrollWidth <= hScroll.innerWidth &&
+            hScroll.scrollLeftAfter > 0,
+            `${cfg.label}: 180-char token triggers internal horizontal auto-scroll without page overflow (ed ${hScroll.scrollWidth} > ${hScroll.clientWidth}, doc ${hScroll.docScrollWidth} <= ${hScroll.innerWidth}, scrollLeft=${Math.round(hScroll.scrollLeftAfter)})`
+        );
+
+        ok(vp.cspViolations.length === 0 && vpErrors.length === 0, `${cfg.label}: zero CSP violations and zero pageerrors`);
+        await vp.context().close();
+    }
+
     console.log("10. CSP & runtime errors");
     ok(page.cspViolations.length === 0, "zero CSP violations" + (page.cspViolations.length ? ": " + page.cspViolations[0] : ""));
     ok(pageErrors.length === 0, "zero pageerrors" + (pageErrors.length ? ": " + pageErrors[0] : ""));

@@ -33,6 +33,11 @@
     --radius-sm: 12px;
     --shadow: 0 8px 30px rgba(80, 60, 130, 0.12);
     --font: "Nunito", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+
+    /* High-contrast, theme-aware scrollbar tokens (>=3:1 vs track & surface) */
+    --scrollbar-thumb: #6e59a8;
+    --scrollbar-thumb-hover: #553f91;
+    --scrollbar-track: #f0edf7;
 }
 
 /* Dark theme — overrides the design tokens above. Toggled via the App Theme
@@ -52,6 +57,23 @@
     --shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
     --name-accent: #7fe3d4;
     --hint-accent: #8db4f6;
+
+    --scrollbar-thumb: #9a85d4;
+    --scrollbar-thumb-hover: #b69df0;
+    --scrollbar-track: #272232;
+}
+
+@media (prefers-contrast: more) {
+    :root {
+        --scrollbar-thumb: #1c1b1f;
+        --scrollbar-thumb-hover: #000000;
+        --scrollbar-track: #ece8f5;
+    }
+    :root[data-theme="dark"] {
+        --scrollbar-thumb: #ece8f3;
+        --scrollbar-thumb-hover: #ffffff;
+        --scrollbar-track: #14121a;
+    }
 }
 
 :root[data-theme="dark"] body {
@@ -91,12 +113,32 @@ body {
         radial-gradient(1000px 500px at 110% 10%, #d4e8fb, transparent 55%),
         var(--bg);
     min-height: 100vh;
+    min-height: 100dvh;
 }
 
-#app { min-height: 100vh; }
+#app {
+    min-height: 100vh;
+    min-height: 100dvh;
+}
 
 /* ---- Generic layout -------------------------------------------------------- */
-.page { min-height: 100vh; display: flex; flex-direction: column; }
+.page {
+    min-height: 100vh;
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+}
+.main-page {
+    height: 100vh;
+    height: 100dvh;
+    min-height: 540px;
+    overflow: hidden;
+}
+.main-page > .app-header,
+.main-page > .offline-bar,
+.main-page > .toolbar {
+    flex-shrink: 0;
+}
 
 .page-centered {
     align-items: center;
@@ -228,7 +270,7 @@ body {
 .mp-go-btn { display: none; }
 
 /* ---- App header ----------------------------------------------------------- */
-.app-header { padding: 18px 22px 6px; }
+.app-header { padding: 12px 22px 4px; }
 .header-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .header-actions { display: flex; gap: 8px; }
 
@@ -276,9 +318,9 @@ body {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
-    margin: 12px 22px;
-    padding: 12px 14px;
+    gap: 8px;
+    margin: 8px 22px;
+    padding: 10px 12px;
     border-radius: var(--radius-md);
 }
 .glass {
@@ -304,9 +346,10 @@ body {
 /* ---- Note area ------------------------------------------------------------ */
 .note-area {
     flex: 1;
-    margin: 0 22px 22px;
+    margin: 0 22px 16px;
     display: flex;
     min-height: 0;
+    min-width: 0;
 }
 .editor-wrap, .media-viewer {
     flex: 1;
@@ -316,6 +359,7 @@ body {
     display: flex;
     flex-direction: column;
     min-height: 0;
+    min-width: 0;
     overflow: hidden;
 }
 .editor-wrap {
@@ -334,11 +378,12 @@ body {
 .editor-toolbar {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 10px 12px;
+    gap: 6px;
+    padding: 8px 10px;
     border-bottom: 1px solid var(--outline);
     background: var(--surface-2);
     flex-wrap: wrap;
+    flex-shrink: 0;
 }
 
 .edit-toggle-btn {
@@ -438,21 +483,18 @@ body {
 }
 .fmt-btn:hover { background: var(--accent-soft); }
 
-/* Undo/Redo: kept small and compact on mobile so they don't eat toolbar space. */
-@media (max-width: 768px) {
-    .fmt-btn-compact {
-        min-width: 28px;
-        height: 28px;
-        font-size: 15px;
-        padding: 0 4px;
-        border-radius: 8px;
-    }
-}
-
 .editor {
     flex: 1;
+    min-height: 220px;
+    min-width: 0;
     padding: 18px 20px;
     overflow: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: normal;
+    word-break: normal;
+    scrollbar-width: auto;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    scrollbar-gutter: stable;
     font-size: 16px;
     line-height: 1.6;
     outline: none;
@@ -471,6 +513,11 @@ body {
     color: var(--on-surface-muted);
 }
 .editor img { max-width: 100%; }
+.editor pre,
+.editor .mono-block {
+    white-space: pre;
+    max-width: none;
+}
 
 .media-embed {
     position: relative;
@@ -533,9 +580,15 @@ body {
 
 .media-viewer {
     align-items: center;
+    align-items: safe center;
     justify-content: center;
+    justify-content: safe center;
     padding: 16px;
+    min-width: 0;
     overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: auto;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 .viewer-image { max-width: none; }
 .viewer-image.mobile-img { max-width: 100%; }
@@ -731,17 +784,71 @@ body {
 
 /* ---- Mobile --------------------------------------------------------------- */
 @media (max-width: 768px) {
-    .app-header { padding: 14px 14px 4px; }
+    .main-page {
+        height: auto;
+        min-height: 100vh;
+        min-height: 100dvh;
+        overflow: visible;
+    }
+    .app-header { padding: 8px 12px 2px; }
     .brand-title { font-size: 30px; }
+    .username { font-size: 15px; margin-top: 2px; }
+    .fullname { font-size: 12px; }
     .kbd-hint { display: none; } /* PC only */
-    .toolbar { margin: 10px 12px; gap: 8px; }
-    .toolbar .btn { flex: 1 1 28%; }
+    .toolbar { margin: 6px 10px; padding: 8px 10px; gap: 6px; }
+    .toolbar .btn { flex: 1 1 28%; padding: 6px 10px; font-size: 13px; min-height: 32px; }
     /* Keep the search button on the same row as the dropdown on mobile. */
-    .file-select { flex: 1 1 60%; min-width: 0; }
-    .toolbar .tb-search { flex: 0 0 auto; min-width: 46px; padding: 9px 14px; }
+    .file-select { flex: 1 1 60%; min-width: 0; padding: 7px 10px; font-size: 14px; }
+    .toolbar .tb-search { flex: 0 0 auto; min-width: 40px; padding: 6px 10px; }
     .search-list { max-height: 55vh; }
     .search-item { padding: 14px; font-size: 16px; }
-    .note-area { margin: 0 12px 14px; }
+    .note-area { margin: 0 10px 10px; }
+    .editor-toolbar { padding: 6px 8px; gap: 6px; }
+    .editor-format-controls {
+        flex: 1 1 100%;
+        display: flex;
+        flex-wrap: nowrap;
+        align-items: center;
+        gap: 5px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        min-width: 0;
+        max-width: 100%;
+        padding-bottom: 6px;
+        overscroll-behavior-x: contain;
+        scroll-padding-inline: 8px;
+        scrollbar-width: thin;
+        scrollbar-color: var(--scrollbar-thumb) transparent;
+    }
+    .editor-format-controls[hidden] { display: none !important; }
+    .editor-format-controls .fmt-btn {
+        flex: 0 0 auto;
+        min-width: 34px;
+        height: 34px;
+        font-size: 15px;
+    }
+    /* Undo/Redo: kept small and compact on mobile so they don't eat toolbar space. */
+    .editor-format-controls .fmt-btn-compact {
+        min-width: 26px;
+        height: 26px;
+        font-size: 14px;
+        padding: 0 4px;
+        border-radius: 7px;
+    }
+    .editor {
+        padding: 12px 14px;
+        min-height: clamp(260px, 54vh, 520px);
+        min-height: clamp(260px, 54dvh, 520px);
+        max-height: max(260px, 56vh);
+        max-height: max(260px, 56dvh);
+        scrollbar-gutter: auto;
+    }
+    .media-viewer {
+        min-height: clamp(260px, 52vh, 520px);
+        min-height: clamp(260px, 52dvh, 520px);
+        max-height: max(260px, 58vh);
+        max-height: max(260px, 58dvh);
+    }
     .settings-scroll, .recovery-body { margin: 0 12px; }
     .settings-actions, .recovery-actions { margin: 14px 12px; }
     .icon-btn { width: 40px; height: 40px; font-size: 17px; }
@@ -1126,9 +1233,9 @@ body {
 /* ---- Mobile overrides for offline, read-only, trusted unlock, & TOTP ----- */
 @media (max-width: 768px) {
     .offline-bar {
-        margin: 8px 12px 0;
-        padding: 9px 12px;
-        gap: 8px;
+        margin: 6px 10px 0;
+        padding: 8px 10px;
+        gap: 6px;
     }
     .offline-bar-text,
     .offline-sync-status {
@@ -1382,6 +1489,7 @@ svg.privacy-curtain-icon {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
+    flex-shrink: 0;
     gap: 6px;
     padding: 8px 12px;
     border-bottom: 1px solid var(--border);
@@ -1481,8 +1589,11 @@ svg.privacy-curtain-icon {
 .quick-copy-view {
     flex: 1;
     min-height: 0;
+    min-width: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
+    scrollbar-width: auto;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
     padding: 6px 8px 16px;
     background: var(--surface);
 }
@@ -2277,6 +2388,13 @@ svg.privacy-curtain-icon {
         flex: 1 1 120px;
         padding: 6px 10px;
     }
+    #quick-copy-view,
+    .quick-copy-view {
+        min-height: clamp(260px, 52vh, 520px);
+        min-height: clamp(260px, 52dvh, 520px);
+        max-height: max(260px, 58vh);
+        max-height: max(260px, 58dvh);
+    }
     .quick-copy-row {
         flex-wrap: wrap;
         align-items: flex-start;
@@ -2315,7 +2433,7 @@ svg.privacy-curtain-icon {
 /* Narrow phones (<=400px): keep "eNotesMgr" and all 4 header buttons on one row without overlap */
 @media (max-width: 400px) {
     .app-header {
-        padding: 12px 10px 4px;
+        padding: 8px 10px 2px;
     }
     .header-top {
         gap: 8px;
@@ -2333,3 +2451,45 @@ svg.privacy-curtain-icon {
         font-size: 16px;
     }
 }
+
+/* Baseline WebKit/Blink scrollbar fallback for browsers without standard scrollbar-color */
+@supports not (scrollbar-color: auto) {
+    .editor,
+    .media-viewer,
+    .quick-copy-view,
+    .editor-format-controls {
+        scrollbar-width: auto;
+    }
+    .editor::-webkit-scrollbar,
+    .media-viewer::-webkit-scrollbar,
+    .quick-copy-view::-webkit-scrollbar {
+        width: 10px;
+        height: 10px;
+    }
+    .editor-format-controls::-webkit-scrollbar {
+        height: 6px;
+    }
+    .editor::-webkit-scrollbar-track,
+    .media-viewer::-webkit-scrollbar-track,
+    .quick-copy-view::-webkit-scrollbar-track {
+        background: var(--scrollbar-track);
+        border-radius: 999px;
+    }
+    .editor-format-controls::-webkit-scrollbar-track {
+        background: transparent;
+    }
+    .editor::-webkit-scrollbar-thumb,
+    .media-viewer::-webkit-scrollbar-thumb,
+    .quick-copy-view::-webkit-scrollbar-thumb,
+    .editor-format-controls::-webkit-scrollbar-thumb {
+        background: var(--scrollbar-thumb);
+        border-radius: 999px;
+    }
+    .editor::-webkit-scrollbar-thumb:hover,
+    .media-viewer::-webkit-scrollbar-thumb:hover,
+    .quick-copy-view::-webkit-scrollbar-thumb:hover,
+    .editor-format-controls::-webkit-scrollbar-thumb:hover {
+        background: var(--scrollbar-thumb-hover);
+    }
+}
+
