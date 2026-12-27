@@ -1,8 +1,32 @@
-// RFC 6238 / RFC 4226 TOTP (HMAC-SHA1) and RFC 4648 Base32 helpers.
+// RFC 6238 / RFC 4226 TOTP (HMAC-SHA1 / SHA-256 / SHA-512) and RFC 4648 Base32 helpers.
 // Pure ESM, zero external dependencies, compatible with modern browsers and Node 22.
 
 export const DEFAULT_TOTP_PERIOD = 30;
 export const DEFAULT_TOTP_DIGITS = 6;
+export const DEFAULT_TOTP_ALGORITHM = "SHA1";
+
+const ALGORITHM_MAP = new Map([
+    ["SHA1", { canonical: "SHA1", webCrypto: "SHA-1" }],
+    ["SHA-1", { canonical: "SHA1", webCrypto: "SHA-1" }],
+    ["SHA256", { canonical: "SHA256", webCrypto: "SHA-256" }],
+    ["SHA-256", { canonical: "SHA256", webCrypto: "SHA-256" }],
+    ["SHA512", { canonical: "SHA512", webCrypto: "SHA-512" }],
+    ["SHA-512", { canonical: "SHA512", webCrypto: "SHA-512" }],
+]);
+
+function resolveTotpAlgorithm(algorithm) {
+    if (algorithm === undefined || algorithm === null || algorithm === "") {
+        return ALGORITHM_MAP.get(DEFAULT_TOTP_ALGORITHM);
+    }
+    if (typeof algorithm !== "string") {
+        throw new RangeError("Unsupported TOTP algorithm");
+    }
+    const entry = ALGORITHM_MAP.get(algorithm.trim().toUpperCase());
+    if (!entry) {
+        throw new RangeError(`Unsupported TOTP algorithm: ${algorithm}`);
+    }
+    return entry;
+}
 
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const BASE32_LOOKUP = new Map(
@@ -118,10 +142,12 @@ export function buildOtpAuthUri({
     issuer = "eNotesMgr",
     period = DEFAULT_TOTP_PERIOD,
     digits = DEFAULT_TOTP_DIGITS,
+    algorithm = DEFAULT_TOTP_ALGORITHM,
 }) {
     if (typeof secret !== "string" || !secret.trim()) {
         throw new Error("Missing TOTP secret");
     }
+    const algo = resolveTotpAlgorithm(algorithm);
     // Validate the secret is well-formed Base32 and normalize to unpadded uppercase.
     const cleanSecret = secret.replace(/[\s-]+/g, "").toUpperCase().replace(/=+$/, "");
     const decoded = base32Decode(cleanSecret);
@@ -136,12 +162,97 @@ export function buildOtpAuthUri({
     const params = [
         `secret=${encodeURIComponent(cleanSecret)}`,
         `issuer=${encodeURIComponent(iss)}`,
-        "algorithm=SHA1",
+        `algorithm=${encodeURIComponent(algo.canonical)}`,
         `digits=${encodeURIComponent(String(digits))}`,
         `period=${encodeURIComponent(String(period))}`,
     ].join("&");
 
     return `otpauth://totp/${label}?${params}`;
+}
+
+// Parse an otpauth://totp/<label>?secret=... URI safely.
+// Strictly rejects non-totp URIs, invalid Base32 secrets, control characters,
+// or unsupported algorithms. Clamps digits to [6, 8] and period to [15, 120].
+export function parseOtpAuthUri(rawUri) {
+    if (typeof rawUri !== "string") return null;
+    if (/[\u0000-\u001f\u007f]/.test(rawUri)) return null;
+    const trimmed = rawUri.trim();
+    if (!trimmed) return null;
+
+    let url;
+    try {
+        url = new URL(trimmed);
+    } catch {
+        return null;
+    }
+
+    if (url.protocol !== "otpauth:") return null;
+    if (url.username || url.password || url.port) return null;
+    if (url.host.toLowerCase() !== "totp") return null;
+
+    const rawSecret = url.searchParams.get("secret");
+    if (typeof rawSecret !== "string" || !rawSecret.trim()) return null;
+    const cleanSecret = rawSecret.replace(/[\s-]+/g, "").toUpperCase().replace(/=+$/, "");
+    try {
+        const decoded = base32Decode(cleanSecret);
+        decoded.fill(0);
+    } catch {
+        return null;
+    }
+
+    const rawAlgo = url.searchParams.get("algorithm");
+    let algorithm = DEFAULT_TOTP_ALGORITHM;
+    if (rawAlgo !== null && rawAlgo.trim() !== "") {
+        const algoEntry = ALGORITHM_MAP.get(rawAlgo.trim().toUpperCase());
+        if (!algoEntry) return null;
+        algorithm = algoEntry.canonical;
+    }
+
+    const rawDigits = url.searchParams.get("digits");
+    let digits = DEFAULT_TOTP_DIGITS;
+    if (rawDigits !== null && rawDigits.trim() !== "") {
+        const parsedDigits = Number.parseInt(rawDigits.trim(), 10);
+        if (Number.isFinite(parsedDigits)) {
+            digits = Math.min(8, Math.max(6, parsedDigits));
+        }
+    }
+
+    const rawPeriod = url.searchParams.get("period");
+    let period = DEFAULT_TOTP_PERIOD;
+    if (rawPeriod !== null && rawPeriod.trim() !== "") {
+        const parsedPeriod = Number.parseInt(rawPeriod.trim(), 10);
+        if (Number.isFinite(parsedPeriod)) {
+            period = Math.min(120, Math.max(15, parsedPeriod));
+        }
+    }
+
+    let decodedPath;
+    try {
+        decodedPath = decodeURIComponent(url.pathname.replace(/^\/+/, "")).trim();
+    } catch {
+        return null;
+    }
+
+    const paramIssuer = (url.searchParams.get("issuer") || "").trim();
+    let issuer = paramIssuer;
+    let label = decodedPath;
+
+    const colonIdx = decodedPath.indexOf(":");
+    if (colonIdx >= 0) {
+        const pathIssuer = decodedPath.slice(0, colonIdx).trim();
+        const account = decodedPath.slice(colonIdx + 1).trim();
+        if (!issuer && pathIssuer) issuer = pathIssuer;
+        label = account || pathIssuer;
+    }
+
+    return {
+        label,
+        issuer,
+        secret: cleanSecret,
+        digits,
+        period,
+        algorithm,
+    };
 }
 
 // Constant-time string comparison (never short-circuits on length or character mismatch).
@@ -186,18 +297,19 @@ async function computeTotpFromKey(hmacKey, timeMs, period, digits) {
     }
 }
 
-async function importHmacSha1Key(secret) {
+async function importHmacKey(secret, algorithm = DEFAULT_TOTP_ALGORITHM) {
     const subtle = globalThis.crypto && globalThis.crypto.subtle;
     if (!subtle) {
         throw new Error("Web Crypto SubtleCrypto API is unavailable");
     }
+    const { webCrypto } = resolveTotpAlgorithm(algorithm);
     const owned = !(secret instanceof Uint8Array);
     const keyBytes = owned ? base32Decode(secret) : secret;
     try {
         return await subtle.importKey(
             "raw",
             keyBytes,
-            { name: "HMAC", hash: "SHA-1" },
+            { name: "HMAC", hash: webCrypto },
             false,
             ["sign"]
         );
@@ -216,13 +328,37 @@ function assertTotpParams(period, digits) {
 }
 
 // Compute the RFC 6238 / RFC 4226 TOTP code for the given secret and timestamp (ms).
+// Supports both legacy positional computeTotp(secret, timeMs, { period, digits, algorithm })
+// and options-object computeTotp(secret, { timestampMs, period, digits, algorithm }).
 export async function computeTotp(
     secret,
-    timeMs = Date.now(),
-    { period = DEFAULT_TOTP_PERIOD, digits = DEFAULT_TOTP_DIGITS } = {}
+    timeMsOrOptions = Date.now(),
+    maybeOptions = {}
 ) {
+    let timeMs;
+    let opts;
+    if (timeMsOrOptions !== null && typeof timeMsOrOptions === "object") {
+        opts = timeMsOrOptions;
+        if (opts.timestampMs !== undefined) {
+            timeMs = opts.timestampMs;
+        } else if (opts.timeMs !== undefined) {
+            timeMs = opts.timeMs;
+        } else {
+            timeMs = Date.now();
+        }
+    } else {
+        timeMs = timeMsOrOptions === undefined ? Date.now() : timeMsOrOptions;
+        opts = maybeOptions && typeof maybeOptions === "object" ? maybeOptions : {};
+    }
+
+    const {
+        period = DEFAULT_TOTP_PERIOD,
+        digits = DEFAULT_TOTP_DIGITS,
+        algorithm = DEFAULT_TOTP_ALGORITHM,
+    } = opts;
+
     assertTotpParams(period, digits);
-    const hmacKey = await importHmacSha1Key(secret);
+    const hmacKey = await importHmacKey(secret, algorithm);
     return computeTotpFromKey(hmacKey, timeMs, period, digits);
 }
 
@@ -232,13 +368,19 @@ export async function verifyTotp(
     secret,
     code,
     {
-        timeMs = Date.now(),
+        timeMs,
+        timestampMs,
         window = 1,
         period = DEFAULT_TOTP_PERIOD,
         digits = DEFAULT_TOTP_DIGITS,
+        algorithm = DEFAULT_TOTP_ALGORITHM,
     } = {}
 ) {
+    const resolvedTimeMs = timestampMs !== undefined
+        ? timestampMs
+        : (timeMs !== undefined ? timeMs : Date.now());
     assertTotpParams(period, digits);
+    resolveTotpAlgorithm(algorithm);
     if (!Number.isInteger(window) || window < 0) {
         throw new RangeError("TOTP window must be a non-negative integer");
     }
@@ -248,11 +390,11 @@ export async function verifyTotp(
         return false;
     }
 
-    const hmacKey = await importHmacSha1Key(secret);
+    const hmacKey = await importHmacKey(secret, algorithm);
     const stepMs = period * 1000;
     let matched = false;
     for (let offset = -window; offset <= window; offset++) {
-        const candidateTimeMs = timeMs + offset * stepMs;
+        const candidateTimeMs = resolvedTimeMs + offset * stepMs;
         if (candidateTimeMs < 0) continue;
         const expected = await computeTotpFromKey(hmacKey, candidateTimeMs, period, digits);
         if (constantTimeEqual(expected, normalized)) {

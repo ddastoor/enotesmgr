@@ -314,10 +314,11 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         "btn-edit-toggle", "btn-note-find", "btn-copy-lines", "btn-note-info",
         "btn-fmt-mono", "insertUnorderedList", "btn-ins-checklist",
         "btn-ins-date", "btn-ins-template", "btn-mask-secret", "btn-pw-gen",
+        "btn-scan-photo", "btn-record-voice",
     ];
     const actualAddedButtons = added(A.toolbar, B.toolbar).map((x) => x[0]);
     ok(removed(A.toolbar, B.toolbar).length === 0 && JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons),
-        "main page buttons: all of main's, unchanged, + intentional Phase 1/2 controls" + (JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons) ? "" : ` (got ${JSON.stringify(actualAddedButtons)})`));
+        "main page buttons: all of main's, unchanged, + intentional Phase 1/2/3 controls" + (JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons) ? "" : ` (got ${JSON.stringify(actualAddedButtons)})`));
     const actualAddedMenu = added(A.menu, B.menu);
     ok(removed(A.menu, B.menu).length === 0 && JSON.stringify(actualAddedMenu) === JSON.stringify(["Password Generator", "Decrypt Sensitive File"]),
         "menu: all of main's items, unchanged, + 'Password Generator' + 'Decrypt Sensitive File'" + (JSON.stringify(actualAddedMenu) === JSON.stringify(["Password Generator", "Decrypt Sensitive File"]) ? "" : ` (got ${JSON.stringify(actualAddedMenu)})`));

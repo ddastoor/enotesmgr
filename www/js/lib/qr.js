@@ -32,7 +32,8 @@ const ALIGNMENT_COORDS = [
     [6, 28, 50],    // v10
 ];
 
-const MAX_BYTE_CAPACITY = VERSION_SPECS[10][7]; // 213 bytes
+export const MAX_QR_UTF8_BYTES = VERSION_SPECS[10][7]; // 213 bytes
+const MAX_BYTE_CAPACITY = MAX_QR_UTF8_BYTES;
 const EC_LEVEL_M_FORMAT_BITS = 0b00; // ISO/IEC 18004 Table 12: L=01, M=00, Q=11, H=10
 
 // GF(256) exp/log lookup tables with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11d).
@@ -470,11 +471,25 @@ export function encodeQrMatrix(text) {
     return { version, size, modules: bestModules };
 }
 
+const DEFAULT_QR_ARIA_LABEL = "TOTP QR code";
+
+function sanitizeQrAriaLabel(ariaLabel) {
+    if (typeof ariaLabel !== "string") return DEFAULT_QR_ARIA_LABEL;
+    // Strip ASCII control characters invalid in XML attributes; DOM setAttribute
+    // natively escapes XML attribute metacharacters (&, <, >, ", ') on serialization.
+    const cleaned = ariaLabel.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+    return cleaned || DEFAULT_QR_ARIA_LABEL;
+}
+
 // Render a QR Code as a crisp, CSP-compliant <svg> DOM element with a single <path>.
-export function renderQrSvg(
-    text,
-    { size = 200, quietZone = 4, fg = "#1e1b4b", bg = "#ffffff" } = {}
-) {
+export function renderQrSvg(text, options = {}) {
+    const {
+        size = 200,
+        quietZone = 4,
+        fg = "#1e1b4b",
+        bg = "#ffffff",
+        ariaLabel = DEFAULT_QR_ARIA_LABEL,
+    } = options || {};
     const { size: matrixSize, modules } = encodeQrMatrix(text);
     const total = matrixSize + quietZone * 2;
     const SVG_NS = "http://www.w3.org/2000/svg";
@@ -485,7 +500,7 @@ export function renderQrSvg(
     svg.setAttribute("height", String(size));
     svg.setAttribute("shape-rendering", "crispEdges");
     svg.setAttribute("role", "img");
-    svg.setAttribute("aria-label", "TOTP QR code");
+    svg.setAttribute("aria-label", sanitizeQrAriaLabel(ariaLabel));
 
     const rect = document.createElementNS(SVG_NS, "rect");
     rect.setAttribute("x", "0");

@@ -2,7 +2,7 @@
 // Network-First for same-origin GET requests with offline Cache Storage fallback.
 // Never intercepts cross-origin requests (Google Drive, GIS) or non-GET methods.
 
-const CACHE_NAME = "enotesmgr-shell-v4";
+const CACHE_NAME = "enotesmgr-shell-v5";
 
 const PRECACHE_URLS = [
     "./",
@@ -47,6 +47,8 @@ const PRECACHE_URLS = [
     "./js/lib/wordlist.js",
     "./js/lib/pwgen.js",
     "./js/lib/templates.js",
+    "./js/lib/smartNote.js",
+    "./js/lib/mediaCapture.js",
     "./js/pages/login.js",
     "./js/pages/setup.js",
     "./js/pages/masterPassword.js",

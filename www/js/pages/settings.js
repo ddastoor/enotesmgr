@@ -180,6 +180,12 @@ export function render(container) {
                             <span>Also cover notes when desktop browser window loses focus</span>
                         </label>
                     </div>
+                    <div class="setting-row">
+                        <label class="checkbox-row">
+                            <input id="set-strip-gallery-exif" type="checkbox" />
+                            <span>Strip EXIF metadata &amp; compress gallery images when embedding</span>
+                        </label>
+                    </div>
                 </div>
 
                 <div id="set-offline-section" class="settings-section">
@@ -269,6 +275,7 @@ export function render(container) {
         sensitiveRelockSelect: container.querySelector("#set-sensitive-relock"),
         bgLockSelect: container.querySelector("#set-bg-lock"),
         blurWindowCheckbox: container.querySelector("#set-blur-window"),
+        stripGalleryExifCheckbox: container.querySelector("#set-strip-gallery-exif"),
         ttlSelect: container.querySelector("#set-offline-ttl"),
         offlineMaxMbSelect: container.querySelector("#set-offline-max-mb"),
         trustStatus: container.querySelector("#set-trust-status"),
@@ -449,6 +456,7 @@ function populateFieldsFromSettings(refs, settingsObj) {
     refs.bgLockSelect.value = bgLockVal;
 
     refs.blurWindowCheckbox.checked = cur.blur_on_window_blur === true;
+    refs.stripGalleryExifCheckbox.checked = cur.strip_gallery_exif === true;
 
     const ttl = resolveTtlDays(cur);
     refs.ttlSelect.value = TTL_OPTIONS.includes(ttl) ? String(ttl) : String(DEFAULT_OFFLINE_TTL_DAYS);
@@ -470,6 +478,7 @@ async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, r
         refs.sensitiveRelockSelect,
         refs.bgLockSelect,
         refs.blurWindowCheckbox,
+        refs.stripGalleryExifCheckbox,
         refs.ttlSelect,
         refs.offlineMaxMbSelect,
         refs.saveBtn,
@@ -529,6 +538,7 @@ async function onSave(refs) {
     const relockSec = parseInt(refs.sensitiveRelockSelect.value, 10);
     const bgLockRaw = refs.bgLockSelect.value;
     const blurOnWindowBlur = Boolean(refs.blurWindowCheckbox.checked);
+    const stripGalleryExif = Boolean(refs.stripGalleryExifCheckbox.checked);
 
     const prevSettings = state.settingsJson || {};
     const prevMaxMb = resolveMaxOfflineFileMb(prevSettings);
@@ -575,6 +585,12 @@ async function onSave(refs) {
         delete nextSettings.blur_on_window_blur;
     } else {
         nextSettings.blur_on_window_blur = blurOnWindowBlur;
+    }
+
+    if (stripGalleryExif) {
+        nextSettings.strip_gallery_exif = true;
+    } else {
+        delete nextSettings.strip_gallery_exif;
     }
 
     const nextMaxMb = resolveMaxOfflineFileMb(nextSettings);

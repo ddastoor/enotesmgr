@@ -66,7 +66,28 @@ import {
     resolveMaxOfflineFileMb,
     resolveMaxOfflineFileBytes,
 } from "../lib/localVault.js";
-import { verifyTotp } from "../lib/totp.js";
+import { computeTotp, verifyTotp } from "../lib/totp.js";
+import { renderQrSvg, MAX_QR_UTF8_BYTES } from "../lib/qr.js";
+import {
+    parseSafeUrl,
+    parseTotpLine,
+    detectCardCandidate,
+    formatCardGroups,
+    findInvalidLuhnCards,
+    detectWifiBlock,
+    extractLineActions,
+    detectLoginCombo,
+    resolveWikiTarget,
+    findBacklinks,
+    replaceWikiLinksInText,
+    tokenizeReadOnlyText,
+} from "../lib/smartNote.js";
+import {
+    stripAndCompressImage,
+    createVoiceMemoRecorder,
+    isVoiceRecordingSupported,
+    formatDuration,
+} from "../lib/mediaCapture.js";
 import { sanitizeHtml } from "../lib/sanitize.js";
 import { copySecretWithAutoClear } from "../lib/clipboard.js";
 import { showPasswordGeneratorModal } from "../lib/pwgen.js";
@@ -97,17 +118,27 @@ let beforeUnloadHandler = null;
 let popStateHandler = null;
 let onlineStatusHandler = null;
 let visibilityChangeHandler = null;
+let windowBlurHandler = null;
 let sensitiveHiddenAt = null;
 let hasUnsavedHistoryEntry = false;
 let reconcileTimer = null;
+let luhnCheckTimer = null;
 let handlingPopState = false;
 let connecting = false;
 let findMatches = [];
 let findIndex = -1;
 let quickCopyOpen = false;
+let sidebarQuery = "";
+let sidebarActiveTag = "";
+let sidebarCollapsed = false;
+let activeQrModalClose = null;
+let activeVoiceRecorder = null;
 const secretRevealTimers = new Map();
+const editorTotpIntervals = new Set();
+const quickCopyTotpIntervals = new Set();
 const activeTimerSuspensions = new Set();
 const mobileZoomBoundImgs = new WeakSet();
+const notePlainTextCache = new Map();
 let activePickerRelease = null;
 
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
@@ -239,52 +270,72 @@ export function render(container) {
                 <button id="tb-delete" class="btn btn-danger" title="Delete the current note">Delete</button>
             </section>
 
-            <section class="note-area">
-                <div id="editor-wrap" class="editor-wrap is-readonly">
-                    <div class="editor-toolbar">
-                        <button id="btn-edit-toggle" class="edit-toggle-btn" type="button" aria-pressed="false" title="Toggle Read-Only / Edit mode (E)">🔒 Read-Only · Edit</button>
-                        <button id="btn-note-find" class="icon-btn-sm" type="button" title="Find in note (Ctrl+F)" aria-label="Find in note" hidden>🔍</button>
-                        <button id="btn-copy-lines" class="btn btn-tonal btn-sm" type="button" aria-pressed="false" title="Quick-copy lines &amp; values with 30s auto-clear" hidden>📋 Copy Lines</button>
-                        <button id="btn-note-info" class="icon-btn-sm" type="button" title="Note info, pin, tags &amp; versions" aria-label="Note info" hidden>ⓘ</button>
-                        <div class="editor-format-controls" id="editor-format-controls" hidden>
-                            <button data-cmd="undo" class="fmt-btn fmt-btn-compact" title="Undo" type="button">↶</button>
-                            <button data-cmd="redo" class="fmt-btn fmt-btn-compact" title="Redo" type="button">↷</button>
-                            <button data-cmd="bold" class="fmt-btn" title="Bold" type="button"><b>B</b></button>
-                            <button data-cmd="italic" class="fmt-btn" title="Italic" type="button"><i>I</i></button>
-                            <button data-cmd="underline" class="fmt-btn" title="Underline" type="button"><u>U</u></button>
-                            <button id="btn-fmt-mono" class="fmt-btn" title="Monospace / Code" type="button">&lt;/&gt;</button>
-                            <button data-cmd="insertUnorderedList" class="fmt-btn" title="Bullet list" type="button">•</button>
-                            <button id="btn-ins-checklist" class="fmt-btn" title="Insert checklist item" type="button">☑</button>
-                            <button id="btn-ins-date" class="fmt-btn" title="Insert today's date (YYYY-MM-DD)" type="button">📅</button>
-                            <button id="btn-ins-template" class="fmt-btn" title="Insert note template" type="button">📄</button>
-                            <button id="btn-mask-secret" class="fmt-btn" title="Hide / mask selected secret" type="button">🙈</button>
-                            <button id="btn-pw-gen" class="fmt-btn" title="Password &amp; Passphrase Generator" type="button">🔑</button>
-                            <button id="ins-image" class="fmt-btn" title="Insert Image from local device" type="button">🖼️</button>
-                            <button id="ins-audio" class="fmt-btn" title="Insert Audio from local device" type="button">🔊</button>
+            <div id="workspace-split" class="workspace-split">
+                <aside id="note-sidebar" class="note-sidebar" aria-label="Notes sidebar">
+                    <div class="sidebar-header">
+                        <span class="sidebar-title">Notes</span>
+                        <button id="btn-sidebar-toggle" class="icon-btn-sm sidebar-toggle-btn" type="button" title="Collapse notes sidebar" aria-label="Collapse notes sidebar" aria-expanded="true">◀</button>
+                    </div>
+                    <div class="sidebar-search-wrap">
+                        <input id="sidebar-search" type="search" class="text-input sidebar-search-input" placeholder="Filter notes..."
+                               autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Filter notes in sidebar" />
+                    </div>
+                    <div id="sidebar-tags" class="sidebar-tags" hidden></div>
+                    <div id="sidebar-list" class="sidebar-list" role="listbox" aria-label="Notes list"></div>
+                </aside>
+                <button id="btn-sidebar-expand" class="sidebar-expand-strip" type="button" title="Expand notes sidebar" aria-label="Expand notes sidebar" aria-expanded="false" hidden>▶</button>
+
+                <section class="note-area">
+                    <div id="editor-wrap" class="editor-wrap is-readonly">
+                        <div class="editor-toolbar">
+                            <button id="btn-edit-toggle" class="edit-toggle-btn" type="button" aria-pressed="false" title="Toggle Read-Only / Edit mode (E)">🔒 Read-Only · Edit</button>
+                            <button id="btn-note-find" class="icon-btn-sm" type="button" title="Find in note (Ctrl+F)" aria-label="Find in note" hidden>🔍</button>
+                            <button id="btn-copy-lines" class="btn btn-tonal btn-sm" type="button" aria-pressed="false" title="Quick-copy lines &amp; values with 30s auto-clear" hidden>📋 Copy Lines</button>
+                            <button id="btn-note-info" class="icon-btn-sm" type="button" title="Note info, pin, tags &amp; versions" aria-label="Note info" hidden>ⓘ</button>
+                            <div class="editor-format-controls" id="editor-format-controls" hidden>
+                                <button data-cmd="undo" class="fmt-btn fmt-btn-compact" title="Undo" type="button">↶</button>
+                                <button data-cmd="redo" class="fmt-btn fmt-btn-compact" title="Redo" type="button">↷</button>
+                                <button data-cmd="bold" class="fmt-btn" title="Bold" type="button"><b>B</b></button>
+                                <button data-cmd="italic" class="fmt-btn" title="Italic" type="button"><i>I</i></button>
+                                <button data-cmd="underline" class="fmt-btn" title="Underline" type="button"><u>U</u></button>
+                                <button id="btn-fmt-mono" class="fmt-btn" title="Monospace / Code" type="button">&lt;/&gt;</button>
+                                <button data-cmd="insertUnorderedList" class="fmt-btn" title="Bullet list" type="button">•</button>
+                                <button id="btn-ins-checklist" class="fmt-btn" title="Insert checklist item" type="button">☑</button>
+                                <button id="btn-ins-date" class="fmt-btn" title="Insert today's date (YYYY-MM-DD)" type="button">📅</button>
+                                <button id="btn-ins-template" class="fmt-btn" title="Insert note template" type="button">📄</button>
+                                <button id="btn-mask-secret" class="fmt-btn" title="Hide / mask selected secret" type="button">🙈</button>
+                                <button id="btn-pw-gen" class="fmt-btn" title="Password &amp; Passphrase Generator" type="button">🔑</button>
+                                <button id="ins-image" class="fmt-btn" title="Insert Image from local device" type="button">🖼️</button>
+                                <button id="ins-audio" class="fmt-btn" title="Insert Audio from local device" type="button">🔊</button>
+                                <button id="btn-scan-photo" class="fmt-btn" title="Scan document photo (strip EXIF &amp; compress)" type="button">📷</button>
+                                <button id="btn-record-voice" class="fmt-btn" title="Record encrypted voice memo" type="button">🎙️</button>
+                            </div>
                         </div>
+                        <div id="in-note-find" class="in-note-find" hidden>
+                            <input id="find-input" type="text" class="text-input find-input" placeholder="Find in note..."
+                                   autocomplete="off" autocapitalize="off" spellcheck="false" />
+                            <span id="find-count" class="find-count" aria-live="polite"></span>
+                            <button id="find-prev" type="button" class="icon-btn-sm" title="Previous match (Shift+Enter)" aria-label="Previous match">▲</button>
+                            <button id="find-next" type="button" class="icon-btn-sm" title="Next match (Enter)" aria-label="Next match">▼</button>
+                            <button id="find-close" type="button" class="icon-btn-sm" title="Close find (Esc)" aria-label="Close find">✕</button>
+                        </div>
+                        <div id="luhn-warning-bar" class="luhn-warning-bar" role="status" aria-live="polite" hidden></div>
+                        <!-- spellcheck off: browser "enhanced" / cloud spell checkers
+                             (Chrome, Edge) send the typed text to their servers. -->
+                        <div id="editor" class="editor is-readonly" contenteditable="false" spellcheck="false"
+                             data-placeholder="Write your note here..."></div>
+                        <div id="quick-copy-view" class="quick-copy-view" hidden></div>
                     </div>
-                    <div id="in-note-find" class="in-note-find" hidden>
-                        <input id="find-input" type="text" class="text-input find-input" placeholder="Find in note..."
-                               autocomplete="off" autocapitalize="off" spellcheck="false" />
-                        <span id="find-count" class="find-count" aria-live="polite"></span>
-                        <button id="find-prev" type="button" class="icon-btn-sm" title="Previous match (Shift+Enter)" aria-label="Previous match">▲</button>
-                        <button id="find-next" type="button" class="icon-btn-sm" title="Next match (Enter)" aria-label="Next match">▼</button>
-                        <button id="find-close" type="button" class="icon-btn-sm" title="Close find (Esc)" aria-label="Close find">✕</button>
-                    </div>
-                    <!-- spellcheck off: browser "enhanced" / cloud spell checkers
-                         (Chrome, Edge) send the typed text to their servers. -->
-                    <div id="editor" class="editor is-readonly" contenteditable="false" spellcheck="false"
-                         data-placeholder="Write your note here..."></div>
-                    <div id="quick-copy-view" class="quick-copy-view" hidden></div>
-                </div>
-                <div id="media-viewer" class="media-viewer" hidden></div>
-            </section>
+                    <div id="media-viewer" class="media-viewer" hidden></div>
+                </section>
+            </div>
         </div>
 
         <input id="hidden-upload" type="file" hidden />
         <input id="hidden-upload-sensitive" type="file" hidden />
         <input id="hidden-ins-image" type="file" accept="image/*" hidden />
-        <input id="hidden-ins-audio" type="file" accept="audio/*" hidden />`;
+        <input id="hidden-ins-audio" type="file" accept="audio/*" hidden />
+        <input id="scan-photo-input" type="file" accept="image/*" capture="environment" hidden />`;
 
     container.querySelector("#username").textContent = state.username || "";
     container.querySelector("#fullname").textContent = state.fullName || "";
@@ -310,6 +361,29 @@ export function render(container) {
 
     // Offline banner button
     container.querySelector("#btn-connect-sync").addEventListener("click", onConnectAndSync);
+
+    // Desktop split-view sidebar controls
+    container.querySelector("#btn-sidebar-toggle").addEventListener("click", onToggleSidebar);
+    container.querySelector("#btn-sidebar-expand").addEventListener("click", onToggleSidebar);
+    const sidebarSearchEl = container.querySelector("#sidebar-search");
+    sidebarSearchEl.addEventListener("input", () => {
+        sidebarQuery = sidebarSearchEl.value || "";
+        renderSidebar();
+    });
+    sidebarSearchEl.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (sidebarSearchEl.value) {
+                sidebarSearchEl.value = "";
+                sidebarQuery = "";
+                renderSidebar();
+            } else {
+                sidebarSearchEl.blur();
+            }
+        }
+    });
+    applySidebarCollapsed(Boolean(state.settingsJson && state.settingsJson.sidebar_collapsed === true));
 
     // Per-note Read-Only / Edit mode toggle & Read-Only bar controls
     container.querySelector("#btn-edit-toggle").addEventListener("click", onToggleEdit);
@@ -409,6 +483,15 @@ export function render(container) {
         if (!editMode) return;
         openFilePickerWithSuspend(container.querySelector("#hidden-ins-audio"));
     });
+    container.querySelector("#btn-scan-photo").addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        if (!editMode) return;
+        openFilePickerWithSuspend(container.querySelector("#scan-photo-input"));
+    });
+    container.querySelector("#btn-record-voice").addEventListener("mousedown", (e) => {
+        e.preventDefault();
+    });
+    container.querySelector("#btn-record-voice").addEventListener("click", onOpenVoiceMemoModal);
 
     const editorEl = container.querySelector("#editor");
     editorEl.addEventListener("input", () => {
@@ -418,6 +501,7 @@ export function render(container) {
             if (countEl) countEl.textContent = "";
         }
         markDirty();
+        scheduleLuhnCheck();
     });
 
     // Checklist toggles: interactive only in Edit mode.
@@ -458,10 +542,12 @@ export function render(container) {
             e.preventDefault();
             document.execCommand("undo");
             markDirty();
+            scheduleLuhnCheck();
         } else if (k === "y" || (k === "z" && e.shiftKey)) {
             e.preventDefault();
             document.execCommand("redo");
             markDirty();
+            scheduleLuhnCheck();
         }
     });
 
@@ -474,15 +560,18 @@ export function render(container) {
     container.querySelector("#hidden-upload-sensitive").addEventListener("change", onUploadSensitiveFile);
     container.querySelector("#hidden-ins-image").addEventListener("change", onInsertImage);
     container.querySelector("#hidden-ins-audio").addEventListener("change", onInsertAudio);
+    container.querySelector("#scan-photo-input").addEventListener("change", onScanPhoto);
 
     // Online / offline network banner updates.
     onlineStatusHandler = () => updateOfflineBar();
     window.addEventListener("online", onlineStatusHandler);
     window.addEventListener("offline", onlineStatusHandler);
 
-    // Sensitive-note background auto-re-lock.
+    // Sensitive-note background auto-re-lock & QR transfer auto-close.
     visibilityChangeHandler = onVisibilityChange;
     document.addEventListener("visibilitychange", visibilityChangeHandler);
+    windowBlurHandler = onMainWindowBlur;
+    window.addEventListener("blur", windowBlurHandler);
 
     // Browser tab close / reload guard (only while editing with unsaved changes).
     beforeUnloadHandler = (e) => {
@@ -532,6 +621,13 @@ export function teardown() {
     // Leaving the main page (settings, recovery codes, logout, session timeout):
     // forget the open sensitive note's password and clean up all listeners/state.
     if (current) current.notePassword = null;
+    if (activeVoiceRecorder) {
+        try { activeVoiceRecorder.cancel(); } catch (_) {}
+        activeVoiceRecorder = null;
+    }
+    closeQrTransferModal();
+    clearAllTotpIntervals();
+    clearLuhnWarning();
     releaseAllTimerSuspensions();
     clearSecretRevealTimers();
     clearFindHighlights();
@@ -556,10 +652,15 @@ export function teardown() {
         document.removeEventListener("visibilitychange", visibilityChangeHandler);
         visibilityChangeHandler = null;
     }
+    if (windowBlurHandler) {
+        window.removeEventListener("blur", windowBlurHandler);
+        windowBlurHandler = null;
+    }
     if (reconcileTimer) {
         clearTimeout(reconcileTimer);
         reconcileTimer = null;
     }
+    notePlainTextCache.clear();
     current = null;
     entries = [];
     dirty = false;
@@ -575,6 +676,9 @@ export function teardown() {
     findMatches = [];
     findIndex = -1;
     quickCopyOpen = false;
+    sidebarQuery = "";
+    sidebarActiveTag = "";
+    sidebarCollapsed = false;
 }
 
 // --- keyboard shortcuts (PC only) --------------------------------------------
@@ -737,6 +841,7 @@ function rebuildSelect(selectedName = "") {
     });
     sel.value = selectedName;
     shownSelection = sel.value;
+    renderSidebar();
 }
 
 // A pinned note gets a leading star; a sensitive note gets a trailing padlock.
@@ -787,6 +892,7 @@ async function onSelectChange(e) {
     // edits intact. Search selections come through here too.
     if (current && !(await confirmLeaveIfDirty())) {
         sel.value = current.name;
+        renderSidebar();
         return;
     }
     if (!name) {
@@ -799,6 +905,7 @@ async function onSelectChange(e) {
         disarmUnsavedGuards();
         setEditMode(false);
         shownSelection = "";
+        renderSidebar();
         return;
     }
     const entry = entries.find((x) => x.name === name);
@@ -808,6 +915,7 @@ async function onSelectChange(e) {
         // Opening a note was aborted (Cancel / wrong password / missing cache)
         // or failed: stay on the note that is on screen (if any), as it was.
         else sel.value = shownSelection;
+        renderSidebar();
     }
 }
 
@@ -842,9 +950,7 @@ async function onSearch() {
         }
     );
     if (!chosen) return;
-    const sel = document.getElementById("file-select");
-    sel.value = chosen;
-    sel.dispatchEvent(new Event("change"));
+    selectNoteByName(chosen);
 }
 
 // --- load / save -------------------------------------------------------------
@@ -859,6 +965,8 @@ async function loadNote(entry) {
             closeInNoteFind();
             closeQuickCopyMode();
             clearSecretRevealTimers();
+            clearAllTotpIntervals();
+            clearLuhnWarning();
             const editor = document.getElementById("editor");
             if (editor) editor.innerHTML = "";
             const meta = entry.appProperties || entry.meta || {};
@@ -953,6 +1061,9 @@ async function loadNote(entry) {
             approxBytes: typeof entry.size === "number" ? entry.size : (cipherByteLength ?? utf8Encoder.encode(content).byteLength),
         };
         sensitiveHiddenAt = null;
+        if (!current.sensitive && !isMediaType(meta)) {
+            notePlainTextCache.set(current.id, htmlToPlainText(content));
+        }
         displayNote(meta, content);
         recordRecentNote(current.id);
         if (isMediaType(meta)) {
@@ -1076,7 +1187,6 @@ async function createSensitiveNote(name, content, meta, notePassword, status) {
     });
     entries.push({ id: created.id, name, meta });
     sortEntries();
-    rebuildSelect(name);
     current = {
         id: created.id,
         name,
@@ -1087,6 +1197,7 @@ async function createSensitiveNote(name, content, meta, notePassword, status) {
         localKey: null,
         approxBytes: cipherBytes,
     };
+    rebuildSelect(name);
     sensitiveHiddenAt = null;
     displayNote(meta, content);
     recordRecentNote(current.id);
@@ -1196,6 +1307,9 @@ async function saveCurrentNote() {
     current.approxBytes = cipherBytes;
     const listed = entries.find((x) => x.id === current.id);
     if (listed) listed.meta = meta;
+    if (!current.sensitive && !isMediaType(meta)) {
+        notePlainTextCache.set(current.id, htmlToPlainText(content));
+    }
     savedContentHash = hash;
     savedContentHtml = content;
     dirty = false;
@@ -1277,7 +1391,6 @@ async function onNew() {
         });
         entries.push({ id: created.id, name, meta });
         sortEntries();
-        rebuildSelect(name);
         current = {
             id: created.id,
             name,
@@ -1288,6 +1401,8 @@ async function onNew() {
             localKey: null,
             approxBytes: cipherBytes,
         };
+        notePlainTextCache.set(created.id, "");
+        rebuildSelect(name);
         sensitiveHiddenAt = null;
         displayNote(meta, "");
         recordRecentNote(current.id);
@@ -1337,7 +1452,6 @@ async function onUploadFile(e) {
         });
         entries.push({ id: created.id, name: file.name, meta });
         sortEntries();
-        rebuildSelect(file.name);
         current = {
             id: created.id,
             name: file.name,
@@ -1348,6 +1462,7 @@ async function onUploadFile(e) {
             localKey: null,
             approxBytes: cipherBytes,
         };
+        rebuildSelect(file.name);
         sensitiveHiddenAt = null;
         displayNote(meta, dataUrl);
         recordRecentNote(current.id);
@@ -1406,12 +1521,13 @@ function downloadBlob(filename, blob) {
 async function onRename() {
     if (!current || state.mode === "offline") return;
     if (!isMediaType(current.meta) && !editMode) return;
+    const oldName = current.name;
     const name = await showPrompt("Enter a new name for this note:", {
         title: "Rename note",
-        initial: current.name,
+        initial: oldName,
         selectAll: true,
     });
-    if (!name || name === current.name) return;
+    if (!name || name === oldName) return;
     if (entries.some((x) => x.name === name)) {
         await showAlert("Filename already exists", "Error");
         return;
@@ -1430,6 +1546,7 @@ async function onRename() {
         sortEntries();
         rebuildSelect(name);
         updateButtons();
+        await offerRenameBacklinkUpdates(oldName, name, current.id);
     } catch (e) {
         console.error(e);
         await showAlert("Could not rename the note.", "Error");
@@ -1450,6 +1567,7 @@ async function onDelete() {
                 await cacheDeletedNote({ filePassword: filePassword(), id: deletedId }).catch(() => {});
             }
         });
+        notePlainTextCache.delete(deletedId);
         entries = entries.filter((x) => x.id !== deletedId);
         if (Array.isArray(state.recentNoteIds)) {
             state.recentNoteIds = state.recentNoteIds.filter((id) => id !== deletedId);
@@ -1514,6 +1632,8 @@ function showEditor(html) {
     closeInNoteFind();
     closeQuickCopyMode();
     clearSecretRevealTimers();
+    clearAllTotpIntervals();
+    clearLuhnWarning();
     document.getElementById("media-viewer").hidden = true;
     const wrap = document.getElementById("editor-wrap");
     wrap.hidden = false;
@@ -1526,6 +1646,8 @@ function showMedia(dataUrl, fileType) {
     closeInNoteFind();
     closeQuickCopyMode();
     clearSecretRevealTimers();
+    clearAllTotpIntervals();
+    clearLuhnWarning();
     document.getElementById("editor-wrap").hidden = true;
     const viewer = document.getElementById("media-viewer");
     viewer.hidden = false;
@@ -1554,6 +1676,8 @@ function showViewerMessage(text) {
     closeInNoteFind();
     closeQuickCopyMode();
     clearSecretRevealTimers();
+    clearAllTotpIntervals();
+    clearLuhnWarning();
     document.getElementById("editor-wrap").hidden = true;
     const viewer = document.getElementById("media-viewer");
     viewer.hidden = false;
@@ -1577,13 +1701,27 @@ async function onInsertImage(e) {
     const file = e.target.files[0];
     e.target.value = "";
     if (!editMode || !file) return;
+    if (state.settingsJson && state.settingsJson.strip_gallery_exif === true) {
+        try {
+            const result = await withStatus("Stripping EXIF & optimizing...", () => stripAndCompressImage(file));
+            if (!editMode) return;
+            insertImageEmbed(result.dataUrl);
+            await flashStatus(
+                `Image embedded (${formatBytes(result.compressedBytes)}, EXIF stripped)`,
+                1400
+            );
+            return;
+        } catch (err) {
+            console.error("Gallery EXIF strip failed; falling back to original image", err);
+        }
+    }
     const dataUrl = await readFileAsDataURL(file);
     insertImageEmbed(dataUrl);
 }
 
 // Build the .media-embed wrapper for an image (with the ✕ delete button and
 // mobile tap-to-open) and drop it at the caret. Shared by the Insert Image
-// button and the paste handler.
+// button, Camera Scan, and the paste handler.
 function insertImageEmbed(dataUrl) {
     const span = document.createElement("span");
     span.className = "media-embed";
@@ -1596,6 +1734,27 @@ function insertImageEmbed(dataUrl) {
         img.addEventListener("click", () => openInNewWindow(dataUrl));
     }
     span.appendChild(img);
+    addEmbedDeleteButton(span);
+    insertNodeAtCursor(span);
+    markDirty();
+}
+
+// Build the .media-embed wrapper for an audio clip (with optional caption for
+// voice memos) and drop it at the caret. Shared by Insert Audio and Voice Memo.
+function insertAudioEmbed(dataUrl, { caption = "" } = {}) {
+    const span = document.createElement("span");
+    span.className = "media-embed";
+    span.contentEditable = "false";
+    const audio = document.createElement("audio");
+    audio.controls = true;
+    audio.src = dataUrl;
+    span.appendChild(audio);
+    if (caption) {
+        const cap = document.createElement("span");
+        cap.className = "voice-memo-caption";
+        cap.textContent = caption;
+        span.appendChild(cap);
+    }
     addEmbedDeleteButton(span);
     insertNodeAtCursor(span);
     markDirty();
@@ -1634,11 +1793,13 @@ async function onEditorPaste(e) {
                 syncChecklists(editor);
             }
             markDirty();
+            scheduleLuhnCheck();
         } else {
             const plain = cd.getData("text/plain");
             if (plain) {
                 document.execCommand("insertText", false, plain);
                 markDirty();
+                scheduleLuhnCheck();
             }
         }
     }
@@ -1649,21 +1810,12 @@ async function onInsertAudio(e) {
     e.target.value = "";
     if (!editMode || !file) return;
     const dataUrl = await readFileAsDataURL(file);
-    const span = document.createElement("span");
-    span.className = "media-embed";
-    span.contentEditable = "false";
-    const audio = document.createElement("audio");
-    audio.controls = true;
-    audio.src = dataUrl;
-    span.appendChild(audio);
-    addEmbedDeleteButton(span);
-    insertNodeAtCursor(span);
-    markDirty();
+    insertAudioEmbed(dataUrl);
 }
 
 // Re-decorate embeds after loading saved HTML: mobile tap-to-open handlers,
-// the ✕ delete button on each embed, inline secret masking (Read-Only only,
-// zero mutation on plain notes), and checklist disabled state.
+// the ✕ delete button on each embed, inline secret masking + smart Read-Only
+// widgets (Read-Only only, zero mutation on plain notes), and checklist disabled state.
 function decorateEmbeds(editor) {
     if (!editor) return;
     if (isMobile()) {
@@ -1679,6 +1831,7 @@ function decorateEmbeds(editor) {
     if (!editMode) {
         convertDoublePipeSecrets(editor);
         decorateSecrets(editor);
+        decorateReadOnlySmartContent(editor);
     }
     syncChecklists(editor);
 }
@@ -1710,8 +1863,9 @@ function addEmbedDeleteButton(embed) {
 
 // Serialize the editor's note content, stripping runtime-only decorations
 // (Find highlights, ✕ delete buttons, secret copy buttons, reveal state,
-// runtime ||secret|| wrappers, selection highlights, and checklist disabled
-// attributes) so persisted HTML stays clean and deterministic.
+// runtime ||secret|| wrappers, runtime smart links/wiki/TOTP widgets, selection
+// highlights, and checklist disabled attributes) so persisted HTML stays clean
+// and deterministic.
 function readEditorContent() {
     const editor = document.getElementById("editor");
     const clone = editor.cloneNode(true);
@@ -1725,6 +1879,7 @@ function readEditorContent() {
         });
         clone.normalize();
     }
+    unwrapSmartDecorations(clone);
     clone.querySelectorAll(".embed-del, .secret-copy-btn").forEach((el) => el.remove());
     clone.querySelectorAll(".media-embed.selected")
         .forEach((el) => el.classList.remove("selected"));
@@ -1881,6 +2036,7 @@ function setEditMode(enabled) {
 
     if (editMode) {
         closeQuickCopyMode();
+        clearAllTotpIntervals();
     }
 
     if (wrap) {
@@ -1893,11 +2049,15 @@ function setEditMode(enabled) {
         if (editMode) {
             clearSecretRevealTimers();
             stripSecretDecorationsForEdit(editor);
+            stripSmartDecorationsForEdit(editor);
+            scheduleLuhnCheck();
         } else {
+            clearLuhnWarning();
             editor.querySelectorAll(".media-embed.selected")
                 .forEach((el) => el.classList.remove("selected"));
             convertDoublePipeSecrets(editor);
             decorateSecrets(editor);
+            decorateReadOnlySmartContent(editor);
         }
         syncChecklists(editor);
     }
@@ -2345,6 +2505,7 @@ async function onConnectAndSync() {
         state.lastSyncAt = Date.now();
         applyTheme();
         applyNoteFontSize();
+        applySidebarCollapsed(Boolean(effectiveSettings && effectiveSettings.sidebar_collapsed === true));
         updateOfflineBar();
 
         // Clear any stale offline limit message before refreshing or loading online.
@@ -2656,9 +2817,11 @@ function releaseAllTimerSuspensions() {
     activeTimerSuspensions.clear();
 }
 
-// --- sensitive-note auto-re-lock on background -------------------------------
+// --- sensitive-note auto-re-lock & QR transfer auto-close on background ------
 function onVisibilityChange() {
     if (document.visibilityState === "hidden") {
+        // Never let a sensitive QR transfer modal linger while tab is backgrounded.
+        closeQrTransferModal();
         if (current && current.sensitive && !isSessionSuspended()) {
             sensitiveHiddenAt = Date.now();
         }
@@ -2676,11 +2839,20 @@ function onVisibilityChange() {
     }
 }
 
+function onMainWindowBlur() {
+    if (state.settingsJson?.blur_on_window_blur === true && !isSessionSuspended()) {
+        closeQrTransferModal();
+    }
+}
+
 function relockSensitiveNote() {
     if (current) current.notePassword = null;
+    closeQrTransferModal();
     closeInNoteFind();
     closeQuickCopyMode();
     clearSecretRevealTimers();
+    clearAllTotpIntervals();
+    clearLuhnWarning();
     const editor = document.getElementById("editor");
     const viewer = document.getElementById("media-viewer");
     const wrap = document.getElementById("editor-wrap");
@@ -2699,6 +2871,7 @@ function relockSensitiveNote() {
     const sel = document.getElementById("file-select");
     if (sel) sel.value = "";
     shownSelection = "";
+    renderSidebar();
     updateButtons();
     flashStatus("Sensitive note locked");
 }
@@ -2759,7 +2932,7 @@ function runInNoteFind() {
         acceptNode(node) {
             if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
             const parent = node.parentElement;
-            if (parent && parent.closest(".embed-del, .secret-copy-btn")) {
+            if (parent && parent.closest(".embed-del, .secret-copy-btn, .note-totp-chip")) {
                 return NodeFilter.FILTER_REJECT;
             }
             return NodeFilter.FILTER_ACCEPT;
@@ -2817,6 +2990,7 @@ function toggleQuickCopyMode() {
 }
 
 function closeQuickCopyMode() {
+    clearQuickCopyTotpIntervals();
     const editor = document.getElementById("editor");
     const qcv = document.getElementById("quick-copy-view");
     const btn = document.getElementById("btn-copy-lines");
@@ -2832,6 +3006,54 @@ function closeQuickCopyMode() {
     }
 }
 
+function buildQuickCopyActionLink(action) {
+    const safeHref = parseSafeUrl(action && action.href);
+    if (!safeHref) return null;
+    const a = document.createElement("a");
+    a.className = "btn btn-tonal btn-sm quick-copy-action-btn";
+    a.href = safeHref;
+    a.dataset.actionType = action.type;
+    if (action.type === "open" || action.type === "maps") {
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+    }
+    switch (action.type) {
+        case "open": a.textContent = "↗ Open"; a.title = `Open ${safeHref}`; break;
+        case "mail": a.textContent = "✉️ Mail"; a.title = `Email ${safeHref.replace(/^mailto:/i, "")}`; break;
+        case "call": a.textContent = "📞 Call"; a.title = `Call ${safeHref.replace(/^tel:/i, "")}`; break;
+        case "upi": a.textContent = "₹ UPI"; a.title = action.vpa ? `Pay via UPI (${action.vpa})` : "Open UPI payment"; break;
+        case "maps": a.textContent = "📍 Maps"; a.title = "Open in Google Maps"; break;
+        default: return null;
+    }
+    return a;
+}
+
+function buildQuickCopyQrButton(payload, rowLabel) {
+    const qrBtn = document.createElement("button");
+    qrBtn.type = "button";
+    qrBtn.className = "btn btn-tonal btn-sm quick-copy-qr-btn";
+    qrBtn.textContent = "QR";
+    qrBtn.title = "Show QR code for phone scan";
+    qrBtn.setAttribute("aria-label", rowLabel ? `Show QR code for ${rowLabel}` : "Show QR code");
+    qrBtn.addEventListener("click", () => {
+        const byteLen = utf8Encoder.encode(payload).byteLength;
+        if (byteLen > MAX_QR_UTF8_BYTES) {
+            showAlert(
+                `This value is ${byteLen} bytes, which exceeds the ${MAX_QR_UTF8_BYTES}-byte QR transfer limit.`,
+                "QR code too large"
+            );
+            return;
+        }
+        openQrTransferModal({
+            payload,
+            title: rowLabel ? `QR Transfer — ${rowLabel}` : "QR Transfer",
+            subtitle: "Scan with your other device. Automatically closes if you switch tabs or lock.",
+            ariaLabel: rowLabel ? `QR code for ${rowLabel}` : "QR transfer code",
+        });
+    });
+    return qrBtn;
+}
+
 function openQuickCopyMode() {
     if (editMode || !current || isMediaType(current.meta)) return;
     const editor = document.getElementById("editor");
@@ -2840,6 +3062,7 @@ function openQuickCopyMode() {
     if (!editor || !qcv) return;
 
     closeInNoteFind();
+    clearQuickCopyTotpIntervals();
     const lines = extractQuickCopyLines(editor);
     qcv.innerHTML = "";
 
@@ -2849,6 +3072,71 @@ function openQuickCopyMode() {
         empty.textContent = "No copyable text lines in this note.";
         qcv.appendChild(empty);
     } else {
+        // Smart Combo Bar #1: Login Combo (URL + Password -> Copy Password & Open Site)
+        const loginCombo = detectLoginCombo(lines);
+        if (loginCombo) {
+            const comboBar = document.createElement("div");
+            comboBar.className = "quick-copy-combo";
+
+            const comboInfo = document.createElement("div");
+            comboInfo.className = "quick-copy-combo-info";
+            let host = loginCombo.url;
+            try { host = new URL(loginCombo.url).hostname || loginCombo.url; } catch (_) {}
+            comboInfo.textContent = loginCombo.username
+                ? `Login detected: ${host} (${loginCombo.username})`
+                : `Login detected: ${host}`;
+
+            const comboBtn = document.createElement("button");
+            comboBtn.id = "btn-copy-open-site";
+            comboBtn.type = "button";
+            comboBtn.className = "btn btn-primary btn-sm";
+            comboBtn.textContent = "🔑 Copy Password & Open Site";
+            comboBtn.addEventListener("click", () => {
+                // Open synchronously inside the click gesture to avoid popup blockers.
+                const safeUrl = parseSafeUrl(loginCombo.url);
+                if (safeUrl) window.open(safeUrl, "_blank", "noopener,noreferrer");
+                copySecretWithAutoClear(loginCombo.password, { label: "Password copied", seconds: 30 });
+            });
+
+            comboBar.append(comboInfo, comboBtn);
+            qcv.appendChild(comboBar);
+        }
+
+        // Smart Combo Bar #2: Guest Wi-Fi QR Banner
+        const wifiBlock = detectWifiBlock(lines);
+        if (wifiBlock) {
+            const wifiBar = document.createElement("div");
+            wifiBar.className = "quick-copy-combo quick-copy-wifi-combo";
+
+            const wifiInfo = document.createElement("div");
+            wifiInfo.className = "quick-copy-combo-info";
+            wifiInfo.textContent = `Wi-Fi detected: ${wifiBlock.ssid}`;
+
+            const wifiBtn = document.createElement("button");
+            wifiBtn.id = "btn-wifi-qr";
+            wifiBtn.type = "button";
+            wifiBtn.className = "btn btn-tonal btn-sm";
+            wifiBtn.textContent = "📶 Show Wi-Fi QR";
+            wifiBtn.addEventListener("click", () => {
+                if (wifiBlock.tooLong) {
+                    showAlert(
+                        `Wi-Fi QR payload is ${wifiBlock.byteLength} bytes, exceeding the ${MAX_QR_UTF8_BYTES}-byte QR limit.`,
+                        "QR code too large"
+                    );
+                    return;
+                }
+                openQrTransferModal({
+                    payload: wifiBlock.payload,
+                    title: `Wi-Fi QR — ${wifiBlock.ssid}`,
+                    subtitle: `Scan with a phone camera to join "${wifiBlock.ssid}" (${wifiBlock.security}).`,
+                    ariaLabel: `Wi-Fi QR code for ${wifiBlock.ssid}`,
+                });
+            });
+
+            wifiBar.append(wifiInfo, wifiBtn);
+            qcv.appendChild(wifiBar);
+        }
+
         for (const item of lines) {
             const row = document.createElement("div");
             row.className = "quick-copy-row";
@@ -2859,14 +3147,74 @@ function openQuickCopyMode() {
             const actions = document.createElement("div");
             actions.className = "quick-copy-actions";
 
-            if (item.kind === "kv") {
+            const rowLabel = item.kind === "kv" ? item.label : "";
+            const rowValue = item.kind === "kv" ? item.value : item.fullText;
+            const isMasked = item.kind === "kv" ? item.valueMasked : item.hasSecret;
+            const totpSpec = parseTotpLine(item.fullText);
+
+            if (totpSpec) {
+                row.classList.add("is-totp-row");
+                const keySpan = document.createElement("span");
+                keySpan.className = "quick-copy-label";
+                const totpTitle = item.kind === "kv"
+                    ? item.label
+                    : ([totpSpec.issuer, totpSpec.label].filter(Boolean).join(" · ") || "2FA Authenticator");
+                keySpan.textContent = totpTitle;
+
+                const totpValWrap = document.createElement("div");
+                totpValWrap.className = "quick-copy-totp-wrap";
+                const codeSpan = document.createElement("span");
+                codeSpan.className = "quick-copy-value quick-copy-totp-code";
+                codeSpan.textContent = "••••••";
+                const cdSpan = document.createElement("span");
+                cdSpan.className = "note-totp-countdown";
+                cdSpan.textContent = `${totpSpec.period}s`;
+                totpValWrap.append(codeSpan, cdSpan);
+                content.append(keySpan, totpValWrap);
+
+                const copyCodeBtn = document.createElement("button");
+                copyCodeBtn.type = "button";
+                copyCodeBtn.className = "btn btn-primary btn-sm quick-copy-btn";
+                copyCodeBtn.textContent = "Copy";
+                actions.appendChild(copyCodeBtn);
+
+                bindLiveTotpWidget({
+                    spec: totpSpec,
+                    codeEl: codeSpan,
+                    timerEl: cdSpan,
+                    copyBtn: copyCodeBtn,
+                    intervalSet: quickCopyTotpIntervals,
+                    copyLabel: `${totpTitle} code copied`,
+                });
+
+                if (item.kind === "kv") {
+                    const copyLineBtn = document.createElement("button");
+                    copyLineBtn.type = "button";
+                    copyLineBtn.className = "btn btn-tonal btn-sm quick-copy-line-btn";
+                    copyLineBtn.textContent = "Line";
+                    copyLineBtn.addEventListener("click", () => {
+                        copySecretWithAutoClear(item.fullText, { label: "Line copied", seconds: 30 });
+                    });
+                    actions.appendChild(copyLineBtn);
+                }
+
+                actions.appendChild(buildQuickCopyQrButton(rowValue, totpTitle));
+            } else if (item.kind === "kv") {
+                const cardCandidate = detectCardCandidate(item.value, { label: item.label });
+                const displayVal = item.valueMasked
+                    ? item.valueDisplay
+                    : (cardCandidate ? formatCardGroups(cardCandidate.rawDigits).formatted : item.valueDisplay);
+                const copyPayload = cardCandidate ? cardCandidate.rawDigits : item.value;
+
                 const keySpan = document.createElement("span");
                 keySpan.className = "quick-copy-label";
                 keySpan.textContent = item.label;
 
                 const valSpan = document.createElement("span");
-                valSpan.className = "quick-copy-value" + (item.valueMasked ? " is-masked" : "");
-                valSpan.textContent = item.valueDisplay;
+                valSpan.className = "quick-copy-value"
+                    + (item.valueMasked ? " is-masked" : "")
+                    + (!item.valueMasked && cardCandidate ? " is-card-value" : "");
+                valSpan.textContent = displayVal;
 
                 content.append(keySpan, valSpan);
 
@@ -2875,7 +3223,7 @@ function openQuickCopyMode() {
                 copyValBtn.className = "btn btn-primary btn-sm quick-copy-btn";
                 copyValBtn.textContent = "Copy";
                 copyValBtn.addEventListener("click", () => {
-                    copySecretWithAutoClear(item.value, { label: `${item.label} copied`, seconds: 30 });
+                    copySecretWithAutoClear(copyPayload, { label: `${item.label} copied`, seconds: 30 });
                 });
 
                 const copyLineBtn = document.createElement("button");
@@ -2887,10 +3235,27 @@ function openQuickCopyMode() {
                 });
 
                 actions.append(copyValBtn, copyLineBtn);
+
+                if (!isMasked) {
+                    const smartActions = extractLineActions(item.fullText, { label: item.label, value: item.value });
+                    for (const act of smartActions) {
+                        const linkEl = buildQuickCopyActionLink(act);
+                        if (linkEl) actions.appendChild(linkEl);
+                    }
+                }
+                actions.appendChild(buildQuickCopyQrButton(copyPayload, item.label));
             } else {
+                const cardCandidate = !item.hasSecret ? detectCardCandidate(item.fullText) : null;
+                const displayVal = cardCandidate
+                    ? formatCardGroups(cardCandidate.rawDigits).formatted
+                    : item.displayText;
+                const copyPayload = cardCandidate ? cardCandidate.rawDigits : item.fullText;
+
                 const txt = document.createElement("span");
-                txt.className = "quick-copy-value" + (item.hasSecret ? " is-masked" : "");
-                txt.textContent = item.displayText;
+                txt.className = "quick-copy-value"
+                    + (item.hasSecret ? " is-masked" : "")
+                    + (!item.hasSecret && cardCandidate ? " is-card-value" : "");
+                txt.textContent = displayVal;
                 content.appendChild(txt);
 
                 const copyBtn = document.createElement("button");
@@ -2898,9 +3263,18 @@ function openQuickCopyMode() {
                 copyBtn.className = "btn btn-primary btn-sm quick-copy-btn";
                 copyBtn.textContent = "Copy";
                 copyBtn.addEventListener("click", () => {
-                    copySecretWithAutoClear(item.fullText, { label: "Line copied", seconds: 30 });
+                    copySecretWithAutoClear(copyPayload, { label: "Line copied", seconds: 30 });
                 });
                 actions.appendChild(copyBtn);
+
+                if (!isMasked) {
+                    const smartActions = extractLineActions(item.fullText);
+                    for (const act of smartActions) {
+                        const linkEl = buildQuickCopyActionLink(act);
+                        if (linkEl) actions.appendChild(linkEl);
+                    }
+                }
+                actions.appendChild(buildQuickCopyQrButton(copyPayload, ""));
             }
 
             row.append(content, actions);
@@ -2947,10 +3321,18 @@ function extractQuickCopyLines(editor) {
         }
         if (node.nodeType !== Node.ELEMENT_NODE) return;
         const el = node;
+        // Runtime smart decorations (links, wiki-links, live TOTP chips) emit their
+        // exact lossless raw source text so Quick-Copy & Luhn scanning stay faithful.
+        if (el.dataset && el.dataset.smartRuntime === "1") {
+            const raw = el.getAttribute("data-raw") || "";
+            if (raw) curSegs.push({ text: raw, masked: inSecret });
+            return;
+        }
         const tag = el.tagName.toLowerCase();
         if (
             tag === "button" || tag === "img" || tag === "audio" || tag === "input" ||
-            el.classList.contains("embed-del") || el.classList.contains("secret-copy-btn")
+            el.classList.contains("embed-del") || el.classList.contains("secret-copy-btn") ||
+            el.classList.contains("voice-memo-caption")
         ) {
             return;
         }
@@ -3400,6 +3782,18 @@ async function persistSettingsJson(nextSettings) {
         delete cleaned.note_tags;
     }
 
+    if (cleaned.sidebar_collapsed === true) {
+        cleaned.sidebar_collapsed = true;
+    } else {
+        delete cleaned.sidebar_collapsed;
+    }
+
+    if (cleaned.strip_gallery_exif === true) {
+        cleaned.strip_gallery_exif = true;
+    } else {
+        delete cleaned.strip_gallery_exif;
+    }
+
     let cipher;
     await withStatus("Saving...", async () => {
         cipher = encryptVerified(JSON.stringify(cleaned), filePassword());
@@ -3441,6 +3835,7 @@ async function openNoteInfoModal() {
     const isOffline = state.mode === "offline";
     const isMedia = isMediaType(note.meta);
     let openRevisionsAfter = false;
+    let jumpToNoteAfter = null;
 
     const approxSize = !isMedia && !(isOffline && note.cached === false)
         ? utf8Encoder.encode(readEditorContent()).byteLength
@@ -3553,6 +3948,7 @@ async function openNoteInfoModal() {
             ...(state.settingsJson || DEFAULT_SETTINGS),
             note_tags: obj,
         });
+        renderSidebar();
     };
 
     const renderTags = () => {
@@ -3667,13 +4063,71 @@ async function openNoteInfoModal() {
     tagsSection.append(tagRow, tagError);
     body.appendChild(tagsSection);
 
+    // Linked From (Backlinks) section — scans normal cached/decrypted notes in RAM (skips locked Sensitive Notes)
+    const backlinksSection = document.createElement("div");
+    backlinksSection.id = "info-backlinks-section";
+    backlinksSection.className = "note-info-backlinks-section";
+
+    const backlinksHeading = document.createElement("div");
+    backlinksHeading.className = "field-label";
+    backlinksHeading.textContent = "🔗 Linked From (Backlinks)";
+    backlinksSection.appendChild(backlinksHeading);
+
+    const backlinksList = document.createElement("div");
+    backlinksList.id = "info-backlinks-list";
+    backlinksList.className = "info-backlinks-list";
+    const loadingBl = document.createElement("span");
+    loadingBl.className = "muted small";
+    loadingBl.textContent = "Scanning notes…";
+    backlinksList.appendChild(loadingBl);
+    backlinksSection.appendChild(backlinksList);
+    body.appendChild(backlinksSection);
+
+    collectNormalNoteTextsForBacklinks({ excludeId: note.id })
+        .then((notesWithText) => {
+            if (!backlinksList.isConnected) return;
+            backlinksList.textContent = "";
+            const backlinks = findBacklinks(note.name, notesWithText);
+            if (backlinks.length === 0) {
+                const empty = document.createElement("span");
+                empty.className = "muted small";
+                empty.textContent = "No other notes link here.";
+                backlinksList.appendChild(empty);
+                return;
+            }
+            for (const bl of backlinks) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "backlink-item";
+                btn.dataset.noteName = bl.name;
+                btn.textContent = `↗ ${bl.name}`;
+                btn.addEventListener("click", () => {
+                    jumpToNoteAfter = bl.name;
+                    const card = body.closest(".modal-card");
+                    const closeBtn = card && card.querySelector(".modal-actions .btn");
+                    if (closeBtn) closeBtn.click();
+                });
+                backlinksList.appendChild(btn);
+            }
+        })
+        .catch(() => {
+            if (!backlinksList.isConnected) return;
+            backlinksList.textContent = "";
+            const errSpan = document.createElement("span");
+            errSpan.className = "muted small";
+            errSpan.textContent = "Could not scan backlinks.";
+            backlinksList.appendChild(errSpan);
+        });
+
     await buildModal({
         title: "Note Info & Actions",
         body,
         buttons: [{ label: "Close", value: true, primary: true, variant: "btn-filled", isCancel: true }],
     });
 
-    if (openRevisionsAfter) {
+    if (jumpToNoteAfter) {
+        selectNoteByName(jumpToNoteAfter);
+    } else if (openRevisionsAfter) {
         await openRevisionsModal(note);
     }
 }
@@ -3814,6 +4268,7 @@ async function openRevisionPreviewModal(note, rev, revHtml) {
     closeInNoteFind();
     closeQuickCopyMode();
     clearSecretRevealTimers();
+    clearAllTotpIntervals();
     const editor = document.getElementById("editor");
     if (!editor) return;
     editor.innerHTML = revHtml;
@@ -3875,6 +4330,7 @@ async function runRamContentSearch(query, onProgress) {
                         : parseNote(stored);
                     if (!isMediaType(parsed.meta)) {
                         const plain = htmlToPlainText(parsed.content);
+                        notePlainTextCache.set(e.id, plain);
                         const hit = plain.toLowerCase().indexOf(qLower);
                         if (hit !== -1) {
                             const start = Math.max(0, hit - 36);
@@ -3898,4 +4354,873 @@ async function runRamContentSearch(query, onProgress) {
     }
     return results;
 }
+
+// --- Phase 3 Wave 1: Desktop Split-View Sidebar (Bonus A) --------------------
+function selectNoteByName(name) {
+    const sel = document.getElementById("file-select");
+    if (!sel || !name) return;
+    sel.value = name;
+    sel.dispatchEvent(new Event("change"));
+}
+
+function applySidebarCollapsed(collapsed) {
+    sidebarCollapsed = Boolean(collapsed);
+    const split = document.getElementById("workspace-split");
+    const sidebar = document.getElementById("note-sidebar");
+    const toggleBtn = document.getElementById("btn-sidebar-toggle");
+    const expandBtn = document.getElementById("btn-sidebar-expand");
+    if (split) split.classList.toggle("is-sidebar-collapsed", sidebarCollapsed);
+    if (sidebar) sidebar.hidden = sidebarCollapsed;
+    if (expandBtn) {
+        expandBtn.hidden = !sidebarCollapsed;
+        expandBtn.setAttribute("aria-expanded", String(!sidebarCollapsed));
+    }
+    if (toggleBtn) {
+        toggleBtn.setAttribute("aria-expanded", String(!sidebarCollapsed));
+    }
+}
+
+async function onToggleSidebar() {
+    const nextCollapsed = !sidebarCollapsed;
+    applySidebarCollapsed(nextCollapsed);
+
+    const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
+    if (nextCollapsed) {
+        nextSettings.sidebar_collapsed = true;
+    } else {
+        delete nextSettings.sidebar_collapsed;
+    }
+
+    if (state.mode === "online") {
+        try {
+            await persistSettingsJson(nextSettings);
+        } catch (err) {
+            console.error("Failed to persist sidebar preference", err);
+            state.settingsJson = nextSettings;
+        }
+    } else {
+        state.settingsJson = nextSettings;
+    }
+}
+
+function renderSidebar() {
+    const tagsHost = document.getElementById("sidebar-tags");
+    const listHost = document.getElementById("sidebar-list");
+    if (!tagsHost || !listHost) return;
+
+    const pinnedIds = getPinnedIds();
+    const tagsById = getNoteTagsMap();
+
+    // Collect unique tags across current entries
+    const tagSet = new Set();
+    for (const e of entries) {
+        const list = tagsById.get(e.id);
+        if (list) list.forEach((t) => tagSet.add(t));
+    }
+    const allTags = Array.from(tagSet).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+    if (sidebarActiveTag && !allTags.includes(sidebarActiveTag)) {
+        sidebarActiveTag = "";
+    }
+
+    tagsHost.textContent = "";
+    if (allTags.length === 0) {
+        tagsHost.hidden = true;
+    } else {
+        tagsHost.hidden = false;
+        const makePill = (label, tagVal) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "sidebar-tag-pill" + (sidebarActiveTag === tagVal ? " is-active" : "");
+            btn.dataset.tag = tagVal;
+            btn.textContent = label;
+            btn.addEventListener("click", () => {
+                sidebarActiveTag = sidebarActiveTag === tagVal ? "" : tagVal;
+                renderSidebar();
+            });
+            return btn;
+        };
+        tagsHost.appendChild(makePill("All", ""));
+        for (const tag of allTags) {
+            tagsHost.appendChild(makePill(tag, tag));
+        }
+    }
+
+    const q = sidebarQuery.trim().toLowerCase();
+    const filtered = entries.filter((e) => {
+        if (sidebarActiveTag) {
+            const tags = tagsById.get(e.id);
+            if (!tags || !tags.includes(sidebarActiveTag)) return false;
+        }
+        if (q && !e.name.toLowerCase().includes(q)) return false;
+        return true;
+    });
+
+    listHost.textContent = "";
+    if (filtered.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "sidebar-empty";
+        empty.textContent = entries.length === 0 ? "No notes yet" : "No matching notes";
+        listHost.appendChild(empty);
+        return;
+    }
+
+    const pinnedItems = filtered.filter((e) => pinnedIds.has(e.id));
+    const regularItems = filtered.filter((e) => !pinnedIds.has(e.id));
+
+    const appendSection = (heading, items) => {
+        if (heading) {
+            const hdr = document.createElement("div");
+            hdr.className = "sidebar-section-header";
+            hdr.textContent = heading;
+            listHost.appendChild(hdr);
+        }
+        for (const e of items) {
+            const isActive = Boolean((current && current.id === e.id) || (!current && shownSelection === e.name));
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "sidebar-item" + (isActive ? " is-active" : "");
+            btn.setAttribute("role", "option");
+            btn.setAttribute("aria-selected", String(isActive));
+            btn.dataset.noteName = e.name;
+
+            const titleRow = document.createElement("div");
+            titleRow.className = "sidebar-item-title";
+
+            if (pinnedIds.has(e.id)) {
+                const pin = document.createElement("span");
+                pin.className = "sidebar-pin";
+                pin.textContent = "\u2605";
+                titleRow.appendChild(pin);
+            }
+            const nameSpan = document.createElement("span");
+            nameSpan.className = "sidebar-item-name";
+            nameSpan.textContent = e.name;
+            titleRow.appendChild(nameSpan);
+
+            if (isMarkedSensitive(e.meta)) {
+                const lock = document.createElement("span");
+                lock.className = "sidebar-lock";
+                lock.textContent = "\u{1F512}";
+                titleRow.appendChild(lock);
+            }
+            btn.appendChild(titleRow);
+
+            const tags = tagsById.get(e.id);
+            if (tags && tags.length) {
+                const tagWrap = document.createElement("div");
+                tagWrap.className = "sidebar-item-tags";
+                for (const t of tags) {
+                    const badge = document.createElement("span");
+                    badge.className = "search-tag-badge";
+                    badge.textContent = t;
+                    tagWrap.appendChild(badge);
+                }
+                btn.appendChild(tagWrap);
+            }
+
+            btn.addEventListener("click", () => {
+                if (current && current.id === e.id && !current.sensitive) return;
+                selectNoteByName(e.name);
+            });
+            listHost.appendChild(btn);
+        }
+    };
+
+    if (pinnedItems.length > 0) {
+        appendSection("\u2605 Pinned", pinnedItems);
+        if (regularItems.length > 0) appendSection("Notes", regularItems);
+    } else {
+        appendSection("", regularItems);
+    }
+}
+
+// --- Phase 3 Wave 1: Read-Only Runtime Smart Decorators (#2, #5, #18, #19) ---
+function clearEditorTotpIntervals() {
+    for (const id of editorTotpIntervals) clearInterval(id);
+    editorTotpIntervals.clear();
+}
+
+function clearQuickCopyTotpIntervals() {
+    for (const id of quickCopyTotpIntervals) clearInterval(id);
+    quickCopyTotpIntervals.clear();
+}
+
+function clearAllTotpIntervals() {
+    clearEditorTotpIntervals();
+    clearQuickCopyTotpIntervals();
+}
+
+function bindLiveTotpWidget({ spec, codeEl, timerEl, copyBtn, intervalSet, copyLabel }) {
+    let latestCode = "";
+    let lastStep = -1;
+    let intervalId = null;
+
+    const refresh = async () => {
+        if (!codeEl.isConnected) {
+            if (intervalId !== null) {
+                clearInterval(intervalId);
+                intervalSet.delete(intervalId);
+                intervalId = null;
+            }
+            return;
+        }
+        const now = Date.now();
+        const epochSec = Math.floor(now / 1000);
+        const step = Math.floor(epochSec / spec.period);
+        const remaining = spec.period - (epochSec % spec.period);
+        if (timerEl) {
+            timerEl.textContent = `${remaining}s`;
+            timerEl.classList.toggle("is-expiring", remaining <= 5);
+        }
+        if (step !== lastStep || !latestCode) {
+            lastStep = step;
+            try {
+                const code = await computeTotp(spec.secret, {
+                    timestampMs: now,
+                    period: spec.period,
+                    digits: spec.digits,
+                    algorithm: spec.algorithm,
+                });
+                if (!codeEl.isConnected) return;
+                latestCode = code;
+                codeEl.textContent = code;
+                codeEl.dataset.code = code;
+            } catch (_) {
+                if (codeEl.isConnected) codeEl.textContent = "ERR";
+            }
+        }
+    };
+
+    if (copyBtn) {
+        copyBtn.addEventListener("click", async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            let code = latestCode;
+            if (!code) {
+                try {
+                    code = await computeTotp(spec.secret, {
+                        timestampMs: Date.now(),
+                        period: spec.period,
+                        digits: spec.digits,
+                        algorithm: spec.algorithm,
+                    });
+                    latestCode = code;
+                } catch (_) {
+                    return;
+                }
+            }
+            copySecretWithAutoClear(code, { label: copyLabel || "2FA code copied", seconds: 30 });
+        });
+    }
+
+    refresh();
+    intervalId = setInterval(refresh, 1000);
+    intervalSet.add(intervalId);
+}
+
+function onWikiLinkClick(targetName) {
+    if (editMode) return;
+    const match = resolveWikiTarget(targetName, entries);
+    if (!match) {
+        flashStatus(`Note not found: ${targetName}`, 1400);
+        return;
+    }
+    selectNoteByName(match.name);
+}
+
+// Expand plain text segments returned by tokenizeReadOnlyText to also detect
+// safe tel: / Phone: numbers and Address: / Location: / Venue: lines using
+// smartNote.js's extractLineActions while preserving the exact lossless invariant.
+function expandTextSegmentWithLineActions(rawText) {
+    if (!rawText) return [];
+    const lines = rawText.split(/(\r?\n)/);
+    const out = [];
+
+    for (let i = 0; i < lines.length; i++) {
+        const part = lines[i];
+        if (!part) continue;
+        if (part === "\n" || part === "\r\n") {
+            out.push({ type: "text", raw: part });
+            continue;
+        }
+        const actions = extractLineActions(part);
+        const callAct = actions.find((a) => a.type === "call");
+        const mapsAct = actions.find((a) => a.type === "maps");
+
+        if (mapsAct) {
+            const m = /^(\s*[^:=\n]{1,40}?\s*[:=]\s*)(.+?)(\s*)$/.exec(part);
+            if (m && m[2]) {
+                if (m[1]) out.push({ type: "text", raw: m[1] });
+                out.push({ type: "maps", raw: m[2], href: mapsAct.href });
+                if (m[3]) out.push({ type: "text", raw: m[3] });
+                continue;
+            }
+        }
+
+        if (callAct) {
+            const telUriMatch = /tel:[+\d().\-*#;,]+/i.exec(part);
+            if (telUriMatch) {
+                const start = telUriMatch.index;
+                const end = start + telUriMatch[0].length;
+                if (start > 0) out.push({ type: "text", raw: part.slice(0, start) });
+                out.push({ type: "tel", raw: telUriMatch[0], href: callAct.href });
+                if (end < part.length) out.push({ type: "text", raw: part.slice(end) });
+                continue;
+            }
+            const kv = /^(\s*[^:=\n]{1,40}?\s*[:=]\s*)(.+)$/.exec(part);
+            const searchStr = kv ? kv[2] : part;
+            const offset = kv ? kv[1].length : 0;
+            const phoneRe = kv
+                ? /(?<![A-Za-z0-9])(\+?\d[\d\s().-]{5,20}\d)(?![A-Za-z0-9])/
+                : /(?<![A-Za-z0-9+])(\+[1-9]\d{0,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?\d[\d\s().-]{5,16}\d)(?![A-Za-z0-9])/;
+            const pm = phoneRe.exec(searchStr);
+            if (pm && pm[1]) {
+                const start = offset + pm.index;
+                const end = start + pm[1].length;
+                if (start > 0) out.push({ type: "text", raw: part.slice(0, start) });
+                out.push({ type: "tel", raw: pm[1], href: callAct.href });
+                if (end < part.length) out.push({ type: "text", raw: part.slice(end) });
+                continue;
+            }
+        }
+
+        out.push({ type: "text", raw: part });
+    }
+    return out;
+}
+
+function decorateReadOnlySmartContent(editor) {
+    if (editMode || !editor) return;
+
+    const textNodes = [];
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+            if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+            const parent = node.parentElement;
+            if (
+                parent &&
+                parent.closest(
+                    '.secret-mask, .media-embed, .embed-del, .secret-copy-btn, a, button, [data-smart-runtime="1"], mark.find-hit'
+                )
+            ) {
+                return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+        },
+    });
+
+    let tn;
+    while ((tn = walker.nextNode())) {
+        textNodes.push(tn);
+    }
+
+    for (const node of textNodes) {
+        const text = node.nodeValue || "";
+        const baseSegs = tokenizeReadOnlyText(text);
+        if (!baseSegs.length) continue;
+
+        const segs = [];
+        for (const s of baseSegs) {
+            if (s.type === "text") {
+                segs.push(...expandTextSegmentWithLineActions(s.raw));
+            } else {
+                segs.push(s);
+            }
+        }
+
+        // Strict no-op when a text node contains zero smart tokens (zero DOM churn on plain notes).
+        if (!segs.some((s) => s.type !== "text")) continue;
+        // Defensive lossless round-trip invariant check.
+        if (segs.map((s) => s.raw).join("") !== text) continue;
+
+        const frag = document.createDocumentFragment();
+        for (const seg of segs) {
+            if (seg.type === "text") {
+                frag.appendChild(document.createTextNode(seg.raw));
+                continue;
+            }
+
+            if (seg.type === "url" || seg.type === "mailto" || seg.type === "upi" || seg.type === "tel" || seg.type === "maps") {
+                const safeHref = parseSafeUrl(seg.href);
+                if (!safeHref) {
+                    frag.appendChild(document.createTextNode(seg.raw));
+                    continue;
+                }
+                const a = document.createElement("a");
+                a.className = "note-smart-link";
+                a.href = safeHref;
+                a.dataset.smartRuntime = "1";
+                a.dataset.smartType = seg.type;
+                a.dataset.raw = seg.raw;
+                if (seg.type === "url" || seg.type === "maps") {
+                    a.target = "_blank";
+                    a.rel = "noopener noreferrer";
+                }
+                a.textContent = seg.raw;
+                frag.appendChild(a);
+                continue;
+            }
+
+            if (seg.type === "wiki") {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "note-wiki-link";
+                btn.contentEditable = "false";
+                btn.dataset.smartRuntime = "1";
+                btn.dataset.raw = seg.raw;
+                btn.dataset.wikiTarget = seg.target;
+                btn.title = `Open note "${seg.target}"`;
+                btn.textContent = seg.target;
+                btn.addEventListener("click", (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onWikiLinkClick(seg.target);
+                });
+                frag.appendChild(btn);
+                continue;
+            }
+
+            if (seg.type === "totp" && seg.totp) {
+                const spec = seg.totp;
+                const chip = document.createElement("span");
+                chip.className = "note-totp-chip";
+                chip.contentEditable = "false";
+                chip.dataset.smartRuntime = "1";
+                chip.dataset.raw = seg.raw;
+
+                if (seg.raw.toLowerCase().startsWith("otpauth://")) {
+                    const lbl = document.createElement("span");
+                    lbl.className = "note-totp-label";
+                    lbl.textContent = [spec.issuer, spec.label].filter(Boolean).join(" · ") || "2FA";
+                    chip.appendChild(lbl);
+                }
+
+                const codeEl = document.createElement("span");
+                codeEl.className = "note-totp-code";
+                codeEl.textContent = "••••••";
+
+                const timerEl = document.createElement("span");
+                timerEl.className = "note-totp-countdown";
+                timerEl.textContent = `${spec.period}s`;
+
+                const copyBtn = document.createElement("button");
+                copyBtn.type = "button";
+                copyBtn.className = "note-totp-copy";
+                copyBtn.title = "Copy live 2FA code (30s auto-clear)";
+                copyBtn.setAttribute("aria-label", "Copy live 2FA code");
+                copyBtn.textContent = "Copy";
+
+                chip.append(codeEl, timerEl, copyBtn);
+                frag.appendChild(chip);
+
+                bindLiveTotpWidget({
+                    spec,
+                    codeEl,
+                    timerEl,
+                    copyBtn,
+                    intervalSet: editorTotpIntervals,
+                    copyLabel: "2FA code copied",
+                });
+                continue;
+            }
+
+            frag.appendChild(document.createTextNode(seg.raw));
+        }
+
+        if (node.parentNode) node.parentNode.replaceChild(frag, node);
+    }
+}
+
+function unwrapSmartDecorations(root) {
+    if (!root) return;
+    const widgets = root.querySelectorAll('[data-smart-runtime="1"]');
+    if (!widgets.length) return;
+    widgets.forEach((el) => {
+        const raw = el.getAttribute("data-raw") ?? el.textContent ?? "";
+        el.replaceWith(document.createTextNode(raw));
+    });
+    root.normalize();
+}
+
+function stripSmartDecorationsForEdit(editor) {
+    clearEditorTotpIntervals();
+    unwrapSmartDecorations(editor);
+}
+
+// --- Phase 3 Wave 1: QR Transfer Modal (#3) ----------------------------------
+function closeQrTransferModal() {
+    if (!activeQrModalClose) return;
+    const fn = activeQrModalClose;
+    activeQrModalClose = null;
+    try { fn(); } catch (_) {}
+}
+
+function openQrTransferModal({ payload, title = "QR Transfer", subtitle = "", ariaLabel = "QR transfer code" }) {
+    closeQrTransferModal();
+    const body = document.createElement("div");
+    body.id = "qr-transfer-modal";
+    body.className = "modal-text qr-transfer-body";
+
+    if (subtitle) {
+        const sub = document.createElement("p");
+        sub.className = "muted small qr-transfer-sub";
+        sub.textContent = subtitle;
+        body.appendChild(sub);
+    }
+
+    const qrWrap = document.createElement("div");
+    qrWrap.className = "totp-qr-wrap";
+    qrWrap.appendChild(renderQrSvg(payload, { size: 220, ariaLabel }));
+    body.appendChild(qrWrap);
+
+    const hint = document.createElement("p");
+    hint.className = "muted small qr-transfer-hint";
+    hint.textContent = "Closes automatically if you switch tabs, blur the window, or lock.";
+    body.appendChild(hint);
+
+    const modalPromise = buildModal({
+        title,
+        body,
+        buttons: [{ label: "Close", value: true, primary: true, variant: "btn-filled", isCancel: true }],
+    });
+
+    const closeThis = () => {
+        const card = body.closest(".modal-card");
+        const closeBtn = card && card.querySelector(".modal-actions .btn");
+        if (closeBtn) {
+            closeBtn.click();
+        } else {
+            const backdrop = body.closest(".modal-backdrop");
+            if (backdrop) backdrop.remove();
+        }
+    };
+    activeQrModalClose = closeThis;
+    modalPromise.finally(() => {
+        if (activeQrModalClose === closeThis) activeQrModalClose = null;
+    });
+    return modalPromise;
+}
+
+// --- Phase 3 Wave 1: Edit-Mode Luhn Typo Warning (#19) -----------------------
+function clearLuhnWarning() {
+    if (luhnCheckTimer) {
+        clearTimeout(luhnCheckTimer);
+        luhnCheckTimer = null;
+    }
+    const bar = document.getElementById("luhn-warning-bar");
+    if (bar) {
+        bar.hidden = true;
+        bar.textContent = "";
+    }
+}
+
+function scheduleLuhnCheck() {
+    if (!editMode || !current || isMediaType(current.meta)) {
+        clearLuhnWarning();
+        return;
+    }
+    if (luhnCheckTimer) clearTimeout(luhnCheckTimer);
+    luhnCheckTimer = setTimeout(runLuhnCheck, 220);
+}
+
+function runLuhnCheck() {
+    luhnCheckTimer = null;
+    const bar = document.getElementById("luhn-warning-bar");
+    const editor = document.getElementById("editor");
+    if (!bar || !editor || !editMode || !current || isMediaType(current.meta)) {
+        if (bar) {
+            bar.hidden = true;
+            bar.textContent = "";
+        }
+        return;
+    }
+    const text = extractQuickCopyLines(editor).map((l) => l.fullText).join("\n");
+    const invalid = findInvalidLuhnCards(text);
+    if (!invalid.length) {
+        bar.hidden = true;
+        bar.textContent = "";
+        return;
+    }
+    const list = invalid.map((c) => c.masked).join(", ");
+    bar.textContent = `⚠️ Possible card number typo (Luhn check failed): ${list}`;
+    bar.hidden = false;
+}
+
+// --- Phase 3 Wave 1: Camera Scan (#8) & Voice Memo Recorder (#10) ------------
+async function onScanPhoto(e) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!editMode || !file) return;
+    try {
+        const result = await withStatus("Optimizing photo...", () => stripAndCompressImage(file));
+        if (!editMode) return;
+        insertImageEmbed(result.dataUrl);
+        await flashStatus(
+            `Scanned photo embedded (${formatBytes(result.compressedBytes)}, EXIF stripped)`,
+            1500
+        );
+    } catch (err) {
+        console.error("Camera photo scan failed", err);
+        await showAlert("Could not process this photo. Please try another image.", "Photo scan failed");
+    }
+}
+
+async function onOpenVoiceMemoModal() {
+    if (!editMode || !current || isMediaType(current.meta)) return;
+    if (!isVoiceRecordingSupported()) {
+        await showAlert("Voice memo recording is not supported in this browser.", "Voice Memo");
+        return;
+    }
+
+    const savedRange = saveEditorRange();
+    const body = document.createElement("div");
+    body.id = "voice-memo-modal";
+    body.className = "modal-text voice-memo-body";
+
+    const statusLine = document.createElement("div");
+    statusLine.id = "voice-memo-status";
+    statusLine.className = "voice-memo-status";
+    statusLine.textContent = "Ready to record. Audio stays in RAM until embedded and encrypted.";
+
+    const timerEl = document.createElement("div");
+    timerEl.id = "voice-memo-timer";
+    timerEl.className = "voice-memo-timer";
+    timerEl.textContent = "0:00";
+
+    const errEl = document.createElement("div");
+    errEl.id = "voice-memo-error";
+    errEl.className = "inline-error";
+
+    body.append(statusLine, timerEl, errEl);
+
+    let recorder = null;
+    let busy = false;
+    let autoStopResult = null;
+    let actionBtnEl = null;
+
+    const triggerCancelClose = () => {
+        const card = body.closest(".modal-card");
+        const cancelBtn = card && card.querySelector(".modal-actions .btn");
+        if (cancelBtn) cancelBtn.click();
+    };
+
+    const onActionClick = () => {
+        if (busy) return undefined;
+        errEl.textContent = "";
+
+        if (!recorder) {
+            busy = true;
+            if (actionBtnEl) actionBtnEl.disabled = true;
+            statusLine.textContent = "Requesting microphone access…";
+            return (async () => {
+                suspendSessionTimer();
+                try {
+                    const rec = await createVoiceMemoRecorder({
+                        onTick: (elapsedMs) => {
+                            if (timerEl.isConnected) timerEl.textContent = formatDuration(elapsedMs);
+                        },
+                        onAutoStop: (res, err) => {
+                            if (activeVoiceRecorder === rec) activeVoiceRecorder = null;
+                            recorder = null;
+                            if (res) {
+                                autoStopResult = res;
+                                triggerCancelClose();
+                            } else if (err && errEl.isConnected) {
+                                errEl.textContent = err.message || "Recording stopped with an error.";
+                            }
+                        },
+                    });
+                    if (!body.isConnected) {
+                        rec.cancel();
+                        return undefined;
+                    }
+                    recorder = rec;
+                    activeVoiceRecorder = rec;
+                    body.classList.add("is-recording");
+                    statusLine.textContent = "Recording… (kept in RAM)";
+                    if (actionBtnEl) {
+                        actionBtnEl.textContent = "Stop & Embed";
+                        actionBtnEl.classList.remove("btn-filled");
+                        actionBtnEl.classList.add("btn-danger");
+                    }
+                } catch (err) {
+                    errEl.textContent = (err && err.message) || "Microphone access was denied or unavailable.";
+                    statusLine.textContent = "Ready to record.";
+                } finally {
+                    resumeSessionTimer();
+                    busy = false;
+                    if (actionBtnEl && actionBtnEl.isConnected) actionBtnEl.disabled = false;
+                }
+                return undefined;
+            })();
+        }
+
+        busy = true;
+        if (actionBtnEl) actionBtnEl.disabled = true;
+        statusLine.textContent = "Encoding voice memo…";
+        const activeRec = recorder;
+        recorder = null;
+        if (activeVoiceRecorder === activeRec) activeVoiceRecorder = null;
+        return activeRec.stop().catch((err) => {
+            busy = false;
+            if (actionBtnEl && actionBtnEl.isConnected) {
+                actionBtnEl.disabled = false;
+                actionBtnEl.textContent = "Start Recording";
+                actionBtnEl.classList.remove("btn-danger");
+                actionBtnEl.classList.add("btn-filled");
+            }
+            body.classList.remove("is-recording");
+            statusLine.textContent = "Ready to record.";
+            errEl.textContent = (err && err.message) || "Could not finalize recording.";
+            return undefined;
+        });
+    };
+
+    const modalPromise = buildModal({
+        title: "Record Voice Memo",
+        body,
+        buttons: [
+            { label: "Cancel", value: null, variant: "btn-tonal", isCancel: true },
+            { label: "Start Recording", variant: "btn-filled", onClick: onActionClick },
+        ],
+    });
+
+    const card = body.closest(".modal-card");
+    const actionBtns = card ? card.querySelectorAll(".modal-actions .btn") : [];
+    if (actionBtns[0]) actionBtns[0].id = "btn-voice-cancel";
+    if (actionBtns[1]) {
+        actionBtns[1].id = "btn-voice-action";
+        actionBtnEl = actionBtns[1];
+    }
+
+    let result = null;
+    try {
+        result = await modalPromise;
+    } finally {
+        if (recorder) {
+            try { recorder.cancel(); } catch (_) {}
+            if (activeVoiceRecorder === recorder) activeVoiceRecorder = null;
+            recorder = null;
+        }
+    }
+
+    const finalAudio = result || autoStopResult;
+    if (!finalAudio || !finalAudio.dataUrl || !editMode || !current || isMediaType(current.meta)) return;
+
+    restoreEditorRange(savedRange);
+    const durStr = formatDuration(finalAudio.durationMs);
+    insertAudioEmbed(finalAudio.dataUrl, { caption: `🎙️ Voice memo (${durStr})` });
+    await flashStatus(`Voice memo embedded (${durStr})`, 1400);
+}
+
+// --- Phase 3 Wave 1: Backlinks Scanner & Rename Link Helper (#18) ------------
+async function collectNormalNoteTextsForBacklinks({ excludeId = null, cacheOnly = false } = {}) {
+    const fp = filePassword();
+    if (!fp) return [];
+    const candidates = entries.filter(
+        (e) => e.id !== excludeId && !isMarkedSensitive(e.meta) && !isMediaType(e.meta)
+    );
+    const out = [];
+
+    for (const e of candidates) {
+        if (notePlainTextCache.has(e.id)) {
+            out.push({ id: e.id, name: e.name, text: notePlainTextCache.get(e.id) });
+            continue;
+        }
+        try {
+            let cipher = null;
+            if (state.mode === "offline") {
+                if (e.cached === false || !e.localKey) continue;
+                cipher = await readCachedEntryCipher(e.localKey);
+            } else if (e.cached && e.localKey) {
+                cipher = await readCachedEntryCipher(e.localKey);
+            } else if (!cacheOnly) {
+                cipher = await downloadText(e.id);
+            }
+            if (typeof cipher !== "string") continue;
+            const stored = decryptData(cipher, fp);
+            if (isSensitiveContent(stored)) continue;
+            const parsed = (e.meta && e.meta.FileType)
+                ? { meta: e.meta, content: stored }
+                : parseNote(stored);
+            if (isMediaType(parsed.meta)) continue;
+            const plain = htmlToPlainText(parsed.content);
+            notePlainTextCache.set(e.id, plain);
+            out.push({ id: e.id, name: e.name, text: plain });
+        } catch (_) {
+            /* skip unreadable note */
+        }
+    }
+    return out;
+}
+
+function replaceWikiLinksInHtml(html, oldName, newName) {
+    if (typeof html !== "string" || !html) return html;
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    if (!doc || !doc.body) return html;
+    let changed = false;
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    let tn;
+    while ((tn = walker.nextNode())) {
+        const before = tn.nodeValue || "";
+        if (!before.includes("[[")) continue;
+        const after = replaceWikiLinksInText(before, oldName, newName);
+        if (after !== before) {
+            tn.nodeValue = after;
+            changed = true;
+        }
+    }
+    return changed ? doc.body.innerHTML : html;
+}
+
+async function offerRenameBacklinkUpdates(oldName, newName, renamedId) {
+    if (state.mode !== "online" || !oldName || !newName || oldName === newName) return;
+    const cachedNotes = await collectNormalNoteTextsForBacklinks({ excludeId: renamedId, cacheOnly: true });
+    const linking = findBacklinks(oldName, cachedNotes);
+    if (!linking.length) return;
+
+    const previewNames = linking.slice(0, 3).map((n) => `"${n.name}"`).join(", ")
+        + (linking.length > 3 ? ` +${linking.length - 3} more` : "");
+    const ok = await showConfirm(
+        `${linking.length} note${linking.length === 1 ? "" : "s"} (${previewNames}) link to [[${oldName}]]. Update those links to [[${newName}]]?`,
+        "Update note links"
+    );
+    if (!ok) return;
+
+    const fp = filePassword();
+    if (!fp) return;
+    let updatedCount = 0;
+
+    await withStatus("Updating links...", async () => {
+        for (const target of linking) {
+            const entry = entries.find((e) => e.id === target.id);
+            if (!entry || isMarkedSensitive(entry.meta) || isMediaType(entry.meta)) continue;
+            try {
+                const cipher = await downloadText(entry.id);
+                const stored = decryptData(cipher, fp);
+                if (isSensitiveContent(stored)) continue;
+                const parsed = (entry.meta && entry.meta.FileType)
+                    ? { meta: entry.meta, content: stored }
+                    : parseNote(stored);
+                if (isMediaType(parsed.meta)) continue;
+                const nextHtml = replaceWikiLinksInHtml(parsed.content, oldName, newName);
+                if (nextHtml === parsed.content) continue;
+                const nextMeta = { ...parsed.meta, DateTimeModified: nowStamp() };
+                const nextCipher = encryptData(nextHtml, fp);
+                await updateTextFile(entry.id, nextCipher, nextMeta);
+                await writeThroughUpsert(entry.id, entry.name, nextMeta, nextCipher);
+                entry.meta = nextMeta;
+                notePlainTextCache.set(entry.id, htmlToPlainText(nextHtml));
+                updatedCount++;
+            } catch (err) {
+                console.error("Failed to update backlink in", entry.name, err);
+            }
+        }
+    });
+
+    if (updatedCount > 0) {
+        await flashStatus(`Updated links in ${updatedCount} note${updatedCount === 1 ? "" : "s"}`, 1400);
+    }
+}
+
 
