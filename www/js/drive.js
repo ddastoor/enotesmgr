@@ -242,6 +242,17 @@ export function clearFileIdCache() {
     upsertIdCache.clear();
 }
 
+function invalidateCachedFileId(fileId) {
+    let removed = false;
+    for (const [key, cachedId] of upsertIdCache.entries()) {
+        if (cachedId === fileId) {
+            upsertIdCache.delete(key);
+            removed = true;
+        }
+    }
+    return removed;
+}
+
 // Create the file if absent, otherwise overwrite the SAME existing file (by id).
 // Never creates a renamed/duplicate copy of a file it has already written.
 // metaProps.create is the full metadata written on first creation;
@@ -270,16 +281,98 @@ export async function upsertTextFile(name, content, parentId, metaProps = {}) {
 }
 
 export async function renameFile(fileId, newName) {
-    const res = await driveFetch(`${API}/files/${fileId}?fields=id,name`, {
+    const res = await driveFetch(`${API}/files/${encodeURIComponent(fileId)}?fields=id,name`, {
         method: "PATCH",
         headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ name: newName }),
     });
+    invalidateCachedFileId(fileId);
     return res.json();
 }
 
 export async function deleteFile(fileId) {
-    await driveFetch(`${API}/files/${fileId}`, { method: "DELETE", headers: authHeaders() });
+    await driveFetch(`${API}/files/${encodeURIComponent(fileId)}`, { method: "DELETE", headers: authHeaders() });
+    invalidateCachedFileId(fileId);
+}
+
+// --- Trash folder helpers (30-Day Encrypted Trash; outside locked flow.js) ---
+export const TRASH_FOLDER_NAME = "Trash";
+const inFlightTrashFolder = new Map();
+
+// Search for an existing "Trash" subfolder under rootFolderId.
+// Returns the folder id string or null; NEVER creates the folder on read.
+export async function findTrashFolder(rootFolderId) {
+    if (!rootFolderId) return null;
+    const found = await findChildren(rootFolderId, TRASH_FOLDER_NAME, true);
+    if (!found.length) return null;
+    if (found.length === 1) return found[0].id;
+    let best = found[0], bestCount = -1;
+    for (const f of found) {
+        const count = (await listChildren(f.id)).length;
+        if (count > bestCount) { best = f; bestCount = count; }
+    }
+    return best.id;
+}
+
+// Find an existing "Trash" subfolder under rootFolderId or lazily create it.
+// Concurrent callers for the same rootFolderId share a single in-flight task
+// so duplicate "Trash" folders are not created.
+export async function ensureTrashFolder(rootFolderId) {
+    if (!rootFolderId) throw new Error("Missing rootFolderId for Trash folder");
+    if (inFlightTrashFolder.has(rootFolderId)) return inFlightTrashFolder.get(rootFolderId);
+    const task = (async () => {
+        const existing = await findTrashFolder(rootFolderId);
+        if (existing) return existing;
+        const created = await createFolder(TRASH_FOLDER_NAME, rootFolderId);
+        return created.id;
+    })().finally(() => {
+        inFlightTrashFolder.delete(rootFolderId);
+    });
+    inFlightTrashFolder.set(rootFolderId, task);
+    return task;
+}
+
+// Move a Drive file between parent folders (e.g. Entries <-> Trash) via Drive
+// REST v3 PATCH with addParents/removeParents, updating or invalidating the
+// internal file-id cache cleanly. Optional metadata (e.g. { appProperties } or
+// { name }) is applied atomically in the same PATCH request.
+export async function moveFile(fileId, addParentId, removeParentId, metadata = null) {
+    if (!fileId) throw new Error("Missing fileId for moveFile");
+    const qs = [];
+    if (addParentId) qs.push(`addParents=${encodeURIComponent(addParentId)}`);
+    if (removeParentId) qs.push(`removeParents=${encodeURIComponent(removeParentId)}`);
+    qs.push("fields=id,name,parents,modifiedTime");
+    const res = await driveFetch(`${API}/files/${encodeURIComponent(fileId)}?${qs.join("&")}`, {
+        method: "PATCH",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(metadata || {}),
+    });
+    const data = await res.json();
+    const wasCached = invalidateCachedFileId(fileId);
+    if (wasCached && addParentId && data && data.id && data.name) {
+        upsertIdCache.set(upsertKey(addParentId, data.name), data.id);
+    }
+    return data;
+}
+
+// List non-trashed files in the Trash folder with fields needed for Trash UI
+// and 30-day retention pruning. Returns [] if trashFolderId is falsy.
+export async function listTrash(trashFolderId) {
+    if (!trashFolderId) return [];
+    const out = [];
+    let pageToken = null;
+    do {
+        const q = `'${trashFolderId}' in parents and trashed=false`;
+        let url = `${API}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,size,appProperties)&pageSize=1000&spaces=${DRIVE_SPACES}`;
+        if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
+        const res = await driveFetch(url, { headers: authHeaders() });
+        const data = await res.json();
+        (data.files || []).forEach((f) => {
+            if (f.mimeType !== FOLDER_MIME) out.push(f);
+        });
+        pageToken = data.nextPageToken;
+    } while (pageToken);
+    return out;
 }
 
 // List historical revisions for a Drive file, newest first.

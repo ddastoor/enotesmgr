@@ -247,9 +247,18 @@ const NOTE_PW = "NotePass1";
     for (const [name, pw] of [["note-n-renamed", null], ["note-s-renamed", NOTE_PW]]) {
         await openNote(name, pw);
         await page.click("#btn-edit-toggle");
-        await page.click("#tb-delete"); await clickModal(page, "cannot be undone", "OK"); await status();
+        await page.click("#tb-delete"); await clickModal(page, "Move", "OK"); await status();
     }
-    ok(!fileByName("note-n-renamed") && !fileByName("note-s-renamed") && await page.inputValue("#file-select") === "", "Delete works for both");
+    {
+        const entriesFolder = [...drive.values()].find((f) => f.name === "Entries");
+        const trashFolder = [...drive.values()].find((f) => f.name === "Trash");
+        const inEntries = (n) => [...drive.values()].some((f) => f.name === n && (f.parents || []).includes(entriesFolder.id));
+        const inTrash = (n) => trashFolder && [...drive.values()].some((f) => f.name === n && (f.parents || []).includes(trashFolder.id));
+        ok(!inEntries("note-n-renamed") && !inEntries("note-s-renamed")
+            && inTrash("note-n-renamed") && inTrash("note-s-renamed")
+            && await page.inputValue("#file-select") === "",
+            "Delete moves both normal and sensitive notes to Trash");
+    }
 
     console.log("5. Mobile: the always-visible ✕ (with confirm) and tap-to-open work the same");
     // Two fresh notes with one (tappable, 200x150) real picture each, for the mobile checks.

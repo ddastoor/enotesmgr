@@ -51,6 +51,7 @@ const pub = (f, fields = "") => {
     if (fields.includes("modifiedTime")) out.modifiedTime = f.modifiedTime || nextModifiedTime();
     if (fields.includes("size")) out.size = f.size !== undefined ? String(f.size) : contentSize(f.content);
     if (fields.includes("md5Checksum")) out.md5Checksum = contentMd5(f.content);
+    if (fields.includes("parents")) out.parents = [...(f.parents || [])];
     return out;
 };
 function delTree(id) { children(id).forEach((c) => delTree(c.id)); drive.delete(id); }
@@ -139,7 +140,7 @@ async function driveRoute(route) {
         return json({ id: rev.id, modifiedTime: rev.modifiedTime, size: rev.size });
     }
     if ((mm = /^\/drive\/v3\/files\/([^/]+)$/.exec(p))) {
-        const f = drive.get(mm[1]);
+        const f = drive.get(decodeURIComponent(mm[1]));
         if (!f) return json({ error: "not found" }, 404);
         if (m === "GET" && url.searchParams.get("alt") === "media") {
             if (drive.failSettingsDownload && f.name === "settings.json") return json({ error: "injected failure" }, 500);
@@ -153,7 +154,39 @@ async function driveRoute(route) {
             if (step > 0) await new Promise((r) => setTimeout(r, step));
             return route.fulfill({ status: 200, contentType: "text/plain", body });
         }
-        if (m === "PATCH") { Object.assign(f, { name: JSON.parse(req.postData()).name }); stampMeta(f); return json({ id: f.id, name: f.name }); }
+        if (m === "PATCH") {
+            const rawBody = req.postData();
+            const patch = rawBody ? JSON.parse(rawBody) : {};
+            if (patch && typeof patch === "object") {
+                if (patch.name !== undefined) f.name = patch.name;
+                if (patch.appProperties && typeof patch.appProperties === "object") {
+                    const nextProps = { ...(f.appProperties || {}) };
+                    for (const [k, v] of Object.entries(patch.appProperties)) {
+                        if (v === null) delete nextProps[k];
+                        else nextProps[k] = v;
+                    }
+                    f.appProperties = nextProps;
+                }
+            }
+            const removeParents = (url.searchParams.get("removeParents") || "")
+                .split(",").map((s) => s.trim()).filter(Boolean);
+            const addParents = (url.searchParams.get("addParents") || "")
+                .split(",").map((s) => s.trim()).filter(Boolean);
+            if (removeParents.length || addParents.length) {
+                const nextParents = (Array.isArray(f.parents) ? f.parents : []).filter((pid) => !removeParents.includes(pid));
+                for (const pid of addParents) {
+                    if (!nextParents.includes(pid)) nextParents.push(pid);
+                }
+                f.parents = nextParents;
+            }
+            stampMeta(f);
+            const fields = url.searchParams.get("fields") || "";
+            const resp = { id: f.id, name: f.name };
+            if (fields.includes("parents")) resp.parents = [...(f.parents || [])];
+            if (fields.includes("modifiedTime")) resp.modifiedTime = f.modifiedTime;
+            if (fields.includes("appProperties")) resp.appProperties = f.appProperties;
+            return json(resp);
+        }
         if (m === "DELETE") { delTree(f.id); return route.fulfill({ status: 204, body: "" }); }
     }
     if (p === "/upload/drive/v3/files" && m === "POST") {

@@ -140,7 +140,7 @@ function cli(cliPath, args, input, driveFile) {
     ok(await unlockModal().count() === 0 && (await editorText()).includes(PREFIX + "QUJD"),
         "a normal note whose text is the sensitive marker opens as a normal note");
     await page.click("#btn-edit-toggle");
-    await page.click("#tb-delete"); await clickModal(page, "cannot be undone", "OK"); await status();
+    await page.click("#tb-delete"); await clickModal(page, "Move", "OK"); await status();
 
     console.log("2. Padlock New: a sensitive rich text note");
     await open("plain");

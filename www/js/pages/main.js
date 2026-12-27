@@ -15,6 +15,8 @@ import {
     DEFAULT_SETTINGS,
     MAX_FAILED_TOTP_ATTEMPTS,
     DEFAULT_SENSITIVE_RELOCK_SECONDS,
+    DEFAULT_TRASH_DAYS,
+    resolveTrashDays,
 } from "../state.js";
 import {
     listChildren,
@@ -30,6 +32,10 @@ import {
     getUserInfo,
     listFileRevisions,
     downloadRevisionText,
+    findTrashFolder,
+    ensureTrashFolder,
+    moveFile,
+    listTrash,
 } from "../drive.js";
 import { ensureFolders } from "../flow.js";
 import { requestAccessTokenWithHint } from "../lib/google.js";
@@ -47,7 +53,7 @@ import {
 } from "../lib/dialogs.js";
 import { nowStamp, appMetaProps } from "../lib/meta.js";
 import { detectFileType } from "../lib/fileType.js";
-import { buildNoteExport } from "../lib/noteExport.js";
+import { buildNoteExport, sanitizeName } from "../lib/noteExport.js";
 import { showNoteSearch } from "../lib/searchDialog.js";
 import { isSensitiveContent, wrapSensitive, unwrapSensitive } from "../lib/sensitiveNote.js";
 import {
@@ -88,11 +94,22 @@ import {
     isVoiceRecordingSupported,
     formatDuration,
 } from "../lib/mediaCapture.js";
+import { computeLineDiff, htmlToDiffLines } from "../lib/diff.js";
+import {
+    isValidIsoDate,
+    extractExpiriesFromText,
+    classifyExpiry,
+    collectVaultExpiries,
+    buildSafeCalendarIcs,
+} from "../lib/expiry.js";
+import { validateDeadDropPassphrase, createDeadDropFile } from "../lib/deadDrop.js";
 import { sanitizeHtml } from "../lib/sanitize.js";
 import { copySecretWithAutoClear } from "../lib/clipboard.js";
 import { showPasswordGeneratorModal } from "../lib/pwgen.js";
 import { showTemplatePickerModal } from "../lib/templates.js";
 import { openMenu } from "./menu.js";
+
+export { DEFAULT_TRASH_DAYS, resolveTrashDays };
 
 // --- page-local state --------------------------------------------------------
 let entries = [];          // [{id, name, meta, ...}] sorted (pinned first, then alphabetical)
@@ -130,6 +147,7 @@ let findIndex = -1;
 let quickCopyOpen = false;
 let sidebarQuery = "";
 let sidebarActiveTag = "";
+let sidebarExpiringOnly = false;
 let sidebarCollapsed = false;
 let activeQrModalClose = null;
 let activeVoiceRecorder = null;
@@ -251,6 +269,8 @@ export function render(container) {
                 <div id="kbd-hint" class="kbd-hint">(? for keyboard shortcuts)</div>
             </header>
 
+            <button id="shoulder-surfing-pill" class="shoulder-surfing-pill" type="button" hidden>🕶️ Travel Mode · Tap to exit</button>
+
             <div id="offline-bar" class="offline-bar" hidden>
                 <span id="offline-sync-status" class="offline-sync-status"></span>
                 <button id="btn-connect-sync" class="btn btn-filled btn-connect-sync" type="button">Connect &amp; Sync Google</button>
@@ -348,8 +368,17 @@ export function render(container) {
     container.querySelector("#btn-more").addEventListener("click", () =>
         openMenu({
             confirmLeave: () => confirmLeaveIfDirty("You have unsaved changes. Save before leaving this note?"),
+            onOpenTrash: () => openTrashModal(),
+            onToggleShoulderSurfing: () => {
+                state.shoulderSurfing = !state.shoulderSurfing;
+                applyShoulderSurfingUi();
+            },
         })
     );
+    container.querySelector("#shoulder-surfing-pill").addEventListener("click", () => {
+        state.shoulderSurfing = false;
+        applyShoulderSurfingUi();
+    });
     container.querySelector("#btn-lock").addEventListener("click", async () => {
         if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before locking?"))) return;
         logout();
@@ -613,6 +642,7 @@ export function render(container) {
     }
 
     updateOfflineBar();
+    applyShoulderSurfingUi({ skipRebuild: true });
     setEditMode(false);
     refreshEntries();
 }
@@ -662,6 +692,7 @@ export function teardown() {
     }
     notePlainTextCache.clear();
     current = null;
+    state.currentNoteId = null;
     entries = [];
     dirty = false;
     editMode = false;
@@ -678,6 +709,7 @@ export function teardown() {
     quickCopyOpen = false;
     sidebarQuery = "";
     sidebarActiveTag = "";
+    sidebarExpiringOnly = false;
     sidebarCollapsed = false;
 }
 
@@ -828,15 +860,17 @@ function sortEntries() {
 
 function rebuildSelect(selectedName = "") {
     const sel = document.getElementById("file-select");
-    sel.innerHTML = "";
+    if (!sel) return;
+    sel.textContent = "";
     const dummy = document.createElement("option");
     dummy.value = "";
     dummy.textContent = "";
     sel.appendChild(dummy);
+    const activeName = selectedName || (current ? current.name : "");
     entries.forEach((e) => {
         const opt = document.createElement("option");
         opt.value = e.name;
-        opt.textContent = optionLabel(e);
+        opt.textContent = optionLabel(e, activeName);
         sel.appendChild(opt);
     });
     sel.value = selectedName;
@@ -845,10 +879,12 @@ function rebuildSelect(selectedName = "") {
 }
 
 // A pinned note gets a leading star; a sensitive note gets a trailing padlock.
-function optionLabel(e) {
+// Under Shoulder-Surfing Mode, inactive note titles are masked as "••••••".
+function optionLabel(e, activeName = current ? current.name : shownSelection) {
     const pinned = getPinnedIds().has(e.id);
     const sens = isMarkedSensitive(e.meta);
-    return `${pinned ? "\u2605 " : ""}${e.name}${sens ? " \u{1F512}" : ""}`;
+    const displayName = state.shoulderSurfing && e.name !== activeName ? "••••••" : e.name;
+    return `${pinned ? "\u2605 " : ""}${displayName}${sens ? " \u{1F512}" : ""}`;
 }
 
 async function refreshEntries(selectedName = "") {
@@ -877,6 +913,11 @@ async function refreshEntries(selectedName = "") {
         sortEntries();
         rebuildSelect(selectedName);
         updateButtons();
+        if (state.mode === "online") {
+            autoPurgeExpiredTrash().catch((err) => {
+                console.error("Trash auto-purge failed", err);
+            });
+        }
     } catch (e) {
         console.error(e);
         await showAlert("Could not load your notes.", "Error");
@@ -897,6 +938,7 @@ async function onSelectChange(e) {
     }
     if (!name) {
         current = null;
+        state.currentNoteId = null;
         sensitiveHiddenAt = null;
         showEditor("");
         savedContentHash = null;
@@ -905,17 +947,23 @@ async function onSelectChange(e) {
         disarmUnsavedGuards();
         setEditMode(false);
         shownSelection = "";
-        renderSidebar();
+        if (state.shoulderSurfing) rebuildSelect("");
+        else renderSidebar();
         return;
     }
     const entry = entries.find((x) => x.name === name);
     if (entry) {
         const result = await loadNote(entry);
-        if (result === "shown") shownSelection = name;
-        // Opening a note was aborted (Cancel / wrong password / missing cache)
-        // or failed: stay on the note that is on screen (if any), as it was.
-        else sel.value = shownSelection;
-        renderSidebar();
+        if (result === "shown") {
+            shownSelection = name;
+            if (state.shoulderSurfing) rebuildSelect(name);
+            else renderSidebar();
+        } else {
+            // Opening a note was aborted (Cancel / wrong password / missing cache)
+            // or failed: stay on the note that is on screen (if any), as it was.
+            sel.value = shownSelection;
+            renderSidebar();
+        }
     }
 }
 
@@ -939,6 +987,17 @@ async function onSearch() {
         if (tags && tags.length) tagsByName.set(e.name, tags);
     }
 
+    const vaultExpiries = collectVaultExpiries(entries, state.settingsJson, state.ramNoteTexts);
+    const expiringIds = new Set(
+        vaultExpiries.items
+            .filter((it) => it.status === "expired" || it.status === "soon")
+            .map((it) => it.noteId)
+    );
+    const expiringNames = new Set(
+        entries.filter((e) => expiringIds.has(e.id)).map((e) => e.name)
+    );
+    const expiringCount = vaultExpiries.expired + vaultExpiries.soon;
+
     const chosen = await showNoteSearch(
         entries.map((e) => e.name), // entries are pre-sorted
         new Set(entries.filter((e) => isMarkedSensitive(e.meta)).map((e) => e.name)),
@@ -947,6 +1006,10 @@ async function onSearch() {
             recentNames,
             tagsByName,
             onContentSearch: runRamContentSearch,
+            expiringNames,
+            expiringCount,
+            shoulderSurfing: state.shoulderSurfing,
+            activeNoteName: current ? current.name : "",
         }
     );
     if (!chosen) return;
@@ -980,6 +1043,7 @@ async function loadNote(entry) {
                 localKey: entry.localKey || null,
                 approxBytes: typeof entry.size === "number" ? entry.size : null,
             };
+            state.currentNoteId = current.id;
             sensitiveHiddenAt = null;
             const limitMb = resolveMaxOfflineFileMb(state.settingsJson);
             showViewerMessage(
@@ -1034,7 +1098,7 @@ async function loadNote(entry) {
             if (entry.meta && entry.meta.FileType && !isMarkedSensitive(entry.meta)) {
                 entry.meta = { ...entry.meta, Sensitive: "yes" };
                 const opt = [...document.getElementById("file-select").options].find((o) => o.value === entry.name);
-                if (opt) opt.textContent = optionLabel(entry);
+                if (opt) opt.textContent = optionLabel(entry, entry.name);
             }
         } else if (isMarkedSensitive(entry.meta)) {
             // Created sensitive, but no longer locked with a note password: it was
@@ -1060,9 +1124,11 @@ async function loadNote(entry) {
             localKey: entry.localKey || null,
             approxBytes: typeof entry.size === "number" ? entry.size : (cipherByteLength ?? utf8Encoder.encode(content).byteLength),
         };
+        state.currentNoteId = current.id;
         sensitiveHiddenAt = null;
         if (!current.sensitive && !isMediaType(meta)) {
             notePlainTextCache.set(current.id, htmlToPlainText(content));
+            if (state.ramNoteTexts) state.ramNoteTexts.set(current.id, content);
         }
         displayNote(meta, content);
         recordRecentNote(current.id);
@@ -1197,6 +1263,7 @@ async function createSensitiveNote(name, content, meta, notePassword, status) {
         localKey: null,
         approxBytes: cipherBytes,
     };
+    state.currentNoteId = current.id;
     rebuildSelect(name);
     sensitiveHiddenAt = null;
     displayNote(meta, content);
@@ -1309,6 +1376,8 @@ async function saveCurrentNote() {
     if (listed) listed.meta = meta;
     if (!current.sensitive && !isMediaType(meta)) {
         notePlainTextCache.set(current.id, htmlToPlainText(content));
+        if (state.ramNoteTexts) state.ramNoteTexts.set(current.id, content);
+        renderSidebar();
     }
     savedContentHash = hash;
     savedContentHtml = content;
@@ -1401,7 +1470,9 @@ async function onNew() {
             localKey: null,
             approxBytes: cipherBytes,
         };
+        state.currentNoteId = current.id;
         notePlainTextCache.set(created.id, "");
+        if (state.ramNoteTexts) state.ramNoteTexts.set(created.id, "");
         rebuildSelect(name);
         sensitiveHiddenAt = null;
         displayNote(meta, "");
@@ -1462,6 +1533,7 @@ async function onUploadFile(e) {
             localKey: null,
             approxBytes: cipherBytes,
         };
+        state.currentNoteId = current.id;
         rebuildSelect(file.name);
         sensitiveHiddenAt = null;
         displayNote(meta, dataUrl);
@@ -1556,26 +1628,58 @@ async function onRename() {
 async function onDelete() {
     if (!current || state.mode === "offline") return;
     if (!isMediaType(current.meta) && !editMode) return;
-    const ok = await showConfirm(`Delete "${current.name}"? This cannot be undone.`, "Delete note");
-    if (!ok) return;
+
+    const trashDays = resolveTrashDays(state.settingsJson);
+    const deletedId = current.id;
+    const deletedName = current.name;
+    const deletedSensitive = Boolean(current.sensitive || isMarkedSensitive(current.meta));
+
+    if (trashDays > 0) {
+        const ok = await showConfirm(
+            `Move '${deletedName}' to Trash? It will be kept for ${trashDays} days before permanent deletion.`,
+            "Move to Trash"
+        );
+        if (!ok) return;
+    } else {
+        const ok = await showConfirm(`Delete "${deletedName}"? This cannot be undone.`, "Delete note");
+        if (!ok) return;
+    }
+
     try {
-        const deletedId = current.id;
-        await withStatus("Deleting...", async () => {
-            await deleteFile(deletedId);
-            if (state.mode === "online" && state.trustedDevice) {
-                state.lastSyncAt = Date.now();
-                await cacheDeletedNote({ filePassword: filePassword(), id: deletedId }).catch(() => {});
-            }
-        });
+        if (trashDays > 0) {
+            await withStatus("Moving to Trash...", async () => {
+                const trashId = state.trashFolderId || (state.trashFolderId = await ensureTrashFolder(state.folders.manager));
+                await moveFile(deletedId, trashId, state.folders.entries);
+                if (state.mode === "online" && state.trustedDevice) {
+                    state.lastSyncAt = Date.now();
+                    await cacheDeletedNote({ filePassword: filePassword(), id: deletedId }).catch(() => {});
+                }
+            });
+        } else {
+            await withStatus("Deleting...", async () => {
+                await deleteFile(deletedId);
+                if (state.mode === "online" && state.trustedDevice) {
+                    state.lastSyncAt = Date.now();
+                    await cacheDeletedNote({ filePassword: filePassword(), id: deletedId }).catch(() => {});
+                }
+            });
+        }
+
         notePlainTextCache.delete(deletedId);
+        if (state.ramNoteTexts) state.ramNoteTexts.delete(deletedId);
         entries = entries.filter((x) => x.id !== deletedId);
         if (Array.isArray(state.recentNoteIds)) {
             state.recentNoteIds = state.recentNoteIds.filter((id) => id !== deletedId);
         }
-        // Only touch settings.json if the deleted note was actually pinned or tagged.
+
         const pinnedIds = getPinnedIds();
         const tagsById = getNoteTagsMap();
-        if (pinnedIds.has(deletedId) || tagsById.has(deletedId)) {
+        const expiriesObj = (state.settingsJson && state.settingsJson.note_expiries && typeof state.settingsJson.note_expiries === "object")
+            ? state.settingsJson.note_expiries
+            : null;
+        const hadExpiry = Boolean(expiriesObj && Object.prototype.hasOwnProperty.call(expiriesObj, deletedId));
+
+        if (trashDays > 0 || pinnedIds.has(deletedId) || tagsById.has(deletedId) || hadExpiry) {
             const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
             if (pinnedIds.has(deletedId)) {
                 nextSettings.pinned_ids = Array.from(pinnedIds).filter((id) => id !== deletedId);
@@ -1587,11 +1691,31 @@ async function onDelete() {
                 }
                 nextSettings.note_tags = nextTags;
             }
+            if (hadExpiry) {
+                const nextExp = { ...expiriesObj };
+                delete nextExp[deletedId];
+                nextSettings.note_expiries = nextExp;
+            }
+            if (trashDays > 0) {
+                const prevTrash = (nextSettings.trashed_notes && typeof nextSettings.trashed_notes === "object" && !Array.isArray(nextSettings.trashed_notes))
+                    ? nextSettings.trashed_notes
+                    : {};
+                nextSettings.trashed_notes = {
+                    ...prevTrash,
+                    [deletedId]: {
+                        name: deletedName,
+                        deletedAt: new Date().toISOString(),
+                        sensitive: deletedSensitive,
+                    },
+                };
+            }
             await persistSettingsJson(nextSettings).catch((err) => {
-                console.error("Failed to prune deleted note from settings", err);
+                console.error("Failed to update settings after delete", err);
             });
         }
+
         current = null;
+        state.currentNoteId = null;
         sensitiveHiddenAt = null;
         savedContentHash = null;
         savedContentHtml = null;
@@ -1601,9 +1725,12 @@ async function onDelete() {
         rebuildSelect("");
         showEditor("");
         setEditMode(false);
+        if (trashDays > 0) {
+            await flashStatus("Moved to Trash", 800);
+        }
     } catch (e) {
         console.error(e);
-        await showAlert("Could not delete the note.", "Error");
+        await showAlert(trashDays > 0 ? "Could not move the note to Trash." : "Could not delete the note.", "Error");
     }
 }
 
@@ -2544,6 +2671,7 @@ async function onConnectAndSync() {
                             localKey: null,
                             approxBytes: cipherBytes,
                         };
+                        state.currentNoteId = current.id;
                         displayNote(noteMeta, content);
                         recordRecentNote(current.id);
                         if (isMediaType(noteMeta)) {
@@ -2562,6 +2690,7 @@ async function onConnectAndSync() {
                             shownSelection = stillThere.name;
                         } else {
                             current = null;
+                            state.currentNoteId = null;
                             savedContentHash = null;
                             savedContentHtml = null;
                             dirty = false;
@@ -2577,6 +2706,7 @@ async function onConnectAndSync() {
                         shownSelection = stillThere.name;
                     } else {
                         current = null;
+                        state.currentNoteId = null;
                         savedContentHash = null;
                         savedContentHtml = null;
                         dirty = false;
@@ -2592,6 +2722,7 @@ async function onConnectAndSync() {
                     shownSelection = stillThere.name;
                 } else {
                     current = null;
+                    state.currentNoteId = null;
                     savedContentHash = null;
                     savedContentHtml = null;
                     dirty = false;
@@ -2603,6 +2734,7 @@ async function onConnectAndSync() {
             }
         } else {
             current = null;
+            state.currentNoteId = null;
             savedContentHash = null;
             savedContentHtml = null;
             dirty = false;
@@ -2863,6 +2995,7 @@ function relockSensitiveNote() {
     }
     if (wrap) wrap.hidden = false;
     current = null;
+    state.currentNoteId = null;
     savedContentHash = null;
     savedContentHtml = null;
     dirty = false;
@@ -3072,6 +3205,7 @@ function openQuickCopyMode() {
         empty.textContent = "No copyable text lines in this note.";
         qcv.appendChild(empty);
     } else {
+        const shoulder = Boolean(state.shoulderSurfing);
         // Smart Combo Bar #1: Login Combo (URL + Password -> Copy Password & Open Site)
         const loginCombo = detectLoginCombo(lines);
         if (loginCombo) {
@@ -3082,9 +3216,9 @@ function openQuickCopyMode() {
             comboInfo.className = "quick-copy-combo-info";
             let host = loginCombo.url;
             try { host = new URL(loginCombo.url).hostname || loginCombo.url; } catch (_) {}
-            comboInfo.textContent = loginCombo.username
+            comboInfo.textContent = (!shoulder && loginCombo.username)
                 ? `Login detected: ${host} (${loginCombo.username})`
-                : `Login detected: ${host}`;
+                : `Login detected: ${shoulder ? "••••••" : host}`;
 
             const comboBtn = document.createElement("button");
             comboBtn.id = "btn-copy-open-site";
@@ -3095,7 +3229,10 @@ function openQuickCopyMode() {
                 // Open synchronously inside the click gesture to avoid popup blockers.
                 const safeUrl = parseSafeUrl(loginCombo.url);
                 if (safeUrl) window.open(safeUrl, "_blank", "noopener,noreferrer");
-                copySecretWithAutoClear(loginCombo.password, { label: "Password copied", seconds: 30 });
+                copySecretWithAutoClear(loginCombo.password, {
+                    label: shoulder ? "Copied" : "Password copied",
+                    seconds: 30,
+                });
             });
 
             comboBar.append(comboInfo, comboBtn);
@@ -3110,7 +3247,7 @@ function openQuickCopyMode() {
 
             const wifiInfo = document.createElement("div");
             wifiInfo.className = "quick-copy-combo-info";
-            wifiInfo.textContent = `Wi-Fi detected: ${wifiBlock.ssid}`;
+            wifiInfo.textContent = shoulder ? "Wi-Fi detected: ••••••" : `Wi-Fi detected: ${wifiBlock.ssid}`;
 
             const wifiBtn = document.createElement("button");
             wifiBtn.id = "btn-wifi-qr";
@@ -3127,9 +3264,11 @@ function openQuickCopyMode() {
                 }
                 openQrTransferModal({
                     payload: wifiBlock.payload,
-                    title: `Wi-Fi QR — ${wifiBlock.ssid}`,
-                    subtitle: `Scan with a phone camera to join "${wifiBlock.ssid}" (${wifiBlock.security}).`,
-                    ariaLabel: `Wi-Fi QR code for ${wifiBlock.ssid}`,
+                    title: shoulder ? "Wi-Fi QR" : `Wi-Fi QR — ${wifiBlock.ssid}`,
+                    subtitle: shoulder
+                        ? "Scan with a phone camera to join Wi-Fi."
+                        : `Scan with a phone camera to join "${wifiBlock.ssid}" (${wifiBlock.security}).`,
+                    ariaLabel: "Wi-Fi QR code",
                 });
             });
 
@@ -3147,9 +3286,8 @@ function openQuickCopyMode() {
             const actions = document.createElement("div");
             actions.className = "quick-copy-actions";
 
-            const rowLabel = item.kind === "kv" ? item.label : "";
             const rowValue = item.kind === "kv" ? item.value : item.fullText;
-            const isMasked = item.kind === "kv" ? item.valueMasked : item.hasSecret;
+            const isMasked = shoulder || (item.kind === "kv" ? item.valueMasked : item.hasSecret);
             const totpSpec = parseTotpLine(item.fullText);
 
             if (totpSpec) {
@@ -3164,8 +3302,8 @@ function openQuickCopyMode() {
                 const totpValWrap = document.createElement("div");
                 totpValWrap.className = "quick-copy-totp-wrap";
                 const codeSpan = document.createElement("span");
-                codeSpan.className = "quick-copy-value quick-copy-totp-code";
-                codeSpan.textContent = "••••••";
+                codeSpan.className = "quick-copy-value quick-copy-totp-code" + (shoulder ? " is-masked" : "");
+                codeSpan.textContent = shoulder ? "••••••••" : "••••••";
                 const cdSpan = document.createElement("span");
                 cdSpan.className = "note-totp-countdown";
                 cdSpan.textContent = `${totpSpec.period}s`;
@@ -3184,7 +3322,7 @@ function openQuickCopyMode() {
                     timerEl: cdSpan,
                     copyBtn: copyCodeBtn,
                     intervalSet: quickCopyTotpIntervals,
-                    copyLabel: `${totpTitle} code copied`,
+                    copyLabel: shoulder ? "Copied" : `${totpTitle} code copied`,
                 });
 
                 if (item.kind === "kv") {
@@ -3193,7 +3331,10 @@ function openQuickCopyMode() {
                     copyLineBtn.className = "btn btn-tonal btn-sm quick-copy-line-btn";
                     copyLineBtn.textContent = "Line";
                     copyLineBtn.addEventListener("click", () => {
-                        copySecretWithAutoClear(item.fullText, { label: "Line copied", seconds: 30 });
+                        copySecretWithAutoClear(item.fullText, {
+                            label: shoulder ? "Copied" : "Line copied",
+                            seconds: 30,
+                        });
                     });
                     actions.appendChild(copyLineBtn);
                 }
@@ -3201,9 +3342,11 @@ function openQuickCopyMode() {
                 actions.appendChild(buildQuickCopyQrButton(rowValue, totpTitle));
             } else if (item.kind === "kv") {
                 const cardCandidate = detectCardCandidate(item.value, { label: item.label });
-                const displayVal = item.valueMasked
-                    ? item.valueDisplay
-                    : (cardCandidate ? formatCardGroups(cardCandidate.rawDigits).formatted : item.valueDisplay);
+                const displayVal = shoulder
+                    ? "••••••••"
+                    : (item.valueMasked
+                        ? item.valueDisplay
+                        : (cardCandidate ? formatCardGroups(cardCandidate.rawDigits).formatted : item.valueDisplay));
                 const copyPayload = cardCandidate ? cardCandidate.rawDigits : item.value;
 
                 const keySpan = document.createElement("span");
@@ -3212,8 +3355,8 @@ function openQuickCopyMode() {
 
                 const valSpan = document.createElement("span");
                 valSpan.className = "quick-copy-value"
-                    + (item.valueMasked ? " is-masked" : "")
-                    + (!item.valueMasked && cardCandidate ? " is-card-value" : "");
+                    + (isMasked ? " is-masked" : "")
+                    + (!isMasked && cardCandidate ? " is-card-value" : "");
                 valSpan.textContent = displayVal;
 
                 content.append(keySpan, valSpan);
@@ -3223,7 +3366,10 @@ function openQuickCopyMode() {
                 copyValBtn.className = "btn btn-primary btn-sm quick-copy-btn";
                 copyValBtn.textContent = "Copy";
                 copyValBtn.addEventListener("click", () => {
-                    copySecretWithAutoClear(copyPayload, { label: `${item.label} copied`, seconds: 30 });
+                    copySecretWithAutoClear(copyPayload, {
+                        label: shoulder ? "Copied" : `${item.label} copied`,
+                        seconds: 30,
+                    });
                 });
 
                 const copyLineBtn = document.createElement("button");
@@ -3231,7 +3377,10 @@ function openQuickCopyMode() {
                 copyLineBtn.className = "btn btn-tonal btn-sm quick-copy-line-btn";
                 copyLineBtn.textContent = "Line";
                 copyLineBtn.addEventListener("click", () => {
-                    copySecretWithAutoClear(item.fullText, { label: "Line copied", seconds: 30 });
+                    copySecretWithAutoClear(item.fullText, {
+                        label: shoulder ? "Copied" : "Line copied",
+                        seconds: 30,
+                    });
                 });
 
                 actions.append(copyValBtn, copyLineBtn);
@@ -3245,16 +3394,18 @@ function openQuickCopyMode() {
                 }
                 actions.appendChild(buildQuickCopyQrButton(copyPayload, item.label));
             } else {
-                const cardCandidate = !item.hasSecret ? detectCardCandidate(item.fullText) : null;
-                const displayVal = cardCandidate
-                    ? formatCardGroups(cardCandidate.rawDigits).formatted
-                    : item.displayText;
+                const cardCandidate = !isMasked ? detectCardCandidate(item.fullText) : null;
+                const displayVal = shoulder
+                    ? "••••••••"
+                    : (cardCandidate
+                        ? formatCardGroups(cardCandidate.rawDigits).formatted
+                        : item.displayText);
                 const copyPayload = cardCandidate ? cardCandidate.rawDigits : item.fullText;
 
                 const txt = document.createElement("span");
                 txt.className = "quick-copy-value"
-                    + (item.hasSecret ? " is-masked" : "")
-                    + (!item.hasSecret && cardCandidate ? " is-card-value" : "");
+                    + (isMasked ? " is-masked" : "")
+                    + (!isMasked && cardCandidate ? " is-card-value" : "");
                 txt.textContent = displayVal;
                 content.appendChild(txt);
 
@@ -3263,7 +3414,10 @@ function openQuickCopyMode() {
                 copyBtn.className = "btn btn-primary btn-sm quick-copy-btn";
                 copyBtn.textContent = "Copy";
                 copyBtn.addEventListener("click", () => {
-                    copySecretWithAutoClear(copyPayload, { label: "Line copied", seconds: 30 });
+                    copySecretWithAutoClear(copyPayload, {
+                        label: shoulder ? "Copied" : "Line copied",
+                        seconds: 30,
+                    });
                 });
                 actions.appendChild(copyBtn);
 
@@ -3447,6 +3601,10 @@ function getSecretMaskText(maskEl) {
 
 function toggleSecretReveal(maskEl) {
     if (!maskEl) return;
+    if (state.shoulderSurfing) {
+        maskEl.classList.remove("secret-revealed");
+        return;
+    }
     const existing = secretRevealTimers.get(maskEl);
     if (existing) {
         clearTimeout(existing);
@@ -3756,7 +3914,39 @@ function getNoteTagsMap() {
     return map;
 }
 
-async function persistSettingsJson(nextSettings) {
+function getNoteExpiriesMap() {
+    const raw = state.settingsJson && state.settingsJson.note_expiries;
+    const map = new Map();
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        for (const [id, val] of Object.entries(raw)) {
+            const arr = Array.isArray(val) ? val : (val ? [val] : []);
+            const seen = new Set();
+            const cleaned = [];
+            for (const item of arr) {
+                let date = "";
+                let label = "Expiry";
+                if (typeof item === "string") {
+                    date = item.trim();
+                } else if (item && typeof item === "object") {
+                    date = String(item.date || item.isoDate || "").trim();
+                    if (typeof item.label === "string" && item.label.trim()) {
+                        label = item.label.trim().slice(0, 48);
+                    }
+                }
+                if (!isValidIsoDate(date)) continue;
+                const key = `${date}\u0000${label.toLowerCase()}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                cleaned.push({ date, label });
+                if (cleaned.length >= 20) break;
+            }
+            if (cleaned.length > 0) map.set(id, cleaned);
+        }
+    }
+    return map;
+}
+
+async function persistSettingsJson(nextSettings, { silent = false } = {}) {
     const cleaned = { ...(nextSettings || DEFAULT_SETTINGS) };
 
     if (Array.isArray(cleaned.pinned_ids)) {
@@ -3794,11 +3984,78 @@ async function persistSettingsJson(nextSettings) {
         delete cleaned.strip_gallery_exif;
     }
 
+    // Wave 2: omit default keys so fresh-user settings.json stays clean.
+    const resolvedTrash = resolveTrashDays(cleaned);
+    if (resolvedTrash === DEFAULT_TRASH_DAYS) {
+        delete cleaned.trash_days;
+    } else {
+        cleaned.trash_days = resolvedTrash;
+    }
+
+    if (cleaned.shoulder_surfing_default === true) {
+        cleaned.shoulder_surfing_default = true;
+    } else {
+        delete cleaned.shoulder_surfing_default;
+    }
+
+    if (cleaned.note_expiries && typeof cleaned.note_expiries === "object" && !Array.isArray(cleaned.note_expiries)) {
+        const nextExp = {};
+        for (const [id, val] of Object.entries(cleaned.note_expiries)) {
+            const arr = Array.isArray(val) ? val : (val ? [val] : []);
+            const seen = new Set();
+            const norm = [];
+            for (const item of arr) {
+                let date = "";
+                let label = "Expiry";
+                if (typeof item === "string") {
+                    date = item.trim();
+                } else if (item && typeof item === "object") {
+                    date = String(item.date || item.isoDate || "").trim();
+                    if (typeof item.label === "string" && item.label.trim()) {
+                        label = item.label.trim().slice(0, 48);
+                    }
+                }
+                if (!isValidIsoDate(date)) continue;
+                const key = `${date}\u0000${label.toLowerCase()}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                norm.push({ date, label });
+                if (norm.length >= 20) break;
+            }
+            if (norm.length > 0) nextExp[id] = norm;
+        }
+        if (Object.keys(nextExp).length > 0) cleaned.note_expiries = nextExp;
+        else delete cleaned.note_expiries;
+    } else {
+        delete cleaned.note_expiries;
+    }
+
+    if (cleaned.trashed_notes && typeof cleaned.trashed_notes === "object" && !Array.isArray(cleaned.trashed_notes)) {
+        const nextTrashed = {};
+        for (const [id, rec] of Object.entries(cleaned.trashed_notes)) {
+            if (!id || !rec || typeof rec !== "object") continue;
+            nextTrashed[id] = {
+                name: typeof rec.name === "string" && rec.name ? rec.name : "Untitled",
+                deletedAt: typeof rec.deletedAt === "string" && rec.deletedAt ? rec.deletedAt : new Date().toISOString(),
+                sensitive: Boolean(rec.sensitive),
+            };
+        }
+        if (Object.keys(nextTrashed).length > 0) cleaned.trashed_notes = nextTrashed;
+        else delete cleaned.trashed_notes;
+    } else {
+        delete cleaned.trashed_notes;
+    }
+
     let cipher;
-    await withStatus("Saving...", async () => {
+    const doSave = async () => {
         cipher = encryptVerified(JSON.stringify(cleaned), filePassword());
         await upsertTextFile(SETTINGS_FILE_NAME, cipher, state.folders.config, appMetaProps("settings"));
-    });
+    };
+    if (silent) {
+        await doSave();
+    } else {
+        await withStatus("Saving...", doSave);
+    }
     state.settingsJson = cleaned;
     if (state.trustedDevice && isLocalVaultSupported()) {
         try {
@@ -3835,11 +4092,22 @@ async function openNoteInfoModal() {
     const isOffline = state.mode === "offline";
     const isMedia = isMediaType(note.meta);
     let openRevisionsAfter = false;
+    let openDeadDropAfter = false;
+    let openCalendarIcsAfter = null;
     let jumpToNoteAfter = null;
 
+    const currentTextContent = !isMedia && !(isOffline && note.cached === false)
+        ? readEditorContent()
+        : "";
     const approxSize = !isMedia && !(isOffline && note.cached === false)
-        ? utf8Encoder.encode(readEditorContent()).byteLength
+        ? utf8Encoder.encode(currentTextContent).byteLength
         : note.approxBytes;
+
+    const closeThisModal = () => {
+        const card = body.closest(".modal-card");
+        const closeBtn = card && card.querySelector(".modal-actions .btn");
+        if (closeBtn) closeBtn.click();
+    };
 
     const body = document.createElement("div");
     body.className = "note-info-body";
@@ -3864,7 +4132,7 @@ async function openNoteInfoModal() {
     }
     body.appendChild(dl);
 
-    // Quick actions row: Pin/Unpin + Previous Versions (online rich-text)
+    // Quick actions row: Pin/Unpin + Previous Versions + Share Encrypted Copy (.html)
     const actionsRow = document.createElement("div");
     actionsRow.className = "settings-btn-row";
 
@@ -3913,11 +4181,22 @@ async function openNoteInfoModal() {
         revBtn.addEventListener("click", () => {
             if (state.mode === "offline") return;
             openRevisionsAfter = true;
-            const card = body.closest(".modal-card");
-            const closeBtn = card && card.querySelector(".modal-actions .btn");
-            if (closeBtn) closeBtn.click();
+            closeThisModal();
         });
         actionsRow.appendChild(revBtn);
+
+        if (!(isOffline && note.cached === false)) {
+            const deadDropBtn = document.createElement("button");
+            deadDropBtn.id = "btn-dead-drop";
+            deadDropBtn.type = "button";
+            deadDropBtn.className = "btn btn-tonal btn-sm";
+            deadDropBtn.textContent = "🔐 Share Encrypted Copy (.html)";
+            deadDropBtn.addEventListener("click", () => {
+                openDeadDropAfter = true;
+                closeThisModal();
+            });
+            actionsRow.appendChild(deadDropBtn);
+        }
     }
     body.appendChild(actionsRow);
 
@@ -3952,7 +4231,7 @@ async function openNoteInfoModal() {
     };
 
     const renderTags = () => {
-        tagsList.innerHTML = "";
+        tagsList.textContent = "";
         const tags = getNoteTagsMap().get(note.id) || [];
         if (tags.length === 0) {
             const empty = document.createElement("span");
@@ -4063,6 +4342,214 @@ async function openNoteInfoModal() {
     tagsSection.append(tagRow, tagError);
     body.appendChild(tagsSection);
 
+    // Expiry Dates & Safe Calendar .ics Export section (#4)
+    const expirySection = document.createElement("div");
+    expirySection.id = "info-expiry-section";
+    expirySection.className = "note-info-expiry-section";
+
+    const expiryHeading = document.createElement("div");
+    expiryHeading.className = "field-label";
+    expiryHeading.textContent = "⏰ Expiry Dates";
+    expirySection.appendChild(expiryHeading);
+
+    const expiryList = document.createElement("div");
+    expiryList.id = "info-expiry-list";
+    expiryList.className = "info-expiry-list";
+    expirySection.appendChild(expiryList);
+
+    const expiryError = document.createElement("div");
+    expiryError.className = "inline-error";
+
+    const saveExpiriesForNote = async (nextList) => {
+        const map = getNoteExpiriesMap();
+        const obj = {};
+        for (const [id, list] of map.entries()) obj[id] = list;
+        if (nextList.length > 0) obj[note.id] = nextList;
+        else delete obj[note.id];
+        await persistSettingsJson({
+            ...(state.settingsJson || DEFAULT_SETTINGS),
+            note_expiries: obj,
+        });
+        renderSidebar();
+    };
+
+    const statusPillLabel = (status) => {
+        if (status === "expired") return "Expired";
+        if (status === "soon") return "Expiring soon";
+        if (status === "upcoming") return "Upcoming";
+        return "OK";
+    };
+
+    const autoDetectedExpiries = !isMedia && currentTextContent
+        ? extractExpiriesFromText(currentTextContent)
+        : [];
+
+    const renderExpiries = () => {
+        expiryList.textContent = "";
+        const explicit = getNoteExpiriesMap().get(note.id) || [];
+        const explicitDates = new Set(explicit.map((it) => it.date));
+        const merged = [
+            ...explicit.map((it, idx) => ({ ...it, source: "explicit", explicitIdx: idx })),
+            ...autoDetectedExpiries
+                .filter((it) => !explicitDates.has(it.date))
+                .map((it) => ({ date: it.date, label: it.label || "Detected", source: "extracted", explicitIdx: -1 })),
+        ];
+
+        if (merged.length === 0) {
+            const empty = document.createElement("span");
+            empty.className = "muted small";
+            empty.textContent = "No expiry dates saved or detected.";
+            expiryList.appendChild(empty);
+            return;
+        }
+
+        for (const item of merged) {
+            const cls = classifyExpiry(item.date);
+            const row = document.createElement("div");
+            row.className = "expiry-row";
+            row.dataset.date = item.date;
+            row.dataset.source = item.source;
+
+            const info = document.createElement("div");
+            info.className = "expiry-row-info";
+
+            const dateSpan = document.createElement("span");
+            dateSpan.className = "expiry-row-date";
+            dateSpan.textContent = item.date;
+
+            const labelSpan = document.createElement("span");
+            labelSpan.className = "expiry-row-label";
+            labelSpan.textContent = item.source === "extracted" ? `${item.label} (detected)` : item.label;
+
+            info.append(dateSpan, labelSpan);
+
+            if (cls) {
+                const pill = document.createElement("span");
+                pill.className = `expiry-pill expiry-${cls.status}`;
+                pill.textContent = statusPillLabel(cls.status);
+                info.appendChild(pill);
+            }
+
+            const rowActions = document.createElement("div");
+            rowActions.className = "expiry-row-actions";
+
+            const icsBtn = document.createElement("button");
+            icsBtn.type = "button";
+            icsBtn.className = "btn btn-tonal btn-sm info-expiry-ics-btn";
+            icsBtn.textContent = "Calendar Reminder (.ics)";
+            icsBtn.addEventListener("click", () => {
+                openCalendarIcsAfter = {
+                    noteName: note.name,
+                    isoDate: item.date,
+                    label: item.label,
+                };
+                closeThisModal();
+            });
+            rowActions.appendChild(icsBtn);
+
+            if (item.source === "explicit" && !isOffline) {
+                const rmBtn = document.createElement("button");
+                rmBtn.type = "button";
+                rmBtn.className = "tag-chip-del info-expiry-del-btn";
+                rmBtn.setAttribute("aria-label", `Remove expiry ${item.date}`);
+                rmBtn.textContent = "×";
+                rmBtn.addEventListener("click", async () => {
+                    expiryError.textContent = "";
+                    rmBtn.disabled = true;
+                    try {
+                        const cur = getNoteExpiriesMap().get(note.id) || [];
+                        const updated = cur.filter((_, i) => i !== item.explicitIdx);
+                        await saveExpiriesForNote(updated);
+                        renderExpiries();
+                    } catch (err) {
+                        console.error(err);
+                        expiryError.textContent = "Could not remove expiry date.";
+                        rmBtn.disabled = false;
+                    }
+                });
+                rowActions.appendChild(rmBtn);
+            }
+
+            row.append(info, rowActions);
+            expiryList.appendChild(row);
+        }
+    };
+    renderExpiries();
+
+    const expiryForm = document.createElement("div");
+    expiryForm.className = "expiry-add-row";
+
+    const expiryDateInput = document.createElement("input");
+    expiryDateInput.id = "info-expiry-date";
+    expiryDateInput.type = "date";
+    expiryDateInput.className = "text-input";
+    expiryDateInput.setAttribute("aria-label", "Expiry date");
+    expiryDateInput.disabled = isOffline;
+
+    const expiryLabelInput = document.createElement("input");
+    expiryLabelInput.id = "info-expiry-label";
+    expiryLabelInput.type = "text";
+    expiryLabelInput.className = "text-input";
+    expiryLabelInput.maxLength = 48;
+    expiryLabelInput.autocomplete = "off";
+    expiryLabelInput.placeholder = isOffline ? "Online only" : "Label (optional)...";
+    expiryLabelInput.disabled = isOffline;
+
+    const addExpiryBtn = document.createElement("button");
+    addExpiryBtn.id = "btn-info-add-expiry";
+    addExpiryBtn.type = "button";
+    addExpiryBtn.className = "btn btn-tonal btn-sm";
+    addExpiryBtn.textContent = "Add";
+    addExpiryBtn.disabled = isOffline;
+
+    const handleAddExpiry = async () => {
+        if (state.mode === "offline") return;
+        expiryError.textContent = "";
+        const dateVal = expiryDateInput.value.trim();
+        if (!isValidIsoDate(dateVal)) {
+            expiryError.textContent = "Please choose a valid expiry date.";
+            return;
+        }
+        const labelVal = expiryLabelInput.value.trim().slice(0, 48) || "Expiry";
+        const existing = getNoteExpiriesMap().get(note.id) || [];
+        if (existing.some((it) => it.date === dateVal && it.label.toLowerCase() === labelVal.toLowerCase())) {
+            expiryError.textContent = "Expiry date already saved.";
+            return;
+        }
+        if (existing.length >= 20) {
+            expiryError.textContent = "Maximum 20 expiry dates per note.";
+            return;
+        }
+        addExpiryBtn.disabled = true;
+        expiryDateInput.disabled = true;
+        expiryLabelInput.disabled = true;
+        try {
+            await saveExpiriesForNote([...existing, { date: dateVal, label: labelVal }]);
+            expiryDateInput.value = "";
+            expiryLabelInput.value = "";
+            renderExpiries();
+        } catch (err) {
+            console.error(err);
+            expiryError.textContent = "Could not save expiry date.";
+        } finally {
+            addExpiryBtn.disabled = false;
+            expiryDateInput.disabled = false;
+            expiryLabelInput.disabled = false;
+        }
+    };
+
+    addExpiryBtn.addEventListener("click", handleAddExpiry);
+    expiryLabelInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            handleAddExpiry();
+        }
+    });
+
+    expiryForm.append(expiryDateInput, expiryLabelInput, addExpiryBtn);
+    expirySection.append(expiryForm, expiryError);
+    body.appendChild(expirySection);
+
     // Linked From (Backlinks) section — scans normal cached/decrypted notes in RAM (skips locked Sensitive Notes)
     const backlinksSection = document.createElement("div");
     backlinksSection.id = "info-backlinks-section";
@@ -4103,9 +4590,7 @@ async function openNoteInfoModal() {
                 btn.textContent = `↗ ${bl.name}`;
                 btn.addEventListener("click", () => {
                     jumpToNoteAfter = bl.name;
-                    const card = body.closest(".modal-card");
-                    const closeBtn = card && card.querySelector(".modal-actions .btn");
-                    if (closeBtn) closeBtn.click();
+                    closeThisModal();
                 });
                 backlinksList.appendChild(btn);
             }
@@ -4129,6 +4614,10 @@ async function openNoteInfoModal() {
         selectNoteByName(jumpToNoteAfter);
     } else if (openRevisionsAfter) {
         await openRevisionsModal(note);
+    } else if (openDeadDropAfter) {
+        await openDeadDropModal(note, currentTextContent);
+    } else if (openCalendarIcsAfter) {
+        await openCalendarIcsModal(openCalendarIcsAfter);
     }
 }
 
@@ -4238,11 +4727,113 @@ async function openRevisionPreviewModal(note, rev, revHtml) {
     metaLine.style.marginBottom = "10px";
     metaLine.textContent = `Saved ${formatDateTime(rev.modifiedTime)}`;
 
+    const tabs = document.createElement("div");
+    tabs.className = "rev-tabs";
+    tabs.setAttribute("role", "tablist");
+    tabs.setAttribute("aria-label", "Revision view mode");
+
+    const previewTab = document.createElement("button");
+    previewTab.id = "rev-tab-preview";
+    previewTab.type = "button";
+    previewTab.className = "rev-tab is-active";
+    previewTab.setAttribute("role", "tab");
+    previewTab.setAttribute("aria-selected", "true");
+    previewTab.textContent = "Preview";
+
+    const diffTab = document.createElement("button");
+    diffTab.id = "rev-tab-diff";
+    diffTab.type = "button";
+    diffTab.className = "rev-tab";
+    diffTab.setAttribute("role", "tab");
+    diffTab.setAttribute("aria-selected", "false");
+    diffTab.textContent = "Diff vs Current";
+
+    tabs.append(previewTab, diffTab);
+
     const preview = document.createElement("div");
+    preview.id = "revision-preview";
     preview.className = "revision-preview";
     preview.innerHTML = sanitizeHtml(revHtml);
 
-    body.append(metaLine, preview);
+    const diffPane = document.createElement("div");
+    diffPane.id = "revision-diff";
+    diffPane.className = "revision-diff";
+    diffPane.hidden = true;
+
+    const currentHtml = current && current.id === note.id ? readEditorContent() : "";
+    const diffResult = computeLineDiff(htmlToDiffLines(revHtml), htmlToDiffLines(currentHtml));
+
+    const summaryEl = document.createElement("div");
+    summaryEl.className = "diff-summary";
+    if (diffResult.added === 0 && diffResult.removed === 0) {
+        summaryEl.textContent = "No text differences compared to the current note.";
+    } else {
+        const addBadge = document.createElement("span");
+        addBadge.className = "diff-stat-add";
+        addBadge.textContent = `+${diffResult.added} added`;
+        const sep1 = document.createTextNode(" · ");
+        const delBadge = document.createElement("span");
+        delBadge.className = "diff-stat-del";
+        delBadge.textContent = `-${diffResult.removed} removed`;
+        const sep2 = document.createTextNode(" · ");
+        const sameBadge = document.createElement("span");
+        sameBadge.className = "muted";
+        sameBadge.textContent = `${diffResult.unchanged} unchanged`;
+        summaryEl.append(addBadge, sep1, delBadge, sep2, sameBadge);
+    }
+    diffPane.appendChild(summaryEl);
+
+    const linesEl = document.createElement("div");
+    linesEl.className = "diff-lines";
+    linesEl.setAttribute("role", "region");
+    linesEl.setAttribute("aria-label", "Line-by-line differences");
+
+    if (diffResult.lines.length === 0) {
+        const emptyRow = document.createElement("div");
+        emptyRow.className = "diff-empty muted small";
+        emptyRow.textContent = "Both versions are empty.";
+        linesEl.appendChild(emptyRow);
+    } else {
+        for (const item of diffResult.lines) {
+            const row = document.createElement("div");
+            row.className = `diff-line diff-line-${item.type}`;
+            row.dataset.diffType = item.type;
+
+            const oldNum = document.createElement("span");
+            oldNum.className = "diff-gutter";
+            oldNum.textContent = item.oldLine != null ? String(item.oldLine) : "";
+
+            const newNum = document.createElement("span");
+            newNum.className = "diff-gutter";
+            newNum.textContent = item.newLine != null ? String(item.newLine) : "";
+
+            const sign = document.createElement("span");
+            sign.className = "diff-sign";
+            sign.textContent = item.type === "add" ? "+" : item.type === "del" ? "-" : " ";
+
+            const text = document.createElement("span");
+            text.className = "diff-text";
+            text.textContent = item.text || " ";
+
+            row.append(oldNum, newNum, sign, text);
+            linesEl.appendChild(row);
+        }
+    }
+    diffPane.appendChild(linesEl);
+
+    const switchTab = (mode) => {
+        const isDiff = mode === "diff";
+        previewTab.classList.toggle("is-active", !isDiff);
+        previewTab.setAttribute("aria-selected", String(!isDiff));
+        diffTab.classList.toggle("is-active", isDiff);
+        diffTab.setAttribute("aria-selected", String(isDiff));
+        preview.hidden = isDiff;
+        diffPane.hidden = !isDiff;
+    };
+    previewTab.addEventListener("click", () => switchTab("preview"));
+    diffTab.addEventListener("click", () => switchTab("diff"));
+
+    body.append(metaLine, tabs, preview, diffPane);
 
     const choice = await buildModal({
         title: `Version Preview — ${note.name}`,
@@ -4254,7 +4845,10 @@ async function openRevisionPreviewModal(note, rev, revHtml) {
                 variant: "btn-tonal",
                 onClick: () => {
                     const plain = preview.innerText || preview.textContent || "";
-                    copySecretWithAutoClear(plain, { label: "Version copied", seconds: 30 });
+                    copySecretWithAutoClear(plain, {
+                        label: state.shoulderSurfing ? "Copied" : "Version copied",
+                        seconds: 30,
+                    });
                     return undefined;
                 },
             },
@@ -4331,6 +4925,7 @@ async function runRamContentSearch(query, onProgress) {
                     if (!isMediaType(parsed.meta)) {
                         const plain = htmlToPlainText(parsed.content);
                         notePlainTextCache.set(e.id, plain);
+                        if (state.ramNoteTexts) state.ramNoteTexts.set(e.id, parsed.content);
                         const hit = plain.toLowerCase().indexOf(qLower);
                         if (hit !== -1) {
                             const start = Math.max(0, hit - 36);
@@ -4410,6 +5005,16 @@ function renderSidebar() {
 
     const pinnedIds = getPinnedIds();
     const tagsById = getNoteTagsMap();
+    const vaultExpiries = collectVaultExpiries(entries, state.settingsJson, state.ramNoteTexts);
+    const expiringIds = new Set(
+        vaultExpiries.items
+            .filter((it) => it.status === "expired" || it.status === "soon")
+            .map((it) => it.noteId)
+    );
+    const expiringTotal = vaultExpiries.expired + vaultExpiries.soon;
+    if (sidebarExpiringOnly && expiringIds.size === 0) {
+        sidebarExpiringOnly = false;
+    }
 
     // Collect unique tags across current entries
     const tagSet = new Set();
@@ -4423,30 +5028,48 @@ function renderSidebar() {
     }
 
     tagsHost.textContent = "";
-    if (allTags.length === 0) {
+    if (allTags.length === 0 && expiringTotal === 0) {
         tagsHost.hidden = true;
     } else {
         tagsHost.hidden = false;
-        const makePill = (label, tagVal) => {
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "sidebar-tag-pill" + (sidebarActiveTag === tagVal ? " is-active" : "");
-            btn.dataset.tag = tagVal;
-            btn.textContent = label;
-            btn.addEventListener("click", () => {
-                sidebarActiveTag = sidebarActiveTag === tagVal ? "" : tagVal;
+        if (allTags.length > 0) {
+            const makePill = (label, tagVal) => {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "sidebar-tag-pill" + (!sidebarExpiringOnly && sidebarActiveTag === tagVal ? " is-active" : "");
+                btn.dataset.tag = tagVal;
+                btn.textContent = label;
+                btn.addEventListener("click", () => {
+                    sidebarExpiringOnly = false;
+                    sidebarActiveTag = sidebarActiveTag === tagVal ? "" : tagVal;
+                    renderSidebar();
+                });
+                return btn;
+            };
+            tagsHost.appendChild(makePill("All", ""));
+            for (const tag of allTags) {
+                tagsHost.appendChild(makePill(tag, tag));
+            }
+        }
+        if (expiringTotal > 0) {
+            const expBtn = document.createElement("button");
+            expBtn.id = "sidebar-expiry-chip";
+            expBtn.type = "button";
+            expBtn.className = "sidebar-tag-pill sidebar-expiry-chip" + (sidebarExpiringOnly ? " is-active" : "");
+            expBtn.setAttribute("aria-pressed", String(sidebarExpiringOnly));
+            expBtn.textContent = `⏰ Expiring Soon (${expiringTotal})`;
+            expBtn.addEventListener("click", () => {
+                sidebarExpiringOnly = !sidebarExpiringOnly;
+                if (sidebarExpiringOnly) sidebarActiveTag = "";
                 renderSidebar();
             });
-            return btn;
-        };
-        tagsHost.appendChild(makePill("All", ""));
-        for (const tag of allTags) {
-            tagsHost.appendChild(makePill(tag, tag));
+            tagsHost.appendChild(expBtn);
         }
     }
 
     const q = sidebarQuery.trim().toLowerCase();
     const filtered = entries.filter((e) => {
+        if (sidebarExpiringOnly && !expiringIds.has(e.id)) return false;
         if (sidebarActiveTag) {
             const tags = tagsById.get(e.id);
             if (!tags || !tags.includes(sidebarActiveTag)) return false;
@@ -4476,6 +5099,7 @@ function renderSidebar() {
         }
         for (const e of items) {
             const isActive = Boolean((current && current.id === e.id) || (!current && shownSelection === e.name));
+            const maskTitle = Boolean(state.shoulderSurfing && !isActive);
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "sidebar-item" + (isActive ? " is-active" : "");
@@ -4494,7 +5118,7 @@ function renderSidebar() {
             }
             const nameSpan = document.createElement("span");
             nameSpan.className = "sidebar-item-name";
-            nameSpan.textContent = e.name;
+            nameSpan.textContent = maskTitle ? "••••••" : e.name;
             titleRow.appendChild(nameSpan);
 
             if (isMarkedSensitive(e.meta)) {
@@ -4506,7 +5130,7 @@ function renderSidebar() {
             btn.appendChild(titleRow);
 
             const tags = tagsById.get(e.id);
-            if (tags && tags.length) {
+            if (tags && tags.length && !maskTitle) {
                 const tagWrap = document.createElement("div");
                 tagWrap.className = "sidebar-item-tags";
                 for (const t of tags) {
@@ -4555,6 +5179,17 @@ function bindLiveTotpWidget({ spec, codeEl, timerEl, copyBtn, intervalSet, copyL
     let lastStep = -1;
     let intervalId = null;
 
+    const paintCode = () => {
+        if (!codeEl.isConnected) return;
+        if (state.shoulderSurfing) {
+            codeEl.textContent = "••••••••";
+            delete codeEl.dataset.code;
+        } else if (latestCode) {
+            codeEl.textContent = latestCode;
+            codeEl.dataset.code = latestCode;
+        }
+    };
+
     const refresh = async () => {
         if (!codeEl.isConnected) {
             if (intervalId !== null) {
@@ -4583,11 +5218,12 @@ function bindLiveTotpWidget({ spec, codeEl, timerEl, copyBtn, intervalSet, copyL
                 });
                 if (!codeEl.isConnected) return;
                 latestCode = code;
-                codeEl.textContent = code;
-                codeEl.dataset.code = code;
+                paintCode();
             } catch (_) {
                 if (codeEl.isConnected) codeEl.textContent = "ERR";
             }
+        } else {
+            paintCode();
         }
     };
 
@@ -4609,7 +5245,10 @@ function bindLiveTotpWidget({ spec, codeEl, timerEl, copyBtn, intervalSet, copyL
                     return;
                 }
             }
-            copySecretWithAutoClear(code, { label: copyLabel || "2FA code copied", seconds: 30 });
+            copySecretWithAutoClear(code, {
+                label: state.shoulderSurfing ? "Copied" : (copyLabel || "2FA code copied"),
+                seconds: 30,
+            });
         });
     }
 
@@ -5146,6 +5785,7 @@ async function collectNormalNoteTextsForBacklinks({ excludeId = null, cacheOnly 
             if (isMediaType(parsed.meta)) continue;
             const plain = htmlToPlainText(parsed.content);
             notePlainTextCache.set(e.id, plain);
+            if (state.ramNoteTexts) state.ramNoteTexts.set(e.id, parsed.content);
             out.push({ id: e.id, name: e.name, text: plain });
         } catch (_) {
             /* skip unreadable note */
@@ -5211,6 +5851,7 @@ async function offerRenameBacklinkUpdates(oldName, newName, renamedId) {
                 await writeThroughUpsert(entry.id, entry.name, nextMeta, nextCipher);
                 entry.meta = nextMeta;
                 notePlainTextCache.set(entry.id, htmlToPlainText(nextHtml));
+                if (state.ramNoteTexts) state.ramNoteTexts.set(entry.id, nextHtml);
                 updatedCount++;
             } catch (err) {
                 console.error("Failed to update backlink in", entry.name, err);
@@ -5223,4 +5864,546 @@ async function offerRenameBacklinkUpdates(oldName, newName, renamedId) {
     }
 }
 
+// --- Phase 3 Wave 2: Shoulder-Surfing Mode (#16) -----------------------------
+function applyShoulderSurfingUi({ skipRebuild = false } = {}) {
+    const active = Boolean(state.shoulderSurfing);
+    if (active) {
+        document.documentElement.dataset.shoulderSurfing = "1";
+        clearSecretRevealTimers();
+    } else {
+        delete document.documentElement.dataset.shoulderSurfing;
+    }
 
+    const mainPage = document.querySelector(".main-page");
+    if (mainPage) mainPage.classList.toggle("is-shoulder-surfing", active);
+
+    const pill = document.getElementById("shoulder-surfing-pill");
+    if (pill) pill.hidden = !active;
+
+    const editor = document.getElementById("editor");
+    if (editor) {
+        editor.querySelectorAll(".note-totp-code").forEach((codeEl) => {
+            if (active) {
+                codeEl.textContent = "••••••••";
+                delete codeEl.dataset.code;
+            }
+        });
+    }
+
+    if (!skipRebuild) {
+        rebuildSelect(current ? current.name : shownSelection);
+        if (quickCopyOpen) openQuickCopyMode();
+    }
+}
+
+// --- Phase 3 Wave 2: 30-Day Encrypted Trash (#17) ----------------------------
+const TRASH_MS_PER_DAY = 86_400_000;
+
+async function autoPurgeExpiredTrash() {
+    if (state.mode !== "online" || !state.folders.manager) return;
+    const rawMap = state.settingsJson && state.settingsJson.trashed_notes && typeof state.settingsJson.trashed_notes === "object"
+        ? state.settingsJson.trashed_notes
+        : null;
+    // Never issue extra Drive requests when there is no known Trash activity.
+    if ((!rawMap || Object.keys(rawMap).length === 0) && !state.trashFolderId) return;
+
+    const trashId = state.trashFolderId || (state.trashFolderId = await findTrashFolder(state.folders.manager));
+    if (!trashId) {
+        if (rawMap && Object.keys(rawMap).length > 0) {
+            const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
+            delete nextSettings.trashed_notes;
+            await persistSettingsJson(nextSettings, { silent: true });
+        }
+        return;
+    }
+
+    const trashFiles = await listTrash(trashId);
+    const trashDays = resolveTrashDays(state.settingsJson);
+    const retentionMs = trashDays > 0 ? trashDays * TRASH_MS_PER_DAY : 0;
+    const now = Date.now();
+    const nextTrashed = { ...(rawMap || {}) };
+    const liveIds = new Set(trashFiles.map((f) => f.id));
+    let changed = false;
+
+    for (const id of Object.keys(nextTrashed)) {
+        if (!liveIds.has(id)) {
+            delete nextTrashed[id];
+            changed = true;
+        }
+    }
+
+    if (trashDays > 0) {
+        for (const f of trashFiles) {
+            const rec = nextTrashed[f.id];
+            const deletedIso = (rec && rec.deletedAt) || f.modifiedTime || null;
+            const deletedMs = deletedIso ? Date.parse(deletedIso) : NaN;
+            if (Number.isFinite(deletedMs) && (now - deletedMs) > retentionMs) {
+                try {
+                    await deleteFile(f.id);
+                    if (nextTrashed[f.id]) {
+                        delete nextTrashed[f.id];
+                        changed = true;
+                    }
+                } catch (err) {
+                    console.error("Could not auto-purge trashed file", f.id, err);
+                }
+            }
+        }
+    }
+
+    if (changed) {
+        await persistSettingsJson(
+            { ...(state.settingsJson || DEFAULT_SETTINGS), trashed_notes: nextTrashed },
+            { silent: true }
+        );
+    }
+}
+
+function resolveRestoredName(baseName) {
+    const existingLower = new Set(entries.map((e) => e.name.toLowerCase()));
+    if (!existingLower.has(baseName.toLowerCase())) return baseName;
+    const firstTry = `${baseName} (restored)`;
+    if (!existingLower.has(firstTry.toLowerCase())) return firstTry;
+    for (let i = 2; i < 1000; i++) {
+        const candidate = `${baseName} (restored ${i})`;
+        if (!existingLower.has(candidate.toLowerCase())) return candidate;
+    }
+    return `${baseName} (restored ${Date.now()})`;
+}
+
+async function openTrashModal() {
+    if (state.mode !== "online" || !state.folders.manager) {
+        await showAlert("Trash is only available while connected to Google Drive.", "Offline");
+        return;
+    }
+
+    let trashId = state.trashFolderId;
+    let trashFiles = [];
+    try {
+        await withStatus("Loading Trash...", async () => {
+            if (!trashId) {
+                trashId = await findTrashFolder(state.folders.manager);
+                if (trashId) state.trashFolderId = trashId;
+            }
+            if (trashId) {
+                trashFiles = await listTrash(trashId);
+            }
+        });
+    } catch (err) {
+        console.error(err);
+        await showAlert("Could not load Trash.", "Error");
+        return;
+    }
+
+    const trashDays = resolveTrashDays(state.settingsJson);
+    const body = document.createElement("div");
+    body.id = "trash-modal";
+    body.className = "trash-modal-body";
+
+    const intro = document.createElement("p");
+    intro.className = "muted small trash-intro";
+    intro.textContent = trashDays > 0
+        ? `Deleted notes stay encrypted in Trash for ${trashDays} days before permanent deletion.`
+        : "Encrypted Trash is currently turned off in Settings. Existing trashed items stay here until restored or deleted.";
+    body.appendChild(intro);
+
+    const listEl = document.createElement("div");
+    listEl.id = "trash-list";
+    listEl.className = "trash-list";
+    body.appendChild(listEl);
+
+    let emptyBtnEl = null;
+
+    const removeTrashedRecord = async (fileIds) => {
+        const cur = state.settingsJson && state.settingsJson.trashed_notes && typeof state.settingsJson.trashed_notes === "object"
+            ? { ...state.settingsJson.trashed_notes }
+            : {};
+        let changed = false;
+        for (const id of fileIds) {
+            if (Object.prototype.hasOwnProperty.call(cur, id)) {
+                delete cur[id];
+                changed = true;
+            }
+        }
+        if (changed) {
+            await persistSettingsJson({
+                ...(state.settingsJson || DEFAULT_SETTINGS),
+                trashed_notes: cur,
+            });
+        }
+    };
+
+    const paintList = () => {
+        listEl.textContent = "";
+        if (emptyBtnEl) emptyBtnEl.disabled = trashFiles.length === 0;
+
+        if (trashFiles.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "trash-empty muted small";
+            empty.textContent = "Trash is empty.";
+            listEl.appendChild(empty);
+            return;
+        }
+
+        const metaMap = (state.settingsJson && state.settingsJson.trashed_notes && typeof state.settingsJson.trashed_notes === "object")
+            ? state.settingsJson.trashed_notes
+            : {};
+
+        for (const f of trashFiles) {
+            const rec = metaMap[f.id] || null;
+            const displayName = (rec && rec.name) || f.name || "Untitled";
+            const isSens = Boolean((rec && rec.sensitive) || isMarkedSensitive(f.appProperties));
+            const deletedIso = (rec && rec.deletedAt) || f.modifiedTime || null;
+            const deletedMs = deletedIso ? Date.parse(deletedIso) : Date.now();
+
+            const row = document.createElement("div");
+            row.className = "trash-row";
+            row.dataset.fileId = f.id;
+            row.dataset.noteName = displayName;
+
+            const info = document.createElement("div");
+            info.className = "trash-row-info";
+
+            const titleEl = document.createElement("div");
+            titleEl.className = "trash-row-title";
+            titleEl.textContent = `${displayName}${isSens ? " \u{1F512}" : ""}`;
+
+            const subEl = document.createElement("div");
+            subEl.className = "trash-row-sub muted small";
+            subEl.textContent = deletedIso ? `Deleted ${formatDateTime(deletedIso)}` : "Deleted";
+
+            if (trashDays > 0 && Number.isFinite(deletedMs)) {
+                const daysLeft = Math.max(0, Math.ceil((deletedMs + trashDays * TRASH_MS_PER_DAY - Date.now()) / TRASH_MS_PER_DAY));
+                const badge = document.createElement("span");
+                badge.className = "trash-days-badge";
+                badge.textContent = `${daysLeft}d left`;
+                subEl.append(" ", badge);
+            }
+
+            info.append(titleEl, subEl);
+
+            const actions = document.createElement("div");
+            actions.className = "trash-row-actions";
+
+            const restoreBtn = document.createElement("button");
+            restoreBtn.type = "button";
+            restoreBtn.className = "btn btn-tonal btn-sm trash-restore-btn";
+            restoreBtn.textContent = "Restore";
+            restoreBtn.addEventListener("click", async () => {
+                restoreBtn.disabled = true;
+                delBtn.disabled = true;
+                try {
+                    const restoredName = resolveRestoredName(displayName);
+                    const patchMeta = restoredName !== f.name ? { name: restoredName } : null;
+                    await withStatus("Restoring...", async () => {
+                        await moveFile(f.id, state.folders.entries, trashId, patchMeta);
+                    });
+                    await removeTrashedRecord([f.id]);
+                    const restoredMeta = f.appProperties || null;
+                    entries.push({ id: f.id, name: restoredName, meta: restoredMeta });
+                    sortEntries();
+                    rebuildSelect(current ? current.name : "");
+                    updateButtons();
+                    if (state.trustedDevice) {
+                        try {
+                            const cipher = await downloadText(f.id);
+                            await writeThroughUpsert(f.id, restoredName, restoredMeta || {}, cipher);
+                        } catch (_) {}
+                    }
+                    trashFiles = trashFiles.filter((x) => x.id !== f.id);
+                    paintList();
+                    await flashStatus(`Restored "${restoredName}"`, 1300);
+                } catch (err) {
+                    console.error(err);
+                    await showAlert("Could not restore this note.", "Error");
+                    restoreBtn.disabled = false;
+                    delBtn.disabled = false;
+                }
+            });
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-danger btn-sm trash-delete-btn";
+            delBtn.textContent = "Delete Forever";
+            delBtn.addEventListener("click", async () => {
+                const ok = await showConfirm(
+                    `Permanently delete "${displayName}"? This cannot be undone.`,
+                    "Delete forever"
+                );
+                if (!ok) return;
+                restoreBtn.disabled = true;
+                delBtn.disabled = true;
+                try {
+                    await withStatus("Deleting...", () => deleteFile(f.id));
+                    await removeTrashedRecord([f.id]);
+                    trashFiles = trashFiles.filter((x) => x.id !== f.id);
+                    paintList();
+                    await flashStatus("Deleted permanently", 1100);
+                } catch (err) {
+                    console.error(err);
+                    await showAlert("Could not permanently delete this note.", "Error");
+                    restoreBtn.disabled = false;
+                    delBtn.disabled = false;
+                }
+            });
+
+            actions.append(restoreBtn, delBtn);
+            row.append(info, actions);
+            listEl.appendChild(row);
+        }
+    };
+
+    const modalPromise = buildModal({
+        title: "Trash",
+        body,
+        buttons: [
+            {
+                label: "Empty Trash",
+                variant: "btn-danger",
+                onClick: async () => {
+                    if (trashFiles.length === 0) return undefined;
+                    const ok = await showConfirm(
+                        `Permanently delete all ${trashFiles.length} item${trashFiles.length === 1 ? "" : "s"} in Trash? This cannot be undone.`,
+                        "Empty Trash"
+                    );
+                    if (!ok) return undefined;
+                    if (emptyBtnEl) emptyBtnEl.disabled = true;
+                    const idsToRemove = [];
+                    try {
+                        await withStatus("Emptying Trash...", async () => {
+                            for (const f of trashFiles) {
+                                await deleteFile(f.id);
+                                idsToRemove.push(f.id);
+                            }
+                        });
+                        const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
+                        delete nextSettings.trashed_notes;
+                        await persistSettingsJson(nextSettings);
+                        trashFiles = [];
+                        paintList();
+                        await flashStatus("Trash emptied", 1100);
+                    } catch (err) {
+                        console.error(err);
+                        if (idsToRemove.length > 0) {
+                            await removeTrashedRecord(idsToRemove).catch(() => {});
+                            trashFiles = trashFiles.filter((x) => !idsToRemove.includes(x.id));
+                            paintList();
+                        }
+                        await showAlert("Could not empty all items from Trash.", "Error");
+                    }
+                    return undefined;
+                },
+            },
+            { label: "Close", value: true, primary: true, variant: "btn-filled", isCancel: true },
+        ],
+    });
+
+    const card = body.closest(".modal-card");
+    const actionBtns = card ? card.querySelectorAll(".modal-actions .btn") : [];
+    if (actionBtns[0]) {
+        actionBtns[0].id = "btn-empty-trash";
+        emptyBtnEl = actionBtns[0];
+    }
+    paintList();
+
+    await modalPromise;
+}
+
+// --- Phase 3 Wave 2: Safe Calendar .ics Export (#4) & Dead Drop (#9) ---------
+function triggerTextDownload(filename, content, mimeType) {
+    createScopedSuspension(10_000, 1000);
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function openCalendarIcsModal({ noteName, isoDate, label = "" }) {
+    if (!isValidIsoDate(isoDate)) return;
+
+    const body = document.createElement("div");
+    body.id = "ics-export-modal";
+    body.className = "modal-text ics-export-body";
+
+    const notice = document.createElement("p");
+    notice.className = "muted small";
+    notice.textContent = "Zero secrets included — only the reminder title and date below are written to the .ics calendar file. No note contents, passwords, or ID numbers are ever exported.";
+    body.appendChild(notice);
+
+    const dateInfo = document.createElement("p");
+    dateInfo.className = "small";
+    dateInfo.style.margin = "8px 0 12px";
+    dateInfo.textContent = label ? `Date: ${isoDate} (${label})` : `Date: ${isoDate}`;
+    body.appendChild(dateInfo);
+
+    const titleLbl = document.createElement("label");
+    titleLbl.className = "field-label";
+    titleLbl.setAttribute("for", "ics-title-input");
+    titleLbl.textContent = "Calendar event title (generic)";
+    const titleInput = document.createElement("input");
+    titleInput.id = "ics-title-input";
+    titleInput.type = "text";
+    titleInput.className = "text-input";
+    titleInput.maxLength = 120;
+    titleInput.value = `Renew ${noteName}`;
+
+    const alarmLbl = document.createElement("label");
+    alarmLbl.className = "field-label";
+    alarmLbl.setAttribute("for", "ics-alarm-days");
+    alarmLbl.style.marginTop = "10px";
+    alarmLbl.textContent = "Reminder alert";
+    const alarmSel = document.createElement("select");
+    alarmSel.id = "ics-alarm-days";
+    alarmSel.className = "select-input";
+    for (const [val, txt] of [
+        ["0", "On the day"],
+        ["1", "1 day before"],
+        ["7", "7 days before (default)"],
+        ["14", "14 days before"],
+        ["30", "30 days before"],
+    ]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = txt;
+        if (val === "7") opt.selected = true;
+        alarmSel.appendChild(opt);
+    }
+
+    body.append(titleLbl, titleInput, alarmLbl, alarmSel);
+
+    const modalPromise = buildModal({
+        title: "Calendar Reminder (.ics)",
+        body,
+        buttons: [
+            { label: "Cancel", value: null, variant: "btn-tonal", isCancel: true },
+            {
+                label: "Download .ics",
+                primary: true,
+                variant: "btn-filled",
+                onClick: () => ({
+                    title: titleInput.value.trim() || `Renew ${noteName}`,
+                    alarmDaysBefore: Number(alarmSel.value),
+                }),
+            },
+        ],
+    });
+    const card = body.closest(".modal-card");
+    const actionBtns = card ? card.querySelectorAll(".modal-actions .btn") : [];
+    if (actionBtns[1]) actionBtns[1].id = "btn-download-ics";
+
+    const result = await modalPromise;
+    if (!result) return;
+
+    const ics = buildSafeCalendarIcs({
+        title: result.title,
+        isoDate,
+        alarmDaysBefore: result.alarmDaysBefore,
+    });
+    const safeBase = sanitizeName(result.title) || "reminder";
+    triggerTextDownload(`${safeBase}-${isoDate}.ics`, ics, "text/calendar;charset=utf-8");
+    await flashStatus("Calendar reminder downloaded", 1300);
+}
+
+async function openDeadDropModal(note, noteContent) {
+    if (!note) return;
+
+    const body = document.createElement("div");
+    body.id = "dead-drop-modal";
+    body.className = "modal-text dead-drop-body";
+
+    const warn = document.createElement("p");
+    warn.className = "muted small";
+    warn.textContent = "Export a standalone offline .html copy encrypted with a separate one-time passphrase. Never use your Master Password — share the passphrase through a separate channel.";
+    body.appendChild(warn);
+
+    const p1Lbl = document.createElement("label");
+    p1Lbl.className = "field-label";
+    p1Lbl.setAttribute("for", "dd-passphrase");
+    p1Lbl.style.marginTop = "10px";
+    p1Lbl.textContent = "One-time passphrase (min 8 characters)";
+    const p1Input = document.createElement("input");
+    p1Input.id = "dd-passphrase";
+    p1Input.type = "password";
+    p1Input.className = "text-input";
+    p1Input.autocomplete = "new-password";
+    p1Input.placeholder = "Enter a separate one-time passphrase";
+
+    const p2Lbl = document.createElement("label");
+    p2Lbl.className = "field-label";
+    p2Lbl.setAttribute("for", "dd-passphrase-confirm");
+    p2Lbl.style.marginTop = "10px";
+    p2Lbl.textContent = "Confirm one-time passphrase";
+    const p2Input = document.createElement("input");
+    p2Input.id = "dd-passphrase-confirm";
+    p2Input.type = "password";
+    p2Input.className = "text-input";
+    p2Input.autocomplete = "new-password";
+    p2Input.placeholder = "Re-enter the one-time passphrase";
+
+    const errEl = document.createElement("div");
+    errEl.id = "dd-error";
+    errEl.className = "inline-error";
+
+    body.append(p1Lbl, p1Input, p2Lbl, p2Input, errEl);
+
+    const modalPromise = buildModal({
+        title: `Share Encrypted Copy — ${note.name}`,
+        body,
+        buttons: [
+            { label: "Cancel", value: null, variant: "btn-tonal", isCancel: true },
+            {
+                label: "Download Encrypted .html",
+                primary: true,
+                variant: "btn-filled",
+                onClick: () => {
+                    errEl.textContent = "";
+                    const p1 = p1Input.value;
+                    const p2 = p2Input.value;
+                    const check = validateDeadDropPassphrase(p1);
+                    if (!check.ok) {
+                        errEl.textContent = check.reason;
+                        p1Input.focus();
+                        return undefined;
+                    }
+                    if (p1 !== p2) {
+                        errEl.textContent = "Passphrases do not match.";
+                        p2Input.focus();
+                        return undefined;
+                    }
+                    p1Input.value = "";
+                    p2Input.value = "";
+                    return p1;
+                },
+            },
+        ],
+    });
+
+    const card = body.closest(".modal-card");
+    const actionBtns = card ? card.querySelectorAll(".modal-actions .btn") : [];
+    if (actionBtns[1]) actionBtns[1].id = "btn-dd-download";
+    setTimeout(() => p1Input.focus(), 0);
+
+    const passphrase = await modalPromise;
+    if (!passphrase) return;
+
+    try {
+        const created = await withStatus("Encrypting offline copy...", () =>
+            createDeadDropFile({
+                title: note.name,
+                noteHtmlOrText: typeof noteContent === "string" ? noteContent : "",
+                passphrase,
+            })
+        );
+        const downloadName = `${created.filename.replace(/-deaddrop\.html$/i, "")}-encrypted.html`;
+        triggerTextDownload(downloadName, created.html, "text/html;charset=utf-8");
+        await flashStatus("Encrypted copy downloaded", 1400);
+    } catch (err) {
+        console.error("Failed to create encrypted Dead Drop copy", err);
+        await showAlert(err?.message || "Could not create the encrypted copy.", "Error");
+    }
+}

@@ -106,8 +106,14 @@ const WASM_PROBE = `
     ok((await page.textContent("#editor")).includes("extra"), "New with unsaved edits offers to save, and Save saves");
     await page.selectOption("#file-select", "notes.txt"); await status();
     await page.click("#tb-delete");
-    await clickModal(page, "cannot be undone", "OK"); await status();
-    ok(![...drive.values()].some((f) => f.name === "notes.txt"), "delete");
+    await clickModal(page, "Move", "OK"); await status();
+    {
+        const entriesFolder = [...drive.values()].find((f) => f.name === "Entries");
+        const trashFolder = [...drive.values()].find((f) => f.name === "Trash");
+        const inEntries = [...drive.values()].some((f) => f.name === "notes.txt" && (f.parents || []).includes(entriesFolder.id));
+        const inTrash = trashFolder && [...drive.values()].some((f) => f.name === "notes.txt" && (f.parents || []).includes(trashFolder.id));
+        ok(!inEntries && !!inTrash, "delete moves note from Entries to Trash");
+    }
 
     console.log("C2. Save prompt when switching notes from the dropdown");
     const editorText = () => page.textContent("#editor");

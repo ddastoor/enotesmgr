@@ -1059,6 +1059,31 @@ async function driveUpdate(id, content, appProperties, token) {
     if (!r.ok) throw new Error(`Drive did not save it (${r.status})`);
 }
 
+// Create a subfolder in Drive (e.g. Trash when restoring trashed notes during -m rotate).
+async function driveCreateFolder(name, parentId, token) {
+    const r = await fetch(`${DRIVE}/files?fields=id,name`, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+        body: JSON.stringify({ name, mimeType: FOLDER_MIME, parents: [parentId] }),
+    });
+    if (r.status === 401) throw new Error("Drive rejected the export token (expired or invalid).");
+    if (!r.ok) throw new Error(`Drive did not create folder '${name}' (${r.status})`);
+    return r.json();
+}
+
+// Look up an optional subfolder (e.g. Trash) without delaying when absent.
+async function pickOptionalSubfolder(name, managerId, token) {
+    const found = await findChildren(name, managerId, token, true);
+    if (!found.length) return null;
+    if (found.length === 1) return found[0];
+    let best = found[0], bestCount = -1;
+    for (const f of found) {
+        const n = (await listChildren(f.id, token)).length;
+        if (n > bestCount) { best = f; bestCount = n; }
+    }
+    return best;
+}
+
 // An account as a rotation sees it. { account, setUp: false } if it has no eNotesMgr data; otherwise its data
 // (found like every online mode) plus what the wipe would delete: the tree in use and any other, EMPTY,
 // 'eNotes Manager' trees. Anything else that holds files - another tree with files in it, a 2nd Entries
@@ -1072,13 +1097,15 @@ async function rotationAccount(token) {
     const configFolder = await pickSubfolder("Config", manager.id, token);
     const entriesFolder = await pickSubfolder("Entries", manager.id, token);
     const recoveryFolder = await pickSubfolder("Recovery", manager.id, token);
+    const trashFolder = await pickOptionalSubfolder("Trash", manager.id, token);
     const configFiles = configFolder ? await findAllConfirmed("config.json", configFolder.id, token, false) : [];
     if (!configFolder || !entriesFolder || !configFiles.length) {
         throw new Error(`${account}'s eNotesMgr data is incomplete (no Entries folder or config.json): unlock the app once with this account (a recovery code restores config.json).`);
     }
     const existing = await listChildren(entriesFolder.id, token);
+    const trashed = trashFolder ? (await listChildren(trashFolder.id, token)).filter((f) => f.mimeType !== FOLDER_MIME) : [];
     const files = await treeFiles(manager.id, token);
-    const known = new Set([entriesFolder.id, configFolder.id, recoveryFolder && recoveryFolder.id].filter(Boolean));
+    const known = new Set([entriesFolder.id, configFolder.id, recoveryFolder && recoveryFolder.id, trashFolder && trashFolder.id].filter(Boolean));
     const unexpected = files.filter((f) => !known.has(f.parent)).map((f) => `'${f.name}' (in another folder of your eNotesMgr data)`);
     const emptyOthers = [];
     for (const m of managers.filter((x) => x.id !== manager.id)) {
@@ -1086,7 +1113,7 @@ async function rotationAccount(token) {
         if (inside.length) unexpected.push(`${inside.length} file(s) in a second 'eNotes Manager' folder`);
         else emptyOthers.push(m);
     }
-    return { account, setUp: true, manager, configFolder, entriesFolder, configFiles, existing, files, emptyOthers, unexpected };
+    return { account, setUp: true, manager, configFolder, entriesFolder, trashFolder, configFiles, existing, trashed, files, emptyOthers, unexpected };
 }
 
 // The account's settings (settings.json, opened with the file password). -> { settings } or { settings: null, why }
@@ -1105,7 +1132,7 @@ async function readAccountSettings(acc, filePassword, token) {
 const sameRec = (a, b) => a.name === b.name && a.content === b.content && sameProps(a.appProperties, b.appProperties) && !a.appProperties === !b.appProperties;
 
 // Read everything back from the rotation folder with the master password and compare it with what was saved.
-function checkSaved(dir, master, recs, settings) {
+function checkSaved(dir, master, recs, settings, trashRecs = []) {
     const tdir = join(dir, "transfer");
     const onDisk = readdirSync(tdir).sort();
     if (onDisk.length !== recs.length) throw new Error(`the transfer folder holds ${onDisk.length} file(s), not ${recs.length}`);
@@ -1113,6 +1140,16 @@ function checkSaved(dir, master, recs, settings) {
         let back;
         try { back = readTransferFile(join(tdir, file), master); } catch { throw new Error(`${file} does not open again`); }
         if (!sameRec(back, rec)) throw new Error(`${file} does not hold its note exactly`);
+    }
+    if (trashRecs.length) {
+        const trashDir = join(dir, "trash");
+        const trashOnDisk = readdirSync(trashDir).sort();
+        if (trashOnDisk.length !== trashRecs.length) throw new Error(`the trash folder holds ${trashOnDisk.length} file(s), not ${trashRecs.length}`);
+        for (const { file, rec } of trashRecs) {
+            let back;
+            try { back = readTransferFile(join(trashDir, file), master); } catch { throw new Error(`trash/${file} does not open again`); }
+            if (!sameRec(back, rec)) throw new Error(`trash/${file} does not hold its trashed note exactly`);
+        }
     }
     if (settings && JSON.stringify(readSettingsFile(join(dir, SETTINGS_FILE), master)) !== JSON.stringify(settings)) {
         throw new Error("the settings file does not hold the settings exactly");
@@ -1131,6 +1168,18 @@ function loadRotationFolder(dir, state, master) {
         }
     }
     if (recs.length !== state.notes) throw new Error(`'${tdir}' holds ${recs.length} note(s), but ${state.notes} were saved: it is not complete. Your backup in '${join(dir, "backup")}' is untouched.`);
+    const expectedTrashed = state.trashed || 0;
+    const trashRecs = [];
+    if (expectedTrashed > 0) {
+        const trashDir = join(dir, "trash");
+        const trashFiles = isDir(trashDir) ? readdirSync(trashDir).sort() : [];
+        for (const f of trashFiles) {
+            try { trashRecs.push(readTransferFile(join(trashDir, f), master)); } catch {
+                throw new Error(`'${join(trashDir, f)}' does not open with that password. Use the master password the account had when the rotation started.`);
+            }
+        }
+        if (trashRecs.length !== expectedTrashed) throw new Error(`'${trashDir}' holds ${trashRecs.length} trashed note(s), but ${expectedTrashed} were saved: it is not complete. Your backup in '${join(dir, "backup")}' is untouched.`);
+    }
     let settings = null;
     if (state.settings) {
         try { settings = readSettingsFile(join(dir, SETTINGS_FILE), master); } catch {
@@ -1143,7 +1192,7 @@ function loadRotationFolder(dir, state, master) {
     for (const f of isDir(cdir) ? readdirSync(cdir).filter((x) => x.startsWith("config")) : []) {
         try { const fp = JSON.parse(decryptData(readFileSync(join(cdir, f), "utf8"), master)).file_password; if (fp) oldKeys.add(fp); } catch { /* another password's copy */ }
     }
-    return { recs, settings, oldKeys };
+    return { recs, trashRecs, settings, oldKeys };
 }
 
 function stopAfterWipe(dir, why) {
@@ -1170,8 +1219,8 @@ async function confirmWipe(account) {
     return answer === wipePhrase(account);
 }
 
-// After the wipe: the user sets the account up again in the app; put the notes and the settings back.
-async function finishRotation(dir, state, master, oldKeys, recs, settings) {
+// After the wipe: the user sets the account up again in the app; put the notes, trashed notes, and settings back.
+async function finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs = []) {
     console.log(`\nNow, in the app (in your browser):` +
         `\n  1. Log out (or reload the page) and log in again with the same Google account, ${state.account}.` +
         "\n  2. It asks you to set eNotesMgr up: choose your master password (the same one or a new one)." +
@@ -1204,10 +1253,10 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings) {
         if (acc.unexpected.length) throw new Error(`it also holds data that is not in the saved copy (${acc.unexpected.join("; ")}), so it is not deleted.`);
         if (!(await confirmWipe(state.account))) return stopAfterWipe(dir, "not deleted");
         await wipeAccount(acc, token, dir, state);
-        return finishRotation(dir, state, master, oldKeys, recs, settings);
+        return finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs);
     }
     const newMaster = await promptHidden(`Master password you chose when setting ${state.account} up again (hidden): `);
-    const filePassword = await pickFilePassword(acc.configFiles, acc.existing, token, { master: newMaster });
+    const filePassword = await pickFilePassword(acc.configFiles, acc.existing.length ? acc.existing : acc.trashed, token, { master: newMaster });
     if (oldKeys.has(filePassword)) {
         throw new Error(`${state.account} still has the same file password as before the rotation. Set it up again in the app (that makes a new one), then run -m rotate here again.`);
     }
@@ -1215,6 +1264,28 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings) {
     console.log(`\nPutting your ${recs.length} note(s) back into ${state.account}, under the new file password...`);
     const added = await addTransferNotes({ recs, token, account: acc.account, entriesFolder: acc.entriesFolder, existing: acc.existing, filePassword, ask: false, exactNames: true });
     if (added.failed.length) return stopAfterWipe(dir, `${added.failed.length} note(s) could not be put back: ${added.failed.join(", ")}`);
+    let targetTrashFolder = acc.trashFolder || null;
+    if (trashRecs.length) {
+        if (!targetTrashFolder) {
+            try {
+                targetTrashFolder = await driveCreateFolder("Trash", acc.manager.id, token);
+            } catch (err) {
+                return stopAfterWipe(dir, `the Trash folder could not be created: ${err.message}`);
+            }
+        }
+        console.log(`Putting your ${trashRecs.length} trashed note(s) back into Trash, under the new file password...`);
+        const addedTrash = await addTransferNotes({
+            recs: trashRecs,
+            token,
+            account: acc.account,
+            entriesFolder: targetTrashFolder,
+            existing: acc.trashed || [],
+            filePassword,
+            ask: false,
+            exactNames: true,
+        });
+        if (addedTrash.failed.length) return stopAfterWipe(dir, `${addedTrash.failed.length} trashed note(s) could not be put back: ${addedTrash.failed.join(", ")}`);
+    }
     if (settings) {
         const cipher = encryptVerified(JSON.stringify(settings), filePassword);
         const found = await findAllConfirmed("settings.json", acc.configFolder.id, token, false);
@@ -1227,7 +1298,7 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings) {
         console.log("  settings put back (theme, session timeout)");
     }
 
-    // Check it all in Drive: every note there exactly, opening with the new file password; the settings too.
+    // Check it all in Drive: every note (and any trashed notes) there exactly, opening with the new file password; the settings too.
     console.log("Checking every note in Google Drive...");
     const now = await listChildren(acc.entriesFolder.id, token);
     const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1243,6 +1314,21 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings) {
         }
     }
     if (exact !== recs.length) return stopAfterWipe(dir, `only ${exact} of ${recs.length} note(s) are back exactly`);
+    if (trashRecs.length) {
+        const nowTrash = (await listChildren(targetTrashFolder.id, token)).filter((f) => f.mimeType !== FOLDER_MIME);
+        let exactTrash = 0;
+        const countedTrash = new Set();
+        for (const rec of trashRecs) {
+            const ext = extname(rec.name), stem = rec.name.slice(0, rec.name.length - ext.length);
+            const copy = new RegExp(`^${esc(stem)} \\(\\d+\\)${esc(ext)}$`);
+            for (const e of nowTrash.filter((x) => (x.name === rec.name || copy.test(x.name)) && !countedTrash.has(x.id))) {
+                let c = null;
+                try { c = decryptData(await downloadText(e.id, token), filePassword); } catch { /* not this one */ }
+                if (c === rec.content && sameProps(e.appProperties, rec.appProperties)) { exactTrash++; countedTrash.add(e.id); break; }
+            }
+        }
+        if (exactTrash !== trashRecs.length) return stopAfterWipe(dir, `only ${exactTrash} of ${trashRecs.length} trashed note(s) are back in Trash exactly`);
+    }
     if (settings) {
         let back = null;
         for (const f of await findAllConfirmed("settings.json", acc.configFolder.id, token, false)) {
@@ -1255,6 +1341,7 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings) {
     console.log(`\nRotation finished for ${state.account}:` +
         "\n  - its file password is NEW: the old one opens nothing there any more" +
         `\n  - all ${recs.length} note(s) are back, exactly as they were` +
+        (trashRecs.length ? `\n  - all ${trashRecs.length} trashed note(s) are back in Trash under the new file password` : "") +
         (settings ? "\n  - your settings are back" : "\n  - settings: the app's defaults (none were carried over)") +
         "\n  - your recovery codes are the NEW ones the app gave you; the old codes no longer work" +
         `\nThe backup and the saved notes are in '${join(process.cwd(), dir)}', locked with the master password of before the rotation:` +
@@ -1264,9 +1351,9 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings) {
 async function resumeRotation({ dir, state }) {
     console.log(`Continuing the rotation of ${state.account} in '${dir}' (it stopped after deleting the account's data).`);
     const master = await promptHidden("Master password the notes were saved with (the one the account had when the rotation started) (hidden): ");
-    const { recs, settings, oldKeys } = loadRotationFolder(dir, state, master);
-    console.log(`  ${recs.length} note(s)` + (settings ? " and your settings" : "") + " are ready to be put back.");
-    return finishSafely(dir, state, master, oldKeys, recs, settings);
+    const { recs, trashRecs, settings, oldKeys } = loadRotationFolder(dir, state, master);
+    console.log(`  ${recs.length} note(s)` + (trashRecs.length ? `, ${trashRecs.length} trashed note(s)` : "") + (settings ? " and your settings" : "") + " are ready to be put back.");
+    return finishSafely(dir, state, master, oldKeys, recs, settings, trashRecs);
 }
 
 async function runRotate() {
@@ -1291,9 +1378,9 @@ async function runRotate() {
         throw new Error(`${acc.account} has no eNotesMgr data yet: open the app once with this account and set it up first. ` +
             "(If a rotation stopped after deleting the data, run -m rotate in the folder that holds its 'eNotes Manager Rotation_<date>' folder.) Nothing was done.");
     }
-    console.log(`Rotating the file password of ${acc.account} (${acc.existing.length} note(s)).`);
+    console.log(`Rotating the file password of ${acc.account} (${acc.existing.length} note(s)` + (acc.trashed.length ? `, ${acc.trashed.length} trashed` : "") + ").");
     const master = await promptHidden(`Master password of ${acc.account} (hidden): `);
-    const oldFilePassword = await pickFilePassword(acc.configFiles, acc.existing, token, { master });
+    const oldFilePassword = await pickFilePassword(acc.configFiles, acc.existing.length ? acc.existing : acc.trashed, token, { master });
     if (acc.unexpected.length) {
         throw new Error(`${acc.account}'s eNotesMgr data also holds ${acc.unexpected.join("; ")} - data the rotation would not carry over. ` +
             "It stops here to keep it safe. Nothing was done.");
@@ -1302,27 +1389,46 @@ async function runRotate() {
 
     const dir = rotationDirName();
     try { mkdirSync(dir, { mode: DIR_MODE }); } catch (err) { throw err.code === "EEXIST" ? rotationDirTaken(dir) : err; }
-    const state = { format: ROTATION_FORMAT, version: 1, account: acc.account, phase: "saving", started: new Date().toISOString(), notes: acc.existing.length, settings: !!settings };
+    const state = {
+        format: ROTATION_FORMAT,
+        version: 1,
+        account: acc.account,
+        phase: "saving",
+        started: new Date().toISOString(),
+        notes: acc.existing.length,
+        ...(acc.trashed.length ? { trashed: acc.trashed.length } : {}),
+        settings: !!settings,
+    };
     writeRotationState(dir, state);
     console.log("Rotation folder: " + join(process.cwd(), dir));
-    let recs;
+    let recs, trashRecs = [];
     try {
         console.log(`\n1. Backing up the eNotesMgr data of ${acc.account}, still encrypted...`);
         const n = await replicateTreeLocal(acc.manager.id, join(dir, "backup"), token);
         if (n !== acc.files.length) throw new Error(`the backup holds ${n} file(s), not ${acc.files.length}`);
         console.log(`   ${n} file(s) backed up into '${join(dir, "backup")}'.`);
 
-        console.log(`2. Saving every note${settings ? " and your settings" : ""}, locked with your master password...`);
+        console.log(`2. Saving every note${acc.trashed.length ? " (including trashed)" : ""}${settings ? " and your settings" : ""}, locked with your master password...`);
         mkdirSync(join(dir, "transfer"), { mode: DIR_MODE });
         const ex = await exportNotes(join(dir, "transfer"), acc.existing, token, oldFilePassword, master);
         if (ex.failed.length) throw new Error(`${ex.failed.length} note(s) could not be read (${ex.failed.join(", ")}), so they could not be saved`);
+        let exTrash = { done: 0, sensitive: 0, failed: [], recs: [] };
+        if (acc.trashed.length) {
+            mkdirSync(join(dir, "trash"), { mode: DIR_MODE });
+            exTrash = await exportNotes(join(dir, "trash"), acc.trashed, token, oldFilePassword, master);
+            if (exTrash.failed.length) throw new Error(`${exTrash.failed.length} trashed note(s) could not be read (${exTrash.failed.join(", ")}), so they could not be saved`);
+        }
         if (settings) writeSettingsFile(join(dir, SETTINGS_FILE), settings, master);
         else console.log(`   (settings: ${why} - after the rotation they are the app's defaults)`);
         console.log(`   ${ex.done} note(s)` + (ex.sensitive ? ` (${ex.sensitive} sensitive)` : "") + ` saved into '${join(dir, "transfer")}'.`);
+        if (acc.trashed.length) {
+            console.log(`   ${exTrash.done} trashed note(s)` + (exTrash.sensitive ? ` (${exTrash.sensitive} sensitive)` : "") + ` saved into '${join(dir, "trash")}'.`);
+        }
 
         console.log("3. Checking: reading everything back...");
-        checkSaved(dir, master, ex.recs, settings);
+        checkSaved(dir, master, ex.recs, settings, exTrash.recs);
         recs = ex.recs.map((x) => x.rec);
+        trashRecs = exTrash.recs.map((x) => x.rec);
         console.log("   Every note" + (settings ? " and the settings" : "") + " opens again, exactly as saved.");
     } catch (err) {
         state.phase = "stopped";
@@ -1332,7 +1438,8 @@ async function runRotate() {
     state.phase = "saved";
     writeRotationState(dir, state);
 
-    console.log(`\n4. Everything is saved and checked. Next, the eNotesMgr data of ${acc.account} - all ${acc.existing.length} note(s),` +
+    console.log(`\n4. Everything is saved and checked. Next, the eNotesMgr data of ${acc.account} - all ${acc.existing.length} note(s)` +
+        (acc.trashed.length ? ` (and ${acc.trashed.length} trashed note(s))` : "") + "," +
         "\n   the settings, the file password and the recovery codes - is DELETED in Google Drive, so the app can set it up" +
         "\n   anew (a new file password, new recovery codes); then everything is put back.");
     if (!(await confirmWipe(acc.account))) {
@@ -1347,13 +1454,13 @@ async function runRotate() {
         throw new Error(`could not delete the data (${err.message}). Your notes are safe: in Google Drive and in '${join(process.cwd(), dir)}'. ` +
             "Run -m rotate again here to try again.");
     }
-    return finishSafely(dir, state, master, new Set([oldFilePassword]), recs, settings);
+    return finishSafely(dir, state, master, new Set([oldFilePassword]), recs, settings, trashRecs);
 }
 
 // After the wipe nothing may end without saying how to finish: any error ends with the way to continue.
-async function finishSafely(dir, state, master, oldKeys, recs, settings) {
+async function finishSafely(dir, state, master, oldKeys, recs, settings, trashRecs = []) {
     try {
-        return await finishRotation(dir, state, master, oldKeys, recs, settings);
+        return await finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs);
     } catch (err) {
         console.error("\nRotation stopped: " + (err && err.message ? err.message : err));
         return stopAfterWipe(dir);

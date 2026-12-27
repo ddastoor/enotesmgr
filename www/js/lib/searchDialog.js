@@ -15,12 +15,20 @@ const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 //   recentNames     - string[] of RAM-only recent note names (newest first)
 //   tagsByName      - Map<string, string[]> of noteName -> encrypted tags
 //   onContentSearch - async (query, onProgress) => Array<{ name, snippet }>
+//   expiringNames   - Set<string> of note names with expired/soon expiry dates
+//   expiringCount   - number of expired/soon expiry items for badge display
+//   shoulderSurfing - boolean; mask inactive note titles when true
+//   activeNoteName  - string; currently open note name (unmasked in shoulder-surfing mode)
 export function showNoteSearch(names, sensitive = null, opts = {}) {
     const {
         pinnedNames = null,
         recentNames = [],
         tagsByName = null,
         onContentSearch = null,
+        expiringNames = null,
+        expiringCount = 0,
+        shoulderSurfing = false,
+        activeNoteName = "",
     } = opts || {};
 
     const pinnedSet = pinnedNames instanceof Set
@@ -29,6 +37,10 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
     const recentList = Array.isArray(recentNames) ? recentNames : [];
     const tagsMap = tagsByName instanceof Map ? tagsByName : new Map();
     const hasContentSearch = typeof onContentSearch === "function";
+    const expiringSet = expiringNames instanceof Set
+        ? expiringNames
+        : new Set(Array.isArray(expiringNames) ? expiringNames : []);
+    const expiringBadgeCount = expiringCount > 0 ? expiringCount : expiringSet.size;
 
     // Collect sorted unique tags across all known notes.
     const uniqueTagSet = new Set();
@@ -65,6 +77,7 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
         const cancelBtn = modal.querySelector(".search-cancel");
 
         let activeTag = "";
+        let filterExpiringOnly = false;
         let fullTextMode = false;
         let fullTextResults = []; // [{ name, snippet }] — cleared immediately on exit/close
         let fullTextSeq = 0;
@@ -73,13 +86,13 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
         let activeIdx = -1;       // highlighted index within `filtered`
         let settled = false;
 
-        // Optional encrypted tag filter chip bar (only shown when >= 1 tag exists).
+        // Optional encrypted tag & Expiring Soon filter chip bar.
         let tagBar = null;
-        if (uniqueTags.length > 0) {
+        if (uniqueTags.length > 0 || expiringSet.size > 0) {
             tagBar = document.createElement("div");
             tagBar.className = "search-tag-bar";
             tagBar.setAttribute("role", "group");
-            tagBar.setAttribute("aria-label", "Filter by tag");
+            tagBar.setAttribute("aria-label", "Filter notes");
 
             const addChip = (label, value, isActive) => {
                 const chip = document.createElement("button");
@@ -90,18 +103,44 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
                 chip.textContent = label;
                 tagBar.appendChild(chip);
             };
-            addChip("All", "", true);
+            if (uniqueTags.length > 0) {
+                addChip("All", "", true);
+            }
+            if (expiringSet.size > 0) {
+                const expChip = document.createElement("button");
+                expChip.id = "search-expiry-chip";
+                expChip.type = "button";
+                expChip.className = "search-tag-chip search-expiry-chip";
+                expChip.dataset.expiryChip = "1";
+                expChip.setAttribute("aria-pressed", "false");
+                expChip.textContent = `\u23F0 Expiring Soon (${expiringBadgeCount})`;
+                tagBar.appendChild(expChip);
+            }
             for (const tag of uniqueTags) addChip(tag, tag, false);
 
             tagBar.addEventListener("click", (e) => {
                 const chip = e.target.closest(".search-tag-chip");
                 if (!chip) return;
-                activeTag = chip.dataset.tag || "";
-                tagBar.querySelectorAll(".search-tag-chip").forEach((el) => {
-                    const on = (el.dataset.tag || "") === activeTag;
-                    el.classList.toggle("active", on);
-                    el.setAttribute("aria-pressed", on ? "true" : "false");
-                });
+                if (chip.dataset.expiryChip === "1") {
+                    filterExpiringOnly = !filterExpiringOnly;
+                    chip.classList.toggle("active", filterExpiringOnly);
+                    chip.setAttribute("aria-pressed", filterExpiringOnly ? "true" : "false");
+                } else {
+                    activeTag = chip.dataset.tag || "";
+                    if (activeTag === "") {
+                        filterExpiringOnly = false;
+                        const expEl = tagBar.querySelector("#search-expiry-chip");
+                        if (expEl) {
+                            expEl.classList.remove("active");
+                            expEl.setAttribute("aria-pressed", "false");
+                        }
+                    }
+                    tagBar.querySelectorAll(".search-tag-chip:not([data-expiry-chip])").forEach((el) => {
+                        const on = (el.dataset.tag || "") === activeTag;
+                        el.classList.toggle("active", on);
+                        el.setAttribute("aria-pressed", on ? "true" : "false");
+                    });
+                }
                 if (fullTextMode) renderFullTextResults();
                 else renderList();
                 input.focus();
@@ -165,7 +204,8 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
             fullTextResults = [];
         }
 
-        function matchesActiveTag(name) {
+        function matchesActiveFilters(name) {
+            if (filterExpiringOnly && !expiringSet.has(name)) return false;
             if (!activeTag) return true;
             const listForNote = tagsMap.get(name);
             return Array.isArray(listForNote) && listForNote.includes(activeTag);
@@ -178,6 +218,9 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
             li.dataset.idx = String(idx);
             li.dataset.name = name;
 
+            const isMaskedTitle = Boolean(shoulderSurfing && name !== activeNoteName);
+            const displayTitle = isMaskedTitle ? "••••••" : name;
+
             const target = snippet ? document.createElement("div") : li;
             if (snippet) target.className = "search-item-title";
 
@@ -189,7 +232,7 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
                 target.appendChild(pin);
             }
 
-            target.appendChild(document.createTextNode(name));
+            target.appendChild(document.createTextNode(displayTitle));
 
             if (sensitive && sensitive.has(name)) {
                 const lock = document.createElement("span");
@@ -201,7 +244,7 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
             }
 
             const noteTags = tagsMap.get(name);
-            if (Array.isArray(noteTags) && noteTags.length > 0) {
+            if (!isMaskedTitle && Array.isArray(noteTags) && noteTags.length > 0) {
                 const wrap = document.createElement("span");
                 wrap.className = "search-item-tags";
                 for (const t of noteTags) {
@@ -217,7 +260,7 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
                 li.appendChild(target);
                 const snip = document.createElement("div");
                 snip.className = "search-snippet";
-                snip.textContent = snippet;
+                snip.textContent = isMaskedTitle ? "••••••••" : snippet;
                 li.appendChild(snip);
             }
 
@@ -243,12 +286,12 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
         function renderList() {
             // Blank or whitespace-only search is treated as empty -> show all.
             const q = input.value.trim().toLowerCase();
-            const taggedPool = activeTag ? names.filter(matchesActiveTag) : names.slice();
+            const filteredPool = (activeTag || filterExpiringOnly) ? names.filter(matchesActiveFilters) : names.slice();
             const matched = q
-                ? taggedPool.filter((n) => n.toLowerCase().includes(q))
-                : taggedPool;
+                ? filteredPool.filter((n) => n.toLowerCase().includes(q))
+                : filteredPool;
 
-            list.innerHTML = "";
+            list.textContent = "";
             filtered = [];
 
             if (matched.length === 0) {
@@ -311,7 +354,7 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
 
         function renderFullTextResults(searching = false) {
             const q = input.value.trim();
-            list.innerHTML = "";
+            list.textContent = "";
             filtered = [];
 
             if (q.length < 2) {
@@ -327,7 +370,7 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
                 return;
             }
 
-            const visible = fullTextResults.filter((r) => r && matchesActiveTag(r.name));
+            const visible = fullTextResults.filter((r) => r && matchesActiveFilters(r.name));
             if (fullTextStatus) {
                 fullTextStatus.textContent =
                     `${visible.length} match${visible.length === 1 ? "" : "es"} · Normal notes only (sensitive notes skipped)`;

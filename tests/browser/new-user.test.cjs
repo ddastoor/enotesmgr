@@ -190,6 +190,8 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
             sensitiveRelockDefault: document.getElementById("set-sensitive-relock") ? document.getElementById("set-sensitive-relock").value : null,
             bgLockDefault: document.getElementById("set-bg-lock") ? document.getElementById("set-bg-lock").value : null,
             blurWindowDefault: document.getElementById("set-blur-window") ? document.getElementById("set-blur-window").checked : null,
+            trashDaysDefault: document.getElementById("set-trash-days") ? document.getElementById("set-trash-days").value : null,
+            shoulderSurfingDefault: document.getElementById("set-shoulder-surfing-default") ? document.getElementById("set-shoulder-surfing-default").checked : null,
             trustStatus: document.getElementById("set-trust-status") ? document.getElementById("set-trust-status").textContent.trim() : null,
             totpStatus: document.getElementById("set-totp-status") ? document.getElementById("set-totp-status").textContent.trim() : null,
         }));
@@ -219,7 +221,19 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         await page.click("#tb-new");
         await modal(page, "Enter a name").locator("input").fill("temp");
         await clickModal(page, "Enter a name", "OK"); await page.status();
-        await page.click("#tb-delete"); await clickModal(page, "cannot be undone", "OK"); await page.status();
+        await page.click("#tb-delete");
+        if (label === "branch") {
+            await clickModal(page, "Move", "OK"); await page.status();
+            // Empty Trash so Drive entries & settings.json match main cleanly.
+            await page.click("#btn-more"); await page.waitForSelector("#menu-trash");
+            await page.click("#menu-trash"); await page.waitForSelector("#trash-modal");
+            await page.click("#btn-empty-trash");
+            await clickModal(page, "Permanently delete all", "OK");
+            await page.waitForSelector("#trash-modal .trash-empty"); await page.status();
+            await clickModal(page, "Trash", "Close");
+        } else {
+            await clickModal(page, "cannot be undone", "OK"); await page.status();
+        }
         out.options = await page.$$eval("#file-select option", (os) => os.map((o) => o.textContent));
         out.downloads = {};
         for (const n of ["first note", "renamed.pdf"]) {
@@ -272,9 +286,10 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         && B.settingsExtra.ttlDefault === "30" && B.settingsExtra.maxMbDefault === "25"
         && B.settingsExtra.fontSizeDefault === "Normal" && B.settingsExtra.sensitiveRelockDefault === "30"
         && B.settingsExtra.bgLockDefault === "" && B.settingsExtra.blurWindowDefault === false
+        && B.settingsExtra.trashDaysDefault === "30" && B.settingsExtra.shoulderSurfingDefault === false
         && B.settingsExtra.trustStatus === "Not trusted on this device"
         && B.settingsExtra.totpStatus === "Status: Not enabled",
-        "settings screen: Security (Normal font, 30s relock, normal bg lock, blur off), Offline (TTL 30, 25 MB cap, not trusted), TOTP (not enabled), Account Security & Hygiene defaults verified");
+        "settings screen: Security (Normal font, 30s relock, normal bg lock, blur off, 30d Trash, shoulder-surfing off), Offline (TTL 30, 25 MB cap, not trusted), TOTP (not enabled), Account Security & Hygiene defaults verified");
     same("recoveryScreen", "recovery-codes screen identical");
     same("unlockScreen", "unlock screen core identical (aside from opt-in trust checkbox)");
     ok(B.unlockTrustChecked === false, "unlock screen: #mp-trust-device checkbox present and unchecked by default");
@@ -298,7 +313,15 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
             "the Downloads hold the real picture and clip byte for byte, in order, and the PDF is exactly the uploaded file (SHA-256)");
     }
     same("notes", "stored notes decrypt to byte-identical content");
-    same("usedTree", "after normal use the Drive tree is identical: names, metadata, sizes");
+    {
+        const hasEmptyTrashFolder = B.usedTree.some(
+            (r) => r.path === "eNotes Manager/Trash" && r.mime === "application/vnd.google-apps.folder" && r.size === 0
+        );
+        const trashFiles = B.usedTree.filter((r) => r.path.startsWith("eNotes Manager/Trash/"));
+        const normBTree = B.usedTree.filter((r) => r.path !== "eNotes Manager/Trash");
+        ok(hasEmptyTrashFolder && trashFiles.length === 0 && JSON.stringify(A.usedTree) === JSON.stringify(normBTree),
+            "after normal use (and emptying Trash) the Drive tree is identical aside from the empty Trash folder");
+    }
     same("reopened", "reopened note HTML identical");
     ok(B.reopenedReadOnly === true, "reopened note opens in Read-Only mode on this branch");
     ok(B.drive.every((f) => !("Sensitive" in (f.appProperties || {}))), "no 'Sensitive' metadata anywhere for a user who doesn't create sensitive notes");
@@ -319,9 +342,16 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const actualAddedButtons = added(A.toolbar, B.toolbar).map((x) => x[0]);
     ok(removed(A.toolbar, B.toolbar).length === 0 && JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons),
         "main page buttons: all of main's, unchanged, + intentional Phase 1/2/3 controls" + (JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons) ? "" : ` (got ${JSON.stringify(actualAddedButtons)})`));
+    const expectedAddedMenu = [
+        "Password Generator",
+        "Trash",
+        "Shoulder-Surfing Mode",
+        "Emergency Recovery Sheet",
+        "Decrypt Sensitive File",
+    ];
     const actualAddedMenu = added(A.menu, B.menu);
-    ok(removed(A.menu, B.menu).length === 0 && JSON.stringify(actualAddedMenu) === JSON.stringify(["Password Generator", "Decrypt Sensitive File"]),
-        "menu: all of main's items, unchanged, + 'Password Generator' + 'Decrypt Sensitive File'" + (JSON.stringify(actualAddedMenu) === JSON.stringify(["Password Generator", "Decrypt Sensitive File"]) ? "" : ` (got ${JSON.stringify(actualAddedMenu)})`));
+    ok(removed(A.menu, B.menu).length === 0 && JSON.stringify(actualAddedMenu) === JSON.stringify(expectedAddedMenu),
+        "menu: all of main's items, unchanged, + Wave 2 & Sensitive File items" + (JSON.stringify(actualAddedMenu) === JSON.stringify(expectedAddedMenu) ? "" : ` (got ${JSON.stringify(actualAddedMenu)})`));
     const addedHelp = added(A.help, B.help);
     ok(removed(A.help, B.help).length === 0 && addedHelp.length === 5
         && addedHelp.some((r) => r.startsWith("Ctrl + F") && r.includes("Find in"))

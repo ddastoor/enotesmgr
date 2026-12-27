@@ -154,7 +154,11 @@ export function logout(options = {}) {
     removePrivacyCurtain();
     resetState();
     applyNoteFontSize();
+    delete document.documentElement.dataset.shoulderSurfing;
     clearFileIdCache();
+    // Wipe any printable emergency recovery sheet from document.body immediately on logout.
+    const printSheet = document.getElementById("print-recovery-sheet");
+    if (printSheet) printSheet.remove();
     // Close any open popup / menu drawer. They live in #overlay-root, which page
     // navigation doesn't touch, so after an auto-logout e.g. the search popup
     // (listing note names) would otherwise stay on screen over the login page.

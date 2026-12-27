@@ -27,6 +27,12 @@ export const state = {
     lastSyncAt: null,
     totpVerified: false,
     recentNoteIds: [],
+
+    // Wave 2 session-scoped state (cleared on logout via resetState).
+    shoulderSurfing: false,
+    trashFolderId: null,
+    ramNoteTexts: new Map(),
+    currentNoteId: null,
 };
 
 export function filePassword() {
@@ -47,6 +53,14 @@ export function resetState() {
     state.lastSyncAt = null;
     state.totpVerified = false;
     state.recentNoteIds = [];
+    state.shoulderSurfing = false;
+    state.trashFolderId = null;
+    if (state.ramNoteTexts && typeof state.ramNoteTexts.clear === "function") {
+        state.ramNoteTexts.clear();
+    } else {
+        state.ramNoteTexts = new Map();
+    }
+    state.currentNoteId = null;
 }
 
 export const DEFAULT_SETTINGS = { session_timeout_seconds: 300, app_theme: "Light" };
@@ -60,3 +74,11 @@ export const DEFAULT_OFFLINE_MAX_FILE_MB = 25;
 export const MAX_FAILED_MASTER_ATTEMPTS = 10;
 export const MAX_FAILED_TOTP_ATTEMPTS = 5;
 export const DEFAULT_SENSITIVE_RELOCK_SECONDS = 30;
+export const DEFAULT_TRASH_DAYS = 30;
+
+export function resolveTrashDays(settingsJson) {
+    if (settingsJson && settingsJson.trash_days === 0) return 0;
+    return (settingsJson && typeof settingsJson.trash_days === "number" && Number.isFinite(settingsJson.trash_days) && settingsJson.trash_days > 0)
+        ? settingsJson.trash_days
+        : DEFAULT_TRASH_DAYS;
+}

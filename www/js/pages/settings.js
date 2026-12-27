@@ -9,6 +9,8 @@ import {
     DEFAULT_OFFLINE_TTL_DAYS,
     DEFAULT_OFFLINE_MAX_FILE_MB,
     DEFAULT_SENSITIVE_RELOCK_SECONDS,
+    DEFAULT_TRASH_DAYS,
+    resolveTrashDays,
     MAX_FAILED_TOTP_ATTEMPTS,
 } from "../state.js";
 import {
@@ -42,6 +44,8 @@ import {
     isLocalVaultSupported,
     getTrustedDeviceMeta,
     getCachedVaultStats,
+    readDecryptedManifest,
+    readCachedEntryCipher,
     forgetDevice,
     syncVaultFromDrive,
     cacheUpdatedSettings,
@@ -49,6 +53,9 @@ import {
     resolveTtlDays,
     resolveMaxOfflineFileMb,
 } from "../lib/localVault.js";
+import { isSensitiveContent } from "../lib/sensitiveNote.js";
+import { runLocalPasswordAudit, runHibpBreachCheck } from "../lib/breachAudit.js";
+import { openRecoverySheetModal } from "./menu.js";
 
 const MIN_TIMEOUT = 60;
 const MAX_TIMEOUT = 3600;
@@ -57,11 +64,13 @@ const MAX_MB_OPTIONS = [2, 10, 25, 0];
 const FONT_SIZE_OPTIONS = ["Compact", "Normal", "Large"];
 const SENSITIVE_RELOCK_OPTIONS = [0, 15, 30, 60];
 const BG_LOCK_OPTIONS = [0, 30, 60];
+const TRASH_DAYS_OPTIONS = [0, 7, 30, 90];
 
 let escHandler = null;
 // Counts the times the page was shown or left. A refresh from Drive only counts while the page it
 // was started for is still the one shown; one that ends later is ignored.
 let loadGeneration = 0;
+let lastAuditCandidates = [];
 
 function hasOpenOverlay() {
     return Boolean(document.querySelector("#overlay-root > .modal-backdrop, #overlay-root > .drawer-backdrop"));
@@ -186,6 +195,22 @@ export function render(container) {
                             <span>Strip EXIF metadata &amp; compress gallery images when embedding</span>
                         </label>
                     </div>
+                    <div class="setting-row">
+                        <label class="field-label" for="set-trash-days">Trash Retention</label>
+                        <p class="settings-hint">Deleted notes move to encrypted Trash and auto-delete after this period.</p>
+                        <select id="set-trash-days" class="text-input">
+                            <option value="0">Off (permanent delete immediately)</option>
+                            <option value="7">7 days</option>
+                            <option value="30">30 days (default)</option>
+                            <option value="90">90 days</option>
+                        </select>
+                    </div>
+                    <div class="setting-row">
+                        <label class="checkbox-row">
+                            <input id="set-shoulder-surfing-default" type="checkbox" />
+                            <span>Start in Shoulder-Surfing / Travel Mode by default</span>
+                        </label>
+                    </div>
                 </div>
 
                 <div id="set-offline-section" class="settings-section">
@@ -230,9 +255,10 @@ export function render(container) {
 
                 <div id="set-account-security-section" class="settings-section">
                     <h2 class="settings-section-title">Account &amp; Lost-Phone Security</h2>
-                    <p class="settings-hint">Change your master password at any time, or remotely revoke offline access on lost or stolen devices.</p>
+                    <p class="settings-hint">Change your master password at any time, print an emergency paper recovery sheet, or remotely revoke offline access on lost or stolen devices.</p>
                     <div class="settings-btn-row">
                         <button id="btn-change-master-pwd" type="button" class="btn btn-tonal">Change Master Password</button>
+                        <button id="btn-paper-recovery-sheet" type="button" class="btn btn-tonal">Emergency Recovery Sheet</button>
                         <button id="btn-revoke-devices" type="button" class="btn btn-danger">Lost Phone? Revoke All Trusted Devices</button>
                     </div>
                 </div>
@@ -257,6 +283,11 @@ export function render(container) {
                             <span id="hygiene-timers" class="hygiene-value"></span>
                         </div>
                     </div>
+                    <div class="settings-btn-row audit-btn-row">
+                        <button id="btn-audit-passwords" type="button" class="btn btn-tonal">Audit Passwords (Local)</button>
+                        <button id="btn-audit-hibp" type="button" class="btn btn-tonal">Check Breaches (HIBP)</button>
+                    </div>
+                    <div id="audit-results" class="audit-results" hidden></div>
                 </div>
 
                 <div id="set-error" class="inline-error"></div>
@@ -276,6 +307,8 @@ export function render(container) {
         bgLockSelect: container.querySelector("#set-bg-lock"),
         blurWindowCheckbox: container.querySelector("#set-blur-window"),
         stripGalleryExifCheckbox: container.querySelector("#set-strip-gallery-exif"),
+        trashDaysSelect: container.querySelector("#set-trash-days"),
+        shoulderSurfingDefaultCheckbox: container.querySelector("#set-shoulder-surfing-default"),
         ttlSelect: container.querySelector("#set-offline-ttl"),
         offlineMaxMbSelect: container.querySelector("#set-offline-max-mb"),
         trustStatus: container.querySelector("#set-trust-status"),
@@ -285,11 +318,15 @@ export function render(container) {
         totpEnableBtn: container.querySelector("#btn-totp-enable"),
         totpDisableBtn: container.querySelector("#btn-totp-disable"),
         changeMasterPwdBtn: container.querySelector("#btn-change-master-pwd"),
+        paperRecoverySheetBtn: container.querySelector("#btn-paper-recovery-sheet"),
         revokeDevicesBtn: container.querySelector("#btn-revoke-devices"),
         hygieneRecovery: container.querySelector("#hygiene-recovery"),
         hygieneTotp: container.querySelector("#hygiene-totp"),
         hygieneOffline: container.querySelector("#hygiene-offline"),
         hygieneTimers: container.querySelector("#hygiene-timers"),
+        auditPasswordsBtn: container.querySelector("#btn-audit-passwords"),
+        auditHibpBtn: container.querySelector("#btn-audit-hibp"),
+        auditResults: container.querySelector("#audit-results"),
         saveBtn: container.querySelector("#set-save"),
         cancelBtn: container.querySelector("#set-cancel"),
         err: container.querySelector("#set-error"),
@@ -416,7 +453,10 @@ export function render(container) {
     refs.totpEnableBtn.addEventListener("click", () => onEnableTotp(refreshTotpUi, refreshOfflineUi));
     refs.totpDisableBtn.addEventListener("click", () => onDisableTotp(refreshTotpUi, refreshOfflineUi));
     refs.changeMasterPwdBtn.addEventListener("click", () => onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi));
+    refs.paperRecoverySheetBtn.addEventListener("click", () => openRecoverySheetModal());
     refs.revokeDevicesBtn.addEventListener("click", () => onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi));
+    refs.auditPasswordsBtn.addEventListener("click", () => onRunLocalPasswordAudit(refs));
+    refs.auditHibpBtn.addEventListener("click", () => onRunHibpBreachCheck(refs));
 
     // Escape dismisses the settings page, same as pressing Cancel (unless a modal is open).
     escHandler = (e) => {
@@ -427,6 +467,7 @@ export function render(container) {
 
 export function teardown() {
     loadGeneration++; // a refresh from Drive still under way belongs to a page that is gone
+    lastAuditCandidates = [];
     if (escHandler) {
         document.removeEventListener("keydown", escHandler);
         escHandler = null;
@@ -458,6 +499,12 @@ function populateFieldsFromSettings(refs, settingsObj) {
     refs.blurWindowCheckbox.checked = cur.blur_on_window_blur === true;
     refs.stripGalleryExifCheckbox.checked = cur.strip_gallery_exif === true;
 
+    const trashDays = resolveTrashDays(cur);
+    refs.trashDaysSelect.value = TRASH_DAYS_OPTIONS.includes(trashDays)
+        ? String(trashDays)
+        : String(DEFAULT_TRASH_DAYS);
+    refs.shoulderSurfingDefaultCheckbox.checked = cur.shoulder_surfing_default === true;
+
     const ttl = resolveTtlDays(cur);
     refs.ttlSelect.value = TTL_OPTIONS.includes(ttl) ? String(ttl) : String(DEFAULT_OFFLINE_TTL_DAYS);
 
@@ -479,6 +526,8 @@ async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, r
         refs.bgLockSelect,
         refs.blurWindowCheckbox,
         refs.stripGalleryExifCheckbox,
+        refs.trashDaysSelect,
+        refs.shoulderSurfingDefaultCheckbox,
         refs.ttlSelect,
         refs.offlineMaxMbSelect,
         refs.saveBtn,
@@ -487,6 +536,7 @@ async function loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, r
         refs.totpDisableBtn,
         refs.changeMasterPwdBtn,
         refs.revokeDevicesBtn,
+        refs.auditHibpBtn,
     ];
 
     if (state.mode === "offline") {
@@ -539,6 +589,8 @@ async function onSave(refs) {
     const bgLockRaw = refs.bgLockSelect.value;
     const blurOnWindowBlur = Boolean(refs.blurWindowCheckbox.checked);
     const stripGalleryExif = Boolean(refs.stripGalleryExifCheckbox.checked);
+    const trashDays = parseInt(refs.trashDaysSelect.value, 10);
+    const shoulderSurfingDefault = Boolean(refs.shoulderSurfingDefaultCheckbox.checked);
 
     const prevSettings = state.settingsJson || {};
     const prevMaxMb = resolveMaxOfflineFileMb(prevSettings);
@@ -591,6 +643,34 @@ async function onSave(refs) {
         nextSettings.strip_gallery_exif = true;
     } else {
         delete nextSettings.strip_gallery_exif;
+    }
+
+    // Omit Wave 2 keys when at their default values to preserve fresh settings.json parity.
+    if (trashDays === DEFAULT_TRASH_DAYS || !TRASH_DAYS_OPTIONS.includes(trashDays)) {
+        delete nextSettings.trash_days;
+    } else {
+        nextSettings.trash_days = trashDays;
+    }
+
+    if (shoulderSurfingDefault) {
+        nextSettings.shoulder_surfing_default = true;
+    } else {
+        delete nextSettings.shoulder_surfing_default;
+    }
+
+    if (
+        !nextSettings.note_expiries ||
+        typeof nextSettings.note_expiries !== "object" ||
+        Object.keys(nextSettings.note_expiries).length === 0
+    ) {
+        delete nextSettings.note_expiries;
+    }
+    if (
+        !nextSettings.trashed_notes ||
+        typeof nextSettings.trashed_notes !== "object" ||
+        Object.keys(nextSettings.trashed_notes).length === 0
+    ) {
+        delete nextSettings.trashed_notes;
     }
 
     const nextMaxMb = resolveMaxOfflineFileMb(nextSettings);
@@ -1189,3 +1269,319 @@ async function onDisableTotp(refreshTotpUi, refreshOfflineUi) {
         await showAlert("Could not disable Two-Factor Auth. Please try again.", "Error");
     }
 }
+
+// ---- Privacy-Safe Breached & Reused Password Audit (#13) --------------------
+
+const LEGACY_META_BEGIN = "[metadata begin]";
+const LEGACY_META_END = "[metadata end]";
+
+function stripLegacyMetaHeader(text) {
+    if (typeof text !== "string") return "";
+    const b = text.indexOf(LEGACY_META_BEGIN);
+    const e = text.indexOf(LEGACY_META_END);
+    if (b === -1 || e === -1 || e < b) return text;
+    let rest = text.slice(e + LEGACY_META_END.length);
+    if (rest.startsWith("\r\n")) rest = rest.slice(2);
+    else if (rest.startsWith("\n")) rest = rest.slice(1);
+    return rest;
+}
+
+async function collectNotesForAudit() {
+    const fp = filePassword();
+    if (!fp) return { notes: [], skippedSensitive: 0 };
+
+    const notes = [];
+    const seenIds = new Set();
+    let skippedSensitive = 0;
+
+    if (state.mode === "offline") {
+        const manifest = await readDecryptedManifest(fp);
+        const list = manifest && Array.isArray(manifest.entries) ? manifest.entries : [];
+        for (const f of list) {
+            const props = f.appProperties || {};
+            if (props.Sensitive === "yes") {
+                skippedSensitive++;
+                continue;
+            }
+            if (props.FileType && props.FileType !== "richtext") continue;
+
+            if (state.ramNoteTexts && state.ramNoteTexts.has(f.id)) {
+                notes.push({ id: f.id, name: f.name, text: state.ramNoteTexts.get(f.id) });
+                seenIds.add(f.id);
+                continue;
+            }
+            if (f.cached === false || !f.localKey) continue;
+            try {
+                const cipher = await readCachedEntryCipher(f.localKey);
+                if (typeof cipher !== "string") continue;
+                const stored = decryptData(cipher, fp);
+                if (isSensitiveContent(stored)) {
+                    skippedSensitive++;
+                    continue;
+                }
+                const content = props.FileType ? stored : stripLegacyMetaHeader(stored);
+                if (content.trimStart().startsWith("data:")) continue;
+                if (state.ramNoteTexts) state.ramNoteTexts.set(f.id, content);
+                notes.push({ id: f.id, name: f.name, text: content });
+                seenIds.add(f.id);
+            } catch (_) {
+                /* skip unreadable cached note */
+            }
+        }
+    } else if (state.folders.entries) {
+        const list = await listChildren(state.folders.entries);
+        for (const f of list) {
+            const props = f.appProperties || {};
+            if (props.Sensitive === "yes") {
+                skippedSensitive++;
+                continue;
+            }
+            if (props.FileType && props.FileType !== "richtext") continue;
+
+            if (state.ramNoteTexts && state.ramNoteTexts.has(f.id)) {
+                notes.push({ id: f.id, name: f.name, text: state.ramNoteTexts.get(f.id) });
+                seenIds.add(f.id);
+                continue;
+            }
+            try {
+                const cipher = await downloadText(f.id);
+                const stored = decryptData(cipher, fp);
+                if (isSensitiveContent(stored)) {
+                    skippedSensitive++;
+                    continue;
+                }
+                const content = props.FileType ? stored : stripLegacyMetaHeader(stored);
+                if (content.trimStart().startsWith("data:")) continue;
+                if (state.ramNoteTexts) state.ramNoteTexts.set(f.id, content);
+                notes.push({ id: f.id, name: f.name, text: content });
+                seenIds.add(f.id);
+            } catch (_) {
+                /* skip unreadable note */
+            }
+        }
+    }
+
+    // Include currently unlocked note if present in RAM and not already added.
+    if (
+        state.currentNoteId &&
+        !seenIds.has(state.currentNoteId) &&
+        state.ramNoteTexts &&
+        state.ramNoteTexts.has(state.currentNoteId)
+    ) {
+        const text = state.ramNoteTexts.get(state.currentNoteId);
+        if (typeof text === "string" && !isSensitiveContent(text)) {
+            notes.push({ id: state.currentNoteId, name: "Current note", text });
+        }
+    }
+
+    return { notes, skippedSensitive };
+}
+
+function buildAuditTable(captionText, headers, rows) {
+    const table = document.createElement("table");
+    table.className = "audit-table";
+
+    if (captionText) {
+        const caption = document.createElement("caption");
+        caption.className = "audit-table-caption";
+        caption.textContent = captionText;
+        table.appendChild(caption);
+    }
+
+    const thead = document.createElement("thead");
+    const headTr = document.createElement("tr");
+    for (const h of headers) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = h;
+        headTr.appendChild(th);
+    }
+    thead.appendChild(headTr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const r of rows) {
+        const tr = document.createElement("tr");
+        for (const cell of r) {
+            const td = document.createElement("td");
+            td.textContent = cell;
+            tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    return table;
+}
+
+function renderLocalAuditResults(container, audit, skippedSensitive) {
+    container.textContent = "";
+    container.hidden = false;
+
+    const summary = document.createElement("div");
+    summary.id = "audit-local-summary";
+    summary.className = "audit-summary-row";
+
+    const checkedSpan = document.createElement("span");
+    checkedSpan.className = "audit-stat";
+    checkedSpan.textContent = `Checked: ${audit.totalChecked}`;
+
+    const weakSpan = document.createElement("span");
+    weakSpan.className = "audit-stat" + (audit.weak.length > 0 ? " is-warn" : " is-ok");
+    weakSpan.textContent = `Weak: ${audit.weak.length}`;
+
+    const reusedSpan = document.createElement("span");
+    reusedSpan.className = "audit-stat" + (audit.reusedGroups.length > 0 ? " is-warn" : " is-ok");
+    reusedSpan.textContent = `Reused groups: ${audit.reusedGroups.length}`;
+
+    summary.append(checkedSpan, weakSpan, reusedSpan);
+    container.appendChild(summary);
+
+    if (skippedSensitive > 0) {
+        const skippedNote = document.createElement("p");
+        skippedNote.className = "muted small audit-note";
+        skippedNote.textContent =
+            `Skipped ${skippedSensitive} locked sensitive note${skippedSensitive === 1 ? "" : "s"} (never decrypted silently).`;
+        container.appendChild(skippedNote);
+    }
+
+    if (audit.totalChecked === 0) {
+        const empty = document.createElement("p");
+        empty.className = "muted small audit-note";
+        empty.textContent = "No labeled passwords, PINs, or masked secrets found in normal notes.";
+        container.appendChild(empty);
+        return;
+    }
+
+    if (audit.weak.length === 0 && audit.reusedGroups.length === 0) {
+        const okMsg = document.createElement("p");
+        okMsg.className = "audit-ok-msg";
+        okMsg.textContent = "All audited passwords look strong and unique.";
+        container.appendChild(okMsg);
+        return;
+    }
+
+    if (audit.weak.length > 0) {
+        const rows = audit.weak.map((w) => [
+            w.noteName || "Untitled",
+            w.label || "Password",
+            w.reasons.join("; "),
+        ]);
+        container.appendChild(
+            buildAuditTable("Weak Passwords & PINs", ["Note", "Field", "Issues"], rows)
+        );
+    }
+
+    if (audit.reusedGroups.length > 0) {
+        const rows = audit.reusedGroups.map((g, idx) => [
+            `Group ${idx + 1}`,
+            `${g.count} entries`,
+            g.entries.map((e) => `${e.noteName} (${e.label})`).join(", "),
+        ]);
+        container.appendChild(
+            buildAuditTable("Reused Passwords", ["Group", "Count", "Affected Notes"], rows)
+        );
+    }
+}
+
+function renderHibpAuditResults(container, hibpRes) {
+    const existing = container.querySelector("#audit-hibp-results");
+    if (existing) existing.remove();
+
+    const section = document.createElement("div");
+    section.id = "audit-hibp-results";
+    section.className = "audit-hibp-results";
+
+    const heading = document.createElement("div");
+    heading.className = "audit-subheading";
+    heading.textContent = "Have I Been Pwned (k-Anonymity) Results";
+    section.appendChild(heading);
+
+    const meta = document.createElement("p");
+    meta.className = "muted small audit-note";
+    meta.textContent =
+        `Checked ${hibpRes.checkedCount} password(s) using ${hibpRes.prefixesQueried} unique 5-char SHA-1 prefix(es) with Add-Padding.`;
+    section.appendChild(meta);
+
+    if (hibpRes.breached.length === 0) {
+        const okMsg = document.createElement("p");
+        okMsg.className = "audit-ok-msg";
+        okMsg.textContent = "Good news: 0 passwords matched known public data breaches.";
+        section.appendChild(okMsg);
+    } else {
+        const rows = hibpRes.breached.map((b) => [
+            b.noteName || "Untitled",
+            b.label || "Password",
+            `${b.count.toLocaleString()} exposure${b.count === 1 ? "" : "s"}`,
+        ]);
+        section.appendChild(
+            buildAuditTable("Breached Passwords Found", ["Note", "Field", "Breach Count"], rows)
+        );
+    }
+
+    container.hidden = false;
+    container.appendChild(section);
+}
+
+async function onRunLocalPasswordAudit(refs) {
+    refs.auditPasswordsBtn.disabled = true;
+    try {
+        const { audit, skippedSensitive } = await withStatus("Auditing passwords locally...", async () => {
+            const collected = await collectNotesForAudit();
+            const res = await runLocalPasswordAudit(collected.notes);
+            return { audit: res, skippedSensitive: collected.skippedSensitive };
+        });
+        if (!refs.auditResults.isConnected) return;
+        lastAuditCandidates = audit.candidates;
+        renderLocalAuditResults(refs.auditResults, audit, skippedSensitive);
+    } catch (e) {
+        console.error("Local password audit failed", e);
+        await showAlert("Could not complete the local password audit. Please try again.", "Password Audit");
+    } finally {
+        if (refs.auditPasswordsBtn.isConnected) {
+            refs.auditPasswordsBtn.disabled = false;
+        }
+    }
+}
+
+async function onRunHibpBreachCheck(refs) {
+    if (state.mode === "offline") return;
+
+    const confirmed = await showConfirm(
+        "Check your saved passwords against Have I Been Pwned using strict k-Anonymity?\n\n" +
+        "• Passwords are hashed locally with SHA-1 in RAM.\n" +
+        "• ONLY the first 5 characters of each hash prefix are sent to api.pwnedpasswords.com with Add-Padding: true.\n" +
+        "• Plaintext passwords and full hashes NEVER leave your device.\n" +
+        "• Locked sensitive notes are skipped.",
+        "Check Breaches (HIBP)"
+    );
+    if (!confirmed) return;
+
+    refs.auditHibpBtn.disabled = true;
+    refs.auditPasswordsBtn.disabled = true;
+    try {
+        const { audit, skippedSensitive, hibpRes } = await withStatus("Checking HIBP breach prefixes...", async () => {
+            const collected = await collectNotesForAudit();
+            const localRes = await runLocalPasswordAudit(collected.notes);
+            const breachRes = await runHibpBreachCheck(localRes.candidates);
+            return {
+                audit: localRes,
+                skippedSensitive: collected.skippedSensitive,
+                hibpRes: breachRes,
+            };
+        });
+        if (!refs.auditResults.isConnected) return;
+        lastAuditCandidates = audit.candidates;
+        renderLocalAuditResults(refs.auditResults, audit, skippedSensitive);
+        renderHibpAuditResults(refs.auditResults, hibpRes);
+    } catch (e) {
+        console.error("HIBP breach check failed", e);
+        await showAlert(
+            "Could not check Have I Been Pwned right now. Please verify your internet connection and try again.",
+            "Breach Check Failed"
+        );
+    } finally {
+        if (refs.auditPasswordsBtn.isConnected) refs.auditPasswordsBtn.disabled = false;
+        if (refs.auditHibpBtn.isConnected && state.mode !== "offline") refs.auditHibpBtn.disabled = false;
+    }
+}
+

@@ -65,7 +65,7 @@ const status = (page) => page.waitForFunction(() => { const s = document.querySe
     await M.writeBody(page, [M.I("photo.jpg"), M.T(" and a voice clip "), M.A("voice.mp3")]);
     await page.click("#tb-save"); await status(page);
     await newNote("temp", "to be deleted");
-    await page.click("#tb-delete"); await clickModal(page, "cannot be undone", "OK"); await status(page);
+    await page.click("#tb-delete"); await clickModal(page, "Move", "OK"); await status(page);
     for (const [name, f] of [["pic.png", "picture.png"], ["doc.pdf", "doc.pdf"], ["movie.mp4", "movie.mp4"]]) {
         await page.setInputFiles("#hidden-upload", { name, mimeType: M.MEDIA[f].mime, buffer: M.MEDIA[f].bytes });
         await page.waitForFunction((n) => document.querySelector("#file-select").value === n, name); await status(page);
@@ -81,7 +81,7 @@ const status = (page) => page.waitForFunction(() => { const s = document.querySe
         const [d] = await Promise.all([page.waitForEvent("download"), page.click("#tb-download")]);
         appDownload[d.suggestedFilename()] = fs.readFileSync(await d.path());
     }
-    ok(Object.keys(appDownload).join() === FILES.join(), "app created: bank (text + picture + audio clip), photo.png (renamed upload), doc.pdf, movie.mp4; 'temp' deleted");
+    ok(Object.keys(appDownload).join() === FILES.join(), "app created: bank (text + picture + audio clip), photo.png (renamed upload), doc.pdf, movie.mp4; 'temp' moved to Trash");
     ok(Object.entries(UPLOADED).every(([f, sample]) => M.sha(appDownload[f]) === M.MEDIA[sample].sha256), "the app's Download of each upload is exactly the real file (SHA-256)");
     await logout(page);
     let driveFile = dumpDrive();
@@ -89,7 +89,7 @@ const status = (page) => page.waitForFunction(() => { const s = document.querySe
     console.log("2. Online export (-m on) of the app's data");
     let r = cli(["-m", "on", "-t", "GOODTOKEN"], "Master123\n", driveFile);
     ok(r.code === 0, "CLI succeeds");
-    ok(Object.keys(r.files).sort().join() === [...FILES].sort().join(), "exports exactly the 4 notes the app has (deleted one absent, renamed name used)");
+    ok(Object.keys(r.files).sort().join() === [...FILES].sort().join(), "exports exactly the 4 notes the app has (trashed one absent, renamed name used)");
     ok(FILES.every((f) => r.files[f] && Buffer.compare(r.files[f], appDownload[f]) === 0),
         "every exported file is byte-for-byte the app's own Download of that note");
     {
@@ -103,7 +103,8 @@ const status = (page) => page.waitForFunction(() => { const s = document.querySe
     console.log("3. Mirror (-x) of the app's Drive tree, then offline export (-m off) from it");
     r = cli(["-m", "on", "-t", "GOODTOKEN", "-x"], "", driveFile);
     const mirrored = Object.keys(r.files);
-    ok(r.code === 0 && mirrored.length === 4 + 2 + 10, `mirror: ${mirrored.length} files = 4 notes + config + settings + 10 recovery codes`);
+    ok(r.code === 0 && mirrored.length === 4 + 1 + 2 + 10 && mirrored.some((f) => /Trash[/\\]temp$/.test(f)),
+        `mirror: ${mirrored.length} files = 4 notes + 1 trashed note + config + settings + 10 recovery codes`);
     ok(mirrored.filter((f) => /Recovery[/\\]recovery-[0-9a-f-]{36}$/.test(f)).length === 10, "recovery files mirrored under their random names");
     const mirrorRoot = fs.readdirSync(r.dir).find((d) => d.startsWith("eNotes Manager_"));
     const off = cli(["-m", "off", "-c", path.join(r.dir, mirrorRoot, "Config", "config.json"), "-d", path.join(r.dir, mirrorRoot, "Entries")], "Master123\n");

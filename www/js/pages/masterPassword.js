@@ -521,6 +521,7 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
     state.configJson = cfg;
     state.settingsJson = settings;
     state.totpVerified = totpEnabled;
+    state.shoulderSurfing = Boolean(settings && settings.shoulder_surfing_default === true);
 
     // Handle optional trusted-device offline cache sync or removal.
     if (isLocalVaultSupported()) {
@@ -757,6 +758,7 @@ async function submitOffline(input, err, gen) {
         state.configJson = cfg;
         state.settingsJson = settings || { ...DEFAULT_SETTINGS };
         state.totpVerified = Boolean(settings && settings.totp && settings.totp.enabled);
+        state.shoulderSurfing = Boolean(state.settingsJson && state.settingsJson.shoulder_surfing_default === true);
 
         removeOfflineEscHandler();
         applyTheme();
