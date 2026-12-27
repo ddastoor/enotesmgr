@@ -46,7 +46,7 @@ const NODE_SUITES = [
     { name: "cli-regression", desc: "export CLI: the existing modes behave exactly as before -m export / -m import", args: [path.join(TESTS, "cli/regression.mjs")] },
     { name: "cli-rotate", desc: "export CLI: -m rotate - a new file password for the same account, nothing lost", args: [path.join(TESTS, "cli/rotate.mjs")] },
     { name: "totp", desc: "TOTP (RFC 6238/4648), ISO/IEC 18004 QR encoder, and localVault helpers", args: [path.join(TESTS, "totp.test.mjs")] },
-    { name: "phase2-utils", desc: "Phase 2 utilities: password/passphrase generator, wordlist, templates, sanitizer, clipboard, localVault v2 wrapping", args: [path.join(TESTS, "phase2-utils.test.mjs")] },
+    { name: "phase2-utils", desc: "Phase 2 utilities: wordlist, pwgen, templates, exported HTML CSP", args: [path.join(TESTS, "phase2-utils.test.mjs")] },
 ];
 const BROWSER_SUITES = [
     { name: "app-core", desc: "setup, unlock, notes, recovery, timeout, CSP, popup" },

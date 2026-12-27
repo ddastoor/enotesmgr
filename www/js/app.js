@@ -504,7 +504,7 @@ function isFramed() {
 async function boot() {
     registerAuthRefreshHandler();
     if ("serviceWorker" in navigator) {
-        navigator.serviceWorker.register("./sw.js").catch(() => {});
+        navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(() => {});
     }
     navigate("login", { skipOfflineCheck: true });
     if (!isLocalVaultSupported()) return;

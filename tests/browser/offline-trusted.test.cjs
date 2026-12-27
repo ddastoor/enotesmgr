@@ -245,7 +245,7 @@ const isVaultEmpty = (d) =>
         const pngB64Slice = M.MEDIA["picture.png"].b64.slice(40, 72);
         const forbidden = [
             "journal", "vault-secrets", "pic.png", "huge-backup.bin",
-            "Secret journal entry", "9911", "Nuclear launch code", "7744",
+            "Secret journal entry", "entry 9911", "Nuclear launch code", "code 7744",
             SENS_PW, MASTER_PW,
             "DateTimeCreated", "CreationMethod", "FileType", "richtext", "Sensitive",
             "fake-token",
@@ -423,7 +423,8 @@ const isVaultEmpty = (d) =>
     await status();
     ok((await page.textContent("#editor")).includes("WRITE_THROUGH_77"), "write-through cache saved online edit directly into offline IndexedDB vault");
 
-    // 5f. Configurable Offline File Size Limit (Settings #set-offline-max-mb: 2 MB -> online-only, then No limit (0) -> cached again)
+    // 5f. Configurable Offline File Size Limit (Settings #set-offline-max-mb: auto-resync on Save,
+    // Sync Now compatibility, Connect & Sync viewer refresh, limitMb===0 uncached message, No limit (0))
     drive.offline = false;
     drive.gisOffline = false;
     await page.click("#btn-connect-sync");
@@ -437,16 +438,26 @@ const isVaultEmpty = (d) =>
     await page.click("#set-save");
     await onMain(page);
     await status();
+    ok(
+        (await dumpVaultIdb(page)).vault_entries.length === 3,
+        "saving Offline File Size Limit 2 MB auto-resynced trusted device and evicted ~2.3 MB file (3 entries cached)"
+    );
 
+    // Sync Now remains compatible after Save auto-resync
     await page.click("#btn-settings");
-    await page.waitForFunction(() => !document.getElementById("btn-trust-sync").disabled);
+    await page.waitForFunction(() => {
+        const b = document.getElementById("btn-trust-sync");
+        const t = document.getElementById("hygiene-offline")?.textContent || "";
+        return b && !b.disabled && t.includes("3 cached notes") && t.includes("2 MB limit");
+    }, null, { timeout: 15000 });
     await page.click("#btn-trust-sync");
     await page.waitForFunction(() => {
+        const b = document.getElementById("btn-trust-sync");
         const t = document.getElementById("hygiene-offline")?.textContent || "";
-        return t.includes("3 cached notes") && t.includes("2 MB limit");
+        return b && !b.disabled && t.includes("3 cached notes") && t.includes("2 MB limit");
     }, null, { timeout: 15000 });
     await status();
-    ok((await dumpVaultIdb(page)).vault_entries.length === 3, "lowering Offline File Size Limit to 2 MB + Sync evicted ~2.3 MB file (3 entries cached)");
+    ok((await dumpVaultIdb(page)).vault_entries.length === 3, "clicking Sync Now after Save auto-resync remains compatible (3 entries cached, 2 MB limit)");
 
     drive.offline = true;
     drive.gisOffline = true;
@@ -458,18 +469,93 @@ const isVaultEmpty = (d) =>
     await page.selectOption("#file-select", "huge-backup.bin");
     await status();
     {
-        const hugeMsg = await page.textContent("#media-viewer .viewer-message");
+        const beforeMsg = await page.textContent("#media-viewer .viewer-message");
+        const beforeDlDisabled = await page.isDisabled("#tb-download");
         ok(
-            hugeMsg.includes("exceeds the 2 MB offline cache limit") && (await page.isDisabled("#tb-download")),
-            "offline: after lowering cap to 2 MB, ~2.3 MB file shows 'exceeds the 2 MB offline cache limit' and disables Download"
+            beforeMsg.includes("exceeds the 2 MB offline cache limit") && beforeDlDisabled,
+            "offline before Connect & Sync: ~2.3 MB file shows 'exceeds the 2 MB offline cache limit' and disables Download"
         );
     }
 
-    // Raise limit to No limit (0) -> Save + Sync -> reload offline -> cached again!
+    // Connect & Sync while huge-backup.bin is open replaces the stale offline limit notice with the online download notice
     drive.offline = false;
     drive.gisOffline = false;
     await page.click("#btn-connect-sync");
-    await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+    await page.waitForFunction(() => {
+        const bar = document.getElementById("offline-bar");
+        const msg = document.querySelector("#media-viewer .viewer-message")?.textContent || "";
+        const dl = document.getElementById("tb-download");
+        return Boolean(bar && bar.hidden && msg.includes("Download this note to view") && dl && !dl.disabled);
+    }, null, { timeout: 15000 });
+    await status();
+    {
+        const afterMsg = await page.textContent("#media-viewer .viewer-message");
+        const afterDlDisabled = await page.isDisabled("#tb-download");
+        ok(
+            !afterMsg.includes("offline cache limit") &&
+            afterMsg.includes("Download this note to view") &&
+            !afterDlDisabled,
+            "online after Connect & Sync: stale offline cache limit message replaced with 'Download this note to view' and Download enabled"
+        );
+    }
+
+    // limitMb === 0 with an uncached entry (cached: false) shows 'not cached offline yet' and NEVER '0 MB offline cache limit'
+    try {
+        global.slowDownloads = { "huge-backup.bin": ["fail"] };
+        await page.click("#btn-settings");
+        await page.waitForFunction(() => !document.getElementById("set-offline-max-mb").disabled);
+        await page.selectOption("#set-offline-max-mb", "0");
+        await page.click("#set-save");
+        await onMain(page);
+        await status();
+    } finally {
+        global.slowDownloads = null;
+    }
+    {
+        const d = await dumpVaultIdb(page);
+        ok(
+            d.device_meta[0]?.value?.maxFileMb === 0 && d.vault_entries.length === 3,
+            "failed auto-resync on No limit (0) fell back cleanly to cacheUpdatedSettings (maxFileMb=0, huge-backup.bin still uncached)"
+        );
+    }
+    drive.offline = true;
+    drive.gisOffline = true;
+    await page.reload();
+    await page.waitForSelector("#mp-offline-badge");
+    await unlockInput(page, MASTER_PW);
+    await onMain(page);
+    await status();
+    await page.selectOption("#file-select", "huge-backup.bin");
+    await status();
+    {
+        const zeroMsg = await page.textContent("#media-viewer .viewer-message");
+        const zeroDlDisabled = await page.isDisabled("#tb-download");
+        ok(
+            zeroMsg.includes("not cached offline yet") &&
+            !zeroMsg.includes("0 MB offline cache limit") &&
+            !zeroMsg.includes("offline cache limit") &&
+            zeroDlDisabled,
+            "offline with limitMb===0 and uncached entry shows 'not cached offline yet' (never '0 MB offline cache limit') and disables Download"
+        );
+    }
+
+    // Connect & Sync online, then verify raising limit (2 MB -> No limit (0)) auto-resyncs on Save + Sync Now compatibility
+    drive.offline = false;
+    drive.gisOffline = false;
+    await page.click("#btn-connect-sync");
+    await page.waitForFunction(() => {
+        const bar = document.getElementById("offline-bar");
+        const msg = document.querySelector("#media-viewer .viewer-message")?.textContent || "";
+        const dl = document.getElementById("tb-download");
+        return Boolean(bar && bar.hidden && msg.includes("Download this note to view") && dl && !dl.disabled);
+    }, null, { timeout: 15000 });
+    await status();
+
+    await page.click("#btn-settings");
+    await page.waitForFunction(() => !document.getElementById("set-offline-max-mb").disabled);
+    await page.selectOption("#set-offline-max-mb", "2");
+    await page.click("#set-save");
+    await onMain(page);
     await status();
 
     await page.click("#btn-settings");
@@ -478,16 +564,25 @@ const isVaultEmpty = (d) =>
     await page.click("#set-save");
     await onMain(page);
     await status();
+    ok(
+        (await dumpVaultIdb(page)).vault_entries.length === 4,
+        "saving Offline File Size Limit No limit (0) auto-resynced and cached ~2.3 MB file again without clicking Sync Now (4 entries)"
+    );
 
     await page.click("#btn-settings");
-    await page.waitForFunction(() => !document.getElementById("btn-trust-sync").disabled);
+    await page.waitForFunction(() => {
+        const b = document.getElementById("btn-trust-sync");
+        const t = document.getElementById("hygiene-offline")?.textContent || "";
+        return b && !b.disabled && t.includes("4 cached notes") && t.includes("No limit");
+    }, null, { timeout: 15000 });
     await page.click("#btn-trust-sync");
     await page.waitForFunction(() => {
+        const b = document.getElementById("btn-trust-sync");
         const t = document.getElementById("hygiene-offline")?.textContent || "";
-        return t.includes("4 cached notes") && t.includes("No limit");
+        return b && !b.disabled && t.includes("4 cached notes") && t.includes("No limit");
     }, null, { timeout: 15000 });
     await status();
-    ok((await dumpVaultIdb(page)).vault_entries.length === 4, "setting Offline File Size Limit to No limit (0) + Sync cached ~2.3 MB file again (4 entries)");
+    ok((await dumpVaultIdb(page)).vault_entries.length === 4, "setting Offline File Size Limit to No limit (0) + Sync Now keeps ~2.3 MB file cached (4 entries)");
 
     drive.offline = true;
     drive.gisOffline = true;

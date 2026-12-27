@@ -536,7 +536,6 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
             state.userEmail &&
             existingMeta.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
         );
-        const remoteEpoch = typeof settings?.device_epoch === "number" ? settings.device_epoch : 0;
         const revokedRemotely = Boolean(
             trustedForThis &&
             typeof settings?.device_epoch === "number" &&
@@ -577,7 +576,6 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState)
                             configCipher,
                             settingsCipher,
                             settingsJson: settings,
-                            deviceEpoch: remoteEpoch,
                             accountEmail: state.userEmail,
                             username: state.username,
                             fullName: state.fullName,

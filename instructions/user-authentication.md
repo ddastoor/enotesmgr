@@ -18,8 +18,8 @@ User Authentication {
     }
 
     Lock-on-Background Timer & Privacy Curtain {
-        - Privacy Curtain (`#privacy-curtain`): whenever the page becomes hidden/backgrounded (and optionally on desktop window blur when enabled in Settings), an opaque frosted full-viewport shield immediately covers the UI so mobile OS app-switcher previews and shoulder-surfing never reveal decrypted notes.
-        - Lock-on-Background timer (`lock_on_background_seconds` in settings.json): optional wall-clock threshold; if the app stays hidden/backgrounded longer than the configured duration, it immediately locks on return (clearing in-memory keys and active clipboard secret timers) without waiting for the full `session_timeout_seconds` inactivity timeout.
+        - Privacy Curtain (`#privacy-curtain`): whenever the page becomes hidden/backgrounded (and optionally on desktop window blur when `blur_on_window_blur` is enabled in Settings), an opaque frosted full-viewport shield immediately covers the UI so mobile OS app-switcher previews and shoulder-surfing never reveal decrypted notes.
+        - Lock-on-Background timer (`background_lock_seconds` in settings.json): optional wall-clock threshold (`""` / omitted = Normal session timeout default, `0` = Immediate when hidden, `30` = 30s, `60` = 1 minute); when `0` it locks immediately upon becoming hidden (unless session timers are suspended), and for `30`/`60` if the app stays hidden/backgrounded past the configured duration it locks (clearing in-memory keys and active clipboard secret timers) without waiting for the full `session_timeout_seconds` inactivity timeout.
     }
 
     In-App Change Master Password {

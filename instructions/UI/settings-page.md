@@ -56,24 +56,25 @@ Settings page {
                     'Sensitive-Note Auto-Re-Lock' (sensitive_relock_seconds in settings json) {
                         type: dropdown
                         default value: 30 seconds
-                        options include 15s, 30s, 60s, 120s, and Off (0).
+                        options: 0 (Off), 15 (15 seconds), 30 (30 seconds, default), 60 (60 seconds).
                         app behavior {
-                            While a sensitive note is open, automatically closes and clears it from screen after the configured wall-clock inactivity duration without logging out the full session.
+                            While a sensitive note is open, if the tab/app becomes hidden/backgrounded (`visibilitychange` to `hidden`, unless session timers are suspended such as during a file picker) and remains hidden for at least the configured wall-clock duration, automatically closes and clears the sensitive note from screen on return to `visible` (clearing its in-memory note password, clearing the editor/viewer, resetting the file selector to "", and flashing "Sensitive note locked") without logging out the full session. Not triggered by foreground inactivity while visible.
                         }
                     }
 
-                    'Lock-on-Background Timer' (lock_on_background_seconds in settings json) {
+                    'Lock on Background' (background_lock_seconds in settings json) {
                         type: dropdown
-                        options include Off (0), Immediate (0s/1s), 15s, 30s, 60s, 120s.
+                        default value: "" (Normal session timeout; key omitted from settings json)
+                        options: "" (Normal session timeout, default), 0 (Immediate when hidden), 30 (30 seconds), 60 (1 minute).
                         app behavior {
-                            If the page stays hidden/backgrounded past this wall-clock threshold, immediately lock the app on return (clearing in-memory keys and active clipboard secret timers).
+                            When set to `0` (Immediate), locks the app immediately upon `visibilitychange` to `hidden` (unless session timers are suspended, e.g. during a file picker or OAuth refresh). When set to `30` or `60`, locks if the page stays hidden/backgrounded past that wall-clock threshold (via background timer and/or on return to `visible`), clearing in-memory keys and active clipboard secret timers. When set to `""`, falls back to the normal `session_timeout_seconds` timeout.
                         }
                     }
 
-                    'Privacy Curtain on Window Blur (Desktop)' (privacy_curtain_on_blur in settings json) {
-                        type: checkbox (optional, unchecked by default)
+                    'Privacy Curtain on Window Blur (Desktop)' (blur_on_window_blur in settings json) {
+                        type: checkbox (optional, unchecked by default; label: "Also cover notes when desktop browser window loses focus")
                         app behavior {
-                            The frosted Privacy Curtain always shields content when the tab/app is hidden; enabling this option also raises the curtain whenever the desktop browser window loses focus.
+                            The frosted Privacy Curtain (`#privacy-curtain`) always shields content when the tab/app is hidden (`visibilitychange` to `hidden`, unless suspended); enabling `blur_on_window_blur` also raises the curtain whenever the desktop browser window loses focus (`blur` after the window has seen focus).
                         }
                     }
 
@@ -97,8 +98,9 @@ Settings page {
                     'Offline File Size Limit' (offline_max_file_mb in settings json) {
                         type: dropdown
                         default value: 25 MB
-                        options: 2 MB, 10 MB, 25 MB, No limit (0).
-                        Controls the maximum ciphertext size cached per note in IndexedDB during sync (notes larger than the limit stay listed with `skipReason = "too_large"` and require online Connect & Sync to open).
+                        options: 2 (2 MB), 10 (10 MB), 25 (25 MB, default), 0 (No limit).
+                        Saved in settings json (omitted when still at default 25 MB and previously unset) and mirrored to the trusted browser's local vault metadata (`device_meta.maxFileMb`). Changing the limit and clicking Save automatically re-syncs this trusted device's local offline vault from Google Drive under the new cap.
+                        Controls the maximum ciphertext size cached per note in IndexedDB during sync and write-through (notes larger than the limit stay listed in the encrypted manifest with `cached: false` and `skipReason = "too_large"`, requiring online Connect & Sync to view or download; `0` disables the per-note size cap).
                     }
 
                     Action buttons {
@@ -129,12 +131,12 @@ Settings page {
                     While offline, Enable/Disable TOTP controls are disabled (online Drive access is required to update encrypted settings.json).
                 }
 
-                'Vault Hygiene Summary' card (`.hygiene-grid`) {
-                    Read-only security posture summary displaying concise status rows (`.hygiene-row`) with green OK (`.hygiene-badge-ok`) or amber Warning (`.hygiene-badge-warn`) badges for key protections:
-                        - Two-Factor Auth (TOTP) enabled/disabled
-                        - Recovery Codes remaining count (when online)
-                        - Trusted Device & Offline Sync freshness
-                        - Sensitive-Note Auto-Re-Lock & Lock-on-Background status
+                'Vault Hygiene Summary' section (`#set-hygiene-section`, `.hygiene-list`) {
+                    Read-only security posture summary displaying concise plain-text status rows (`.settings-status-row.hygiene-row` with `.hygiene-label` and `.hygiene-value` spans) for key protections:
+                        - `Recovery Codes:` (`#hygiene-recovery`) — `<N> remaining` when online, or `Available online` when offline
+                        - `Two-Factor Auth (TOTP):` (`#hygiene-totp`) — `Enabled` or `Not enabled`
+                        - `Trusted Device Cache:` (`#hygiene-offline`) — trust status, cached note count, total cached bytes, and configured file size limit (e.g. `25 MB limit` / `No limit`), or `Not trusted (0 cached notes)`
+                        - `Active Security Timers:` (`#hygiene-timers`) — summary of session timeout, sensitive re-lock, background lock, and desktop window blur curtain status
                 }
 
                 ]

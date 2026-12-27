@@ -156,7 +156,7 @@ export function render(container) {
                     </div>
                     <div class="setting-row">
                         <label class="field-label" for="set-sensitive-relock">Sensitive Note Auto-Relock</label>
-                        <p class="settings-hint">Automatically re-lock open sensitive notes after inactivity.</p>
+                        <p class="settings-hint">Automatically re-lock open sensitive notes after the app is in the background.</p>
                         <select id="set-sensitive-relock" class="text-input">
                             <option value="0">Off</option>
                             <option value="15">15 seconds</option>
@@ -197,7 +197,7 @@ export function render(container) {
                     </div>
                     <div class="setting-row">
                         <label class="field-label" for="set-offline-max-mb">Offline File Size Limit</label>
-                        <p class="settings-hint">Maximum encrypted note size cached on this device for offline viewing.</p>
+                        <p class="settings-hint">Maximum encrypted note size cached on this device for offline viewing. Saving a new limit re-syncs this trusted device's cache.</p>
                         <select id="set-offline-max-mb" class="text-input">
                             <option value="2">2 MB</option>
                             <option value="10">10 MB</option>
@@ -531,6 +531,7 @@ async function onSave(refs) {
     const blurOnWindowBlur = Boolean(refs.blurWindowCheckbox.checked);
 
     const prevSettings = state.settingsJson || {};
+    const prevMaxMb = resolveMaxOfflineFileMb(prevSettings);
     const nextSettings = {
         ...prevSettings,
         session_timeout_seconds: value,
@@ -576,6 +577,9 @@ async function onSave(refs) {
         nextSettings.blur_on_window_blur = blurOnWindowBlur;
     }
 
+    const nextMaxMb = resolveMaxOfflineFileMb(nextSettings);
+    const maxMbChanged = nextMaxMb !== prevMaxMb;
+
     try {
         let cipher;
         await withStatus("Saving...", async () => {
@@ -587,15 +591,51 @@ async function onSave(refs) {
         applyTheme();
         applyNoteFontSize();
         if (state.trustedDevice && isLocalVaultSupported()) {
-            try {
-                await cacheUpdatedSettings({
-                    filePassword: filePassword(),
-                    settingsCipher: cipher,
-                    settingsJson: nextSettings,
-                });
-                state.lastSyncAt = Date.now();
-            } catch (cacheErr) {
-                console.error("Failed to update local offline settings cache", cacheErr);
+            if (maxMbChanged) {
+                try {
+                    await withStatus("Syncing offline vault...", async () => {
+                        const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
+                        if (!cf) throw new Error("Missing config.json in Google Drive");
+                        const configCipher = await downloadText(cf.id);
+                        const entriesList = await listChildrenForSync(state.folders.entries);
+                        await syncVaultFromDrive({
+                            filePassword: filePassword(),
+                            configCipher,
+                            settingsCipher: cipher,
+                            settingsJson: nextSettings,
+                            accountEmail: state.userEmail,
+                            username: state.username,
+                            fullName: state.fullName,
+                            entriesList,
+                            downloadFn: (id) => downloadText(id),
+                            totpEnabled: Boolean(nextSettings.totp && nextSettings.totp.enabled),
+                        });
+                    });
+                    state.lastSyncAt = Date.now();
+                } catch (syncErr) {
+                    console.error("Failed to resync offline vault after file size limit change", syncErr);
+                    try {
+                        await cacheUpdatedSettings({
+                            filePassword: filePassword(),
+                            settingsCipher: cipher,
+                            settingsJson: nextSettings,
+                        });
+                        state.lastSyncAt = Date.now();
+                    } catch (cacheErr) {
+                        console.error("Failed to update local offline settings cache", cacheErr);
+                    }
+                }
+            } else {
+                try {
+                    await cacheUpdatedSettings({
+                        filePassword: filePassword(),
+                        settingsCipher: cipher,
+                        settingsJson: nextSettings,
+                    });
+                    state.lastSyncAt = Date.now();
+                } catch (cacheErr) {
+                    console.error("Failed to update local offline settings cache", cacheErr);
+                }
             }
         }
         // navigate() re-applies theme & font size from settings json, refreshing the app.
@@ -611,6 +651,8 @@ async function onSave(refs) {
 async function onTrustOrSync(refs, refreshOfflineUi) {
     if (state.mode === "offline" || !isLocalVaultSupported()) return;
 
+    refs.trustSyncBtn.disabled = true;
+    refs.hygieneOffline.textContent = "Syncing...";
     try {
         const existingMeta = await getTrustedDeviceMeta();
         if (
@@ -623,7 +665,10 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
                 `This device currently stores an offline cache for ${existingMeta.accountEmail}. Replace it with ${state.userEmail}?`,
                 "Replace trusted device"
             );
-            if (!replace) return;
+            if (!replace) {
+                await refreshOfflineUi();
+                return;
+            }
             await forgetDevice();
         }
 
@@ -656,7 +701,12 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
         await flashStatus("Offline cache synced");
     } catch (e) {
         console.error("Offline vault sync failed", e);
+        await refreshOfflineUi();
         await showAlert("Could not sync offline cache right now. Please try again.", "Offline sync failed");
+    } finally {
+        if (refs.trustSyncBtn.isConnected && state.mode !== "offline" && isLocalVaultSupported()) {
+            refs.trustSyncBtn.disabled = false;
+        }
     }
 }
 

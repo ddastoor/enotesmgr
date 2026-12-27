@@ -1,7 +1,9 @@
 // TOTP (RFC 6238 / RFC 4226 / RFC 4648 Base32), QR encoder (ISO/IEC 18004 v1-10 EC-M),
 // and localVault tests, run in Node.
 // Usage: node tests/totp.test.mjs   (or via tests/run-all.mjs)
+import { spawnSync } from "child_process";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 
@@ -676,6 +678,154 @@ console.log("localVault helpers and encrypted IndexedDB flow");
         );
     } finally {
         delete globalThis.indexedDB;
+    }
+}
+
+// ============================================================================
+// 7. CLI -m rotate preserves TOTP block in settings.json under new file_password
+// ============================================================================
+console.log("CLI -m rotate preserves TOTP config in settings.json");
+{
+    if (!globalThis.__CRYPTO_WASM_BYTES__) {
+        globalThis.__CRYPTO_WASM_BYTES__ = fs.readFileSync(path.join(root, "www/js/crypto/crypto.wasm")).toString("base64");
+    }
+    const C = await imp("www/js/crypto/crypto.js");
+    await C.cryptoReady;
+    const tryDec = (cipher, pwd) => { try { return C.decryptData(cipher, pwd); } catch { return null; } };
+
+    const FOLDER = "application/vnd.google-apps.folder";
+    const EMAIL = "totp-rotate@example.com";
+    const OLD_MASTER = "OldMaster123";
+    const NEW_MASTER = "NewMaster456";
+    const OLD_FP = "11111111-aaaa-4ccc-8ddd-111111111111";
+    const NEW_FP = "22222222-bbbb-4ccc-8ddd-222222222222";
+    const origTotp = {
+        enabled: true,
+        secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        digits: 6,
+        period: 30,
+    };
+    const origSettings = {
+        session_timeout_seconds: 600,
+        app_theme: "Dark",
+        totp: origTotp,
+    };
+    const meta = (type) => ({
+        DateTimeCreated: "2025-01-01T00:00",
+        DateTimeModified: "2025-01-02T00:00",
+        CreationMethod: type === "richtext" ? "new" : "app",
+        FileType: type,
+    });
+
+    const beforeTree = [
+        { id: "a1", name: "eNotes Manager", parents: ["appDataFolder"], mimeType: FOLDER, content: "" },
+        { id: "a2", name: "Config", parents: ["a1"], mimeType: FOLDER, content: "" },
+        { id: "a3", name: "Entries", parents: ["a1"], mimeType: FOLDER, content: "" },
+        { id: "a4", name: "Recovery", parents: ["a1"], mimeType: FOLDER, content: "" },
+        { id: "a5", name: "config.json", parents: ["a2"], mimeType: "text/plain", content: C.encryptVerified(JSON.stringify({ file_password: OLD_FP }), OLD_MASTER), appProperties: meta("config") },
+        { id: "a6", name: "settings.json", parents: ["a2"], mimeType: "text/plain", content: C.encryptData(JSON.stringify(origSettings), OLD_FP), appProperties: meta("settings") },
+        { id: "a7", name: "recovery-a1", parents: ["a4"], mimeType: "text/plain", content: C.encryptData(JSON.stringify({ file_password: OLD_FP }), "1234567812345671"), appProperties: meta("recovery") },
+        { id: "a8", name: "totp-note", parents: ["a3"], mimeType: "text/plain", content: C.encryptData("<div>Protected by 2FA</div>", OLD_FP), appProperties: meta("richtext") },
+    ];
+    const setupTree = [
+        { id: "n1", name: "eNotes Manager", parents: ["appDataFolder"], mimeType: FOLDER, content: "" },
+        { id: "n2", name: "Config", parents: ["n1"], mimeType: FOLDER, content: "" },
+        { id: "n3", name: "Entries", parents: ["n1"], mimeType: FOLDER, content: "" },
+        { id: "n4", name: "Recovery", parents: ["n1"], mimeType: FOLDER, content: "" },
+        { id: "n5", name: "config.json", parents: ["n2"], mimeType: "text/plain", content: C.encryptVerified(JSON.stringify({ file_password: NEW_FP }), NEW_MASTER), appProperties: meta("config") },
+        { id: "n6", name: "settings.json", parents: ["n2"], mimeType: "text/plain", content: C.encryptData(JSON.stringify({ session_timeout_seconds: 300, app_theme: "Light" }), NEW_FP), appProperties: meta("settings") },
+        { id: "n7", name: "recovery-n1", parents: ["n4"], mimeType: "text/plain", content: C.encryptData(JSON.stringify({ file_password: NEW_FP }), "8765432187654321"), appProperties: meta("recovery") },
+    ];
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "enotes-totp-rotate-"));
+    try {
+        const driveFile = path.join(tmpDir, "drive.json");
+        const setupFile = path.join(tmpDir, "setup.json");
+        const runDir = path.join(tmpDir, "run");
+        fs.mkdirSync(runDir);
+        fs.writeFileSync(driveFile, JSON.stringify(beforeTree));
+        fs.writeFileSync(setupFile, JSON.stringify(setupTree));
+
+        const cliPath = path.join(root, "www", "enotesmgr-export-cli.js");
+        const fakeFetch = path.join(root, "tests", "cli", "fakefetch.cjs");
+        const stdin = `GOODTOKEN\n${OLD_MASTER}\nWIPE ${EMAIL}\nNEWTOKEN\n${NEW_MASTER}\n`;
+        const res = spawnSync(process.execPath, ["-r", fakeFetch, cliPath, "-m", "rotate"], {
+            cwd: runDir,
+            input: stdin,
+            encoding: "utf8",
+            timeout: 2 * 60 * 1000,
+            env: {
+                ...process.env,
+                FAKE_DRIVE: driveFile,
+                FAKE_EMAIL: EMAIL,
+                FAKE_SETUP_TREE: setupFile,
+            },
+        });
+        const out = (res.stdout || "") + (res.stderr || "");
+        ok(
+            res.status === 0 && out.includes(`Rotation finished for ${EMAIL}`),
+            `-m rotate exited 0 and completed for ${EMAIL}` + (res.status === 0 ? "" : `: ${out.slice(-500)}`)
+        );
+        ok(
+            [origTotp.secret, OLD_FP, NEW_FP, OLD_MASTER, NEW_MASTER].every((s) => !out.includes(s)),
+            "-m rotate output did not leak TOTP secret or passwords"
+        );
+
+        const afterTree = JSON.parse(fs.readFileSync(driveFile, "utf8"));
+        const rotatedSettingsFile = afterTree.find((f) => f.id === "n6" && f.name === "settings.json");
+        ok(Boolean(rotatedSettingsFile), "rotated settings.json exists in new Config folder");
+        ok(
+            rotatedSettingsFile && tryDec(rotatedSettingsFile.content, OLD_FP) === null,
+            "rotated settings.json cannot be decrypted with old file_password"
+        );
+
+        const decryptedSettingsRaw = rotatedSettingsFile ? tryDec(rotatedSettingsFile.content, NEW_FP) : null;
+        const rotatedSettings = decryptedSettingsRaw ? JSON.parse(decryptedSettingsRaw) : null;
+        ok(
+            rotatedSettings !== null && JSON.stringify(rotatedSettings) === JSON.stringify(origSettings),
+            "rotated settings.json decrypts under new file_password and preserves settings verbatim"
+        );
+        ok(
+            rotatedSettings?.totp && JSON.stringify(rotatedSettings.totp) === JSON.stringify(origTotp),
+            "rotated settings.json preserves totp block verbatim ({enabled, secret, digits, period})"
+        );
+
+        const rfcTimeMs = 1234567890 * 1000;
+        const rfcValid = rotatedSettings?.totp
+            ? await T.verifyTotp(rotatedSettings.totp.secret, "005924", {
+                timeMs: rfcTimeMs,
+                period: rotatedSettings.totp.period,
+                digits: rotatedSettings.totp.digits,
+            })
+            : false;
+        const nowMs = Date.now();
+        const liveCode = rotatedSettings?.totp
+            ? await T.computeTotp(rotatedSettings.totp.secret, nowMs, {
+                period: rotatedSettings.totp.period,
+                digits: rotatedSettings.totp.digits,
+            })
+            : "";
+        const liveValid = rotatedSettings?.totp
+            ? await T.verifyTotp(rotatedSettings.totp.secret, liveCode, {
+                timeMs: nowMs,
+                period: rotatedSettings.totp.period,
+                digits: rotatedSettings.totp.digits,
+            })
+            : false;
+        ok(
+            rfcValid && liveValid,
+            "preserved TOTP secret verifies RFC 6238 Appendix B vector (005924) and live TOTP code after -m rotate"
+        );
+
+        const rotatedNote = afterTree.find((f) => f.parents.includes("n3") && f.name === "totp-note");
+        ok(
+            Boolean(rotatedNote) &&
+            tryDec(rotatedNote.content, OLD_FP) === null &&
+            tryDec(rotatedNote.content, NEW_FP) === "<div>Protected by 2FA</div>",
+            "vault note also re-encrypted cleanly under new file_password"
+        );
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 }
 

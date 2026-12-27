@@ -125,8 +125,8 @@ Main page {
             }
 
             Configurable offline file size cap (25 MB default) {
-                During sync from Google Drive, any individual entry whose ciphertext exceeds the configured `offline_max_file_mb` limit (25 MB default; configurable in Settings as 2 / 10 / 25 MB / No limit) is NOT stored in IndexedDB. It remains listed in the encrypted vault manifest with skipReason = "too_large".
-                Selecting an uncached oversized note while offline displays a clear message in the note area informing the user that the file exceeds the configured offline limit and asking them to click 'Connect & Sync Google' to view it.
+                During sync from Google Drive, any individual entry whose ciphertext exceeds the configured `offline_max_file_mb` limit (25 MB default; configurable in Settings as 2 / 10 / 25 MB / No limit) is NOT stored in IndexedDB. It remains listed in the encrypted vault manifest with `cached = false` and `skipReason = "too_large"`.
+                Selecting an uncached note while offline displays a clear message in the note area — stating that the file exceeds the configured `<N> MB` offline cache limit when a numeric cap (> 0) is active, or that the file is not yet cached offline when set to `No limit` (`0`) — asking the user to click 'Connect & Sync Google' to view or download it (and disables Download). Upon returning online via 'Connect & Sync Google', any stale offline viewer notice is cleared before loading the note from Drive.
             }
         }
 
@@ -254,7 +254,7 @@ Main page {
                     label: "↓D" (a down-arrow character "↓" followed by "D"). Position: immediately to the right of the Upload button.
                     tooltip: "Download"
                     disabled if {
-                        no note is currently selected (the dummy "" entry), OR (in offline mode) the selected note was skipped from the local cache because it exceeds the configured `offline_max_file_mb` cap
+                        no note is currently selected (the dummy "" entry), OR (in offline mode) the selected note is not cached locally (`cached === false`, e.g. skipped because it exceeded the configured `offline_max_file_mb` cap)
                     }
                     on click {
                         Download the currently loaded note to the user's device in UNENCRYPTED form, re-using the export utility's output logic so the downloaded file is identical to what that utility would write \(see ../../export-cli.md "Output rules"\) {
@@ -356,11 +356,11 @@ Main page {
             'load the note' functionality {
                 
                 In online mode: fetch the selected file from entries folder and decrypt the file using the file password.
-                In offline mode: look up the entry in the decrypted local vault manifest. If `cached` is false (`skipReason === "too_large"`), show a clear message in the note area instructing the user to click 'Connect & Sync Google' to view it and stop. Otherwise read the ciphertext from `vault_entries[localKey]` in IndexedDB and decrypt it using the file password.
+                In offline mode: look up the entry in the decrypted local vault manifest. If `cached` is false (e.g. `skipReason === "too_large"`), show a clear message in the note area — stating that the file exceeds the configured `<N> MB` offline cache limit when a numeric cap (> 0) is active, or that the file is not yet cached offline when set to `No limit` (`0`) — instructing the user to click 'Connect & Sync Google' to view or download it, and stop. Otherwise read the ciphertext from `vault_entries[localKey]` in IndexedDB and decrypt it using the file password. When returning online, clear any stale offline viewer notice before loading the note from Drive.
 
                 If the result is a sensitive note's envelope, ask for its note password - every time the note is selected (file selector or search) - and decrypt with it as well (see ../sensitive-notes.md 'Opening a sensitive note'). If that prompt is cancelled or the password is wrong, abort: keep the note that is shown and put the file selector back on it. While a sensitive note is open the file selector shows it as "<name> 🔒".
 
-                Sensitive-Note Auto-Re-Lock (30s default): while a sensitive note is open, track wall-clock inactivity against `sensitive_relock_seconds` (default 30s; configurable in Settings, 0 = Off). When the timer elapses without activity, automatically close and clear the sensitive note from screen (without logging out the full session) and reset the selector to "", so viewing it again requires re-entering its extra note password.
+                Sensitive-Note Auto-Re-Lock (30s default): while a sensitive note is open, track wall-clock time spent hidden/backgrounded via `visibilitychange` (unless session timers are suspended, e.g. during a file picker) against `sensitive_relock_seconds` (options: `0` Off, `15`, `30` default, `60` seconds in Settings). When the page returns to `visible` after staying hidden for at least the configured duration, automatically close and clear the sensitive note from screen (wiping its in-memory note password, resetting the selector to "", and flashing "Sensitive note locked", without logging out the full session), so viewing it again requires re-entering its extra note password.
 
                 See ./note-meta-data.md and use it to display the note in the app using the right display controls according to note meta data keys FileType and CreationMethod
 
@@ -520,7 +520,7 @@ Main page {
                         Bullet List & Checklist buttons — insert/toggle bulleted lists or interactive checklist rows (`.checklist-row` with `.checklist-box` checkboxes whose checked state persists on save).
                         Insert Date button — inserts the current formatted date at the caret.
                         Hide Secret button — wraps/unwraps selected text in an inline secret span (`.secret-mask`; typing `||secret||` is also supported).
-                        Templates button — opens the Templates Picker modal (`.template-list`, `.template-option-btn`) to insert structured note templates (e.g. Login/Account, Bank/Card, Wi-Fi, Server/SSH, Recovery/API Keys, Meeting/Checklist).
+                        Templates button — opens the Templates Picker modal (`.template-options`, `.template-option-btn`) to insert one of the 5 structured note templates (`Login / Account`, `Bank / Credit Card`, `Server / API Key`, `ID / Passport`, `Recovery Kit`).
                         Password Generator button — opens the local WebCrypto CSPRNG Password Generator modal (Random Password / Diceware Passphrase tabs, entropy readout, copy with 30s auto-clear, or insert directly at the editor caret).
 
                         Insert Image button {

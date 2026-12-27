@@ -2,7 +2,7 @@
 // Network-First for same-origin GET requests with offline Cache Storage fallback.
 // Never intercepts cross-origin requests (Google Drive, GIS) or non-GET methods.
 
-const CACHE_NAME = "enotesmgr-shell-v2";
+const CACHE_NAME = "enotesmgr-shell-v3";
 
 const PRECACHE_URLS = [
     "./",
@@ -87,17 +87,37 @@ self.addEventListener("fetch", (event) => {
     if (url.origin !== self.location.origin) return;
 
     event.respondWith(
-        fetch(request)
+        fetch(request.url, { cache: "no-cache", credentials: "same-origin" })
             .then((response) => {
-                if (response && response.ok && response.status === 200 && response.type === "basic") {
-                    const copy = response.clone();
+                const isCacheable = Boolean(
+                    response && response.ok && response.status === 200 && response.type === "basic"
+                );
+                // Browsers reject returning a redirected Response to a navigation request
+                // (redirect mode is not "follow"). Reconstruct a clean non-redirected
+                // Response before caching or returning it to the page.
+                const cleanResponse =
+                    request.mode === "navigate" && response && response.redirected
+                        ? new Response(
+                              response.status === 204 || response.status === 205 || response.status === 304
+                                  ? null
+                                  : response.body,
+                              {
+                                  status: response.status,
+                                  statusText: response.statusText,
+                                  headers: response.headers,
+                              }
+                          )
+                        : response;
+
+                if (isCacheable) {
+                    const copy = cleanResponse.clone();
                     event.waitUntil(
                         caches.open(CACHE_NAME)
                             .then((cache) => cache.put(request, copy))
                             .catch(() => {})
                     );
                 }
-                return response;
+                return cleanResponse;
             })
             .catch(async () => {
                 const cached = await caches.match(request);

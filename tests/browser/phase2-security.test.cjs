@@ -544,6 +544,39 @@ const isVaultEmpty = (d) =>
     await unlockInput(page, MASTER_PW);
     await onMain(page);
     await status();
+
+    // Non-zero Lock-on-Background (30s): short hide (<30s) stays unlocked; >=30s locks on return.
+    await page.click("#btn-settings");
+    await page.waitForFunction(() => !document.getElementById("set-bg-lock").disabled);
+    await page.selectOption("#set-bg-lock", "30");
+    await page.click("#set-save");
+    await onMain(page);
+    await status();
+
+    await installDateShift(page);
+    await page.evaluate(() => document.dispatchEvent(new MouseEvent("mousemove")));
+    await setVisibility(page, "hidden");
+    await advanceDateShift(page, 10_000); // 10s < 30s -> stays unlocked
+    await setVisibility(page, "visible");
+    await page.waitForTimeout(100);
+    ok(
+        (await page.locator("#file-select").count()) === 1 && (await page.locator("#login-btn").count()) === 0,
+        "Lock-on-Background (30s) keeps vault unlocked after short background toggle (<30s)"
+    );
+
+    await page.evaluate(() => document.dispatchEvent(new MouseEvent("mousemove")));
+    await setVisibility(page, "hidden");
+    await advanceDateShift(page, 31_000); // 31s >= 30s (<< 300s session timeout) -> locks on return
+    await setVisibility(page, "visible");
+    await page.waitForSelector("#login-btn", { timeout: 5000 });
+    ok(true, "Lock-on-Background (30s) locks vault when returning after >=30s hidden");
+    await restoreVisibility(page);
+    await restoreDateNow(page);
+
+    await login(page);
+    await unlockInput(page, MASTER_PW);
+    await onMain(page);
+    await status();
     await page.click("#btn-settings");
     await page.waitForFunction(() => !document.getElementById("set-bg-lock").disabled);
     await page.selectOption("#set-bg-lock", "");
@@ -637,8 +670,38 @@ const isVaultEmpty = (d) =>
     await page.waitForFunction(() => !document.getElementById("clipboard-toast"));
     ok((await getClipboardState(page)).value === "", "Export Token clipboard cleared via #btn-clipboard-clear");
 
-    // Leave Edit mode before trusting device.
+    // clearClipboardOnLogout(): active sensitive clipboard copy is wiped and toast cleared on #btn-lock / logout.
+    await page.click("#btn-pw-gen");
+    await page.waitForSelector("#pwgen-output");
+    const logoutPw = (await page.textContent("#pwgen-output")).trim();
+    await page.click("#btn-pwgen-copy");
+    await page.waitForSelector("#clipboard-toast");
+    await page.click("#btn-pwgen-close");
+    ok(
+        logoutPw.length >= 8 &&
+        (await getClipboardState(page)).value === logoutPw &&
+        (await page.locator("#clipboard-toast").count()) === 1,
+        "sensitive clipboard copy active with #clipboard-toast before #btn-lock"
+    );
+
+    // Leave Edit mode (note is clean) and click #btn-lock to trigger logout -> clearClipboardOnLogout().
     await page.click("#btn-edit-toggle");
+    await page.click("#btn-lock");
+    await page.waitForSelector("#login-btn");
+    await page.waitForFunction(() => !document.getElementById("clipboard-toast") && window.__clipValue === "", null, { timeout: 5000 });
+    {
+        const clip = await getClipboardState(page);
+        ok(
+            clip.value === "" && (await page.locator("#clipboard-toast").count()) === 0,
+            "clearClipboardOnLogout() wiped clipboard to '' and cleared #clipboard-toast on #btn-lock"
+        );
+    }
+
+    // Log back in cleanly before Section 9.
+    await login(page);
+    await unlockInput(page, MASTER_PW);
+    await onMain(page);
+    await status();
 
     console.log("9. Non-extractable WebCrypto device wrapping key (IndexedDB v2) & Phase 1 legacy migration");
     await page.click("#btn-settings");

@@ -875,7 +875,9 @@ async function loadNote(entry) {
             sensitiveHiddenAt = null;
             const limitMb = resolveMaxOfflineFileMb(state.settingsJson);
             showViewerMessage(
-                `This file exceeds the ${limitMb} MB offline cache limit. Tap Connect & Sync Google to view or download it.`
+                limitMb === 0
+                    ? "This file is not cached offline yet. Tap Connect & Sync Google to view or download it."
+                    : `This file exceeds the ${limitMb} MB offline cache limit. Tap Connect & Sync Google to view or download it.`
             );
             recordRecentNote(current.id);
             savedContentHash = null;
