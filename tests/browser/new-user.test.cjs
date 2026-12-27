@@ -178,6 +178,7 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
             "#set-account-security-section",
             "#set-hygiene-section",
             "#set-backup-import-section",
+            "#set-companion-section",
         ]);
         out.settingsExtra = await page.evaluate(() => ({
             securitySection: !!document.getElementById("set-security-section"),

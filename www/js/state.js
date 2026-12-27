@@ -38,10 +38,20 @@ export const state = {
     activeAccountKey: "primary",
     offlineOutboxEnabled: false,
     pendingOutboxCount: 0,
+
+    // Wave 4 pending deep-link / shortcut / Web Share Target intent (RAM-only;
+    // preserved across login/unlock until consumed by main.js or cleared on logout).
+    pendingIntent: null,
 };
 
 export function filePassword() {
     return state.configJson && state.configJson.file_password;
+}
+
+export function consumePendingIntent() {
+    const intent = state.pendingIntent;
+    state.pendingIntent = null;
+    return intent;
 }
 
 export function resetState() {
@@ -69,6 +79,7 @@ export function resetState() {
     state.activeAccountKey = "primary";
     state.offlineOutboxEnabled = false;
     state.pendingOutboxCount = 0;
+    state.pendingIntent = null;
 }
 
 export const DEFAULT_SETTINGS = { session_timeout_seconds: 300, app_theme: "Light" };

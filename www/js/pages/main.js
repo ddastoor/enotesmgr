@@ -10,6 +10,7 @@ import {
 import {
     state,
     filePassword,
+    consumePendingIntent,
     CONFIG_FILE_NAME,
     SETTINGS_FILE_NAME,
     DEFAULT_SETTINGS,
@@ -162,6 +163,9 @@ const activeTimerSuspensions = new Set();
 const mobileZoomBoundImgs = new WeakSet();
 const notePlainTextCache = new Map();
 let activePickerRelease = null;
+let intentEventHandler = null;
+let entriesLoaded = false;
+let pendingSharePayload = null;
 
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 const utf8Encoder = new TextEncoder();
@@ -467,7 +471,7 @@ export function render(container) {
     container.querySelector("#tb-delete").addEventListener("click", onDelete);
 
     container.querySelector("#file-select").addEventListener("change", onSelectChange);
-    container.querySelector("#tb-search").addEventListener("click", onSearch);
+    container.querySelector("#tb-search").addEventListener("click", () => onSearch());
 
     // Editor format buttons (Edit mode only)
     container.querySelectorAll(".editor-toolbar [data-cmd]").forEach((btn) => {
@@ -645,10 +649,20 @@ export function render(container) {
         document.addEventListener("keydown", keydownHandler);
     }
 
+    entriesLoaded = false;
+    intentEventHandler = () => {
+        if (entriesLoaded) processPendingIntent();
+    };
+    window.addEventListener("enotesmgr:intent", intentEventHandler);
+
     updateOfflineBar();
     applyShoulderSurfingUi({ skipRebuild: true });
     setEditMode(false);
-    refreshEntries();
+    refreshEntries().then(() => {
+        if (!document.getElementById("file-select")) return;
+        entriesLoaded = true;
+        processPendingIntent();
+    });
 }
 
 export function teardown() {
@@ -690,10 +704,16 @@ export function teardown() {
         window.removeEventListener("blur", windowBlurHandler);
         windowBlurHandler = null;
     }
+    if (intentEventHandler) {
+        window.removeEventListener("enotesmgr:intent", intentEventHandler);
+        intentEventHandler = null;
+    }
     if (reconcileTimer) {
         clearTimeout(reconcileTimer);
         reconcileTimer = null;
     }
+    entriesLoaded = false;
+    pendingSharePayload = null;
     notePlainTextCache.clear();
     current = null;
     state.currentNoteId = null;
@@ -985,7 +1005,8 @@ async function onSelectChange(e) {
 
 // Open the note-search dialog; if the user picks a note, select it in the
 // dropdown and run the normal file-selection flow.
-async function onSearch() {
+async function onSearch(initialQuery = "") {
+    const prefillQuery = typeof initialQuery === "string" ? initialQuery.trim() : "";
     const pinnedIds = getPinnedIds();
     const tagsById = getNoteTagsMap();
     const byId = new Map(entries.map((e) => [e.id, e]));
@@ -1014,7 +1035,7 @@ async function onSearch() {
     );
     const expiringCount = vaultExpiries.expired + vaultExpiries.soon;
 
-    const chosen = await showNoteSearch(
+    const searchPromise = showNoteSearch(
         entries.map((e) => e.name), // entries are pre-sorted
         new Set(entries.filter((e) => isMarkedSensitive(e.meta)).map((e) => e.name)),
         {
@@ -1028,6 +1049,14 @@ async function onSearch() {
             activeNoteName: current ? current.name : "",
         }
     );
+    if (prefillQuery) {
+        const searchInput = document.querySelector("#overlay-root .search-modal .search-input");
+        if (searchInput) {
+            searchInput.value = prefillQuery;
+            searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+    }
+    const chosen = await searchPromise;
     if (!chosen) return;
     selectNoteByName(chosen);
 }
@@ -3299,6 +3328,14 @@ async function onConnectAndSync() {
 
         updateButtons();
         await flashStatus("Synced with Google Drive", 1300);
+        if (pendingSharePayload && state.mode === "online" && document.getElementById("file-select")) {
+            const staged = pendingSharePayload;
+            setTimeout(() => {
+                if (pendingSharePayload === staged && document.getElementById("file-select")) {
+                    openShareTargetModal(staged);
+                }
+            }, 0);
+        }
     } finally {
         connecting = false;
     }
@@ -6975,3 +7012,791 @@ async function openDeadDropModal(note, noteContent) {
         await showAlert(err?.message || "Could not create the encrypted copy.", "Error");
     }
 }
+
+// --- Phase 3 Wave 4: Pending Intents (#1 Share Target, #11 Shortcuts, #12 #q=) ---
+
+async function processPendingIntent() {
+    if (!document.getElementById("file-select")) return;
+    const intent = consumePendingIntent();
+    if (!intent) return;
+
+    if (intent.type === "search") {
+        const q = typeof intent.query === "string" ? intent.query.trim() : "";
+        const existingInput = document.querySelector("#overlay-root .search-modal .search-input");
+        if (existingInput) {
+            existingInput.value = q;
+            existingInput.dispatchEvent(new Event("input", { bubbles: true }));
+            existingInput.focus();
+            return;
+        }
+        await onSearch(q);
+        return;
+    }
+
+    if (intent.type === "new") {
+        if (state.mode === "online" || canOfflineWrite()) {
+            await onNew();
+        } else {
+            const connect = await showConfirm(
+                "Offline mode is read-only. Connect & Sync Google to create a new encrypted note?",
+                "Read-Only (Offline)"
+            );
+            if (connect) await onConnectAndSync();
+        }
+        return;
+    }
+
+    if (intent.type === "pwgen") {
+        if (editMode && current && !isMediaType(current.meta)) {
+            onOpenPasswordGenerator();
+        } else {
+            showPasswordGeneratorModal({ canInsert: false });
+        }
+        return;
+    }
+
+    if (intent.type === "share" && intent.shareId) {
+        await handleShareIntent(intent.shareId);
+    }
+}
+
+function isEmbeddableSharedImage(file) {
+    return Boolean(
+        file &&
+        typeof file.dataUrl === "string" &&
+        /^data:image\/(png|jpe?g|gif|webp|avif|bmp);base64,/i.test(file.dataUrl)
+    );
+}
+
+function isSharedPlainTextFile(file) {
+    if (!file || typeof file.dataUrl !== "string") return false;
+    const isMime =
+        /^data:text\/plain(?:;[^,]*)?;base64,/i.test(file.dataUrl) ||
+        (typeof file.type === "string" && file.type.toLowerCase() === "text/plain");
+    const isExt = typeof file.name === "string" && /\.txt$/i.test(file.name);
+    return (isMime || isExt) && /^data:[^,]*;base64,/i.test(file.dataUrl);
+}
+
+function decodeBase64DataUrlUtf8(dataUrl, maxChars = 200000) {
+    try {
+        const commaIdx = dataUrl.indexOf(",");
+        if (commaIdx === -1) return "";
+        const bin = atob(dataUrl.slice(commaIdx + 1));
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new TextDecoder("utf-8", { fatal: false }).decode(bytes).slice(0, maxChars);
+    } catch (_) {
+        return "";
+    }
+}
+
+function buildSharedHtmlBlock(shareData, { includeTitleHeading = false } = {}) {
+    const parts = [];
+    if (includeTitleHeading && shareData.title) {
+        parts.push(`<div><b>${escapeHtml(shareData.title)}</b></div>`);
+    }
+    if (shareData.url) {
+        parts.push(`<div>${escapeHtml(shareData.url)}</div>`);
+    }
+    if (shareData.text) {
+        const lines = shareData.text.split(/\r?\n/);
+        for (const line of lines) {
+            parts.push(`<div>${line ? escapeHtml(line) : "<br>"}</div>`);
+        }
+    }
+    for (const file of shareData.files) {
+        if (isEmbeddableSharedImage(file)) {
+            parts.push(
+                `<div><span class="media-embed" contenteditable="false"><img src="${file.dataUrl}"></span></div>`
+            );
+        } else if (isSharedPlainTextFile(file)) {
+            const decoded = decodeBase64DataUrlUtf8(file.dataUrl);
+            if (file.name) {
+                parts.push(`<div><b>${escapeHtml(file.name)}</b></div>`);
+            }
+            if (decoded) {
+                for (const line of decoded.split(/\r?\n/)) {
+                    parts.push(`<div>${line ? escapeHtml(line) : "<br>"}</div>`);
+                }
+            }
+        }
+    }
+    return parts.join("");
+}
+
+function isPureBinaryFileShare(shareData) {
+    return (
+        !shareData.text &&
+        !shareData.url &&
+        shareData.files.length === 1 &&
+        !isEmbeddableSharedImage(shareData.files[0]) &&
+        !isSharedPlainTextFile(shareData.files[0])
+    );
+}
+
+function stripTextExtension(name) {
+    return name.replace(/\.(?:txt|html?|md)$/i, "");
+}
+
+function suggestShareNoteTitle(shareData) {
+    let base = "";
+    if (isPureBinaryFileShare(shareData)) {
+        base = (shareData.files[0].name || "Shared File").trim();
+    } else if (shareData.title) {
+        base = stripTextExtension(shareData.title.trim()) || shareData.title.trim();
+    } else if (shareData.url) {
+        try {
+            const u = new URL(shareData.url);
+            base = u.hostname ? `Shared - ${u.hostname}` : "";
+        } catch (_) {
+            base = "";
+        }
+    } else if (shareData.files.length > 0 && shareData.files[0].name) {
+        base = stripExtension(shareData.files[0].name.trim()) || shareData.files[0].name.trim();
+    }
+    if (!base) base = `Shared Note ${nowStamp().slice(0, 10)}`;
+    base = base.slice(0, 120);
+
+    const existingNames = new Set(entries.map((e) => e.name));
+    if (!existingNames.has(base)) return base;
+    for (let i = 2; i <= 99; i++) {
+        const candidate = `${base} (${i})`;
+        if (!existingNames.has(candidate)) return candidate;
+    }
+    return `${base} ${Date.now().toString(36)}`;
+}
+
+function deduplicateUploadName(rawName) {
+    const clean = (rawName || "shared-file").trim().slice(0, 120) || "shared-file";
+    const existingNames = new Set(entries.map((e) => e.name));
+    if (!existingNames.has(clean)) return clean;
+    const dotIdx = clean.lastIndexOf(".");
+    const stem = dotIdx > 0 ? clean.slice(0, dotIdx) : clean;
+    const ext = dotIdx > 0 ? clean.slice(dotIdx) : "";
+    for (let i = 2; i <= 99; i++) {
+        const candidate = `${stem} (${i})${ext}`;
+        if (!existingNames.has(candidate)) return candidate;
+    }
+    return `${stem}-${Date.now().toString(36)}${ext}`;
+}
+
+async function handleShareIntent(shareId) {
+    let payload = null;
+    try {
+        const res = await fetch(`./share-payload?id=${encodeURIComponent(shareId)}`, {
+            cache: "no-store",
+            credentials: "same-origin",
+        });
+        if (!res.ok) {
+            await showAlert(
+                "The shared item has expired or was already imported.",
+                "Shared Item Unavailable"
+            );
+            return;
+        }
+        payload = await res.json();
+    } catch (err) {
+        console.error("Failed to fetch staged share payload", err);
+        await showAlert(
+            "Could not retrieve the shared item. Please share it again.",
+            "Shared Item Unavailable"
+        );
+        return;
+    }
+
+    const shareData = {
+        title: typeof payload.title === "string" ? payload.title.trim() : "",
+        text: typeof payload.text === "string" ? payload.text : "",
+        url: typeof payload.url === "string" ? payload.url.trim() : "",
+        files: Array.isArray(payload.files)
+            ? payload.files
+                .filter((f) => f && typeof f.dataUrl === "string")
+                .map((f) => ({
+                    name: typeof f.name === "string" ? f.name : "shared-file",
+                    type: typeof f.type === "string" ? f.type : "application/octet-stream",
+                    size: typeof f.size === "number" ? f.size : 0,
+                    dataUrl: f.dataUrl,
+                }))
+            : [],
+    };
+
+    if (!document.getElementById("file-select")) return;
+    await openShareTargetModal(shareData);
+}
+
+async function openShareTargetModal(shareData) {
+    if (!document.getElementById("file-select")) return;
+
+    const binaryFiles = shareData.files.filter(
+        (f) => !isEmbeddableSharedImage(f) && !isSharedPlainTextFile(f)
+    );
+    const offlineNoOutbox = state.mode === "offline" && !canOfflineWrite();
+    const offlineBinaryBlocked = state.mode === "offline" && binaryFiles.length > 0;
+    const mustConnectFirst = offlineNoOutbox || offlineBinaryBlocked;
+
+    const body = document.createElement("div");
+    body.id = "share-target-modal";
+    body.className = "modal-text share-target-modal";
+
+    const intro = document.createElement("p");
+    intro.className = "muted small";
+    intro.textContent =
+        "Review the shared content below. Nothing is written to disk until you save it as an encrypted note.";
+    body.appendChild(intro);
+
+    // Safe read-only preview (strictly textContent + validated image data URLs; zero untrusted innerHTML).
+    const previewCard = document.createElement("div");
+    previewCard.className = "share-preview-card";
+
+    let hasPreviewItem = false;
+    if (shareData.title) {
+        hasPreviewItem = true;
+        const titleEl = document.createElement("div");
+        titleEl.className = "share-preview-title";
+        titleEl.textContent = shareData.title;
+        previewCard.appendChild(titleEl);
+    }
+    if (shareData.url) {
+        hasPreviewItem = true;
+        const urlEl = document.createElement("div");
+        urlEl.className = "share-preview-url";
+        urlEl.textContent = shareData.url;
+        previewCard.appendChild(urlEl);
+    }
+    if (shareData.text) {
+        hasPreviewItem = true;
+        const textEl = document.createElement("pre");
+        textEl.className = "share-preview-text";
+        textEl.textContent =
+            shareData.text.length > 4000
+                ? `${shareData.text.slice(0, 4000)}\n… (${shareData.text.length.toLocaleString()} chars total)`
+                : shareData.text;
+        previewCard.appendChild(textEl);
+    }
+    if (shareData.files.length > 0) {
+        hasPreviewItem = true;
+        const filesWrap = document.createElement("div");
+        filesWrap.className = "share-preview-files";
+        for (const f of shareData.files) {
+            const chip = document.createElement("div");
+            chip.className = "share-preview-file-chip";
+            if (isEmbeddableSharedImage(f)) {
+                const thumb = document.createElement("img");
+                thumb.className = "share-preview-thumb";
+                thumb.src = f.dataUrl;
+                thumb.alt = f.name || "Shared image";
+                chip.appendChild(thumb);
+            }
+            const metaSpan = document.createElement("span");
+            metaSpan.className = "share-preview-file-meta";
+            const icon = isEmbeddableSharedImage(f) ? "🖼️ " : "📄 ";
+            const sizeLabel = f.size > 0 ? ` · ${formatBytes(f.size)}` : "";
+            metaSpan.textContent = `${icon}${f.name}${sizeLabel}`;
+            chip.appendChild(metaSpan);
+            filesWrap.appendChild(chip);
+        }
+        previewCard.appendChild(filesWrap);
+    }
+    if (!hasPreviewItem) {
+        const emptyEl = document.createElement("div");
+        emptyEl.className = "muted small";
+        emptyEl.textContent = "No text, link, or files were included in this share.";
+        previewCard.appendChild(emptyEl);
+    }
+    body.appendChild(previewCard);
+
+    if (mustConnectFirst) {
+        pendingSharePayload = shareData;
+        const warn = document.createElement("div");
+        warn.className = "share-offline-warning";
+        warn.textContent = offlineBinaryBlocked
+            ? "Attached binary files (such as PDFs) require an online Google Drive connection. Click Connect & Sync Google to save — your shared item stays strictly in RAM until saved or canceled."
+            : "You are currently in offline read-only mode. Click Connect & Sync Google to save this shared item — it stays strictly in RAM until saved or canceled.";
+        body.appendChild(warn);
+
+        const modalPromise = buildModal({
+            title: "Save Shared Item (Offline)",
+            body,
+            buttons: [
+                { label: "Cancel", value: "cancel", variant: "btn-tonal", isCancel: true },
+                { label: "Connect & Sync Google", value: "connect", primary: true, variant: "btn-filled" },
+            ],
+        });
+
+        const card = body.closest(".modal-card");
+        const btns = card ? card.querySelectorAll(".modal-actions .btn") : [];
+        if (btns[0]) btns[0].id = "btn-share-cancel";
+        if (btns[1]) btns[1].id = "btn-share-connect";
+
+        const action = await modalPromise;
+        if (action === "connect") {
+            await onConnectAndSync();
+        } else {
+            pendingSharePayload = null;
+        }
+        return;
+    }
+
+    const pureBinary = isPureBinaryFileShare(shareData);
+    const targetNotes = pureBinary
+        ? []
+        : entries.filter((e) => !isMediaType(e.meta) && !isMarkedSensitive(e.meta) && e.cached !== false);
+
+    const radioGroup = document.createElement("div");
+    radioGroup.className = "radio-group";
+
+    // Option 1: Create New Encrypted Note
+    const optNewLabel = document.createElement("label");
+    optNewLabel.className = "radio-option";
+    const optNewRadio = document.createElement("input");
+    optNewRadio.id = "share-mode-new";
+    optNewRadio.type = "radio";
+    optNewRadio.name = "share-save-mode";
+    optNewRadio.value = "new";
+    optNewRadio.checked = true;
+    const optNewBody = document.createElement("div");
+    optNewBody.style.flex = "1";
+    const optNewTitle = document.createElement("span");
+    optNewTitle.className = "radio-option-title";
+    optNewTitle.textContent = "Create New Encrypted Note";
+    const newFieldWrap = document.createElement("div");
+    newFieldWrap.className = "share-mode-field";
+    const titleFieldLabel = document.createElement("label");
+    titleFieldLabel.className = "muted small";
+    titleFieldLabel.setAttribute("for", "share-note-title");
+    titleFieldLabel.textContent = "Note title";
+    const titleInput = document.createElement("input");
+    titleInput.id = "share-note-title";
+    titleInput.type = "text";
+    titleInput.className = "text-input";
+    titleInput.autocomplete = "off";
+    titleInput.value = suggestShareNoteTitle(shareData);
+    newFieldWrap.append(titleFieldLabel, titleInput);
+    optNewBody.append(optNewTitle, newFieldWrap);
+    optNewLabel.append(optNewRadio, optNewBody);
+    radioGroup.appendChild(optNewLabel);
+
+    // Option 2: Append to Existing Note
+    const optAppendLabel = document.createElement("label");
+    optAppendLabel.className = "radio-option";
+    const optAppendRadio = document.createElement("input");
+    optAppendRadio.id = "share-mode-append";
+    optAppendRadio.type = "radio";
+    optAppendRadio.name = "share-save-mode";
+    optAppendRadio.value = "append";
+    optAppendRadio.disabled = targetNotes.length === 0;
+    const optAppendBody = document.createElement("div");
+    optAppendBody.style.flex = "1";
+    const optAppendTitle = document.createElement("span");
+    optAppendTitle.className = "radio-option-title";
+    optAppendTitle.textContent = "Append to Existing Note";
+    const appendFieldWrap = document.createElement("div");
+    appendFieldWrap.className = "share-mode-field";
+    const appendSelect = document.createElement("select");
+    appendSelect.id = "share-append-select";
+    appendSelect.className = "text-input";
+    appendSelect.setAttribute("aria-label", "Choose existing note to append to");
+    if (targetNotes.length === 0) {
+        const noneOpt = document.createElement("option");
+        noneOpt.value = "";
+        noneOpt.textContent = pureBinary
+            ? "Binary file uploads are saved as a new note"
+            : "No active rich-text notes available";
+        appendSelect.appendChild(noneOpt);
+        appendSelect.disabled = true;
+    } else {
+        for (const e of targetNotes) {
+            const opt = document.createElement("option");
+            opt.value = e.id;
+            opt.textContent = e.name;
+            if (current && current.id === e.id) opt.selected = true;
+            appendSelect.appendChild(opt);
+        }
+    }
+    appendFieldWrap.appendChild(appendSelect);
+    optAppendBody.append(optAppendTitle, appendFieldWrap);
+    optAppendLabel.append(optAppendRadio, optAppendBody);
+    radioGroup.appendChild(optAppendLabel);
+
+    const errEl = document.createElement("div");
+    errEl.id = "share-target-error";
+    errEl.className = "inline-error";
+    errEl.setAttribute("role", "alert");
+
+    body.append(radioGroup, errEl);
+
+    const syncModeInputs = () => {
+        const isAppend = optAppendRadio.checked;
+        titleInput.disabled = isAppend;
+        appendSelect.disabled = !isAppend || targetNotes.length === 0;
+        errEl.textContent = "";
+    };
+    optNewRadio.addEventListener("change", syncModeInputs);
+    optAppendRadio.addEventListener("change", syncModeInputs);
+    appendSelect.addEventListener("focus", () => {
+        if (!optAppendRadio.disabled && !optAppendRadio.checked) {
+            optAppendRadio.checked = true;
+            syncModeInputs();
+        }
+    });
+    syncModeInputs();
+
+    const modalPromise = buildModal({
+        title: "Save Shared Item",
+        body,
+        buttons: [
+            { label: "Cancel", value: null, variant: "btn-tonal", isCancel: true },
+            {
+                label: "Save Encrypted Note",
+                primary: true,
+                variant: "btn-filled",
+                onClick: () => {
+                    errEl.textContent = "";
+                    if (optAppendRadio.checked) {
+                        const targetId = appendSelect.value;
+                        if (!targetId) {
+                            errEl.textContent = "Please choose an existing note to append to.";
+                            return undefined;
+                        }
+                        return { mode: "append", targetId };
+                    }
+                    const raw = titleInput.value.trim();
+                    const noteName = pureBinary ? raw : stripTextExtension(raw);
+                    if (!noteName) {
+                        errEl.textContent = "Please enter a title for the new note.";
+                        titleInput.focus();
+                        return undefined;
+                    }
+                    if (entries.some((e) => e.name === noteName)) {
+                        errEl.textContent = "A note with that name already exists. Choose another title.";
+                        titleInput.focus();
+                        return undefined;
+                    }
+                    return { mode: "new", noteName };
+                },
+            },
+        ],
+    });
+
+    const card = body.closest(".modal-card");
+    const actionBtns = card ? card.querySelectorAll(".modal-actions .btn") : [];
+    if (actionBtns[0]) actionBtns[0].id = "btn-share-cancel";
+    if (actionBtns[1]) actionBtns[1].id = "btn-share-save";
+    setTimeout(() => titleInput.focus(), 0);
+
+    const decision = await modalPromise;
+    pendingSharePayload = null;
+    if (!decision) return;
+
+    if (current && !(await confirmLeaveIfDirty())) return;
+
+    try {
+        if (decision.mode === "append") {
+            await appendSharedPayloadToNote(decision.targetId, shareData);
+        } else {
+            await saveSharedPayloadAsNewNote(decision.noteName, shareData);
+        }
+        await flashStatus("Shared item saved (encrypted)", 1400);
+    } catch (err) {
+        console.error("Failed to save shared item", err);
+        await showAlert("Could not save the shared item. Please try again.", "Error");
+    }
+}
+
+async function saveSharedPayloadAsNewNote(noteName, shareData) {
+    const stamp = nowStamp();
+    if (isPureBinaryFileShare(shareData)) {
+        const file = shareData.files[0];
+        const meta = {
+            DateTimeCreated: stamp,
+            DateTimeModified: stamp,
+            CreationMethod: "upload",
+            FileType: file.type || "UNKNOWN",
+        };
+        let cipherBytes = 0;
+        const created = await withStatus("Saving encrypted share...", async () => {
+            const cipher = encryptData(file.dataUrl, filePassword());
+            cipherBytes = utf8Encoder.encode(cipher).byteLength;
+            const res = await createTextFile(noteName, cipher, state.folders.entries, meta);
+            await writeThroughUpsert(res.id, noteName, meta, cipher);
+            return res;
+        });
+        entries.push({ id: created.id, name: noteName, meta });
+        sortEntries();
+        current = {
+            id: created.id,
+            name: noteName,
+            meta,
+            sensitive: false,
+            notePassword: null,
+            cached: true,
+            localKey: null,
+            approxBytes: cipherBytes,
+        };
+        state.currentNoteId = current.id;
+        rebuildSelect(noteName);
+        shownSelection = noteName;
+        sensitiveHiddenAt = null;
+        displayNote(meta, file.dataUrl);
+        recordRecentNote(current.id);
+        savedContentHash = null;
+        savedContentHtml = null;
+        dirty = false;
+        disarmUnsavedGuards();
+        setEditMode(false);
+        return;
+    }
+
+    const html = buildSharedHtmlBlock(shareData, {
+        includeTitleHeading: Boolean(shareData.title && shareData.title.trim() !== noteName),
+    });
+    const meta = {
+        DateTimeCreated: stamp,
+        DateTimeModified: stamp,
+        CreationMethod: "new",
+        FileType: "richtext",
+    };
+
+    if (state.mode === "offline" && canOfflineWrite()) {
+        const tempId = `offline-${crypto.randomUUID()}`;
+        const queued = await withStatus("Saving encrypted share offline...", () =>
+            enqueueOfflineOutboxOp(
+                {
+                    type: "create",
+                    targetId: tempId,
+                    tempId,
+                    name: noteName,
+                    contentHtml: html,
+                    isSensitive: false,
+                    appProperties: meta,
+                    updatedAt: Date.now(),
+                },
+                filePassword(),
+                state.activeAccountKey
+            )
+        );
+        entries.push({
+            id: tempId,
+            name: noteName,
+            meta,
+            appProperties: meta,
+            cached: true,
+            localKey: queued.entry.localKey,
+            size: queued.entry.size,
+            modifiedTime: queued.entry.modifiedTime,
+            md5Checksum: null,
+            pendingOfflineSync: true,
+        });
+        sortEntries();
+        current = {
+            id: tempId,
+            name: noteName,
+            meta,
+            sensitive: false,
+            notePassword: null,
+            cached: true,
+            localKey: queued.entry.localKey,
+            approxBytes: queued.entry.size,
+            baseModifiedTime: null,
+            baseMd5Checksum: null,
+            baseContentHash: null,
+            pendingOfflineSync: true,
+        };
+        state.currentNoteId = current.id;
+        notePlainTextCache.set(tempId, htmlToPlainText(html));
+        if (state.ramNoteTexts) state.ramNoteTexts.set(tempId, html);
+        state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(
+            () => state.pendingOutboxCount + 1
+        );
+        updateOfflineBar();
+        rebuildSelect(noteName);
+        shownSelection = noteName;
+        sensitiveHiddenAt = null;
+        displayNote(meta, html);
+        recordRecentNote(current.id);
+        savedContentHtml = html;
+        await snapshotContentHash();
+        dirty = false;
+        disarmUnsavedGuards();
+        setEditMode(false);
+        return;
+    }
+
+    let cipherBytes = 0;
+    const created = await withStatus("Saving encrypted share...", async () => {
+        const cipher = encryptData(html, filePassword());
+        cipherBytes = utf8Encoder.encode(cipher).byteLength;
+        const res = await createTextFile(noteName, cipher, state.folders.entries, meta);
+        await writeThroughUpsert(res.id, noteName, meta, cipher);
+
+        // Also upload any non-image/non-text attachments (e.g. PDF) as separate encrypted notes.
+        const extraFiles = shareData.files.filter(
+            (f) => !isEmbeddableSharedImage(f) && !isSharedPlainTextFile(f)
+        );
+        for (const extra of extraFiles) {
+            const extraName = deduplicateUploadName(extra.name);
+            const extraMeta = {
+                DateTimeCreated: stamp,
+                DateTimeModified: stamp,
+                CreationMethod: "upload",
+                FileType: extra.type || "UNKNOWN",
+            };
+            const extraCipher = encryptData(extra.dataUrl, filePassword());
+            const extraRes = await createTextFile(extraName, extraCipher, state.folders.entries, extraMeta);
+            await writeThroughUpsert(extraRes.id, extraName, extraMeta, extraCipher);
+            entries.push({ id: extraRes.id, name: extraName, meta: extraMeta });
+        }
+        return res;
+    });
+
+    entries.push({ id: created.id, name: noteName, meta });
+    sortEntries();
+    current = {
+        id: created.id,
+        name: noteName,
+        meta,
+        sensitive: false,
+        notePassword: null,
+        cached: true,
+        localKey: null,
+        approxBytes: cipherBytes,
+    };
+    state.currentNoteId = current.id;
+    notePlainTextCache.set(created.id, htmlToPlainText(html));
+    if (state.ramNoteTexts) state.ramNoteTexts.set(created.id, html);
+    rebuildSelect(noteName);
+    shownSelection = noteName;
+    sensitiveHiddenAt = null;
+    displayNote(meta, html);
+    recordRecentNote(current.id);
+    savedContentHtml = html;
+    await snapshotContentHash();
+    dirty = false;
+    disarmUnsavedGuards();
+    setEditMode(false);
+}
+
+async function appendSharedPayloadToNote(targetId, shareData) {
+    const target = entries.find((e) => e.id === targetId);
+    if (!target) throw new Error("Target note not found.");
+
+    const stored = await withStatus("Loading note...", async () => {
+        if (state.mode === "offline") {
+            const cipher = await readCachedEntryCipher(target.localKey, state.activeAccountKey);
+            if (cipher === null) throw new Error("Cached note not found.");
+            return decryptData(cipher, filePassword());
+        }
+        const cipher = await downloadText(target.id);
+        return decryptData(cipher, filePassword());
+    });
+
+    const parsed = target.meta && target.meta.FileType
+        ? { meta: target.meta, content: stored }
+        : parseNote(stored);
+
+    const addition = buildSharedHtmlBlock(shareData, {
+        includeTitleHeading: Boolean(shareData.title),
+    });
+    const combinedHtml = parsed.content
+        ? `${parsed.content}<div><br></div>${addition}`
+        : addition;
+
+    const stamp = nowStamp();
+    const nextMeta = {
+        DateTimeCreated: (parsed.meta && parsed.meta.DateTimeCreated) || stamp,
+        DateTimeModified: stamp,
+        CreationMethod: (parsed.meta && parsed.meta.CreationMethod) || "new",
+        FileType: "richtext",
+    };
+
+    if (state.mode === "offline" && canOfflineWrite()) {
+        const queued = await withStatus("Saving encrypted share offline...", () =>
+            enqueueOfflineOutboxOp(
+                {
+                    type: "update",
+                    targetId: target.id,
+                    name: target.name,
+                    contentHtml: combinedHtml,
+                    isSensitive: false,
+                    appProperties: nextMeta,
+                    baseModifiedTime: target.modifiedTime || null,
+                    baseMd5Checksum: target.md5Checksum || null,
+                    updatedAt: Date.now(),
+                },
+                filePassword(),
+                state.activeAccountKey
+            )
+        );
+        target.meta = nextMeta;
+        target.appProperties = nextMeta;
+        target.localKey = queued.entry.localKey;
+        target.size = queued.entry.size;
+        target.pendingOfflineSync = true;
+        current = {
+            id: target.id,
+            name: target.name,
+            meta: nextMeta,
+            sensitive: false,
+            notePassword: null,
+            cached: true,
+            localKey: queued.entry.localKey,
+            approxBytes: queued.entry.size,
+            baseModifiedTime: target.modifiedTime || null,
+            baseMd5Checksum: target.md5Checksum || null,
+            baseContentHash: null,
+            pendingOfflineSync: true,
+        };
+        state.currentNoteId = current.id;
+        notePlainTextCache.set(target.id, htmlToPlainText(combinedHtml));
+        if (state.ramNoteTexts) state.ramNoteTexts.set(target.id, combinedHtml);
+        state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(
+            () => state.pendingOutboxCount
+        );
+        updateOfflineBar();
+        rebuildSelect(target.name);
+        shownSelection = target.name;
+        sensitiveHiddenAt = null;
+        displayNote(nextMeta, combinedHtml);
+        recordRecentNote(current.id);
+        savedContentHtml = combinedHtml;
+        await snapshotContentHash();
+        dirty = false;
+        disarmUnsavedGuards();
+        setEditMode(false);
+        return;
+    }
+
+    let cipherBytes = 0;
+    await withStatus("Appending encrypted share...", async () => {
+        const cipher = encryptData(combinedHtml, filePassword());
+        cipherBytes = utf8Encoder.encode(cipher).byteLength;
+        await updateTextFile(target.id, cipher, nextMeta);
+        await writeThroughUpsert(target.id, target.name, nextMeta, cipher);
+    });
+
+    target.meta = nextMeta;
+    current = {
+        id: target.id,
+        name: target.name,
+        meta: nextMeta,
+        sensitive: false,
+        notePassword: null,
+        cached: true,
+        localKey: null,
+        approxBytes: cipherBytes,
+    };
+    state.currentNoteId = current.id;
+    notePlainTextCache.set(target.id, htmlToPlainText(combinedHtml));
+    if (state.ramNoteTexts) state.ramNoteTexts.set(target.id, combinedHtml);
+    rebuildSelect(target.name);
+    shownSelection = target.name;
+    sensitiveHiddenAt = null;
+    displayNote(nextMeta, combinedHtml);
+    recordRecentNote(current.id);
+    savedContentHtml = combinedHtml;
+    await snapshotContentHash();
+    dirty = false;
+    disarmUnsavedGuards();
+    setEditMode(false);
+}
+

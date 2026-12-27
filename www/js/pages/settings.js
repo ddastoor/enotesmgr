@@ -323,6 +323,8 @@ export function render(container) {
                     <input id="csv-import-input" type="file" accept=".csv,text/csv" hidden />
                 </div>
 
+                <div id="set-companion-section" class="settings-section"></div>
+
                 <div id="set-hygiene-section" class="settings-section">
                     <h2 class="settings-section-title">Vault Hygiene Summary</h2>
                     <div class="hygiene-list">
@@ -358,6 +360,8 @@ export function render(container) {
                 <button id="set-save" class="btn btn-filled">Save</button>
             </div>
         </div>`;
+
+    buildCompanionSection(container.querySelector("#set-companion-section"));
 
     const refs = {
         timeoutInput: container.querySelector("#set-timeout"),
@@ -2357,4 +2361,168 @@ async function onRunHibpBreachCheck(refs) {
         if (refs.auditHibpBtn.isConnected && state.mode !== "offline") refs.auditHibpBtn.disabled = false;
     }
 }
+
+// --- Phase 3 Wave 4: Browser Companion & Quick-Lookup Bookmarklet (#12) ------
+
+const FALLBACK_VAULT_BASE_URL = "https://ddastoor.github.io/enotesmgr/www/";
+
+function resolveDefaultVaultBaseUrl() {
+    try {
+        if (
+            typeof window !== "undefined" &&
+            window.location &&
+            /^https?:$/i.test(window.location.protocol) &&
+            window.location.origin &&
+            window.location.origin !== "null"
+        ) {
+            return window.location.origin + window.location.pathname;
+        }
+    } catch (_) {
+        /* ignore */
+    }
+    return FALLBACK_VAULT_BASE_URL;
+}
+
+function sanitizeVaultBaseUrl(raw) {
+    const candidate = typeof raw === "string" ? raw.trim() : "";
+    try {
+        const parsed = new URL(candidate || resolveDefaultVaultBaseUrl());
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+            return FALLBACK_VAULT_BASE_URL;
+        }
+        parsed.hash = "";
+        parsed.search = "";
+        return parsed.href.replace(/['"\\<>]/g, "");
+    } catch (_) {
+        return FALLBACK_VAULT_BASE_URL;
+    }
+}
+
+function buildBookmarkletCode(baseUrl) {
+    const safeBase = sanitizeVaultBaseUrl(baseUrl);
+    return `javascript:(function(){var h=location.hostname||'';window.open('${safeBase}#q='+encodeURIComponent(h),'enotesmgr_vault');})();`;
+}
+
+async function copyPlainTextToClipboard(text) {
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch (_) {
+            // Fall through to execCommand fallback below.
+        }
+    }
+    try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.pointerEvents = "none";
+        document.body.appendChild(ta);
+        ta.select();
+        const copied = document.execCommand("copy");
+        ta.remove();
+        return Boolean(copied);
+    } catch (_) {
+        return false;
+    }
+}
+
+function buildCompanionSection(section) {
+    if (!section) return;
+    section.textContent = "";
+
+    const heading = document.createElement("h2");
+    heading.className = "settings-section-title";
+    heading.textContent = "Browser Quick-Lookup Bookmarklet & Companion";
+
+    const intro = document.createElement("p");
+    intro.className = "settings-hint";
+    intro.textContent =
+        "Drag the bookmarklet below to your bookmarks bar (or copy it) to look up encrypted notes for any website in one click using #q=<domain>.";
+
+    const urlRow = document.createElement("div");
+    urlRow.className = "setting-row";
+
+    const urlLabel = document.createElement("label");
+    urlLabel.className = "field-label";
+    urlLabel.setAttribute("for", "bookmarklet-base-url");
+    urlLabel.textContent = "Vault Base URL";
+
+    const urlInput = document.createElement("input");
+    urlInput.id = "bookmarklet-base-url";
+    urlInput.type = "url";
+    urlInput.className = "text-input";
+    urlInput.autocomplete = "off";
+    urlInput.spellcheck = false;
+    urlInput.value = resolveDefaultVaultBaseUrl();
+    urlRow.append(urlLabel, urlInput);
+
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "bookmarklet-row";
+
+    const bookmarkletLink = document.createElement("a");
+    bookmarkletLink.id = "bookmarklet-link";
+    bookmarkletLink.className = "btn btn-tonal bookmarklet-link";
+    bookmarkletLink.draggable = true;
+    bookmarkletLink.textContent = "eNotesMgr Lookup";
+    bookmarkletLink.title = "Drag to your browser bookmarks bar";
+
+    const copyBtn = document.createElement("button");
+    copyBtn.id = "btn-copy-bookmarklet";
+    copyBtn.type = "button";
+    copyBtn.className = "btn btn-tonal";
+    copyBtn.textContent = "Copy Bookmarklet";
+
+    const copyStatus = document.createElement("span");
+    copyStatus.id = "bookmarklet-copy-status";
+    copyStatus.className = "bookmarklet-copy-status";
+    copyStatus.setAttribute("role", "status");
+    copyStatus.setAttribute("aria-live", "polite");
+
+    actionsRow.append(bookmarkletLink, copyBtn, copyStatus);
+
+    const codePreview = document.createElement("div");
+    codePreview.id = "bookmarklet-code-preview";
+    codePreview.className = "bookmarklet-code-preview";
+
+    const extNote = document.createElement("p");
+    extNote.className = "settings-hint";
+    extNote.textContent =
+        "Desktop Chrome companion: for 1-click PC login lookup and form fill, open chrome://extensions, enable Developer mode, and click Load unpacked on the chrome-extension/ folder.";
+
+    let currentCode = "";
+    const refreshCode = () => {
+        currentCode = buildBookmarkletCode(urlInput.value);
+        bookmarkletLink.href = currentCode;
+        codePreview.textContent = currentCode;
+    };
+    refreshCode();
+
+    urlInput.addEventListener("input", refreshCode);
+    urlInput.addEventListener("change", refreshCode);
+
+    bookmarkletLink.addEventListener("click", (e) => {
+        e.preventDefault();
+        copyStatus.textContent = "Drag this link to your bookmarks bar, or click Copy Bookmarklet.";
+    });
+
+    copyBtn.addEventListener("click", async () => {
+        const copied = await copyPlainTextToClipboard(currentCode);
+        if (!copyBtn.isConnected) return;
+        if (copied) {
+            copyBtn.textContent = "Copied!";
+            copyStatus.textContent = "Bookmarklet copied to clipboard.";
+            setTimeout(() => {
+                if (copyBtn.isConnected) copyBtn.textContent = "Copy Bookmarklet";
+            }, 1800);
+        } else {
+            copyStatus.textContent = "Copy failed — select and copy the bookmarklet code below.";
+        }
+    });
+
+    section.append(heading, intro, urlRow, actionsRow, codePreview, extNote);
+}
+
 

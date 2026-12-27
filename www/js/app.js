@@ -520,6 +520,86 @@ function registerAuthRefreshHandler() {
     });
 }
 
+// ---- Deep-link, Shortcut & Share Target intent parsing ----------------------
+
+const MAX_INTENT_QUERY_LEN = 160;
+const MAX_SHARE_ID_LEN = 128;
+
+function safeDecodeURIComponent(value) {
+    try {
+        return decodeURIComponent(value.replace(/\+/g, " "));
+    } catch (_) {
+        return value;
+    }
+}
+
+export function parseHashIntent(rawHash) {
+    if (typeof rawHash !== "string") return null;
+    const stripped = rawHash.trim().replace(/^#/, "");
+    if (!stripped || !stripped.includes("=")) return null;
+
+    const params = new Map();
+    for (const part of stripped.split("&")) {
+        if (!part) continue;
+        const eqIdx = part.indexOf("=");
+        if (eqIdx === -1) continue;
+        const key = safeDecodeURIComponent(part.slice(0, eqIdx)).trim().toLowerCase();
+        const val = safeDecodeURIComponent(part.slice(eqIdx + 1));
+        if (key && !params.has(key)) params.set(key, val);
+    }
+
+    if (params.has("share")) {
+        const shareId = String(params.get("share") || "").trim().slice(0, MAX_SHARE_ID_LEN);
+        if (shareId && /^[a-zA-Z0-9._-]+$/.test(shareId)) {
+            return { type: "share", shareId };
+        }
+        return null;
+    }
+
+    if (params.has("q")) {
+        const query = String(params.get("q") || "").trim().slice(0, MAX_INTENT_QUERY_LEN);
+        return { type: "search", query };
+    }
+
+    if (params.has("action")) {
+        const action = String(params.get("action") || "").trim().toLowerCase();
+        if (action === "search") return { type: "search", query: "" };
+        if (action === "new") return { type: "new" };
+        if (action === "pwgen") return { type: "pwgen" };
+    }
+
+    return null;
+}
+
+function clearLocationHash() {
+    try {
+        if (window.location && window.location.hash) {
+            history.replaceState(null, "", window.location.pathname + window.location.search);
+        }
+    } catch (_) {
+        /* ignore if history API is restricted */
+    }
+}
+
+function captureHashIntent({ dispatchIfMain = false } = {}) {
+    const rawHash = (window.location && window.location.hash) || "";
+    if (!rawHash) return null;
+
+    const intent = parseHashIntent(rawHash);
+    if (intent || /^#(q|action|share)=/i.test(rawHash)) {
+        // Immediately scrub the hash from the URL bar & browser history so
+        // searched domains or opaque share IDs never linger in history.
+        clearLocationHash();
+    }
+    if (!intent) return null;
+
+    state.pendingIntent = intent;
+    if (dispatchIfMain && currentPage === main && sessionActive) {
+        window.dispatchEvent(new CustomEvent("enotesmgr:intent", { detail: intent }));
+    }
+    return intent;
+}
+
 // ---- Boot -------------------------------------------------------------------
 
 // Refuse to run inside another site's frame (clickjacking: a hostile page could
@@ -535,6 +615,11 @@ function isFramed() {
 }
 
 async function boot() {
+    captureHashIntent({ dispatchIfMain: false });
+    window.addEventListener("hashchange", () => {
+        captureHashIntent({ dispatchIfMain: true });
+    });
+
     registerAuthRefreshHandler();
     if ("serviceWorker" in navigator) {
         navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(() => {});

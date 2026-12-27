@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>eNotesMgr Companion Side Panel</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img class="brand-icon" src="../icons/icon-48.png" width="30" height="30" alt="eNotesMgr icon">
+      <div>
+        <h1 class="brand-title">eNotesMgr Companion</h1>
+        <p class="brand-subtitle">Side Panel · Live Active-Tab Sync</p>
+      </div>
+    </div>
+    <span class="shortcut-badge" title="Keyboard shortcut to open Side Panel">Alt+Shift+E</span>
+  </header>
+
+  <main class="content">
+    <section class="card" aria-labelledby="active-site-heading">
+      <div class="card-row">
+        <span id="active-site-heading" class="eyebrow">Active Tab</span>
+        <span id="permission-pill" class="pill" data-state="prompt">Ask on click</span>
+      </div>
+      <div id="active-domain" class="domain-name is-muted">Detecting tab…</div>
+      <button id="lookup-btn" type="button" class="btn btn-primary btn-full">
+        Look up in eNotesMgr
+      </button>
+    </section>
+
+    <section class="card" aria-labelledby="autofill-heading">
+      <div class="card-row">
+        <h2 id="autofill-heading" class="section-title">1-Click Fill Active Tab</h2>
+        <button id="clear-inputs-btn" type="button" class="link-btn">Clear</button>
+      </div>
+      <p class="helper-text">
+        Stays open while you switch between eNotesMgr and the website login tab. Passwords are never saved and are cleared immediately after fill.
+      </p>
+
+      <form id="autofill-form" class="stack" autocomplete="off">
+        <label class="field">
+          <span class="field-label">Username or Email</span>
+          <input
+            id="autofill-username"
+            type="text"
+            class="input"
+            placeholder="you@example.com"
+            autocomplete="off"
+            spellcheck="false"
+          >
+        </label>
+
+        <label class="field">
+          <span class="field-label">Password</span>
+          <div class="password-row">
+            <input
+              id="autofill-password"
+              type="password"
+              class="input"
+              placeholder="Paste password"
+              autocomplete="off"
+              spellcheck="false"
+            >
+            <button
+              id="toggle-password-btn"
+              type="button"
+              class="btn btn-ghost btn-compact"
+              aria-pressed="false"
+            >
+              Show
+            </button>
+          </div>
+        </label>
+
+        <button id="fill-btn" type="submit" class="btn btn-secondary btn-full">
+          Fill Login Form
+        </button>
+      </form>
+
+      <button id="revoke-permission-btn" type="button" class="link-btn link-danger" hidden>
+        Revoke site access for this origin
+      </button>
+    </section>
+
+    <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+
+    <section class="card card-subtle" aria-labelledby="workflow-heading">
+      <h2 id="workflow-heading" class="eyebrow">Zero-OAuth Workflow</h2>
+      <ol class="steps">
+        <li>Click <strong>Look up in eNotesMgr</strong> to focus or open your vault filtered to this domain.</li>
+        <li>Copy the username and password from your unlocked eNotesMgr note.</li>
+        <li>Switch back to the login tab, paste above, and click <strong>Fill Login Form</strong>.</li>
+      </ol>
+    </section>
+
+    <details class="settings-panel">
+      <summary class="settings-summary">Vault URL Settings</summary>
+      <form id="settings-form" class="settings-body">
+        <label class="field">
+          <span class="field-label">eNotesMgr Vault URL</span>
+          <input
+            id="vault-url-input"
+            type="url"
+            class="input"
+            placeholder="https://ddastoor.github.io/enotesmgr/www/"
+            required
+          >
+        </label>
+        <div class="settings-actions">
+          <button type="submit" class="btn btn-tonal btn-compact">Save URL</button>
+          <button id="reset-vault-url-btn" type="button" class="btn btn-ghost btn-compact">Reset Default</button>
+        </div>
+        <div id="settings-feedback" class="settings-feedback" role="status" aria-live="polite" hidden></div>
+      </form>
+    </details>
+  </main>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>

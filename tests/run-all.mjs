@@ -6,10 +6,10 @@
 //   node tests/run-all.mjs --jobs 1        # one suite at a time, output shown live
 //
 // Suites: verify, crypto, runner, cli, sensitive, cli-options, cli-transfer, cli-regression, cli-rotate, totp,
-// phase2-utils, phase3-wave1, phase3-wave2, phase3-wave3, app-core, features, framing, password-rules, recovery-lockout,
+// phase2-utils, phase3-wave1, phase3-wave2, phase3-wave3, phase3-wave4, app-core, features, framing, password-rules, recovery-lockout,
 // data-safety, cli-roundtrip, sensitive-notes, cli-matrix, media-parity, new-user, transfer, rotate, lifecycle,
 // google-signin, fonts, settings, readonly-edit, offline-trusted, totp-browser, phase2-security,
-// phase2-productivity, phase3-wave1-browser, phase3-wave2-browser, phase3-wave3-browser. The browser suites run against the app in
+// phase2-productivity, phase3-wave1-browser, phase3-wave2-browser, phase3-wave3-browser, phase3-wave4-browser. The browser suites run against the app in
 // ./www served by ./serve.py on a free local port, with Google sign-in stubbed and Google Drive faked in
 // memory - no real Google account is ever used.
 //
@@ -51,6 +51,7 @@ const NODE_SUITES = [
     { name: "phase3-wave1", desc: "Phase 3 Wave 1 pure libs: multi-algo TOTP, QR capacity, smartNote parsers/tokenizer, mediaCapture helpers", args: [path.join(TESTS, "phase3-wave1.test.mjs")] },
     { name: "phase3-wave2", desc: "Phase 3 Wave 2 pure libs & CLI Trash rotation: diff, expiry & .ics, breachAudit & HIBP k-Anonymity, deadDrop WASM round-trip, CLI -m rotate with Trash/", args: [path.join(TESTS, "phase3-wave2.test.mjs")] },
     { name: "phase3-wave3", desc: "Phase 3 Wave 3 pure libs: IDB v3 multi-account isolation & offline outbox, WebAuthn PRF HKDF/AES-GCM wrap, encrypted backup & restore, password manager CSV importer", args: [path.join(TESTS, "phase3-wave3.test.mjs")] },
+    { name: "phase3-wave4", desc: "Phase 3 Wave 4 pure libs & MV3 companion: chrome-extension manifest/CSP/icon/stateless SW compliance, domain.js URL parsing, mocked MV3 service worker behavior", args: [path.join(TESTS, "phase3-wave4.test.mjs")] },
 ];
 const BROWSER_SUITES = [
     { name: "app-core", desc: "setup, unlock, notes, recovery, timeout, CSP, popup" },
@@ -78,6 +79,7 @@ const BROWSER_SUITES = [
     { name: "phase3-wave1-browser", file: "phase3-wave1.test.cjs", desc: "Phase 3 Wave 1 UI: desktop split sidebar, smart links & login combo, QR transfer & Wi-Fi QR, live 2FA, card grouping & Luhn check, [[wiki-links]] & backlinks, camera EXIF-strip scan, voice memo recorder" },
     { name: "phase3-wave2-browser", file: "phase3-wave2.test.cjs", desc: "Phase 3 Wave 2 UI: 30-day Encrypted Trash, Revision Diff, Expiry Radar & safe .ics export, Emergency Paper Recovery Sheet & Shoulder-Surfing Mode, Local & HIBP Password Audit, offline Dead Drop HTML share" },
     { name: "phase3-wave3-browser", file: "phase3-wave3.test.cjs", desc: "Phase 3 Wave 3 UI: multi-account/multi-vault switcher, WebAuthn PRF passkey unlock & hardware 2FA, encrypted offline edit outbox with conflict diff resolution, full encrypted backup/restore & local CSV import" },
+    { name: "phase3-wave4-browser", file: "phase3-wave4.test.cjs", desc: "Phase 3 Wave 4 UI: Web Share Target (SW POST -> #share, RAM-only single-read), Home Screen Shortcuts (#action=pwgen/new/search), #q=domain deep-link scrub & search, Settings Bookmarklet generator" },
 ];
 
 // --- what to run --------------------------------------------------------------
@@ -121,7 +123,7 @@ const EXPECTED_SECONDS = {
     "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "phase2-security": 95, "phase2-productivity": 95, "phase3-wave3-browser": 95, "phase3-wave1-browser": 85, "phase3-wave2-browser": 85, "rotate [uploads-files]": 79,
     "cli-options [mixed:offline]": 79, "readonly-edit": 70, "cli-transfer [import-errors]": 69, "totp-browser": 65,
     "cli-options [sensitive:offline]": 64, "cli-options [mixed:sensitive]": 58, "sensitive-notes": 57,
-    "cli-matrix": 55, "cli-options [sensitive:sensitive]": 54, "transfer": 51, "cli-transfer [import]": 50,
+    "cli-matrix": 55, "phase3-wave4-browser": 55, "cli-options [sensitive:sensitive]": 54, "transfer": 51, "cli-transfer [import]": 50,
     "cli-options [mixed:online]": 48, "cli-regression [mixed:off]": 47, "recovery-lockout [reset]": 47,
     "cli-transfer [export-errors]": 46, "new-user": 43, "cli-regression [mixed:sensitive]": 41,
     "cli-options [sensitive:online]": 39, "cli-regression [mixed:on]": 38, "cli-regression [none:off]": 36,
@@ -137,7 +139,7 @@ const EXPECTED_SECONDS = {
     "phase3-wave2": 12, "phase3-wave3": 12,
     "fonts": 10, "cli-options [mixed:mirror]": 9, "cli-options [clash:sensitive]": 9, "password-rules": 9,
     "cli-options [sensitive:offline-notes]": 8, "cli-options [none:offline-notes]": 7,
-    "cli-options [sensitive:mirror]": 7, "phase2-utils": 6, "phase3-wave1": 6, "cli-options [clash:offline-notes]": 5, "google-signin": 5,
+    "cli-options [sensitive:mirror]": 7, "phase2-utils": 6, "phase3-wave1": 6, "phase3-wave4": 6, "cli-options [clash:offline-notes]": 5, "google-signin": 5,
     "cli-options [none:mirror]": 3, "cli-options [none:sensitive]": 3, "cli-options [clash:mirror]": 3,
     "cli-regression [mixed:on-x]": 3, "crypto": 3, "cli-regression [none:on-x]": 2,
     "cli-regression [sensitive:on-x]": 2, "cli-options [rest]": 2, "sensitive": 2, "framing": 2,
