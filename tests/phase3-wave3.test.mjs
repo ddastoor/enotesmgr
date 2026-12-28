@@ -1920,10 +1920,78 @@ console.log("8. Sync resilience: fastUtf8ByteLength, formatSafeSyncError, stream
 
     const netErr = Object.assign(new TypeError(`Failed to fetch https://googleapis.com/${secrets[1]}?token=${secrets[3]}`), {
         syncStep: "download",
+        syncPhase: "fetch",
+        syncItemIndex: 2,
+        syncItemTotal: 5,
+        syncSizeBytes: 2_500_000,
     });
     const netMsg = V.formatSafeSyncError(netErr);
-    ok(netMsg.includes("network") && netMsg.includes("step: download"), `network TypeError formatted safely: ${netMsg}`);
+    ok(
+        netMsg.includes("network connection interrupted") &&
+            netMsg.includes("failed-to-fetch") &&
+            netMsg.includes("step: download") &&
+            netMsg.includes("phase: fetch") &&
+            netMsg.includes("item 2/5") &&
+            netMsg.includes("~2.4 MB") &&
+            netMsg.includes("online"),
+        `network TypeError formatted with safe phase/item/size/online context: ${netMsg}`
+    );
     assertZeroSecrets(netMsg, "network TypeError");
+
+    const bodyDropErr = Object.assign(new TypeError(`network error while reading ${secrets[1]}`), {
+        syncStep: "download",
+        syncPhase: "body",
+        syncItemIndex: 3,
+        syncItemTotal: 4,
+        syncSizeBytes: 8192,
+    });
+    const bodyDropMsg = V.formatSafeSyncError(bodyDropErr);
+    ok(
+        bodyDropMsg.includes("network connection interrupted") &&
+            bodyDropMsg.includes("step: download") &&
+            bodyDropMsg.includes("phase: body") &&
+            bodyDropMsg.includes("item 3/4") &&
+            bodyDropMsg.includes("~8 KB") &&
+            bodyDropMsg.includes("online"),
+        `mid-body stream TypeError formatted with phase: body context: ${bodyDropMsg}`
+    );
+    assertZeroSecrets(bodyDropMsg, "body drop TypeError");
+
+    // Verify navigator.onLine === false reports "offline" tag
+    const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    try {
+        Object.defineProperty(globalThis, "navigator", {
+            configurable: true,
+            value: { onLine: false },
+        });
+        const offlineNetMsg = V.formatSafeSyncError(bodyDropErr);
+        ok(
+            offlineNetMsg.includes("offline") && !offlineNetMsg.includes("online"),
+            `formatSafeSyncError reports offline tag when navigator.onLine === false: ${offlineNetMsg}`
+        );
+    } finally {
+        if (prevNavDesc) Object.defineProperty(globalThis, "navigator", prevNavDesc);
+        else delete globalThis.navigator;
+    }
+
+    // JS programming TypeError in step: download MUST NOT be disguised as "network connection interrupted"!
+    const jsBugErr = Object.assign(
+        new TypeError(`Cannot read properties of undefined (reading '${secrets[1]}')`),
+        {
+            syncStep: "download",
+            syncItemIndex: 1,
+            syncItemTotal: 3,
+        }
+    );
+    const jsBugMsg = V.formatSafeSyncError(jsBugErr);
+    ok(
+        jsBugMsg.includes("unexpected error (TypeError") &&
+            jsBugMsg.includes("step: download") &&
+            jsBugMsg.includes("item 1/3") &&
+            !jsBugMsg.includes("network connection interrupted"),
+        `JS programming TypeError is NOT disguised as network interruption: ${jsBugMsg}`
+    );
+    assertZeroSecrets(jsBugMsg, "JS programming TypeError");
 
     const blockedErr = Object.assign(new Error(`Blocked ${secrets[0]}`), {
         name: "BlockedError",
@@ -1941,6 +2009,9 @@ console.log("8. Sync resilience: fastUtf8ByteLength, formatSafeSyncError, stream
         name: secrets[0],
         message: secrets.join(" "),
         syncStep: "evil-" + secrets[1],
+        syncPhase: "evil-" + secrets[2],
+        syncItemIndex: secrets[3],
+        syncSizeBytes: secrets[4],
     };
     const hostileMsg = V.formatSafeSyncError(hostileErr);
     ok(hostileMsg === "Error, step: unknown", `hostile/arbitrary error name & step sanitized to allow-list (${hostileMsg})`);
@@ -2099,6 +2170,7 @@ console.log("8. Sync resilience: fastUtf8ByteLength, formatSafeSyncError, stream
         const set = C.encryptVerified(JSON.stringify({ offline_cache_ttl_days: 30 }), fp);
         const c1 = C.encryptVerified("<div>Note One</div>", fp);
         const c2 = C.encryptVerified("<div>Note Two Partial</div>", fp);
+        const c3 = C.encryptVerified("<div>Note Three Checkpoint</div>", fp);
 
         // Google-Apps folder & doc in entriesList are skipped cleanly without calling downloadFn
         const downloadedIds = [];
@@ -2126,6 +2198,7 @@ console.log("8. Sync resilience: fastUtf8ByteLength, formatSafeSyncError, stream
         const stats1 = await V.getCachedVaultStats("primary");
         ok(
             s1.syncedCount === 1 &&
+                s1.partialFailures === 0 &&
                 deepEq(downloadedIds, ["n1"]) &&
                 storedEntriesAfterS1.length === 1 &&
                 storedEntriesAfterS1[0].byteLength === c1.length &&
@@ -2136,7 +2209,7 @@ console.log("8. Sync resilience: fastUtf8ByteLength, formatSafeSyncError, stream
             "streaming openCursor() sync + getCachedVaultStats skips Google-Apps items, persists byteLength, and NEVER calls getAll() on vault_entries"
         );
 
-        // Mid-sync download failure rolls back newly written partial entries (zero orphans leaked!)
+        // Fatal mid-sync download failure (HTTP 403) rolls back newly written partial entries (zero orphans leaked!)
         const keysBeforeFail = Array.from(cursorMock.stores.get("vault_entries").data.keys());
         let caughtErr = null;
         try {
@@ -2152,12 +2225,12 @@ console.log("8. Sync resilience: fastUtf8ByteLength, formatSafeSyncError, stream
                 entriesList: [
                     { id: "n1", name: "note-1", mimeType: "text/plain", modifiedTime: "2026-05-01T00:00:00Z", md5Checksum: "m1" },
                     { id: "n2", name: "note-2", mimeType: "text/plain", modifiedTime: "2026-05-02T00:00:00Z", md5Checksum: "m2" },
-                    { id: "n3", name: "note-3-fail", mimeType: "text/plain", modifiedTime: "2026-05-03T00:00:00Z", md5Checksum: "m3" },
+                    { id: "n3", name: "note-3-fail", mimeType: "text/plain", modifiedTime: "2026-05-03T00:00:00Z", md5Checksum: "m3", size: 4096 },
                 ],
                 downloadFn: async (id) => {
                     if (id === "n2") return c2;
-                    const err = new Error("Drive API error 503: upstream unavailable");
-                    err.status = 503;
+                    const err = new Error("Drive API error 403: forbidden");
+                    err.status = 403;
                     throw err;
                 },
             });
@@ -2168,14 +2241,159 @@ console.log("8. Sync resilience: fastUtf8ByteLength, formatSafeSyncError, stream
         const manifestAfterFail = await V.readDecryptedManifest(fp, "primary");
         ok(
             Boolean(caughtErr) &&
-                caughtErr.status === 503 &&
+                caughtErr.status === 403 &&
                 caughtErr.syncStep === "download" &&
+                caughtErr.syncItemIndex === 3 &&
+                caughtErr.syncItemTotal === 3 &&
+                caughtErr.syncSizeBytes === 4096 &&
                 deepEq(keysAfterFail, keysBeforeFail) &&
                 manifestAfterFail &&
                 manifestAfterFail.entries.length === 1 &&
                 manifestAfterFail.entries[0].id === "n1",
-            "mid-sync download failure tags syncStep='download', rolls back partial n2 blob (0 orphans), and preserves prior manifest"
+            "fatal mid-sync download failure (HTTP 403) tags syncStep/item/size, rolls back partial n2 blob (0 orphans), and preserves prior manifest"
         );
+
+        // Zero-progress download failure (all attempted downloads fail with 503) rolls back & throws tagged error!
+        let zeroProgressErr = null;
+        try {
+            await V.syncVaultFromDrive({
+                accountKey: "primary",
+                filePassword: fp,
+                configCipher: cfg,
+                settingsCipher: set,
+                settingsJson: { offline_cache_ttl_days: 30 },
+                accountEmail: "cursor@test.example",
+                username: "cursor",
+                fullName: "Cursor Test",
+                entriesList: [
+                    { id: "n1", name: "note-1", mimeType: "text/plain", modifiedTime: "2026-05-01T00:00:00Z", md5Checksum: "m1" },
+                    { id: "n3", name: "note-3-fail", mimeType: "text/plain", modifiedTime: "2026-05-03T00:00:00Z", md5Checksum: "m3", size: 2048 },
+                ],
+                downloadFn: async () => {
+                    const err = new Error("Drive API error 503: upstream unavailable");
+                    err.status = 503;
+                    throw err;
+                },
+            });
+        } catch (err) {
+            zeroProgressErr = err;
+        }
+        const keysAfterZero = Array.from(cursorMock.stores.get("vault_entries").data.keys());
+        const manifestAfterZero = await V.readDecryptedManifest(fp, "primary");
+        ok(
+            Boolean(zeroProgressErr) &&
+                zeroProgressErr.status === 503 &&
+                zeroProgressErr.syncStep === "download" &&
+                zeroProgressErr.syncItemIndex === 2 &&
+                zeroProgressErr.syncItemTotal === 2 &&
+                deepEq(keysAfterZero, keysBeforeFail) &&
+                manifestAfterZero &&
+                manifestAfterZero.entries.length === 1 &&
+                manifestAfterZero.entries[0].id === "n1",
+            "zero-progress download failure (all attempted downloads fail) rolls back cleanly and throws tagged error"
+        );
+
+        // Partial-success checkpointing: 3 notes where note #2 fails persistently ->
+        // notes #1 & #3 ARE committed & readable offline, note #2 marked skipReason='download_failed',
+        // and re-running sync downloads ONLY note #2 (0 re-downloads of #1 & #3)!
+        const partialEntriesList = [
+            { id: "p1", name: "partial-1", mimeType: "text/plain", modifiedTime: "2026-05-10T00:00:00Z", md5Checksum: "mp1", size: c1.length },
+            { id: "p2", name: "partial-2-fail", mimeType: "text/plain", modifiedTime: "2026-05-11T00:00:00Z", md5Checksum: "mp2", size: 12288 },
+            { id: "p3", name: "partial-3", mimeType: "text/plain", modifiedTime: "2026-05-12T00:00:00Z", md5Checksum: "mp3", size: c3.length },
+        ];
+        const partialDl1 = [];
+        const partialRes1 = await V.syncVaultFromDrive({
+            accountKey: "primary",
+            filePassword: fp,
+            configCipher: cfg,
+            settingsCipher: set,
+            settingsJson: { offline_cache_ttl_days: 30 },
+            accountEmail: "cursor@test.example",
+            username: "cursor",
+            fullName: "Cursor Test",
+            entriesList: partialEntriesList,
+            downloadFn: async (id) => {
+                partialDl1.push(id);
+                if (id === "p1") return c1;
+                if (id === "p3") return c3;
+                const err = new TypeError("Failed to fetch");
+                err.syncPhase = "fetch";
+                throw err;
+            },
+        });
+        const partialMan1 = await V.readDecryptedManifest(fp, "primary");
+        const p1Entry = partialMan1.entries.find((e) => e.id === "p1");
+        const p2Entry = partialMan1.entries.find((e) => e.id === "p2");
+        const p3Entry = partialMan1.entries.find((e) => e.id === "p3");
+        const p1Plain = C.decryptData(await V.readCachedEntryCipher(p1Entry.localKey, "primary"), fp);
+        const p3Plain = C.decryptData(await V.readCachedEntryCipher(p3Entry.localKey, "primary"), fp);
+        ok(
+            partialRes1.partialFailures === 1 &&
+                partialRes1.syncedCount === 2 &&
+                partialRes1.downloadedCount === 2 &&
+                typeof partialRes1.lastFailureReason === "string" &&
+                partialRes1.lastFailureReason.includes("network connection interrupted") &&
+                partialRes1.lastFailureReason.includes("phase: fetch") &&
+                partialRes1.lastFailureReason.includes("item 2/3") &&
+                partialRes1.lastFailureReason.includes("~12 KB") &&
+                p1Entry.cached === true &&
+                p3Entry.cached === true &&
+                p2Entry.cached === false &&
+                p2Entry.skipReason === "download_failed" &&
+                p2Entry.localKey === null &&
+                p1Plain === "<div>Note One</div>" &&
+                p3Plain === "<div>Note Three Checkpoint</div>",
+            "partial-success checkpointing commits notes #1 & #3 offline, marks note #2 skipReason='download_failed', and reports safe failure reason"
+        );
+
+        // Retry sync: MUST download ONLY note #2 (0 re-downloads of #1 & #3)!
+        const partialDl2 = [];
+        const partialRes2 = await V.syncVaultFromDrive({
+            accountKey: "primary",
+            filePassword: fp,
+            configCipher: cfg,
+            settingsCipher: set,
+            settingsJson: { offline_cache_ttl_days: 30 },
+            accountEmail: "cursor@test.example",
+            username: "cursor",
+            fullName: "Cursor Test",
+            entriesList: partialEntriesList,
+            downloadFn: async (id) => {
+                partialDl2.push(id);
+                if (id === "p2") return c2;
+                throw new Error("should not re-download already checkpointed note " + id);
+            },
+        });
+        const partialMan2 = await V.readDecryptedManifest(fp, "primary");
+        const p2EntryNow = partialMan2.entries.find((e) => e.id === "p2");
+        const p2PlainNow = C.decryptData(await V.readCachedEntryCipher(p2EntryNow.localKey, "primary"), fp);
+        ok(
+            partialRes2.partialFailures === 0 &&
+                partialRes2.syncedCount === 3 &&
+                partialRes2.downloadedCount === 1 &&
+                deepEq(partialDl2, ["p2"]) &&
+                p2EntryNow.cached === true &&
+                p2EntryNow.skipReason === null &&
+                p2PlainNow === "<div>Note Two Partial</div>",
+            "incremental retry after partial checkpoint downloads ONLY missing note #2 with 0 re-downloads of #1 & #3"
+        );
+
+        // Restore n1 manifest for the precomputed existingManifest check below
+        await V.syncVaultFromDrive({
+            accountKey: "primary",
+            filePassword: fp,
+            configCipher: cfg,
+            settingsCipher: set,
+            settingsJson: { offline_cache_ttl_days: 30 },
+            accountEmail: "cursor@test.example",
+            username: "cursor",
+            fullName: "Cursor Test",
+            entriesList: [
+                { id: "n1", name: "note-1", mimeType: "text/plain", modifiedTime: "2026-05-01T00:00:00Z", md5Checksum: "m1" },
+            ],
+            downloadFn: async () => c1,
+        });
+        const manifestForPrecomputed = await V.readDecryptedManifest(fp, "primary");
 
         // Precomputed existingManifest option skips redundant manifest probe and reuses n1 with 0 downloads
         let precomputedDl = 0;
@@ -2188,7 +2406,7 @@ console.log("8. Sync resilience: fastUtf8ByteLength, formatSafeSyncError, stream
             accountEmail: "cursor@test.example",
             username: "cursor",
             fullName: "Cursor Test",
-            existingManifest: manifestAfterFail,
+            existingManifest: manifestForPrecomputed,
             precomputedKeyRotated: false,
             entriesList: [
                 { id: "n1", name: "note-1", mimeType: "text/plain", modifiedTime: "2026-05-01T00:00:00Z", md5Checksum: "m1" },

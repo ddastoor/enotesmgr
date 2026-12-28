@@ -129,9 +129,17 @@ function tagSyncError(err, step) {
     return wrapped;
 }
 
+const SAFE_SYNC_PHASES = new Set(["fetch", "body"]);
+const NETWORK_TYPEERROR_RE = /failed to fetch|load failed|network|body stream|err_|fetch|connection|reset|offline/i;
+
 function getSafeSyncStep(err) {
     const step = err && typeof err.syncStep === "string" ? err.syncStep : "";
     return SAFE_SYNC_STEPS.has(step) ? step : "";
+}
+
+function getSafeSyncPhase(err) {
+    const phase = err && typeof err.syncPhase === "string" ? err.syncPhase : "";
+    return SAFE_SYNC_PHASES.has(phase) ? phase : "";
 }
 
 function getSafeErrorName(err) {
@@ -139,85 +147,175 @@ function getSafeErrorName(err) {
     return SAFE_ERROR_NAMES.has(raw) ? raw : "Error";
 }
 
+function formatSafeSizeBucket(bytes) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+    if (bytes >= 1024 * 1024) {
+        return `~${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+    return `~${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function getSafeSyncContextParts(err) {
+    const parts = [];
+    const step = getSafeSyncStep(err);
+    if (step) parts.push(`step: ${step}`);
+    const phase = getSafeSyncPhase(err);
+    if (phase) parts.push(`phase: ${phase}`);
+    if (
+        err &&
+        Number.isInteger(err.syncItemIndex) &&
+        Number.isInteger(err.syncItemTotal) &&
+        err.syncItemIndex >= 1 &&
+        err.syncItemTotal >= err.syncItemIndex
+    ) {
+        parts.push(`item ${err.syncItemIndex}/${err.syncItemTotal}`);
+    }
+    if (
+        err &&
+        typeof err.syncSizeBytes === "number" &&
+        Number.isFinite(err.syncSizeBytes) &&
+        err.syncSizeBytes >= 0
+    ) {
+        const bucket = formatSafeSizeBucket(err.syncSizeBytes);
+        if (bucket) parts.push(bucket);
+    }
+    return parts;
+}
+
+function classifySafeNetworkKind(msg, phase) {
+    if (/failed to fetch/i.test(msg)) return "failed-to-fetch";
+    if (/load failed/i.test(msg)) return "load-failed";
+    if (/body stream|stream|reset/i.test(msg)) return "stream-error";
+    if (/network|err_|connection|offline|fetch/i.test(msg)) return "network-error";
+    if (phase === "body") return "stream-error";
+    return "network-error";
+}
+
+function getSafeOnlineTag() {
+    return typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "online";
+}
+
+function isFatalSyncError(err) {
+    if (!err || typeof err !== "object") return true;
+    const name = getSafeErrorName(err);
+    const msg = typeof err.message === "string" ? err.message : "";
+    if (
+        name === "QuotaExceededError" ||
+        /quota/i.test(msg) ||
+        name === "BlockedError" ||
+        name === "SecurityError" ||
+        name === "VersionError" ||
+        name === "RangeError" ||
+        /out of memory|memory/i.test(msg)
+    ) {
+        return true;
+    }
+    if (err.status === 401 || err.status === 403) {
+        return true;
+    }
+    return false;
+}
+
+function isRecoverableEntryDownloadError(err) {
+    if (isFatalSyncError(err)) return false;
+    const status =
+        typeof err.status === "number" && Number.isInteger(err.status) ? err.status : null;
+    if (status !== null) {
+        return status === 404 || status === 429 || status >= 500;
+    }
+    const name = getSafeErrorName(err);
+    if (name === "AbortError" || name === "TimeoutError") return true;
+    if (name === "TypeError") {
+        const phase = getSafeSyncPhase(err);
+        const msg = typeof err.message === "string" ? err.message : "";
+        return phase === "body" || NETWORK_TYPEERROR_RE.test(msg);
+    }
+    return false;
+}
+
 // Formats a concise, zero-secret diagnostic reason for user-facing sync alerts.
 // NEVER echoes err.message, raw Drive bodies, emails, passwords, note names, or ciphertexts.
 export function formatSafeSyncError(err) {
-    const step = getSafeSyncStep(err);
-    const stepSuffix = step ? `, step: ${step}` : "";
+    const contextParts = getSafeSyncContextParts(err);
+    const ctxSuffix = contextParts.length ? `, ${contextParts.join(", ")}` : "";
 
     if (!err || typeof err !== "object") {
-        return `unexpected error${stepSuffix}`;
+        return `unexpected error${ctxSuffix}`;
     }
 
     const name = getSafeErrorName(err);
     const msg = typeof err.message === "string" ? err.message : "";
+    const phase = getSafeSyncPhase(err);
     const status =
         typeof err.status === "number" && Number.isInteger(err.status) && err.status >= 100 && err.status <= 599
             ? err.status
             : null;
 
     if (name === "QuotaExceededError" || /quota/i.test(msg)) {
-        return `device storage is full — QuotaExceededError (quota exceeded${stepSuffix})`;
+        return `device storage is full — QuotaExceededError (quota exceeded${ctxSuffix})`;
     }
 
     if (status !== null) {
         if (status === 401) {
-            return `Google session expired — HTTP 401${stepSuffix}`;
+            return `Google session expired — HTTP 401${ctxSuffix}`;
         }
         if (status === 403) {
-            return `Google Drive access error — HTTP 403${stepSuffix}`;
+            return `Google Drive access error — HTTP 403${ctxSuffix}`;
         }
         if (status === 404) {
-            return `Google Drive file not found — HTTP 404${stepSuffix}`;
+            return `Google Drive file not found — HTTP 404${ctxSuffix}`;
         }
         if (status === 429) {
-            return `Google Drive rate limit — HTTP 429${stepSuffix}`;
+            return `Google Drive rate limit — HTTP 429${ctxSuffix}`;
         }
         if (status >= 500) {
-            return `Google Drive server error — HTTP ${status}${stepSuffix}`;
+            return `Google Drive server error — HTTP ${status}${ctxSuffix}`;
         }
-        return `Google Drive error — HTTP ${status}${stepSuffix}`;
+        return `Google Drive error — HTTP ${status}${ctxSuffix}`;
     }
 
     if (name === "BlockedError") {
-        return `local storage upgrade blocked — Close other open tabs (BlockedError${stepSuffix})`;
+        return `local storage upgrade blocked — Close other open tabs (BlockedError${ctxSuffix})`;
     }
     if (name === "VersionError") {
-        return `local storage version mismatch${stepSuffix}`;
+        return `local storage version mismatch${ctxSuffix}`;
     }
     if (name === "DataError" || name === "DataCloneError") {
-        return `local storage data error (${name}${stepSuffix})`;
+        return `local storage data error (${name}${ctxSuffix})`;
     }
     if (name === "UnknownError") {
-        return `local storage read/write error (UnknownError${stepSuffix})`;
+        return `local storage read/write error (UnknownError${ctxSuffix})`;
     }
     if (name === "InvalidStateError" || name === "TransactionInactiveError") {
-        return `local storage connection interrupted (${name}${stepSuffix})`;
+        return `local storage connection interrupted (${name}${ctxSuffix})`;
     }
     if (name === "AbortError") {
-        return `request or storage operation aborted${stepSuffix}`;
+        const abortDetails = [...contextParts];
+        if (phase === "fetch" || phase === "body") {
+            abortDetails.push(getSafeOnlineTag());
+        }
+        const abortSuffix = abortDetails.length ? `, ${abortDetails.join(", ")}` : "";
+        return `request or storage operation aborted${abortSuffix}`;
     }
     if (msg.includes("ENCRYPT_VERIFY_FAILED")) {
-        return `local encryption verification failed${stepSuffix}`;
+        return `local encryption verification failed${ctxSuffix}`;
     }
     if (name === "TypeError") {
-        if (
-            step === "listEntries" ||
-            step === "download" ||
-            /fetch|network|load failed|offline/i.test(msg)
-        ) {
-            return `network connection interrupted${stepSuffix}`;
+        if (phase === "body" || NETWORK_TYPEERROR_RE.test(msg)) {
+            const kind = classifySafeNetworkKind(msg, phase);
+            const netDetails = [kind, ...contextParts, getSafeOnlineTag()];
+            return `network connection interrupted (${netDetails.join(", ")})`;
         }
-        return `unexpected error (TypeError${stepSuffix})`;
+        return `unexpected error (TypeError${ctxSuffix})`;
     }
     if (name === "RangeError" || /out of memory|memory/i.test(msg)) {
-        return `browser memory limit reached (${name}${stepSuffix})`;
+        return `browser memory limit reached (${name}${ctxSuffix})`;
     }
     if (name === "SecurityError") {
-        return `browser storage access blocked (SecurityError${stepSuffix})`;
+        return `browser storage access blocked (SecurityError${ctxSuffix})`;
     }
 
-    return `${name}${stepSuffix || ", step: unknown"}`;
+    return `${name}${ctxSuffix || ", step: unknown"}`;
 }
 
 function normalizeAccountKey(accountKey) {
@@ -1931,10 +2029,20 @@ export async function syncVaultFromDrive({
     const keptLocalKeys = new Set();
     const writtenLocalKeys = [];
     const currentIds = new Set();
+    const failedDownloads = [];
 
     let syncedCount = 0;
+    let downloadedCount = 0;
     let skippedLargeCount = 0;
     let committed = false;
+
+    const notifyProgress = (payload) => {
+        if (typeof onProgress === "function") {
+            try {
+                onProgress(payload);
+            } catch (_) {}
+        }
+    };
 
     try {
         for (let i = 0; i < list.length; i++) {
@@ -1963,9 +2071,7 @@ export async function syncVaultFromDrive({
                     skipReason: "too_large",
                     localKey: null,
                 });
-                if (typeof onProgress === "function") {
-                    onProgress({ done: i + 1, total: list.length, entry: normalized });
-                }
+                notifyProgress({ done: i + 1, total: list.length, entry: normalized });
                 continue;
             }
 
@@ -1979,9 +2085,7 @@ export async function syncVaultFromDrive({
                     skipReason: null,
                     localKey: prev.localKey,
                 });
-                if (typeof onProgress === "function") {
-                    onProgress({ done: i + 1, total: list.length, entry: normalized });
-                }
+                notifyProgress({ done: i + 1, total: list.length, entry: normalized });
                 continue;
             }
 
@@ -1994,8 +2098,41 @@ export async function syncVaultFromDrive({
             let cipher;
             try {
                 cipher = await downloadFn(id, raw);
-            } catch (err) {
-                throw tagSyncError(err, "download");
+            } catch (rawErr) {
+                const dlErr = tagSyncError(rawErr, "download");
+                if (dlErr && typeof dlErr === "object") {
+                    try {
+                        dlErr.syncItemIndex = i + 1;
+                        dlErr.syncItemTotal = list.length;
+                        if (size !== null) {
+                            dlErr.syncSizeBytes = size;
+                        }
+                    } catch (_) {}
+                }
+                if (!isRecoverableEntryDownloadError(dlErr)) {
+                    throw dlErr;
+                }
+                failedDownloads.push({ id, error: dlErr });
+                if (!keyRotated && prev && prev.cached && prev.localKey && existingKeys.has(prev.localKey)) {
+                    keptLocalKeys.add(prev.localKey);
+                    newEntries.push({
+                        ...prev,
+                        name: normalized.name,
+                        appProperties: normalized.appProperties,
+                        cached: true,
+                        skipReason: null,
+                        localKey: prev.localKey,
+                    });
+                } else {
+                    newEntries.push({
+                        ...normalized,
+                        cached: false,
+                        skipReason: "download_failed",
+                        localKey: null,
+                    });
+                }
+                notifyProgress({ done: i + 1, total: list.length, entry: normalized, failed: true });
+                continue;
             }
             const cipherBytes = typeof cipher === "string" ? fastUtf8ByteLength(cipher) : 0;
 
@@ -2008,9 +2145,7 @@ export async function syncVaultFromDrive({
                     skipReason: "too_large",
                     localKey: null,
                 });
-                if (typeof onProgress === "function") {
-                    onProgress({ done: i + 1, total: list.length, entry: normalized });
-                }
+                notifyProgress({ done: i + 1, total: list.length, entry: normalized });
                 continue;
             }
 
@@ -2019,11 +2154,20 @@ export async function syncVaultFromDrive({
             const localKey = generateLocalKey();
             try {
                 await putSingleEntry(localKey, cipher, acctKey, cipherBytes);
-            } catch (err) {
-                throw tagSyncError(err, "storeEntry");
+            } catch (rawStoreErr) {
+                const storeErr = tagSyncError(rawStoreErr, "storeEntry");
+                if (storeErr && typeof storeErr === "object") {
+                    try {
+                        storeErr.syncItemIndex = i + 1;
+                        storeErr.syncItemTotal = list.length;
+                        storeErr.syncSizeBytes = cipherBytes;
+                    } catch (_) {}
+                }
+                throw storeErr;
             }
             writtenLocalKeys.push(localKey);
             keptLocalKeys.add(localKey);
+            downloadedCount++;
             syncedCount++;
             newEntries.push({
                 ...normalized,
@@ -2033,9 +2177,13 @@ export async function syncVaultFromDrive({
                 localKey,
             });
 
-            if (typeof onProgress === "function") {
-                onProgress({ done: i + 1, total: list.length, entry: normalized });
-            }
+            notifyProgress({ done: i + 1, total: list.length, entry: normalized });
+        }
+
+        if (failedDownloads.length > 0 && downloadedCount === 0) {
+            // Zero new downloads succeeded (e.g., network completely unavailable or
+            // the sole uncached file failed persistently): abort, roll back, and fail loudly.
+            throw failedDownloads[0].error;
         }
 
         const now = Date.now();
@@ -2153,7 +2301,17 @@ export async function syncVaultFromDrive({
             throw tagSyncError(err, "commit");
         }
 
-        return { manifest, syncedCount, skippedLargeCount, removedCount, accountKey: acctKey, keyRotated };
+        return {
+            manifest,
+            syncedCount,
+            downloadedCount,
+            skippedLargeCount,
+            removedCount,
+            partialFailures: failedDownloads.length,
+            lastFailureReason: failedDownloads.length > 0 ? formatSafeSyncError(failedDownloads[0].error) : null,
+            accountKey: acctKey,
+            keyRotated,
+        };
     } catch (err) {
         if (!committed && writtenLocalKeys.length > 0) {
             await rollbackWrittenEntries(writtenLocalKeys);

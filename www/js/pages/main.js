@@ -43,6 +43,7 @@ import { ensureFolders } from "../flow.js";
 import { requestAccessTokenWithHint } from "../lib/google.js";
 import { encryptData, encryptVerified, decryptData } from "../crypto/crypto.js";
 import {
+    showStatus,
     withStatus,
     flashStatus,
     showAlert,
@@ -1216,9 +1217,11 @@ async function loadNote(entry) {
             sensitiveHiddenAt = null;
             const limitMb = resolveMaxOfflineFileMb(state.settingsJson);
             showViewerMessage(
-                limitMb === 0
-                    ? "This file is not cached offline yet. Tap Connect & Sync Google to view or download it."
-                    : `This file exceeds the ${limitMb} MB offline cache limit. Tap Connect & Sync Google to view or download it.`
+                entry.skipReason === "download_failed"
+                    ? "This note could not be downloaded during the last offline sync. Tap Connect & Sync Google to download it."
+                    : limitMb === 0
+                        ? "This file is not cached offline yet. Tap Connect & Sync Google to view or download it."
+                        : `This file exceeds the ${limitMb} MB offline cache limit. Tap Connect & Sync Google to view or download it.`
             );
             recordRecentNote(current.id);
             savedContentHash = null;
@@ -3295,6 +3298,7 @@ async function onConnectAndSync() {
         }
 
         // 6. Sync from Drive, switch to online mode, update theme/UI, and refresh open view.
+        let syncResult = null;
         try {
             await withStatus("Syncing with Google Drive...", async () => {
                 let remoteEntries;
@@ -3306,7 +3310,7 @@ async function onConnectAndSync() {
                     }
                     throw listErr;
                 }
-                await syncVaultFromDrive({
+                syncResult = await syncVaultFromDrive({
                     accountKey: acctKey,
                     filePassword: filePassword(),
                     configCipher: driveConfigCipher,
@@ -3317,6 +3321,9 @@ async function onConnectAndSync() {
                     fullName: state.fullName,
                     entriesList: remoteEntries,
                     downloadFn: (id) => downloadText(id),
+                    onProgress: ({ done, total }) => {
+                        if (total > 0) showStatus(`Syncing offline vault (${done}/${total})...`);
+                    },
                     totpEnabled: Boolean(effectiveSettings && effectiveSettings.totp && effectiveSettings.totp.enabled),
                 });
             });
@@ -3453,7 +3460,21 @@ async function onConnectAndSync() {
         }
 
         updateButtons();
-        await flashStatus("Synced with Google Drive", 1300);
+        if (syncResult && syncResult.partialFailures > 0) {
+            const failed = syncResult.partialFailures;
+            const total =
+                syncResult.manifest && Array.isArray(syncResult.manifest.entries)
+                    ? syncResult.manifest.entries.length
+                    : syncResult.syncedCount + failed;
+            const noteWord = failed === 1 ? "note" : "notes";
+            const reason = syncResult.lastFailureReason || "network connection interrupted";
+            await showAlert(
+                `Synced ${syncResult.syncedCount}/${total} notes offline — ${failed} ${noteWord} could not be downloaded right now (${reason}). Retry Sync Now in Settings to fetch the remaining ${noteWord}.`,
+                "Offline sync partially complete"
+            );
+        } else {
+            await flashStatus("Synced with Google Drive", 1300);
+        }
         if (pendingSharePayload && state.mode === "online" && document.getElementById("file-select")) {
             const staged = pendingSharePayload;
             setTimeout(() => {

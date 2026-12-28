@@ -1169,6 +1169,289 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             await ctx3.close();
             drive.offline = false;
             drive.gisOffline = false;
+
+            // 3e. Real-Chromium mid-body stream drop: Response.prototype.text() rejects TWICE with
+            //     TypeError("network error") on a note body download and succeeds on the 3rd attempt ->
+            //     downloadText() retries body reads transparently with ZERO "Offline sync incomplete" alert!
+            const ctx3e = await createRoutedContext({
+                viewport: { width: 390, height: 844 },
+                hasTouch: true,
+                isMobile: true,
+            });
+            const page3e = await ctx3e.newPage();
+            attachTrackers(page3e, "s3e-body-drop");
+            await page3e.goto(BASE);
+
+            const { fp: fp3e, entriesFolder: entries3e } = await setupFreshAccount(page3e, "bodydrop@enotesmgr.test");
+            const bodyDropNote = addDriveEntry(entries3e.id, {
+                id: "body-drop-stream-id",
+                name: "body-drop-note",
+                content: C.encryptVerified("<div>Recovered transparently after 2 mid-body stream drops!</div>", fp3e),
+            });
+            const bodyDropOkNote = addDriveEntry(entries3e.id, {
+                id: "body-drop-companion-id",
+                name: "companion-note",
+                content: C.encryptVerified("<div>Companion note stays clean</div>", fp3e),
+            });
+            await logout(page3e);
+
+            let bodyDropFetchHits = 0;
+            const bodyDropCounterRoute = async (route) => {
+                if (route.request().url().includes(`/files/${bodyDropNote.id}?alt=media`)) {
+                    bodyDropFetchHits++;
+                }
+                return route.fallback();
+            };
+            await page3e.route("https://www.googleapis.com/**", bodyDropCounterRoute);
+
+            await login(page3e);
+            await page3e.check("#mp-trust-device");
+
+            // Patch Response.prototype.text() to simulate mid-body mobile TCP/QUIC drop twice on bodyDropNote!
+            await page3e.evaluate((targetId) => {
+                window.__origRespText = Response.prototype.text;
+                window.__bodyDropRejects = 0;
+                Response.prototype.text = function () {
+                    if (
+                        typeof this.url === "string" &&
+                        this.url.includes(`/files/${encodeURIComponent(targetId)}?alt=media`) &&
+                        window.__bodyDropRejects < 2
+                    ) {
+                        window.__bodyDropRejects++;
+                        return Promise.reject(new TypeError("network error"));
+                    }
+                    return window.__origRespText.call(this);
+                };
+            }, bodyDropNote.id);
+
+            await unlockInput(page3e, MASTER_PW);
+            await onMain(page3e);
+            await waitStatusGone(page3e, 30000);
+            await page3e.unroute("https://www.googleapis.com/**", bodyDropCounterRoute);
+
+            const bodyDropRejects = await page3e.evaluate(() => {
+                if (window.__origRespText) {
+                    Response.prototype.text = window.__origRespText;
+                    delete window.__origRespText;
+                }
+                return window.__bodyDropRejects || 0;
+            });
+            const sawIncomplete3e = (await modal(page3e, "Offline sync incomplete").count()) > 0;
+            const sawPartial3e = (await modal(page3e, "Offline sync partially complete").count()) > 0;
+
+            // Verify offline unlock reads the recovered note cleanly!
+            drive.offline = true;
+            drive.gisOffline = true;
+            await page3e.reload();
+            await page3e.waitForSelector("#mp-offline-badge", { timeout: 15000 });
+            await unlockInput(page3e, MASTER_PW);
+            await onMain(page3e);
+            await waitStatusGone(page3e);
+            await page3e.selectOption("#file-select", bodyDropNote.name);
+            await waitStatusGone(page3e);
+            const recoveredBodyText = await page3e.textContent("#editor");
+            await page3e.selectOption("#file-select", bodyDropOkNote.name);
+            await waitStatusGone(page3e);
+            const companionBodyText = await page3e.textContent("#editor");
+            ok(
+                bodyDropRejects === 2 &&
+                    bodyDropFetchHits === 3 &&
+                    !sawIncomplete3e &&
+                    !sawPartial3e &&
+                    recoveredBodyText.includes("Recovered transparently after 2 mid-body stream drops!") &&
+                    companionBodyText.includes("Companion note stays clean"),
+                `mid-body stream drop (Response.prototype.text rejected ${bodyDropRejects}x -> ${bodyDropFetchHits} GET attempts) recovered transparently with 0 incomplete alerts and readable offline notes`
+            );
+            await ctx3e.close();
+            drive.offline = false;
+            drive.gisOffline = false;
+
+            // 3f. Real-Chromium Partial-Sync Checkpointing (1 of 4 notes persistently fails with Failed to fetch):
+            //     - Other 3 notes ARE committed & readable offline
+            //     - "Offline sync partially complete" modal shows phase: fetch, item 2/4, size bucket, zero secrets
+            //     - Uncached failed note shows "could not be downloaded during the last offline sync" offline
+            //     - Clicking Sync Now in Settings online downloads ONLY that 1 missing note!
+            const ctx3f = await createRoutedContext({
+                viewport: { width: 390, height: 844 },
+                hasTouch: true,
+                isMobile: true,
+            });
+            const page3f = await ctx3f.newPage();
+            attachTrackers(page3f, "s3f-partial");
+            await page3f.goto(BASE);
+
+            const { fp: fp3f, entriesFolder: entries3f } = await setupFreshAccount(page3f, "partial@enotesmgr.test");
+            const secretPartialName = "secret-partial-fail-DO-NOT-LEAK";
+            const secretPartialPlain = "<div>PartialSecretPayload777 " + "Z".repeat(12_000) + "</div>";
+            const secretPartialCipher = C.encryptVerified(secretPartialPlain, fp3f);
+            const pNote1 = addDriveEntry(entries3f.id, {
+                id: "partial-ok-1-id",
+                name: "partial-ok-1",
+                content: C.encryptVerified("<div>Checkpoint Note One Readable Offline</div>", fp3f),
+            });
+            const pNote2Fail = addDriveEntry(entries3f.id, {
+                id: "partial-fail-2-id",
+                name: secretPartialName,
+                content: secretPartialCipher,
+            });
+            const pNote3 = addDriveEntry(entries3f.id, {
+                id: "partial-ok-3-id",
+                name: "partial-ok-3",
+                content: C.encryptVerified("<div>Checkpoint Note Three Readable Offline</div>", fp3f),
+            });
+            const pNote4 = addDriveEntry(entries3f.id, {
+                id: "partial-ok-4-id",
+                name: "partial-ok-4",
+                content: C.encryptVerified("<div>Checkpoint Note Four Readable Offline</div>", fp3f),
+            });
+            await logout(page3f);
+
+            const dlCounts3f = new Map();
+            let blockFailNote = true;
+            const partialRoute3f = async (route) => {
+                const url = route.request().url();
+                const m = /\/files\/([^/?]+)\?alt=media/.exec(url);
+                if (m) {
+                    const fid = decodeURIComponent(m[1]);
+                    dlCounts3f.set(fid, (dlCounts3f.get(fid) || 0) + 1);
+                    if (blockFailNote && fid === pNote2Fail.id) {
+                        return route.abort("failed");
+                    }
+                }
+                return route.fallback();
+            };
+            await ctx3f.route("https://www.googleapis.com/**", partialRoute3f);
+
+            await login(page3f);
+            await page3f.check("#mp-trust-device");
+            await unlockInput(page3f, MASTER_PW);
+
+            const partialModal = modal(page3f, "Offline sync partially complete");
+            await partialModal.waitFor({ timeout: 25000 });
+            const partialAlertText = await partialModal.textContent();
+            await clickModal(page3f, "Offline sync partially complete", "OK");
+            await onMain(page3f);
+            await waitStatusGone(page3f);
+
+            const forbiddenPartialSecrets = [
+                MASTER_PW,
+                fp3f,
+                "partial@enotesmgr.test",
+                secretPartialName,
+                "partial-ok-1",
+                "PartialSecretPayload777",
+                secretPartialCipher.slice(0, 32),
+            ];
+            const leakedPartial = forbiddenPartialSecrets.filter((s) => partialAlertText.includes(s));
+            const failNoteAttempts = dlCounts3f.get(pNote2Fail.id) || 0;
+            const dbAfterPartial = await dumpVaultIdbMeta(page3f);
+            ok(
+                failNoteAttempts === 4 &&
+                    dbAfterPartial.entryKeys.length === 3 &&
+                    partialAlertText.includes("3/4") &&
+                    partialAlertText.includes("1 note") &&
+                    partialAlertText.includes("network connection interrupted") &&
+                    partialAlertText.includes("failed-to-fetch") &&
+                    partialAlertText.includes("step: download") &&
+                    partialAlertText.includes("phase: fetch") &&
+                    partialAlertText.includes("item 2/4") &&
+                    /~\d+(?:\.\d+)?\s*(?:KB|MB)/.test(partialAlertText) &&
+                    partialAlertText.includes("online") &&
+                    leakedPartial.length === 0,
+                `partial-sync checkpoint committed 3/4 notes after ${failNoteAttempts} attempts and showed safe modal ("${partialAlertText.trim()}") with zero secret leaks` +
+                    (leakedPartial.length ? " LEAKED: " + leakedPartial.join(",") : "")
+            );
+
+            // Open a second tab in ctx3f 100% offline -> verify all 3 committed notes decrypt cleanly
+            // AND the 1 failed note displays the dedicated "could not be downloaded during the last offline sync" notice!
+            drive.offline = true;
+            drive.gisOffline = true;
+            const page3fOffline = await ctx3f.newPage();
+            attachTrackers(page3fOffline, "s3f-offline");
+            await page3fOffline.goto(BASE);
+            await page3fOffline.waitForSelector("#mp-offline-badge", { timeout: 15000 });
+            await unlockInput(page3fOffline, MASTER_PW);
+            await onMain(page3fOffline);
+            await waitStatusGone(page3fOffline);
+
+            await page3fOffline.selectOption("#file-select", pNote1.name);
+            await waitStatusGone(page3fOffline);
+            const p1OfflineText = await page3fOffline.textContent("#editor");
+
+            await page3fOffline.selectOption("#file-select", pNote3.name);
+            await waitStatusGone(page3fOffline);
+            const p3OfflineText = await page3fOffline.textContent("#editor");
+
+            await page3fOffline.selectOption("#file-select", pNote4.name);
+            await waitStatusGone(page3fOffline);
+            const p4OfflineText = await page3fOffline.textContent("#editor");
+
+            await page3fOffline.selectOption("#file-select", secretPartialName);
+            await waitStatusGone(page3fOffline);
+            const failedNoticeText = await page3fOffline.textContent("#media-viewer");
+            await page3fOffline.close();
+
+            ok(
+                p1OfflineText.includes("Checkpoint Note One Readable Offline") &&
+                    p3OfflineText.includes("Checkpoint Note Three Readable Offline") &&
+                    p4OfflineText.includes("Checkpoint Note Four Readable Offline") &&
+                    (failedNoticeText || "").includes("could not be downloaded during the last offline sync") &&
+                    !(failedNoticeText || "").includes("offline cache limit"),
+                `offline mode reads all 3 checkpointed notes cleanly and shows download_failed viewer notice ("${(failedNoticeText || "").trim()}")`
+            );
+
+            // Go back online, unblock failing note, reset download counters, and click Sync Now in Settings ->
+            // MUST download ONLY the 1 missing note (0 re-downloads of the 3 already-cached notes)!
+            drive.offline = false;
+            drive.gisOffline = false;
+            blockFailNote = false;
+            dlCounts3f.clear();
+
+            await page3f.click("#btn-settings");
+            await page3f.waitForFunction(() => {
+                const btn = document.getElementById("btn-trust-sync");
+                return btn && !btn.disabled;
+            }, null, { timeout: 15000 });
+            await page3f.click("#btn-trust-sync");
+            await page3f.waitForFunction(() => {
+                const txt = document.getElementById("hygiene-offline")?.textContent || "";
+                return txt.includes("4 cached notes");
+            }, null, { timeout: 20000 });
+            await waitStatusGone(page3f);
+
+            const retryDownloads = {
+                ok1: dlCounts3f.get(pNote1.id) || 0,
+                fail2: dlCounts3f.get(pNote2Fail.id) || 0,
+                ok3: dlCounts3f.get(pNote3.id) || 0,
+                ok4: dlCounts3f.get(pNote4.id) || 0,
+            };
+            const dbAfterRetry3f = await dumpVaultIdbMeta(page3f);
+
+            // Confirm the previously missing note is now readable offline!
+            drive.offline = true;
+            drive.gisOffline = true;
+            await page3f.reload();
+            await page3f.waitForSelector("#mp-offline-badge", { timeout: 15000 });
+            await unlockInput(page3f, MASTER_PW);
+            await onMain(page3f);
+            await waitStatusGone(page3f);
+            await page3f.selectOption("#file-select", secretPartialName);
+            await waitStatusGone(page3f);
+            const p2NowOfflineText = await page3f.textContent("#editor");
+
+            ok(
+                retryDownloads.fail2 === 1 &&
+                    retryDownloads.ok1 === 0 &&
+                    retryDownloads.ok3 === 0 &&
+                    retryDownloads.ok4 === 0 &&
+                    dbAfterRetry3f.entryKeys.length === 4 &&
+                    p2NowOfflineText.includes("PartialSecretPayload777"),
+                `Sync Now in Settings downloaded ONLY the 1 missing note (counts=${JSON.stringify(retryDownloads)}) and all 4 notes are now readable offline`
+            );
+
+            await ctx3f.close();
+            drive.offline = false;
+            drive.gisOffline = false;
         }
 
         // =====================================================================

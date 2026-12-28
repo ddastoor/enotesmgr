@@ -19,6 +19,7 @@ import {
 import { appMetaProps } from "../lib/meta.js";
 import { cryptoReady, decryptData, encryptVerified } from "../crypto/crypto.js";
 import {
+    showStatus,
     withStatus,
     flashStatus,
     showAlert,
@@ -1735,6 +1736,7 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
                     }
                     throw dbErr;
                 }
+                let syncResult = null;
                 await withStatus("Syncing offline vault...", async () => {
                     let entriesList;
                     try {
@@ -1746,7 +1748,7 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
                         throw listErr;
                     }
                     reachedSyncVault = true;
-                    await syncVaultFromDrive({
+                    syncResult = await syncVaultFromDrive({
                         accountKey: acctKey,
                         filePassword: cfg.file_password,
                         configCipher,
@@ -1757,6 +1759,9 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
                         fullName: state.fullName,
                         entriesList,
                         downloadFn: (id) => downloadText(id),
+                        onProgress: ({ done, total }) => {
+                            if (total > 0) showStatus(`Syncing offline vault (${done}/${total})...`);
+                        },
                         totpEnabled,
                     });
                 });
@@ -1768,7 +1773,19 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
                 state.trustedDevice = true;
                 state.lastSyncAt = Date.now();
                 state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
-                if (revokedRemotely) {
+                if (syncResult && syncResult.partialFailures > 0) {
+                    const failed = syncResult.partialFailures;
+                    const total =
+                        syncResult.manifest && Array.isArray(syncResult.manifest.entries)
+                            ? syncResult.manifest.entries.length
+                            : syncResult.syncedCount + failed;
+                    const noteWord = failed === 1 ? "note" : "notes";
+                    const reason = syncResult.lastFailureReason || "network connection interrupted";
+                    await showAlert(
+                        `Synced ${syncResult.syncedCount}/${total} notes offline — ${failed} ${noteWord} could not be downloaded right now (${reason}). Retry Sync Now in Settings to fetch the remaining ${noteWord}.`,
+                        "Offline sync partially complete"
+                    );
+                } else if (revokedRemotely) {
                     await flashStatus("This device was revoked remotely — refreshed offline cache.");
                 }
             } catch (syncErr) {

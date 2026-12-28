@@ -495,7 +495,7 @@ const isVaultEmpty = (d) =>
 
     // limitMb === 0 with an uncached entry (cached: false) shows 'not cached offline yet' and NEVER '0 MB offline cache limit'
     try {
-        global.slowDownloads = { "huge-backup.bin": ["fail", "fail", "fail"] };
+        global.slowDownloads = { "huge-backup.bin": ["fail", "fail", "fail", "fail"] };
         await page.click("#btn-settings");
         await page.waitForFunction(() => !document.getElementById("set-offline-max-mb").disabled);
         await page.selectOption("#set-offline-max-mb", "0");
@@ -1151,8 +1151,8 @@ const isVaultEmpty = (d) =>
         drive.delete(strayFolderId);
         drive.delete(strayDocId);
 
-        // 10c. Persistent download failure rolls back newly written partial blobs (0 orphans)
-        // AND surfaces zero-secret safe diagnostic reason in "Offline sync incomplete" modal.
+        // 10c. Fatal mid-sync failure (HTTP 403) rolls back newly written partial blobs (0 orphans)
+        // AND zero-progress persistent HTTP 503 failure fails loudly after 3 retries with zero-secret safe diagnostics.
         drive.offline = false;
         drive.gisOffline = false;
         const keysBeforeAbort = (await dumpVaultIdb(page)).vault_entries.map((e) => e.key).sort();
@@ -1190,6 +1190,48 @@ const isVaultEmpty = (d) =>
         await page.click("#mp-google-signin");
         await page.waitForSelector("#login-btn");
 
+        let fatalAlertText = "";
+        try {
+            global.slowDownloads = { [failingNoteName]: ["fail:403"] };
+            await login(page);
+            await page.waitForFunction(() => document.getElementById("mp-trust-device")?.checked === true);
+            await unlockInput(page, MASTER_PW);
+            const incModal = modal(page, "Offline sync incomplete");
+            await incModal.waitFor({ timeout: 20000 });
+            fatalAlertText = await incModal.textContent();
+            await clickModal(page, "Offline sync incomplete", "OK");
+            await onMain(page);
+            await status();
+        } finally {
+            global.slowDownloads = null;
+        }
+
+        const keysAfterAbort403 = (await dumpVaultIdb(page)).vault_entries.map((e) => e.key).sort();
+        const forbiddenDiagSecrets = [
+            MASTER_PW, FP2, DEFAULT_EMAIL, failingNoteName, "partial-ok-note", "TopSecretBody999", "injected failure",
+        ];
+        const leakedDiag403 = forbiddenDiagSecrets.filter((s) => fatalAlertText.includes(s));
+        ok(
+            JSON.stringify(keysAfterAbort403) === JSON.stringify(keysBeforeAbort),
+            `fatal mid-sync HTTP 403 rolled back partial newly written blobs (0 orphan leaks; entries=${keysAfterAbort403.length})`
+        );
+        ok(
+            fatalAlertText.includes("Could not finish syncing") &&
+            fatalAlertText.includes("Settings") &&
+            fatalAlertText.includes("HTTP 403") &&
+            fatalAlertText.includes("step: download") &&
+            leakedDiag403.length === 0,
+            `Offline sync incomplete modal displays safe diagnostic (HTTP 403, step: download) with zero secret leakage` +
+            (leakedDiag403.length ? " LEAKED: " + leakedDiag403.join(",") : "")
+        );
+
+        // Zero-progress persistent HTTP 503 (sole uncached file fails all 4 attempts -> rolls back & alerts HTTP 503)
+        drive.delete(partialOkId);
+        await page.click("#btn-logout");
+        await page.waitForSelector("#mp-google-signin");
+        await page.click("#mp-google-signin");
+        await page.waitForSelector("#login-btn");
+
         let incompleteAlertText = "";
         try {
             global.slowDownloads = { [failingNoteName]: ["fail:503", "fail:503", "fail:503", "fail:503"] };
@@ -1197,7 +1239,7 @@ const isVaultEmpty = (d) =>
             await page.waitForFunction(() => document.getElementById("mp-trust-device")?.checked === true);
             await unlockInput(page, MASTER_PW);
             const incModal = modal(page, "Offline sync incomplete");
-            await incModal.waitFor({ timeout: 20000 });
+            await incModal.waitFor({ timeout: 25000 });
             incompleteAlertText = await incModal.textContent();
             await clickModal(page, "Offline sync incomplete", "OK");
             await onMain(page);
@@ -1207,13 +1249,10 @@ const isVaultEmpty = (d) =>
         }
 
         const keysAfterAbort = (await dumpVaultIdb(page)).vault_entries.map((e) => e.key).sort();
-        const forbiddenDiagSecrets = [
-            MASTER_PW, FP2, DEFAULT_EMAIL, failingNoteName, "partial-ok-note", "TopSecretBody999", "injected failure",
-        ];
         const leakedDiag = forbiddenDiagSecrets.filter((s) => incompleteAlertText.includes(s));
         ok(
             JSON.stringify(keysAfterAbort) === JSON.stringify(keysBeforeAbort),
-            `persistent download failure rolled back partial newly written blobs (0 orphan leaks; entries=${keysAfterAbort.length})`
+            `zero-progress persistent HTTP 503 preserved prior vault with 0 orphan leaks (entries=${keysAfterAbort.length})`
         );
         ok(
             incompleteAlertText.includes("Could not finish syncing") &&

@@ -29,6 +29,7 @@ import {
 import { nowStamp, appMetaProps } from "../lib/meta.js";
 import { encryptVerified, decryptData } from "../crypto/crypto.js";
 import {
+    showStatus,
     withStatus,
     flashStatus,
     showAlert,
@@ -1022,12 +1023,13 @@ async function onSave(refs, wave5State) {
             const acctKey = state.activeAccountKey;
             if (maxMbChanged) {
                 try {
+                    let resyncResult = null;
                     await withStatus("Syncing offline vault...", async () => {
                         const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
                         if (!cf) throw new Error("Missing config.json in Google Drive");
                         const configCipher = await downloadText(cf.id);
                         const entriesList = await listChildrenForSync(state.folders.entries);
-                        await syncVaultFromDrive({
+                        resyncResult = await syncVaultFromDrive({
                             accountKey: acctKey,
                             filePassword: filePassword(),
                             configCipher,
@@ -1038,10 +1040,26 @@ async function onSave(refs, wave5State) {
                             fullName: state.fullName,
                             entriesList,
                             downloadFn: (id) => downloadText(id),
+                            onProgress: ({ done, total }) => {
+                                if (total > 0) showStatus(`Syncing offline vault (${done}/${total})...`);
+                            },
                             totpEnabled: Boolean(nextSettings.totp && nextSettings.totp.enabled),
                         });
                     });
                     state.lastSyncAt = Date.now();
+                    if (resyncResult && resyncResult.partialFailures > 0) {
+                        const failed = resyncResult.partialFailures;
+                        const total =
+                            resyncResult.manifest && Array.isArray(resyncResult.manifest.entries)
+                                ? resyncResult.manifest.entries.length
+                                : resyncResult.syncedCount + failed;
+                        const noteWord = failed === 1 ? "note" : "notes";
+                        const reason = resyncResult.lastFailureReason || "network connection interrupted";
+                        await showAlert(
+                            `Synced ${resyncResult.syncedCount}/${total} notes offline — ${failed} ${noteWord} could not be downloaded right now (${reason}). Retry Sync Now in Settings to fetch the remaining ${noteWord}.`,
+                            "Offline sync partially complete"
+                        );
+                    }
                 } catch (syncErr) {
                     console.error("Failed to resync offline vault after file size limit change", syncErr);
                     try {
@@ -1097,6 +1115,7 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
             throw dbErr;
         }
 
+        let syncResult = null;
         await withStatus("Syncing offline vault...", async () => {
             let configCipher;
             let settingsCipher;
@@ -1116,7 +1135,7 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
                 }
                 throw listErr;
             }
-            await syncVaultFromDrive({
+            syncResult = await syncVaultFromDrive({
                 accountKey: acctKey,
                 filePassword: filePassword(),
                 configCipher,
@@ -1127,6 +1146,9 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
                 fullName: state.fullName,
                 entriesList,
                 downloadFn: (id) => downloadText(id),
+                onProgress: ({ done, total }) => {
+                    if (total > 0) showStatus(`Syncing offline vault (${done}/${total})...`);
+                },
                 totpEnabled: Boolean(state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.enabled),
             });
         });
@@ -1138,7 +1160,21 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
         state.offlineOutboxEnabled = Boolean(state.settingsJson && state.settingsJson.offline_edit_outbox);
         state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
         await refreshOfflineUi();
-        await flashStatus("Offline cache synced");
+        if (syncResult && syncResult.partialFailures > 0) {
+            const failed = syncResult.partialFailures;
+            const total =
+                syncResult.manifest && Array.isArray(syncResult.manifest.entries)
+                    ? syncResult.manifest.entries.length
+                    : syncResult.syncedCount + failed;
+            const noteWord = failed === 1 ? "note" : "notes";
+            const reason = syncResult.lastFailureReason || "network connection interrupted";
+            await showAlert(
+                `Synced ${syncResult.syncedCount}/${total} notes offline — ${failed} ${noteWord} could not be downloaded right now (${reason}). Retry Sync Now in Settings to fetch the remaining ${noteWord}.`,
+                "Offline sync partially complete"
+            );
+        } else {
+            await flashStatus("Offline cache synced");
+        }
     } catch (e) {
         console.error("Offline vault sync failed", e);
         await refreshOfflineUi();
