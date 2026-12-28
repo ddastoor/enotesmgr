@@ -21,7 +21,10 @@ import {
     createTextFile,
     updateTextFile,
     upsertTextFile,
+    deleteFile,
     findTrashFolder,
+    ensureTrashFolder,
+    moveFile,
     listTrash,
     writeConfigAuxJson,
     deleteConfigAuxJson,
@@ -61,6 +64,8 @@ import {
     formatSafeSyncError,
     cacheUpdatedSettings,
     cacheUpdatedConfig,
+    cacheDeletedNote,
+    deleteEditDraft,
     resolveTtlDays,
     resolveMaxOfflineFileMb,
     resolveOfflineCacheScope,
@@ -100,6 +105,9 @@ import {
 } from "../lib/csvImport.js";
 import { isSensitiveContent } from "../lib/sensitiveNote.js";
 import { runLocalPasswordAudit, runHibpBreachCheck } from "../lib/breachAudit.js";
+import { findDuplicateLoginClusters } from "../lib/duplicateAudit.js";
+import { computeLineDiff, htmlToDiffLines } from "../lib/diff.js";
+import { normalizeCustomTemplates } from "../lib/templates.js";
 import { reconnectOfflineSession } from "../lib/reconnect.js";
 import { resolveNoteSortOrder, DEFAULT_NOTE_SORT_ORDER } from "../lib/noteTools.js";
 import { flushOfflineOutboxBeforeSync } from "./main.js";
@@ -119,9 +127,11 @@ let escHandler = null;
 // was started for is still the one shown; one that ends later is ignored.
 let loadGeneration = 0;
 let lastAuditCandidates = [];
+let lastDuplicateAuditState = null;
+let activeDupDiffClose = null;
 
 function hasOpenOverlay() {
-    return Boolean(document.querySelector("#overlay-root > .modal-backdrop, #overlay-root > .drawer-backdrop"));
+    return Boolean(document.querySelector("#overlay-root > .modal-backdrop, #overlay-root > .drawer-backdrop, dialog[open]"));
 }
 
 function formatSyncTime(ts) {
@@ -261,6 +271,13 @@ export function render(container) {
                             <input id="set-shoulder-surfing-default" type="checkbox" />
                             <span>Start in Shoulder-Surfing / Travel Mode by default</span>
                         </label>
+                    </div>
+                    <div class="setting-row">
+                        <label class="field-label" for="set-scratchpad-note">Quick Scratchpad Note</label>
+                        <p class="settings-hint">Choose which note opens from Quick Scratchpad (or Auto to use or create a note named "Scratchpad").</p>
+                        <select id="set-scratchpad-note" class="text-input">
+                            <option value="">Auto ("Scratchpad" note)</option>
+                        </select>
                     </div>
                 </div>
 
@@ -434,8 +451,10 @@ export function render(container) {
                     <div class="settings-btn-row audit-btn-row">
                         <button id="btn-audit-passwords" type="button" class="btn btn-tonal">Audit Passwords (Local)</button>
                         <button id="btn-audit-hibp" type="button" class="btn btn-tonal">Check Breaches (HIBP)</button>
+                        <button id="btn-audit-duplicates" type="button" class="btn btn-secondary">Find Duplicate Notes</button>
                     </div>
                     <div id="audit-results" class="audit-results" hidden></div>
+                    <div id="set-dup-audit-results" class="dup-audit-results" hidden></div>
                 </div>
 
                 <div id="set-error" class="inline-error"></div>
@@ -463,6 +482,7 @@ export function render(container) {
         stripGalleryExifCheckbox: container.querySelector("#set-strip-gallery-exif"),
         trashDaysSelect: container.querySelector("#set-trash-days"),
         shoulderSurfingDefaultCheckbox: container.querySelector("#set-shoulder-surfing-default"),
+        scratchpadNoteSelect: container.querySelector("#set-scratchpad-note"),
         ttlSelect: container.querySelector("#set-offline-ttl"),
         offlineMaxMbSelect: container.querySelector("#set-offline-max-mb"),
         offlineScopeSelect: container.querySelector("#set-offline-scope"),
@@ -506,7 +526,9 @@ export function render(container) {
         hygieneTimers: container.querySelector("#hygiene-timers"),
         auditPasswordsBtn: container.querySelector("#btn-audit-passwords"),
         auditHibpBtn: container.querySelector("#btn-audit-hibp"),
+        auditDuplicatesBtn: container.querySelector("#btn-audit-duplicates"),
         auditResults: container.querySelector("#audit-results"),
+        dupAuditResults: container.querySelector("#set-dup-audit-results"),
         saveBtn: container.querySelector("#set-save"),
         cancelBtn: container.querySelector("#set-cancel"),
         err: container.querySelector("#set-error"),
@@ -646,6 +668,35 @@ export function render(container) {
             label.append(cb, nameSpan);
             refs.offlineSelectedList.appendChild(label);
         }
+    };
+
+    const renderScratchpadSelect = (selectedOverride = null) => {
+        if (!refs.scratchpadNoteSelect) return;
+        const targetId = typeof selectedOverride === "string"
+            ? selectedOverride.trim()
+            : (typeof state.settingsJson?.scratchpad_note_id === "string"
+                ? state.settingsJson.scratchpad_note_id.trim()
+                : "");
+        const eligible = getActiveSelectableEntries().filter((entry) => {
+            const meta = entry.meta || {};
+            if (meta.Sensitive === "yes") return false;
+            if (meta.FileType && meta.FileType !== "richtext") return false;
+            return true;
+        });
+        refs.scratchpadNoteSelect.textContent = "";
+        const autoOpt = document.createElement("option");
+        autoOpt.value = "";
+        autoOpt.textContent = 'Auto ("Scratchpad" note)';
+        refs.scratchpadNoteSelect.appendChild(autoOpt);
+        let foundSelected = false;
+        for (const entry of eligible) {
+            const opt = document.createElement("option");
+            opt.value = entry.id;
+            opt.textContent = entry.name;
+            if (targetId && entry.id === targetId) foundSelected = true;
+            refs.scratchpadNoteSelect.appendChild(opt);
+        }
+        refs.scratchpadNoteSelect.value = foundSelected ? targetId : "";
     };
 
     const refreshHygieneUi = async ({ fetchRecovery = false, trustedForCurrent = null, accountKey = null } = {}) => {
@@ -942,9 +993,18 @@ export function render(container) {
                 wave5State,
                 selectiveState,
                 ensureSelectableEntriesLoaded,
-                renderSelectivePicker
+                renderSelectivePicker,
+                renderScratchpadSelect
             );
             if (!refs.scrollEl || !refs.scrollEl.isConnected) return;
+
+            if (lastDuplicateAuditState && refs.dupAuditResults && !refs.dupAuditResults.hidden) {
+                renderDuplicateAuditResults(refs, lastDuplicateAuditState, {
+                    selectiveState,
+                    renderSelectivePicker,
+                    renderScratchpadSelect,
+                });
+            }
 
             refs.scrollEl.scrollTop = savedScrollTop;
             requestAnimationFrame(() => {
@@ -976,7 +1036,8 @@ export function render(container) {
         wave5State,
         selectiveState,
         ensureSelectableEntriesLoaded,
-        renderSelectivePicker
+        renderSelectivePicker,
+        renderScratchpadSelect
     );
 
     refs.connectSyncBtn.addEventListener("click", onSettingsConnectAndSync);
@@ -1041,6 +1102,9 @@ export function render(container) {
     refs.csvImportInput.addEventListener("change", (e) => onCsvImportFile(e, refreshOfflineUi));
     refs.auditPasswordsBtn.addEventListener("click", () => onRunLocalPasswordAudit(refs));
     refs.auditHibpBtn.addEventListener("click", () => onRunHibpBreachCheck(refs));
+    refs.auditDuplicatesBtn.addEventListener("click", () =>
+        onRunDuplicateAudit(refs, { selectiveState, renderSelectivePicker, renderScratchpadSelect })
+    );
 
     // Escape dismisses the settings page, same as pressing Cancel (unless a modal is open).
     escHandler = (e) => {
@@ -1052,6 +1116,11 @@ export function render(container) {
 export function teardown() {
     loadGeneration++; // a refresh from Drive still under way belongs to a page that is gone
     lastAuditCandidates = [];
+    lastDuplicateAuditState = null;
+    if (activeDupDiffClose) {
+        try { activeDupDiffClose(); } catch (_) {}
+        activeDupDiffClose = null;
+    }
     if (escHandler) {
         document.removeEventListener("keydown", escHandler);
         escHandler = null;
@@ -1130,14 +1199,10 @@ async function loadSettings(
     wave5State,
     selectiveState,
     ensureSelectableEntriesLoaded,
-    renderSelectivePicker
+    renderSelectivePicker,
+    renderScratchpadSelect
 ) {
     populateFieldsFromSettings(refs, state.settingsJson, selectiveState);
-    if (refs.offlineScopeSelect && refs.offlineScopeSelect.value === "selected" && typeof ensureSelectableEntriesLoaded === "function") {
-        await ensureSelectableEntriesLoaded();
-    }
-    if (typeof renderSelectivePicker === "function") renderSelectivePicker();
-    refreshTotpUi();
 
     const onlineControls = [
         refs.timeoutInput,
@@ -1149,6 +1214,7 @@ async function loadSettings(
         refs.stripGalleryExifCheckbox,
         refs.trashDaysSelect,
         refs.shoulderSurfingDefaultCheckbox,
+        refs.scratchpadNoteSelect,
         refs.ttlSelect,
         refs.offlineMaxMbSelect,
         refs.offlineScopeSelect,
@@ -1173,18 +1239,31 @@ async function loadSettings(
         refs.auditHibpBtn,
     ];
 
+    // Disable online controls synchronously BEFORE any await (offline stays disabled;
+    // online stays disabled until the Drive refresh completes so user changes cannot be
+    // silently overwritten by the in-flight load). Cancel / Escape still work.
+    for (const c of onlineControls) if (c) c.disabled = true;
+
+    if (typeof renderSelectivePicker === "function") renderSelectivePicker();
+    if (typeof renderScratchpadSelect === "function") {
+        renderScratchpadSelect(state.settingsJson && state.settingsJson.scratchpad_note_id);
+    }
+    refreshTotpUi();
+
+    if (typeof ensureSelectableEntriesLoaded === "function") {
+        await ensureSelectableEntriesLoaded();
+    }
+    if (generation !== loadGeneration) return;
+    if (typeof renderSelectivePicker === "function") renderSelectivePicker();
+    if (typeof renderScratchpadSelect === "function") {
+        renderScratchpadSelect(state.settingsJson && state.settingsJson.scratchpad_note_id);
+    }
+
     if (state.mode === "offline") {
-        for (const c of onlineControls) if (c) c.disabled = true;
-        if (typeof renderSelectivePicker === "function") renderSelectivePicker();
         await refreshOverrideKeyUi({ fetchDrive: false });
         await refreshOfflineUi();
         return;
     }
-
-    // Until the refresh is done the settings can't be changed or saved: it overwrites the fields
-    // (a change made meanwhile would silently be undone) and the settings in memory (a Save made
-    // meanwhile would be undone in memory, though stored in Drive). Cancel / Escape still work.
-    for (const c of onlineControls) if (c) c.disabled = true;
 
     // Start non-blocking recovery codes hygiene count in the background.
     refreshHygieneUi({ fetchRecovery: true });
@@ -1196,10 +1275,13 @@ async function loadSettings(
             const json = JSON.parse(decryptData(cipher, filePassword()));
             state.settingsJson = json;
             populateFieldsFromSettings(refs, json, selectiveState);
-            if (refs.offlineScopeSelect && refs.offlineScopeSelect.value === "selected" && typeof ensureSelectableEntriesLoaded === "function") {
+            if (typeof ensureSelectableEntriesLoaded === "function") {
                 await ensureSelectableEntriesLoaded();
             }
             if (typeof renderSelectivePicker === "function") renderSelectivePicker();
+            if (typeof renderScratchpadSelect === "function") {
+                renderScratchpadSelect(json && json.scratchpad_note_id);
+            }
             refreshTotpUi();
         }
     } catch (e) {
@@ -1212,6 +1294,9 @@ async function loadSettings(
             refs.overrideRemoveBtn.disabled = !hasOverride;
             if (!isLocalVaultSupported()) refs.trustSyncBtn.disabled = true;
             if (typeof renderSelectivePicker === "function") renderSelectivePicker();
+            if (typeof renderScratchpadSelect === "function") {
+                renderScratchpadSelect(state.settingsJson && state.settingsJson.scratchpad_note_id);
+            }
             await refreshOfflineUi();
             await refreshOverrideKeyUi({ fetchDrive: true });
         }
@@ -1390,6 +1475,21 @@ async function onSave(refs, wave5State, selectiveState) {
         Object.keys(nextSettings.trashed_notes).length === 0
     ) {
         delete nextSettings.trashed_notes;
+    }
+
+    // Wave 7 (#32 & #34): omit scratchpad_note_id when unset/auto and custom_templates when empty.
+    const scratchpadId = refs.scratchpadNoteSelect ? refs.scratchpadNoteSelect.value.trim() : "";
+    if (scratchpadId && !(trashedObj && Object.prototype.hasOwnProperty.call(trashedObj, scratchpadId))) {
+        nextSettings.scratchpad_note_id = scratchpadId;
+    } else {
+        delete nextSettings.scratchpad_note_id;
+    }
+
+    const normTemplates = normalizeCustomTemplates(nextSettings.custom_templates);
+    if (normTemplates.length > 0) {
+        nextSettings.custom_templates = normTemplates;
+    } else {
+        delete nextSettings.custom_templates;
     }
 
     const nextMaxMb = resolveMaxOfflineFileMb(nextSettings);
@@ -3223,6 +3323,636 @@ async function onRunHibpBreachCheck(refs) {
     } finally {
         if (refs.auditPasswordsBtn.isConnected) refs.auditPasswordsBtn.disabled = false;
         if (refs.auditHibpBtn.isConnected && state.mode !== "offline") refs.auditHibpBtn.disabled = false;
+    }
+}
+
+// --- Phase 4 Wave 7: Duplicate Login Detector (#33) -------------------------
+
+async function collectNotesForDuplicateAudit() {
+    const fp = filePassword();
+    if (!fp) return { items: [], skippedUncachedCount: 0 };
+
+    const items = [];
+    let skippedUncachedCount = 0;
+    const trashedObj =
+        state.settingsJson &&
+        state.settingsJson.trashed_notes &&
+        typeof state.settingsJson.trashed_notes === "object"
+            ? state.settingsJson.trashed_notes
+            : null;
+
+    let rawFiles = [];
+    if (state.mode === "offline") {
+        const manifest = await readDecryptedManifest(fp, state.activeAccountKey);
+        rawFiles = manifest && Array.isArray(manifest.entries) ? manifest.entries : [];
+    } else if (state.folders && state.folders.entries) {
+        rawFiles = await listChildren(state.folders.entries);
+    }
+
+    for (const f of rawFiles) {
+        if (!f || !f.id) continue;
+        if (trashedObj && Object.prototype.hasOwnProperty.call(trashedObj, f.id)) continue;
+
+        const props = f.appProperties || f.meta || {};
+        const isSens = props.Sensitive === "yes";
+        const isBin = Boolean(props.FileType && props.FileType !== "richtext");
+
+        if (isBin) {
+            items.push({
+                id: f.id,
+                name: f.name || "Untitled",
+                html: "",
+                isSensitive: isSens,
+                isUnlocked: false,
+                isBinary: true,
+            });
+            continue;
+        }
+
+        if (isSens) {
+            const isUnlockedInRam = Boolean(
+                state.currentNoteId === f.id &&
+                state.ramNoteTexts &&
+                state.ramNoteTexts.has(f.id)
+            );
+            const ramHtml = isUnlockedInRam ? state.ramNoteTexts.get(f.id) : "";
+            if (isUnlockedInRam && typeof ramHtml === "string" && !isSensitiveContent(ramHtml)) {
+                items.push({
+                    id: f.id,
+                    name: f.name || "Untitled",
+                    html: ramHtml,
+                    isSensitive: true,
+                    isUnlocked: true,
+                    isBinary: false,
+                });
+            } else {
+                items.push({
+                    id: f.id,
+                    name: f.name || "Untitled",
+                    html: "",
+                    isSensitive: true,
+                    isUnlocked: false,
+                    isBinary: false,
+                });
+            }
+            continue;
+        }
+
+        if (state.ramNoteTexts && state.ramNoteTexts.has(f.id)) {
+            const cachedHtml = state.ramNoteTexts.get(f.id);
+            if (typeof cachedHtml === "string") {
+                if (cachedHtml.trimStart().startsWith("data:")) {
+                    items.push({
+                        id: f.id,
+                        name: f.name || "Untitled",
+                        html: "",
+                        isSensitive: false,
+                        isUnlocked: false,
+                        isBinary: true,
+                    });
+                } else {
+                    items.push({
+                        id: f.id,
+                        name: f.name || "Untitled",
+                        html: cachedHtml,
+                        isSensitive: false,
+                        isUnlocked: true,
+                        isBinary: false,
+                    });
+                }
+                continue;
+            }
+        }
+
+        if (state.mode === "offline") {
+            if (f.cached === false || !f.localKey) {
+                skippedUncachedCount++;
+                continue;
+            }
+            try {
+                const cipher = await readCachedEntryCipher(f.localKey, state.activeAccountKey);
+                if (typeof cipher !== "string") {
+                    skippedUncachedCount++;
+                    continue;
+                }
+                const stored = decryptData(cipher, fp);
+                if (isSensitiveContent(stored)) {
+                    items.push({
+                        id: f.id,
+                        name: f.name || "Untitled",
+                        html: "",
+                        isSensitive: true,
+                        isUnlocked: false,
+                        isBinary: false,
+                    });
+                    continue;
+                }
+                const content = props.FileType ? stored : stripLegacyMetaHeader(stored);
+                if (content.trimStart().startsWith("data:")) {
+                    items.push({
+                        id: f.id,
+                        name: f.name || "Untitled",
+                        html: "",
+                        isSensitive: false,
+                        isUnlocked: false,
+                        isBinary: true,
+                    });
+                    continue;
+                }
+                if (state.ramNoteTexts) state.ramNoteTexts.set(f.id, content);
+                items.push({
+                    id: f.id,
+                    name: f.name || "Untitled",
+                    html: content,
+                    isSensitive: false,
+                    isUnlocked: true,
+                    isBinary: false,
+                });
+            } catch (_) {
+                /* skip unreadable cached note */
+            }
+        } else {
+            try {
+                const cipher = await downloadText(f.id);
+                const stored = decryptData(cipher, fp);
+                if (isSensitiveContent(stored)) {
+                    items.push({
+                        id: f.id,
+                        name: f.name || "Untitled",
+                        html: "",
+                        isSensitive: true,
+                        isUnlocked: false,
+                        isBinary: false,
+                    });
+                    continue;
+                }
+                const content = props.FileType ? stored : stripLegacyMetaHeader(stored);
+                if (content.trimStart().startsWith("data:")) {
+                    items.push({
+                        id: f.id,
+                        name: f.name || "Untitled",
+                        html: "",
+                        isSensitive: false,
+                        isUnlocked: false,
+                        isBinary: true,
+                    });
+                    continue;
+                }
+                if (state.ramNoteTexts) state.ramNoteTexts.set(f.id, content);
+                items.push({
+                    id: f.id,
+                    name: f.name || "Untitled",
+                    html: content,
+                    isSensitive: false,
+                    isUnlocked: true,
+                    isBinary: false,
+                });
+            } catch (_) {
+                /* skip unreadable remote note */
+            }
+        }
+    }
+
+    return { items, skippedUncachedCount };
+}
+
+function openDuplicateDiffModal(leftItem, rightItem) {
+    if (activeDupDiffClose) {
+        try { activeDupDiffClose(); } catch (_) {}
+        activeDupDiffClose = null;
+    }
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "dup-diff-modal";
+    dialog.className = "modal-dialog dup-diff-dialog";
+    dialog.setAttribute("aria-labelledby", "dup-diff-title");
+
+    const shell = document.createElement("div");
+    shell.className = "native-modal-card dup-diff-card";
+
+    const titleEl = document.createElement("h1");
+    titleEl.id = "dup-diff-title";
+    titleEl.className = "modal-title";
+    titleEl.textContent = "Compare Duplicate Notes";
+
+    const subtitleEl = document.createElement("p");
+    subtitleEl.className = "muted small dup-diff-subtitle";
+    subtitleEl.textContent = `Comparing "${leftItem.name || "Untitled"}" vs "${rightItem.name || "Untitled"}"`;
+
+    const diffResult = computeLineDiff(
+        htmlToDiffLines(leftItem.html || ""),
+        htmlToDiffLines(rightItem.html || "")
+    );
+
+    const summaryEl = document.createElement("div");
+    summaryEl.className = "diff-summary";
+    if (diffResult.added === 0 && diffResult.removed === 0) {
+        summaryEl.textContent = "These two notes have identical text content.";
+    } else {
+        const addBadge = document.createElement("span");
+        addBadge.className = "diff-stat-add";
+        addBadge.textContent = `+${diffResult.added} added`;
+        const sep1 = document.createTextNode(" \u00b7 ");
+        const delBadge = document.createElement("span");
+        delBadge.className = "diff-stat-del";
+        delBadge.textContent = `-${diffResult.removed} removed`;
+        const sep2 = document.createTextNode(" \u00b7 ");
+        const sameBadge = document.createElement("span");
+        sameBadge.className = "muted";
+        sameBadge.textContent = `${diffResult.unchanged} unchanged`;
+        summaryEl.append(addBadge, sep1, delBadge, sep2, sameBadge);
+    }
+
+    const linesEl = document.createElement("div");
+    linesEl.className = "diff-lines";
+    linesEl.setAttribute("role", "region");
+    linesEl.setAttribute("aria-label", "Line-by-line note comparison");
+
+    if (diffResult.lines.length === 0) {
+        const emptyRow = document.createElement("div");
+        emptyRow.className = "diff-empty muted small";
+        emptyRow.textContent = "Both notes are empty.";
+        linesEl.appendChild(emptyRow);
+    } else {
+        for (const item of diffResult.lines) {
+            const row = document.createElement("div");
+            row.className = `diff-line diff-line-${item.type}`;
+            row.dataset.diffType = item.type;
+
+            const oldNum = document.createElement("span");
+            oldNum.className = "diff-gutter";
+            oldNum.textContent = item.oldLine != null ? String(item.oldLine) : "";
+
+            const newNum = document.createElement("span");
+            newNum.className = "diff-gutter";
+            newNum.textContent = item.newLine != null ? String(item.newLine) : "";
+
+            const sign = document.createElement("span");
+            sign.className = "diff-sign";
+            sign.textContent = item.type === "add" ? "+" : item.type === "del" ? "-" : " ";
+
+            const text = document.createElement("span");
+            text.className = "diff-text";
+            text.textContent = item.text || " ";
+
+            row.append(oldNum, newNum, sign, text);
+            linesEl.appendChild(row);
+        }
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "modal-actions";
+
+    const closeBtn = document.createElement("button");
+    closeBtn.id = "btn-dup-diff-close";
+    closeBtn.type = "button";
+    closeBtn.className = "btn btn-filled";
+    closeBtn.textContent = "Close";
+    closeBtn.setAttribute("autofocus", "");
+    actions.appendChild(closeBtn);
+
+    shell.append(titleEl, subtitleEl, summaryEl, linesEl, actions);
+    dialog.appendChild(shell);
+
+    let closed = false;
+    const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        dialog.removeEventListener("cancel", onCancel);
+        dialog.removeEventListener("close", cleanup);
+        dialog.returnValue = "";
+        linesEl.replaceChildren();
+        if (dialog.open && typeof dialog.close === "function") {
+            try { dialog.close(); } catch (_) {}
+        }
+        dialog.remove();
+        if (activeDupDiffClose === cleanup) activeDupDiffClose = null;
+    };
+    const onCancel = (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        cleanup();
+    };
+
+    closeBtn.addEventListener("click", cleanup);
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("close", cleanup);
+
+    activeDupDiffClose = cleanup;
+    document.body.appendChild(dialog);
+    if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+    } else {
+        dialog.setAttribute("open", "");
+    }
+}
+
+async function trashNoteFromDuplicateAudit(item, refs, hooks) {
+    if (!item || !item.id || state.mode === "offline") return;
+
+    const trashDays = resolveTrashDays(state.settingsJson);
+    const noteId = item.id;
+    const noteName = item.name || "Untitled";
+    const confirmed = trashDays > 0
+        ? await showConfirm(
+            `Move '${noteName}' to Trash? It will be kept for ${trashDays} days before permanent deletion.`,
+            "Move to Trash"
+        )
+        : await showConfirm(`Delete "${noteName}"? This cannot be undone.`, "Delete note");
+    if (!confirmed) return;
+
+    try {
+        await withStatus(trashDays > 0 ? "Moving to Trash..." : "Deleting...", async () => {
+            if (trashDays > 0) {
+                const trashId = state.trashFolderId || (state.trashFolderId = await ensureTrashFolder(state.folders.manager));
+                await moveFile(noteId, trashId, state.folders.entries);
+            } else {
+                await deleteFile(noteId);
+            }
+
+            if (state.trustedDevice && isLocalVaultSupported()) {
+                await cacheDeletedNote({
+                    accountKey: state.activeAccountKey,
+                    filePassword: filePassword(),
+                    id: noteId,
+                }).catch(() => {});
+            }
+            if (isLocalVaultSupported()) {
+                await deleteEditDraft(noteId, state.activeAccountKey).catch(() => {});
+            }
+
+            const prevSettings = state.settingsJson || { ...DEFAULT_SETTINGS };
+            const nextSettings = { ...prevSettings };
+            let settingsChanged = false;
+
+            if (Array.isArray(prevSettings.pinned_ids) && prevSettings.pinned_ids.includes(noteId)) {
+                const pruned = prevSettings.pinned_ids.filter((id) => id !== noteId);
+                if (pruned.length > 0) nextSettings.pinned_ids = pruned;
+                else delete nextSettings.pinned_ids;
+                settingsChanged = true;
+            }
+            if (
+                prevSettings.note_tags &&
+                typeof prevSettings.note_tags === "object" &&
+                Object.prototype.hasOwnProperty.call(prevSettings.note_tags, noteId)
+            ) {
+                const nextTags = { ...prevSettings.note_tags };
+                delete nextTags[noteId];
+                if (Object.keys(nextTags).length > 0) nextSettings.note_tags = nextTags;
+                else delete nextSettings.note_tags;
+                settingsChanged = true;
+            }
+            if (
+                prevSettings.note_expiries &&
+                typeof prevSettings.note_expiries === "object" &&
+                Object.prototype.hasOwnProperty.call(prevSettings.note_expiries, noteId)
+            ) {
+                const nextExp = { ...prevSettings.note_expiries };
+                delete nextExp[noteId];
+                if (Object.keys(nextExp).length > 0) nextSettings.note_expiries = nextExp;
+                else delete nextSettings.note_expiries;
+                settingsChanged = true;
+            }
+            if (Array.isArray(prevSettings.offline_selected_ids) && prevSettings.offline_selected_ids.includes(noteId)) {
+                const pruned = prevSettings.offline_selected_ids.filter((id) => id !== noteId);
+                if (pruned.length > 0) nextSettings.offline_selected_ids = pruned;
+                else delete nextSettings.offline_selected_ids;
+                settingsChanged = true;
+            }
+            if (prevSettings.scratchpad_note_id === noteId) {
+                delete nextSettings.scratchpad_note_id;
+                settingsChanged = true;
+            }
+            if (trashDays > 0) {
+                const prevTrash =
+                    nextSettings.trashed_notes &&
+                    typeof nextSettings.trashed_notes === "object" &&
+                    !Array.isArray(nextSettings.trashed_notes)
+                        ? { ...nextSettings.trashed_notes }
+                        : {};
+                prevTrash[noteId] = {
+                    name: noteName,
+                    deletedAt: new Date().toISOString(),
+                    sensitive: Boolean(item.isSensitive),
+                };
+                nextSettings.trashed_notes = prevTrash;
+                settingsChanged = true;
+            }
+
+            if (settingsChanged) {
+                const cipher = encryptVerified(JSON.stringify(nextSettings), filePassword());
+                await upsertTextFile(SETTINGS_FILE_NAME, cipher, state.folders.config, appMetaProps("settings"));
+                state.settingsJson = nextSettings;
+                if (state.trustedDevice && isLocalVaultSupported()) {
+                    await cacheUpdatedSettings({
+                        accountKey: state.activeAccountKey,
+                        filePassword: filePassword(),
+                        settingsCipher: cipher,
+                        settingsJson: nextSettings,
+                    }).catch(() => {});
+                    state.lastSyncAt = Date.now();
+                }
+            }
+        });
+
+        if (state.ramNoteTexts) state.ramNoteTexts.delete(noteId);
+        if (Array.isArray(state.entries)) {
+            state.entries = state.entries.filter((e) => e && e.id !== noteId);
+        }
+        if (Array.isArray(state.recentNoteIds)) {
+            state.recentNoteIds = state.recentNoteIds.filter((id) => id !== noteId);
+        }
+        if (hooks && hooks.selectiveState) {
+            hooks.selectiveState.entries = (hooks.selectiveState.entries || []).filter((e) => e && e.id !== noteId);
+            if (hooks.selectiveState.selectedIds instanceof Set) {
+                hooks.selectiveState.selectedIds.delete(noteId);
+            }
+        }
+        if (hooks && typeof hooks.renderSelectivePicker === "function") hooks.renderSelectivePicker();
+        if (hooks && typeof hooks.renderScratchpadSelect === "function") {
+            hooks.renderScratchpadSelect(state.settingsJson && state.settingsJson.scratchpad_note_id);
+        }
+
+        if (lastDuplicateAuditState && Array.isArray(lastDuplicateAuditState.items)) {
+            lastDuplicateAuditState.items = lastDuplicateAuditState.items.filter((x) => x && x.id !== noteId);
+            lastDuplicateAuditState.result = findDuplicateLoginClusters(lastDuplicateAuditState.items);
+            if (refs.dupAuditResults && refs.dupAuditResults.isConnected) {
+                renderDuplicateAuditResults(refs, lastDuplicateAuditState, hooks);
+            }
+        }
+        await flashStatus(trashDays > 0 ? "Moved to Trash" : "Note deleted", 1000);
+    } catch (err) {
+        console.error("Failed to trash duplicate note", err);
+        await showAlert(
+            trashDays > 0 ? "Could not move the note to Trash." : "Could not delete the note.",
+            "Error"
+        );
+    }
+}
+
+function renderDuplicateAuditResults(refs, auditState, hooks) {
+    const container = refs.dupAuditResults;
+    if (!container || !container.isConnected) return;
+
+    const result = auditState && auditState.result ? auditState.result : {
+        clusters: [],
+        scannedCount: 0,
+        skippedSensitiveCount: 0,
+        skippedBinaryCount: 0,
+    };
+    const skippedUncachedCount = Number(auditState && auditState.skippedUncachedCount) || 0;
+
+    container.textContent = "";
+    container.hidden = false;
+
+    const summary = document.createElement("div");
+    summary.id = "dup-audit-summary";
+    summary.className = "audit-summary-row";
+
+    const groupsStat = document.createElement("span");
+    groupsStat.className = "audit-stat" + (result.clusters.length > 0 ? " is-warn" : " is-ok");
+    groupsStat.textContent = `Duplicate groups: ${result.clusters.length}`;
+
+    const scannedStat = document.createElement("span");
+    scannedStat.className = "audit-stat";
+    scannedStat.textContent = `Scanned: ${result.scannedCount}`;
+
+    summary.append(groupsStat, scannedStat);
+    container.appendChild(summary);
+
+    const skippedParts = [];
+    if (result.skippedSensitiveCount > 0) {
+        skippedParts.push(
+            `${result.skippedSensitiveCount} locked sensitive note${result.skippedSensitiveCount === 1 ? "" : "s"}`
+        );
+    }
+    if (result.skippedBinaryCount > 0) {
+        skippedParts.push(
+            `${result.skippedBinaryCount} binary file${result.skippedBinaryCount === 1 ? "" : "s"}`
+        );
+    }
+    if (skippedUncachedCount > 0) {
+        skippedParts.push(
+            `${skippedUncachedCount} uncached offline note${skippedUncachedCount === 1 ? "" : "s"}`
+        );
+    }
+    if (skippedParts.length > 0) {
+        const skippedNote = document.createElement("p");
+        skippedNote.className = "muted small audit-note";
+        skippedNote.textContent = `Skipped ${skippedParts.join(", ")}.`;
+        container.appendChild(skippedNote);
+    }
+
+    if (result.clusters.length === 0) {
+        const okMsg = document.createElement("p");
+        okMsg.className = "audit-ok-msg";
+        okMsg.textContent = "No duplicate login notes found.";
+        container.appendChild(okMsg);
+        return;
+    }
+
+    const isOffline = state.mode === "offline";
+    const trashDays = resolveTrashDays(state.settingsJson);
+
+    for (const cluster of result.clusters) {
+        const card = document.createElement("div");
+        card.className = "dup-cluster-card";
+        card.dataset.clusterId = cluster.id;
+
+        const header = document.createElement("div");
+        header.className = "dup-cluster-header";
+
+        const reasonBadge = document.createElement("span");
+        reasonBadge.className = "dup-reason-badge";
+        reasonBadge.textContent = cluster.reasonLabel;
+
+        const matchDetail = document.createElement("span");
+        matchDetail.className = "dup-match-detail";
+        matchDetail.textContent = cluster.matchDetail;
+
+        header.append(reasonBadge, matchDetail);
+        card.appendChild(header);
+
+        const list = document.createElement("div");
+        list.className = "dup-cluster-items";
+
+        cluster.items.forEach((item, idx) => {
+            const row = document.createElement("div");
+            row.className = "dup-item-row";
+            row.dataset.noteId = item.id;
+
+            const info = document.createElement("div");
+            info.className = "dup-item-info";
+
+            const nameEl = document.createElement("div");
+            nameEl.className = "dup-item-name";
+            nameEl.textContent = item.name || "Untitled";
+            info.appendChild(nameEl);
+
+            const metaBits = [];
+            if (item.domain) metaBits.push(item.domain);
+            if (item.username) metaBits.push(item.username);
+            if (metaBits.length > 0) {
+                const metaEl = document.createElement("div");
+                metaEl.className = "dup-item-meta muted small";
+                metaEl.textContent = metaBits.join(" \u00b7 ");
+                info.appendChild(metaEl);
+            }
+
+            const rowActions = document.createElement("div");
+            rowActions.className = "dup-item-actions";
+
+            const compareBtn = document.createElement("button");
+            compareBtn.type = "button";
+            compareBtn.className = "btn btn-tonal btn-sm btn-dup-compare";
+            compareBtn.textContent = "Compare Diff";
+            compareBtn.addEventListener("click", () => {
+                const primary = cluster.items[0];
+                const peer = idx === 0 ? cluster.items[1] : primary;
+                if (!peer) return;
+                openDuplicateDiffModal(idx === 0 ? item : primary, idx === 0 ? peer : item);
+            });
+
+            const trashBtn = document.createElement("button");
+            trashBtn.type = "button";
+            trashBtn.className = "btn btn-danger btn-sm btn-dup-trash";
+            trashBtn.textContent = trashDays > 0 ? "Move to Trash" : "Delete";
+            trashBtn.disabled = isOffline;
+            if (isOffline) {
+                trashBtn.title = "Connect & Sync Google to move duplicate notes to Trash";
+            }
+            trashBtn.addEventListener("click", () => {
+                trashNoteFromDuplicateAudit(item, refs, hooks);
+            });
+
+            rowActions.append(compareBtn, trashBtn);
+            row.append(info, rowActions);
+            list.appendChild(row);
+        });
+
+        card.appendChild(list);
+        container.appendChild(card);
+    }
+}
+
+async function onRunDuplicateAudit(refs, hooks) {
+    if (!refs.auditDuplicatesBtn) return;
+    refs.auditDuplicatesBtn.disabled = true;
+    try {
+        const auditState = await withStatus("Scanning for duplicate notes...", async () => {
+            const { items, skippedUncachedCount } = await collectNotesForDuplicateAudit();
+            const result = findDuplicateLoginClusters(items);
+            return { items, skippedUncachedCount, result };
+        });
+        if (!refs.dupAuditResults || !refs.dupAuditResults.isConnected) return;
+        lastDuplicateAuditState = auditState;
+        renderDuplicateAuditResults(refs, auditState, hooks);
+    } catch (e) {
+        console.error("Duplicate note audit failed", e);
+        await showAlert("Could not scan for duplicate notes right now. Please try again.", "Duplicate Notes");
+    } finally {
+        if (refs.auditDuplicatesBtn && refs.auditDuplicatesBtn.isConnected) {
+            refs.auditDuplicatesBtn.disabled = false;
+        }
     }
 }
 

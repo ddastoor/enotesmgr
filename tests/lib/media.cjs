@@ -147,7 +147,7 @@ async function writeBody(page, body) {
         await page.waitForFunction((x) => document.querySelectorAll("#editor .media-embed").length > x, c);
     }
 }
-// What the open note shows: the view ("editor", "image", "audio", "download-message"), and every picture
+// What the open note shows: the view ("editor", "image", "audio", "pdf", "download-message"), and every picture
 // (its decoded size) and clip (its length) with its source, and the editor's text.
 const look = (page) => page.evaluate(async () => {
     const settle = (el) => new Promise((done) => {
@@ -161,8 +161,47 @@ const look = (page) => page.evaluate(async () => {
     const v = document.getElementById("media-viewer");
     const els = v.hidden ? [...document.querySelectorAll("#editor .media-embed img, #editor .media-embed audio")] : [...v.querySelectorAll("img, audio")];
     await Promise.all(els.map(settle));
-    const view = v.hidden ? "editor" : els.length ? (els[0].tagName === "IMG" ? "image" : "audio") : v.textContent.includes("Download this note to view") ? "download-message" : "?";
-    return { view, looks: els.map(desc), srcs: els.map((e) => e.src), text: v.hidden ? document.getElementById("editor").innerText : "" };
+    let pdf = null;
+    if (!v.hidden && v.querySelector("#pdf-viewer-host")) {
+        const deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+            const host = v.querySelector("#pdf-viewer-host");
+            if (!host) break;
+            const errBox = host.querySelector(".pdf-error-box");
+            const canvas = host.querySelector(".pdf-page-canvas");
+            const indicator = host.querySelector("#pdf-page-indicator");
+            const loading = host.querySelector(".pdf-loading-status");
+            if (errBox || (canvas && canvas.width > 0 && canvas.height > 0 && canvas.dataset.renderedPage && !loading && indicator && !indicator.textContent.includes("—"))) {
+                break;
+            }
+            await new Promise((r) => setTimeout(r, 40));
+        }
+        const host = v.querySelector("#pdf-viewer-host");
+        if (host) {
+            const canvas = host.querySelector(".pdf-page-canvas");
+            const indicator = host.querySelector("#pdf-page-indicator");
+            const dlBtn = host.querySelector("#btn-pdf-download");
+            const errBox = host.querySelector(".pdf-error-box");
+            pdf = {
+                hasHost: true,
+                canvasWidth: canvas ? canvas.width : 0,
+                canvasHeight: canvas ? canvas.height : 0,
+                indicator: indicator ? indicator.textContent.trim() : "",
+                hasDownloadBtn: Boolean(dlBtn),
+                hasError: Boolean(errBox),
+            };
+        }
+    }
+    const view = v.hidden
+        ? "editor"
+        : els.length
+            ? (els[0].tagName === "IMG" ? "image" : "audio")
+            : (pdf && pdf.hasHost && !pdf.hasError && pdf.canvasWidth > 0 && pdf.canvasHeight > 0 && pdf.hasDownloadBtn)
+                ? "pdf"
+                : v.textContent.includes("Download this note to view")
+                    ? "download-message"
+                    : "?";
+    return { view, looks: els.map(desc), srcs: els.map((e) => e.src), text: v.hidden ? document.getElementById("editor").innerText : "", pdf };
 });
 // "photo.jpg 320x240 | voice.mp3 2.0s": every picture / clip shown, as which sample (by SHA-256) and how it decodes.
 const looksOf = (l) => l.srcs.map((src, i) => `${whichDataUrl(src)} ${l.looks[i]}`).join(" | ");
@@ -172,9 +211,16 @@ function vsSamples(n, l, d) {
     const bad = [];
     if (!n.body) {
         const m = MEDIA[n.file];
-        const want = m.type === "image" || m.type === "audio" ? m.type : "download-message";
+        const want = m.type === "image" || m.type === "audio" || m.type === "pdf" ? m.type : "download-message";
         if (l.view !== want) bad.push(`shows ${l.view}, not ${want}`);
-        if (want !== "download-message" && looksOf(l) !== expectedLook(n.file)) bad.push(`shows "${looksOf(l)}", not "${expectedLook(n.file)}"`);
+        if (want === "pdf") {
+            const wantIndicator = `Page 1 / ${m.pages}`;
+            if (!l.pdf || !l.pdf.hasHost || !(l.pdf.canvasWidth > 0 && l.pdf.canvasHeight > 0) || !l.pdf.hasDownloadBtn || l.pdf.indicator !== wantIndicator) {
+                bad.push(`PDF viewer ${JSON.stringify(l.pdf)}, not ${wantIndicator} with rendered canvas and #btn-pdf-download`);
+            }
+        } else if (want !== "download-message" && looksOf(l) !== expectedLook(n.file)) {
+            bad.push(`shows "${looksOf(l)}", not "${expectedLook(n.file)}"`);
+        }
         if (sha(d.bytes) !== m.sha256) bad.push(`downloads as ${whichBytes(d.bytes)} (${d.bytes.length} bytes), not ${n.file}`);
     } else {
         const want = mediaOf(n.body).map(expectedLook).join(" | ");

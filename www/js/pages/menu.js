@@ -494,7 +494,7 @@ export async function openVaultSwitcherModal() {
 
 // Left vertical menu pane that slides in from the left. Rendered into
 // #overlay-root so it floats above the current page.
-export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing } = {}) {
+export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing, onOpenScratchpad } = {}) {
     const rootEl = document.getElementById("overlay-root");
     const isOffline = state.mode === "offline";
     const trashedObj = state.settingsJson && state.settingsJson.trashed_notes;
@@ -522,12 +522,13 @@ export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing } 
         ul.appendChild(li);
     };
 
-    const addItem = ({ id, action, label, title, disabled = false, danger = false, badge = 0, onClick }) => {
+    const addItem = ({ id, action, extraClass = "", label, title, disabled = false, danger = false, badge = 0, onClick }) => {
         const li = document.createElement("li");
         const btn = document.createElement("button");
         btn.type = "button";
         if (id) btn.id = id;
         btn.className = "drawer-item"
+            + (extraClass ? ` ${extraClass}` : "")
             + (danger ? " drawer-item-danger" : "")
             + (disabled ? " is-disabled" : "");
         btn.dataset.action = action;
@@ -579,6 +580,23 @@ export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing } 
         onClick: () => {
             close();
             showPasswordGeneratorModal({ canInsert: false });
+        },
+    });
+
+    addItem({
+        id: "menu-scratchpad",
+        action: "scratchpad",
+        extraClass: "menu-item",
+        label: "\u{1F4DD} Quick Scratchpad",
+        title: "Open or create your Quick Scratchpad note with a timestamped line",
+        onClick: async () => {
+            close();
+            if (typeof onOpenScratchpad === "function") {
+                await onOpenScratchpad();
+            } else {
+                state.pendingIntent = { type: "scratchpad" };
+                navigate("main");
+            }
         },
     });
 

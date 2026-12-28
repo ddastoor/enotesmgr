@@ -4,6 +4,7 @@
 
 import { htmlToDiffLines } from "./diff.js";
 import { isSensitiveContent } from "./sensitiveNote.js";
+import { isPreviousPasswordLabel } from "./smartNote.js";
 
 const SECRET_LABEL_RE = /\b(?:password|passphrase|passcode|passwd|pwd|pass|pin|secret|api\s*key|token)\b/i;
 const EXCLUDED_LABEL_RE = /\b(?:totp|2fa|otp|authenticator|recovery|backup|hint|question|policy|expiry|expires|expiration|manager|reset|url|website|link)\b/i;
@@ -102,6 +103,12 @@ export function extractCandidatePasswords(noteId, noteName, text) {
 
         // 1. Labeled secret lines (Password:, Pass:, Passcode:, PIN:, Secret:, API Key:, Token:).
         const kv = splitKeyValue(line);
+        if (kv) {
+            const cleanLabel = kv.label.replace(/^[-*•]\s+/, "");
+            if (isPreviousPasswordLabel(kv.label) || isPreviousPasswordLabel(cleanLabel)) {
+                continue;
+            }
+        }
         if (kv && SECRET_LABEL_RE.test(kv.label) && !EXCLUDED_LABEL_RE.test(kv.label)) {
             let val = kv.value;
             if (val.startsWith("||") && val.endsWith("||") && val.length > 4) {

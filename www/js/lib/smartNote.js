@@ -33,6 +33,20 @@ const LOGIN_URL_LABEL_RE = /^(?:website|url|site|login(?:\s*url)?|portal|host(?:
 const LOGIN_PASSWORD_LABEL_RE = /^(?:(?:login|account|app|web|portal|master|user|site)\s+)?(?:password|passphrase|passcode|passwd|pwd|pass|pin|secret|api\s*key(?:\s*\/\s*token)?|token)$/i;
 const LOGIN_USERNAME_LABEL_RE = /^(?:user(?:name|\s*id)?|login(?:\s*id)?|email(?:\s*address)?|account(?:\s*(?:id|name))?|handle|id)$/i;
 const NON_PASSWORD_SECRET_LABEL_RE = /\b(?:2fa|totp|otp|authenticator|recovery|backup|card|visa|master\s*card|amex|rupay|debit|credit|cvv|pan|passport|ssn|aadhaar)\b/i;
+const PREVIOUS_PASSWORD_LABEL_RE = /^\s*previous(?:\s+password)?(?:\s*\(\d{4}-\d{2}-\d{2}\))?\s*$/i;
+
+/**
+ * Return true when a key-value label represents an archived previous password
+ * line (e.g. "Previous password", "Previous password (2026-12-28)",
+ * "Previous (2025-01-01)", or bare "Previous").
+ *
+ * @param {string} label
+ * @returns {boolean}
+ */
+export function isPreviousPasswordLabel(label) {
+    if (typeof label !== "string") return false;
+    return PREVIOUS_PASSWORD_LABEL_RE.test(label);
+}
 
 const UNSAFE_SCHEME_SPAN_RE = /(?<![A-Za-z0-9])(?:javascript|data|blob|vbscript|file|view-source|filesystem):[^\s]+/gi;
 const WIKI_LINK_RE = /(?<!\[)\[\[([^\[\]\r\n]{1,120})\]\](?!\])/g;
@@ -943,11 +957,20 @@ export function detectLoginCombo(parsedRows) {
 
     // 2. Find password/secret row (explicit password label first, then secret-flagged row).
     const isPlaceholderBullets = (val) => /^•{3,}$/.test(val.trim());
+    const isRowPreviousPassword = (row) => {
+        if (row.label && isPreviousPasswordLabel(row.label)) return true;
+        if (!row.label && row.value) {
+            const kv = splitKeyValueLine(row.value);
+            if (kv && isPreviousPasswordLabel(kv.label)) return true;
+        }
+        return false;
+    };
     let passRow = null;
 
     for (const row of rows) {
         if (row === urlRow) continue;
         if (isPlaceholderBullets(row.value)) continue;
+        if (isRowPreviousPassword(row)) continue;
         if (row.label && LOGIN_PASSWORD_LABEL_RE.test(row.label) && !NON_PASSWORD_SECRET_LABEL_RE.test(row.label)) {
             passRow = row;
             break;
@@ -958,6 +981,7 @@ export function detectLoginCombo(parsedRows) {
             if (row === urlRow) continue;
             if (!row.isSecret) continue;
             if (isPlaceholderBullets(row.value)) continue;
+            if (isRowPreviousPassword(row)) continue;
             if (row.label && NON_PASSWORD_SECRET_LABEL_RE.test(row.label)) continue;
             if (parseTotpLine(row.label ? `${row.label}: ${row.value}` : row.value)) continue;
             passRow = row;
@@ -970,6 +994,7 @@ export function detectLoginCombo(parsedRows) {
     let username = "";
     for (const row of rows) {
         if (row === urlRow || row === passRow) continue;
+        if (isRowPreviousPassword(row)) continue;
         if (row.label && LOGIN_USERNAME_LABEL_RE.test(row.label)) {
             username = row.value;
             break;
@@ -1266,3 +1291,543 @@ export function tokenizeReadOnlyText(text) {
 
     return segments;
 }
+
+// ============================================================================
+// 8. Password Character Grid (#29)
+// ============================================================================
+
+/**
+ * Split a secret string by Unicode code points (handling emoji / surrogate
+ * pairs cleanly) into indexed cells with character class and screen-reader
+ * ariaLabel metadata for Password Character Grid inspection.
+ *
+ * @param {string} secret
+ * @returns {Array<{ index: number, char: string, kind: "upper"|"lower"|"digit"|"space"|"symbol", ariaLabel: string }>}
+ */
+export function buildCharacterGrid(secret) {
+    if (typeof secret !== "string" || secret.length === 0) return [];
+
+    const chars = Array.from(secret);
+    const grid = new Array(chars.length);
+
+    for (let i = 0; i < chars.length; i++) {
+        const char = chars[i];
+        const index = i + 1;
+        let kind;
+        let ariaLabel;
+
+        if (/[A-Z]/.test(char)) {
+            kind = "upper";
+            ariaLabel = `Position ${index}: uppercase ${char}`;
+        } else if (/[a-z]/.test(char)) {
+            kind = "lower";
+            ariaLabel = `Position ${index}: lowercase ${char}`;
+        } else if (/[0-9]/.test(char)) {
+            kind = "digit";
+            ariaLabel = `Position ${index}: digit ${char}`;
+        } else if (/\s/.test(char)) {
+            kind = "space";
+            ariaLabel = `Position ${index}: space`;
+        } else {
+            kind = "symbol";
+            ariaLabel = `Position ${index}: symbol ${char}`;
+        }
+
+        grid[i] = { index, char, kind, ariaLabel };
+    }
+
+    return grid;
+}
+
+// ============================================================================
+// 9. Password Rotation HTML Helper (#30)
+// ============================================================================
+
+const ROTATE_PASSWORD_LABEL_RE =
+    /^(?:[a-z0-9][a-z0-9 /\-]{0,24}\s+)?(?:password|passphrase|passcode|passwd|pwd|pass)$/i;
+
+const ROTATE_EXCLUDED_LABEL_RE =
+    /\b(?:previous|old|former|archived|expired|2fa|totp|otp|authenticator|recovery|backup|card|visa|master\s*card|amex|rupay|debit|credit|cvv|cvc|pin|pan|passport|ssn|aadhaar|hint|question|policy|expiry|expires|expiration|reset|manager|url|website|link)\b/i;
+
+const ROTATE_BLOCK_SPLIT_TAGS = new Set([
+    "address", "article", "aside", "blockquote", "dd", "details", "dialog",
+    "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+    "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li",
+    "main", "nav", "ol", "p", "pre", "section", "table", "tbody", "td",
+    "tfoot", "th", "thead", "tr", "ul",
+]);
+
+const ROTATE_DROP_SUBTREE_TAGS = new Set([
+    "script", "style", "noscript", "template", "iframe", "object",
+    "embed", "applet", "svg", "math",
+]);
+
+const ROTATE_VOID_TAGS = new Set([
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+]);
+
+const HTML_NAMED_ENTITIES = Object.freeze({
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: " ",
+    ndash: "\u2013",
+    mdash: "\u2014",
+    hellip: "\u2026",
+    bull: "\u2022",
+});
+
+const HTML_ENTITY_RE = /&(?:#x([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([A-Za-z][A-Za-z0-9]{1,15}));/g;
+
+function decodeHtmlEntitiesBasic(str) {
+    if (typeof str !== "string" || str.indexOf("&") === -1) return str || "";
+    return str.replace(HTML_ENTITY_RE, (full, hex, dec, name) => {
+        if (hex !== undefined) {
+            const cp = parseInt(hex, 16);
+            if (cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+                return cp === 0xa0 ? " " : String.fromCodePoint(cp);
+            }
+            return full;
+        }
+        if (dec !== undefined) {
+            const cp = parseInt(dec, 10);
+            if (cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+                return cp === 0xa0 ? " " : String.fromCodePoint(cp);
+            }
+            return full;
+        }
+        const key = name.toLowerCase();
+        return Object.prototype.hasOwnProperty.call(HTML_NAMED_ENTITIES, key)
+            ? HTML_NAMED_ENTITIES[key]
+            : full;
+    });
+}
+
+function defaultEscapeHtml(str) {
+    return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+function getLocalIsoDate() {
+    const now = new Date();
+    const y = String(now.getFullYear()).padStart(4, "0");
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+}
+
+function findHtmlTagEnd(html, startIdx) {
+    let quote = null;
+    for (let i = startIdx; i < html.length; i++) {
+        const ch = html[i];
+        if (quote) {
+            if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'") {
+            quote = ch;
+        } else if (ch === ">") {
+            return i;
+        }
+    }
+    return -1;
+}
+
+function stripTagsAndDecode(fragment) {
+    if (typeof fragment !== "string" || !fragment) return "";
+    let out = "";
+    let i = 0;
+    const len = fragment.length;
+    while (i < len) {
+        const lt = fragment.indexOf("<", i);
+        if (lt === -1) {
+            out += fragment.slice(i);
+            break;
+        }
+        if (lt > i) out += fragment.slice(i, lt);
+        if (fragment.startsWith("<!--", lt)) {
+            const close = fragment.indexOf("-->", lt + 4);
+            i = close === -1 ? len : close + 3;
+            continue;
+        }
+        const end = findHtmlTagEnd(fragment, lt + 1);
+        if (end === -1) {
+            out += fragment.slice(lt);
+            break;
+        }
+        i = end + 1;
+    }
+    return decodeHtmlEntitiesBasic(out).replace(/\u00a0/g, " ");
+}
+
+function isActiveRotatePasswordLabel(label) {
+    if (typeof label !== "string") return false;
+    const trimmed = label.trim();
+    if (!trimmed) return false;
+    if (isPreviousPasswordLabel(trimmed)) return false;
+    if (NON_PASSWORD_SECRET_LABEL_RE.test(trimmed)) return false;
+    if (ROTATE_EXCLUDED_LABEL_RE.test(trimmed)) return false;
+    return ROTATE_PASSWORD_LABEL_RE.test(trimmed);
+}
+
+function isArchiveSkipPlaceholder(val) {
+    if (typeof val !== "string") return true;
+    const trimmed = val.trim();
+    if (!trimmed) return true;
+    if (/^[•●▪◦·]+$/.test(trimmed)) return true;
+    if (/^\*+$/.test(trimmed)) return true;
+    return false;
+}
+
+function extractHtmlLineSegments(html) {
+    const segments = [];
+    const len = html.length;
+    let segStart = 0;
+    let i = 0;
+
+    const pushSeg = (endIdx) => {
+        if (endIdx <= segStart) return;
+        const rawHtml = html.slice(segStart, endIdx);
+        const visible = stripTagsAndDecode(rawHtml).trim();
+        if (visible.length > 0) {
+            segments.push({ start: segStart, end: endIdx, rawHtml, visible });
+        }
+    };
+
+    while (i < len) {
+        const ch = html[i];
+        if (ch === "\r" || ch === "\n") {
+            pushSeg(i);
+            if (ch === "\r" && html[i + 1] === "\n") i += 2;
+            else i += 1;
+            segStart = i;
+            continue;
+        }
+        if (ch === "<") {
+            if (html.startsWith("<!--", i)) {
+                const close = html.indexOf("-->", i + 4);
+                i = close === -1 ? len : close + 3;
+                continue;
+            }
+            const tagMatch = /^<(\/?)([A-Za-z][A-Za-z0-9:-]*)/.exec(html.slice(i));
+            if (tagMatch) {
+                const isClose = tagMatch[1] === "/";
+                const tag = tagMatch[2].toLowerCase();
+                const tagEnd = findHtmlTagEnd(html, i + tagMatch[0].length);
+                if (tagEnd === -1) {
+                    i++;
+                    continue;
+                }
+                const attrStr = html.slice(i + tagMatch[0].length, tagEnd);
+                const selfClosing = /\/\s*$/.test(attrStr) || ROTATE_VOID_TAGS.has(tag);
+
+                if (!isClose && ROTATE_DROP_SUBTREE_TAGS.has(tag)) {
+                    pushSeg(i);
+                    if (selfClosing) {
+                        i = tagEnd + 1;
+                    } else {
+                        const closeRe = new RegExp(`</${tag}\\s*>`, "gi");
+                        closeRe.lastIndex = tagEnd + 1;
+                        const cm = closeRe.exec(html);
+                        i = cm ? cm.index + cm[0].length : len;
+                    }
+                    segStart = i;
+                    continue;
+                }
+
+                if (tag === "br" || ROTATE_BLOCK_SPLIT_TAGS.has(tag)) {
+                    pushSeg(i);
+                    i = tagEnd + 1;
+                    segStart = i;
+                    continue;
+                }
+
+                i = tagEnd + 1;
+                continue;
+            }
+        }
+        i++;
+    }
+    pushSeg(len);
+
+    return segments;
+}
+
+function parsePasswordLineSegment(rawHtml) {
+    // Map each visible character to its exact [htmlStart, htmlEnd) range in rawHtml.
+    const units = [];
+    let visibleText = "";
+    let i = 0;
+    const len = rawHtml.length;
+
+    while (i < len) {
+        if (rawHtml[i] === "<") {
+            if (rawHtml.startsWith("<!--", i)) {
+                const close = rawHtml.indexOf("-->", i + 4);
+                i = close === -1 ? len : close + 3;
+                continue;
+            }
+            const tagEnd = findHtmlTagEnd(rawHtml, i + 1);
+            if (tagEnd !== -1) {
+                i = tagEnd + 1;
+                continue;
+            }
+        }
+        if (rawHtml[i] === "&") {
+            HTML_ENTITY_RE.lastIndex = i;
+            const em = HTML_ENTITY_RE.exec(rawHtml);
+            if (em && em.index === i) {
+                const decoded = decodeHtmlEntitiesBasic(em[0]).replace(/\u00a0/g, " ");
+                for (let k = 0; k < decoded.length; k++) {
+                    units.push({ start: i, end: i + em[0].length });
+                }
+                visibleText += decoded;
+                i += em[0].length;
+                continue;
+            }
+        }
+        const ch = rawHtml[i] === "\u00a0" ? " " : rawHtml[i];
+        units.push({ start: i, end: i + 1 });
+        visibleText += ch;
+        i++;
+    }
+
+    const trimmedStartMatch = /^\s*/.exec(visibleText);
+    const leadLen = trimmedStartMatch ? trimmedStartMatch[0].length : 0;
+    const trimmedVis = visibleText.slice(leadLen);
+    if (!trimmedVis) return null;
+    if (/^(?:https?|ftp|mailto|tel|upi|otpauth|javascript|data|blob|vbscript):/i.test(trimmedVis)) {
+        return null;
+    }
+
+    const kvMatch = /^([^:=\n]{1,48}?)(\s*)([:=])([\s\S]*)$/.exec(trimmedVis);
+    if (!kvMatch) return null;
+
+    const label = kvMatch[1].trim();
+    const sep = kvMatch[3];
+    const rawAfterSep = kvMatch[4];
+
+    if (sep === ":" && rawAfterSep.trimStart().startsWith("//")) return null;
+    if (sep === ":" && /^\d{1,2}$/.test(label) && /^\d{2}/.test(rawAfterSep.trimStart())) return null;
+    if (!isActiveRotatePasswordLabel(label)) return null;
+
+    const sepVisIdx = leadLen + kvMatch[1].length + kvMatch[2].length;
+    const sepUnit = units[sepVisIdx];
+    if (!sepUnit) return null;
+
+    let pos = sepUnit.end;
+
+    // Track inline tags opened before the separator so we keep HTML balanced.
+    const openStack = [];
+    let scan = 0;
+    while (scan < pos) {
+        const lt = rawHtml.indexOf("<", scan);
+        if (lt === -1 || lt >= pos) break;
+        if (rawHtml.startsWith("<!--", lt)) {
+            const close = rawHtml.indexOf("-->", lt + 4);
+            scan = close === -1 ? pos : close + 3;
+            continue;
+        }
+        const tm = /^<(\/?)([A-Za-z][A-Za-z0-9:-]*)/.exec(rawHtml.slice(lt));
+        const te = findHtmlTagEnd(rawHtml, lt + 1);
+        if (!tm || te === -1 || te >= pos) {
+            scan = lt + 1;
+            continue;
+        }
+        const isClose = tm[1] === "/";
+        const tag = tm[2].toLowerCase();
+        const attrStr = rawHtml.slice(lt + tm[0].length, te);
+        const selfClosing = /\/\s*$/.test(attrStr) || ROTATE_VOID_TAGS.has(tag);
+        if (!isClose && !selfClosing) {
+            openStack.push(tag);
+        } else if (isClose) {
+            for (let k = openStack.length - 1; k >= 0; k--) {
+                if (openStack[k] === tag) {
+                    openStack.length = k;
+                    break;
+                }
+            }
+        }
+        scan = te + 1;
+    }
+
+    // Consume immediate closing inline tags that belong to the label (e.g. </strong> after "Password:").
+    while (pos < len && openStack.length > 0) {
+        if (rawHtml.startsWith("<!--", pos)) {
+            const close = rawHtml.indexOf("-->", pos + 4);
+            if (close === -1) break;
+            pos = close + 3;
+            continue;
+        }
+        const closeTagMatch = /^<\/([A-Za-z][A-Za-z0-9:-]*)\s*>/.exec(rawHtml.slice(pos));
+        if (!closeTagMatch) break;
+        const closeName = closeTagMatch[1].toLowerCase();
+        if (openStack[openStack.length - 1] !== closeName) break;
+        openStack.pop();
+        pos += closeTagMatch[0].length;
+    }
+
+    // Consume leading horizontal whitespace / &nbsp; right after the label/colon.
+    while (pos < len) {
+        if (rawHtml[pos] === " " || rawHtml[pos] === "\t") {
+            pos++;
+            continue;
+        }
+        const nbspMatch = /^(?:&nbsp;|&#160;|&#x0*a0;)/i.exec(rawHtml.slice(pos));
+        if (nbspMatch) {
+            pos += nbspMatch[0].length;
+            continue;
+        }
+        break;
+    }
+
+    // Peel matching trailing closing tags for any inline tags still open from the prefix
+    // (e.g. <strong>Password: oldPass</strong> -> suffixHtml preserves </strong>).
+    let endPos = len;
+    while (openStack.length > 0 && endPos > pos) {
+        const expectedTag = openStack[openStack.length - 1];
+        const tail = rawHtml.slice(pos, endPos);
+        const closeRe = new RegExp(`</${expectedTag}\\s*>\\s*$`, "i");
+        const m = closeRe.exec(tail);
+        if (!m) break;
+        endPos -= m[0].length;
+        openStack.pop();
+    }
+
+    const prefixHtml = rawHtml.slice(0, pos);
+    const valueHtml = rawHtml.slice(pos, endPos);
+    const suffixHtml = rawHtml.slice(endPos);
+
+    let oldPassword = stripTagsAndDecode(valueHtml).trim();
+    if (oldPassword.startsWith("||") && oldPassword.endsWith("||") && oldPassword.length > 4) {
+        oldPassword = oldPassword.slice(2, -2).trim();
+    }
+
+    return { label, prefixHtml, valueHtml, suffixHtml, oldPassword };
+}
+
+/**
+ * Pure HTML password rotation helper (Browser + Node 22, zero DOM dependency).
+ * Finds the active Password / Passphrase / Passcode / Pwd / Login Password line
+ * (strictly skipping Previous password* lines and non-password secrets like
+ * 2FA, PIN, CVV, Recovery), replaces the value with an escaped `.secret-mask`
+ * span, and appends a timestamped `Previous password (YYYY-MM-DD):` archive
+ * line when the prior password is non-empty, non-placeholder, and distinct.
+ *
+ * @param {string} html
+ * @param {string} newPassword
+ * @param {{ dateStr?: string, targetLineIndex?: number|null, escapeHtmlFn?: (s: string) => string }} [options]
+ * @returns {{ updated: boolean, reason?: string, html: string, oldPassword?: string, archivedOld?: boolean, dateStr?: string }}
+ */
+export function rotatePasswordInHtml(html, newPassword, options = {}) {
+    const sourceHtml = typeof html === "string" ? html : "";
+
+    if (typeof newPassword !== "string" || newPassword.trim().length === 0) {
+        return { updated: false, reason: "empty_new_password", html: sourceHtml };
+    }
+
+    if (!sourceHtml.trim() || sourceHtml.trimStart().startsWith("data:")) {
+        return { updated: false, reason: "no_password_line", html: sourceHtml };
+    }
+
+    const esc = typeof options?.escapeHtmlFn === "function"
+        ? options.escapeHtmlFn
+        : defaultEscapeHtml;
+
+    const dateStr =
+        typeof options?.dateStr === "string" && options.dateStr.trim().length > 0
+            ? options.dateStr.trim()
+            : getLocalIsoDate();
+
+    const targetLineIndex =
+        typeof options?.targetLineIndex === "number" &&
+        Number.isInteger(options.targetLineIndex) &&
+        options.targetLineIndex >= 0
+            ? options.targetLineIndex
+            : null;
+
+    const segments = extractHtmlLineSegments(sourceHtml);
+    if (segments.length === 0) {
+        return { updated: false, reason: "no_password_line", html: sourceHtml };
+    }
+
+    let chosenSeg = null;
+    let chosenParsed = null;
+
+    if (targetLineIndex !== null) {
+        if (targetLineIndex < segments.length) {
+            const seg = segments[targetLineIndex];
+            const parsed = parsePasswordLineSegment(seg.rawHtml);
+            if (parsed) {
+                chosenSeg = seg;
+                chosenParsed = parsed;
+            }
+        }
+    } else {
+        let emptyFallbackSeg = null;
+        let emptyFallbackParsed = null;
+
+        for (const seg of segments) {
+            const parsed = parsePasswordLineSegment(seg.rawHtml);
+            if (!parsed) continue;
+            if (parsed.oldPassword.length > 0) {
+                chosenSeg = seg;
+                chosenParsed = parsed;
+                break;
+            }
+            if (!emptyFallbackSeg) {
+                emptyFallbackSeg = seg;
+                emptyFallbackParsed = parsed;
+            }
+        }
+
+        if (!chosenSeg && emptyFallbackSeg) {
+            chosenSeg = emptyFallbackSeg;
+            chosenParsed = emptyFallbackParsed;
+        }
+    }
+
+    if (!chosenSeg || !chosenParsed) {
+        return { updated: false, reason: "no_password_line", html: sourceHtml };
+    }
+
+    const hasTrailingSpace =
+        /[ \t]$/.test(chosenParsed.prefixHtml) ||
+        /(?:&nbsp;|&#160;|&#x0*a0;)$/i.test(chosenParsed.prefixHtml);
+    const spacer = hasTrailingSpace ? "" : " ";
+
+    const maskedNew = `<span class="secret-mask">${esc(newPassword)}</span>`;
+    const replacedSegment =
+        chosenParsed.prefixHtml + spacer + maskedNew + chosenParsed.suffixHtml;
+
+    let updatedHtml =
+        sourceHtml.slice(0, chosenSeg.start) +
+        replacedSegment +
+        sourceHtml.slice(chosenSeg.end);
+
+    const oldPassword = chosenParsed.oldPassword;
+    const shouldArchive =
+        oldPassword.length > 0 &&
+        !isArchiveSkipPlaceholder(oldPassword) &&
+        oldPassword !== newPassword;
+
+    if (shouldArchive) {
+        const archiveLine =
+            `<div><strong>Previous password (${esc(dateStr)}):</strong> <span class="secret-mask">${esc(oldPassword)}</span></div>`;
+        updatedHtml += archiveLine;
+    }
+
+    return {
+        updated: true,
+        html: updatedHtml,
+        oldPassword,
+        archivedOld: shouldArchive,
+        dateStr,
+    };
+}
+

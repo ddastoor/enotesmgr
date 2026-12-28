@@ -5,7 +5,7 @@
 // zero Cache Storage persistence and single-read purge.
 // Never intercepts cross-origin requests (Google Drive, GIS).
 
-const CACHE_NAME = "enotesmgr-shell-v14";
+const CACHE_NAME = "enotesmgr-shell-v15";
 
 const SHARE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const SHARE_MAX_ITEMS = 10;
@@ -250,6 +250,14 @@ const PRECACHE_URLS = [
     "./js/lib/deadDrop.js",
     "./js/lib/reconnect.js",
     "./js/lib/noteTools.js",
+    "./js/lib/pdfViewer.js",
+    "./js/lib/duplicateAudit.js",
+    "./js/vendor/pdfjs/pdf.min.mjs",
+    "./js/vendor/pdfjs/pdf.worker.min.mjs",
+    "./js/vendor/pdfjs/wasm/openjpeg.wasm",
+    "./js/vendor/pdfjs/wasm/jbig2.wasm",
+    "./js/vendor/pdfjs/wasm/qcms_bg.wasm",
+    "./js/vendor/pdfjs/iccs/CGATS001Compat-v2-micro.icc",
     "./js/pages/login.js",
     "./js/pages/setup.js",
     "./js/pages/masterPassword.js",

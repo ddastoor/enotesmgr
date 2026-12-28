@@ -339,16 +339,17 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const removed = (a, b) => a.filter((x) => !b.some((y) => JSON.stringify(y) === JSON.stringify(x)));
     const expectedAddedButtons = [
         "btn-lock", "tb-new-sensitive", "tb-upload-sensitive",
-        "btn-edit-toggle", "btn-note-find", "btn-note-toc", "btn-copy-lines", "btn-note-info",
+        "btn-edit-toggle", "btn-note-find", "btn-note-toc", "btn-copy-lines", "btn-id-front-back", "btn-note-info",
         "btn-fmt-mono", "insertUnorderedList", "btn-ins-checklist",
         "btn-ins-date", "btn-ins-template", "btn-mask-secret", "btn-pw-gen",
-        "btn-scan-photo", "btn-record-voice", "btn-split-selection",
+        "btn-scan-photo", "btn-record-voice", "btn-split-selection", "btn-rotate-password",
     ];
     const actualAddedButtons = added(A.toolbar, B.toolbar).map((x) => x[0]);
     ok(removed(A.toolbar, B.toolbar).length === 0 && JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons),
         "main page buttons: all of main's, unchanged, + intentional Phase 1/2/3/4 controls" + (JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons) ? "" : ` (got ${JSON.stringify(actualAddedButtons)})`));
     const expectedAddedMenu = [
         "Password Generator",
+        "📝 Quick Scratchpad",
         "Trash",
         "Shoulder-Surfing Mode",
         "Emergency Recovery Sheet",

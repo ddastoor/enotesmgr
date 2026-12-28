@@ -106,6 +106,8 @@ import {
     findBacklinks,
     replaceWikiLinksInText,
     tokenizeReadOnlyText,
+    buildCharacterGrid,
+    rotatePasswordInHtml,
 } from "../lib/smartNote.js";
 import {
     stripAndCompressImage,
@@ -124,8 +126,23 @@ import {
 import { validateDeadDropPassphrase, createDeadDropFile } from "../lib/deadDrop.js";
 import { sanitizeHtml } from "../lib/sanitize.js";
 import { copySecretWithAutoClear } from "../lib/clipboard.js";
-import { showPasswordGeneratorModal } from "../lib/pwgen.js";
-import { showTemplatePickerModal } from "../lib/templates.js";
+import {
+    showPasswordGeneratorModal,
+    generateRandomPassword,
+    strengthLabel,
+} from "../lib/pwgen.js";
+import {
+    showTemplatePickerModal,
+    detectTemplateSecrets,
+    stripTemplateSecrets,
+    validateCustomTemplate,
+    normalizeCustomTemplates,
+} from "../lib/templates.js";
+import {
+    mountInRamPdfViewer,
+    extractEmbeddedImagesFromElement,
+    openFrontBackIdViewer,
+} from "../lib/pdfViewer.js";
 import {
     reconnectOfflineSession,
     formatPartialSyncWarning,
@@ -213,6 +230,17 @@ let tocDebounceTimer = null;
 let currentHeadings = [];
 let tocOutsideClickHandler = null;
 
+// Wave 7 (#29 char grid, #30 rotate password, #31 in-RAM PDF & ID viewer, #34 save template)
+let activePdfViewerHandle = null;
+let activePdfBytes = null;
+let activePdfFileName = "";
+let activePdfPaused = false;
+let pdfMountGen = 0;
+let activeIdViewerHandle = null;
+let activeCharGridClose = null;
+let activeRotatePwClose = null;
+let activeSaveTplClose = null;
+
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 const utf8Encoder = new TextEncoder();
 
@@ -297,6 +325,8 @@ function displayNote(meta, content) {
     const ft = meta && meta.FileType;
     if (ft === "image" || ft === "audio") {
         showMedia(content, ft);
+    } else if (ft === "application/pdf") {
+        showPdf(content);
     } else if (meta && meta.CreationMethod === "upload") {
         showUndisplayable();
     } else {
@@ -375,6 +405,7 @@ export function render(container) {
                             <button id="btn-note-find" class="icon-btn-sm" type="button" title="Find in note (Ctrl+F)" aria-label="Find in note" hidden>🔍</button>
                             <button id="btn-note-toc" class="icon-btn-sm btn-icon" type="button" title="Jump to section" aria-label="Jump to section" aria-haspopup="menu" aria-expanded="false" hidden>📑</button>
                             <button id="btn-copy-lines" class="btn btn-tonal btn-sm" type="button" aria-pressed="false" title="Quick-copy lines &amp; values with 30s auto-clear" hidden>📋 Copy Lines</button>
+                            <button id="btn-id-front-back" type="button" class="icon-btn-sm btn-icon" title="Front / Back ID Viewer" aria-label="Front / Back ID Viewer" hidden>🪪</button>
                             <button id="btn-note-info" class="icon-btn-sm" type="button" title="Note info, pin, tags &amp; versions" aria-label="Note info" hidden>ⓘ</button>
                             <div class="editor-format-controls editor-format-bar" id="editor-format-controls" hidden>
                                 <button data-cmd="undo" class="fmt-btn fmt-btn-compact" title="Undo" type="button">↶</button>
@@ -394,6 +425,7 @@ export function render(container) {
                                 <button id="btn-scan-photo" class="fmt-btn" title="Scan document photo (strip EXIF &amp; compress)" type="button">📷</button>
                                 <button id="btn-record-voice" class="fmt-btn" title="Record encrypted voice memo" type="button">🎙️</button>
                                 <button id="btn-split-selection" class="fmt-btn" title="Split selection into new note" aria-label="Split selection into new note" type="button">✂ Split</button>
+                                <button id="btn-rotate-password" type="button" class="fmt-btn" title="Rotate password" aria-label="Rotate password">🔄 Rotate PW</button>
                             </div>
                         </div>
                         <div id="note-toc-popover" class="note-toc-popover" popover="auto" role="menu" aria-label="Note sections"></div>
@@ -443,6 +475,7 @@ export function render(container) {
         openMenu({
             confirmLeave: () => confirmLeaveIfDirty("You have unsaved changes. Save before leaving this note?"),
             onOpenTrash: () => openTrashModal(),
+            onOpenScratchpad: () => openQuickScratchpad(),
             onToggleShoulderSurfing: () => {
                 state.shoulderSurfing = !state.shoulderSurfing;
                 applyShoulderSurfingUi();
@@ -517,6 +550,7 @@ export function render(container) {
     });
     tocPopoverEl.addEventListener("keydown", onTocPopoverKeydown);
     container.querySelector("#btn-copy-lines").addEventListener("click", toggleQuickCopyMode);
+    container.querySelector("#btn-id-front-back").addEventListener("click", onOpenFrontBackIdViewer);
     container.querySelector("#btn-note-info").addEventListener("click", () => openNoteInfoModal());
     container.querySelector("#btn-draft-restore").addEventListener("click", onRestoreDraft);
     container.querySelector("#btn-draft-discard").addEventListener("click", onDiscardDraft);
@@ -622,6 +656,10 @@ export function render(container) {
         e.preventDefault(); // preserve selection inside #editor before click reads window.getSelection()
     });
     container.querySelector("#btn-split-selection").addEventListener("click", onSplitSelection);
+    container.querySelector("#btn-rotate-password").addEventListener("mousedown", (e) => {
+        e.preventDefault();
+    });
+    container.querySelector("#btn-rotate-password").addEventListener("click", onOpenRotatePasswordModal);
 
     const editorEl = container.querySelector("#editor");
     editorEl.addEventListener("input", () => {
@@ -898,6 +936,10 @@ export function teardown() {
         activeVoiceRecorder = null;
     }
     closeQrTransferModal();
+    closeCharGridModal();
+    closeRotatePasswordModal();
+    closeSaveTemplateModal();
+    void cleanupActiveMediaViewers({ clearPdfBytes: true });
     clearAllTotpIntervals();
     clearLuhnWarning();
     releaseAllTimerSuspensions();
@@ -980,7 +1022,7 @@ export function teardown() {
 // suppressed in that case. The transient status spinner (.status-overlay) is
 // intentionally not counted as a popup.
 function popupOpen() {
-    return !!document.querySelector(".modal-backdrop, .drawer-backdrop");
+    return !!document.querySelector(".modal-backdrop, .drawer-backdrop, dialog[open]");
 }
 
 function clickToolbar(id) {
@@ -2308,8 +2350,9 @@ async function onDelete() {
                 ? state.settingsJson.offline_selected_ids
                 : [];
             const hadOfflineSelected = prevOfflineSelected.includes(deletedId);
+            const hadScratchpad = Boolean(state.settingsJson && state.settingsJson.scratchpad_note_id === deletedId);
 
-            if (trashDays > 0 || pinnedIds.has(deletedId) || tagsById.has(deletedId) || hadExpiry || hadOfflineSelected) {
+            if (trashDays > 0 || pinnedIds.has(deletedId) || tagsById.has(deletedId) || hadExpiry || hadOfflineSelected || hadScratchpad) {
                 const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
                 if (pinnedIds.has(deletedId)) {
                     nextSettings.pinned_ids = Array.from(pinnedIds).filter((id) => id !== deletedId);
@@ -2330,6 +2373,9 @@ async function onDelete() {
                     const prunedSelected = prevOfflineSelected.filter((id) => id !== deletedId);
                     if (prunedSelected.length > 0) nextSettings.offline_selected_ids = prunedSelected;
                     else delete nextSettings.offline_selected_ids;
+                }
+                if (hadScratchpad) {
+                    delete nextSettings.scratchpad_note_id;
                 }
                 if (trashDays > 0) {
                     const prevTrash = (nextSettings.trashed_notes && typeof nextSettings.trashed_notes === "object" && !Array.isArray(nextSettings.trashed_notes))
@@ -2370,10 +2416,169 @@ async function onDelete() {
     }
 }
 
-// --- editor / media views ----------------------------------------------------
+// --- editor / media views (#31 in-RAM PDF.js & Front/Back ID Viewer) ---------
+function decodeDataUrlBytes(dataUrl) {
+    if (typeof dataUrl !== "string") return null;
+    const m = /^data:([^;,]*)(;base64)?,([\s\S]*)$/i.exec(dataUrl.trim());
+    if (!m) return null;
+    try {
+        if (m[2]) {
+            const bin = atob(m[3].replace(/\s+/g, ""));
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            return bytes;
+        }
+        return utf8Encoder.encode(decodeURIComponent(m[3]));
+    } catch (_) {
+        return null;
+    }
+}
+
+async function cleanupActiveMediaViewers({ clearPdfBytes = true } = {}) {
+    pdfMountGen++;
+    activePdfPaused = false;
+
+    const idHandle = activeIdViewerHandle;
+    activeIdViewerHandle = null;
+    if (idHandle && typeof idHandle.close === "function") {
+        try { idHandle.close(); } catch (_) {}
+    }
+
+    const viewer = document.getElementById("media-viewer");
+    if (viewer) {
+        viewer.querySelectorAll("canvas").forEach((c) => {
+            c.width = 0;
+            c.height = 0;
+        });
+    }
+
+    const pdfHandle = activePdfViewerHandle;
+    activePdfViewerHandle = null;
+    if (pdfHandle && typeof pdfHandle.destroy === "function") {
+        try { await pdfHandle.destroy(); } catch (_) {}
+    }
+
+    if (clearPdfBytes) {
+        if (activePdfBytes instanceof Uint8Array) {
+            activePdfBytes.fill(0);
+        }
+        activePdfBytes = null;
+        activePdfFileName = "";
+    }
+}
+
+function mountPdfIntoViewer(viewer, bytes, fileName, myGen) {
+    if (!viewer || myGen !== pdfMountGen) return;
+    viewer.classList.add("is-pdf-viewer");
+    viewer.innerHTML = "";
+    appendMediaInfoButton(viewer);
+
+    const host = document.createElement("div");
+    host.id = "pdf-viewer-host";
+    host.className = "pdf-viewer-host";
+    viewer.appendChild(host);
+
+    activePdfPaused = false;
+    const handle = mountInRamPdfViewer(host, bytes, {
+        fileName,
+        onDownload: () => onDownload(),
+        onStatusAnnounce: (msg) => announceSr(msg),
+    });
+    activePdfViewerHandle = handle;
+}
+
+function pausePdfViewerForPrivacy() {
+    if (!activePdfViewerHandle) return;
+    const handle = activePdfViewerHandle;
+    activePdfViewerHandle = null;
+    activePdfPaused = true;
+    const pauseGen = ++pdfMountGen;
+
+    document.querySelectorAll(".pdf-page-canvas").forEach((c) => {
+        c.width = 0;
+        c.height = 0;
+    });
+
+    const renderPausedPlaceholder = () => {
+        if (!activePdfPaused || pauseGen !== pdfMountGen || !current || !activePdfBytes) return;
+        const v = document.getElementById("media-viewer");
+        if (!v || v.hidden) return;
+        v.innerHTML = "";
+        appendMediaInfoButton(v);
+
+        const box = document.createElement("div");
+        box.className = "pdf-paused-box";
+
+        const msg = document.createElement("p");
+        msg.className = "viewer-message pdf-paused-message";
+        msg.textContent = "PDF preview paused for privacy.";
+
+        const resumeBtn = document.createElement("button");
+        resumeBtn.id = "btn-pdf-resume";
+        resumeBtn.type = "button";
+        resumeBtn.className = "btn btn-primary btn-sm";
+        resumeBtn.textContent = "Resume PDF Preview";
+        resumeBtn.addEventListener("click", () => {
+            if (!current || !activePdfBytes) return;
+            const curViewer = document.getElementById("media-viewer");
+            if (!curViewer) return;
+            mountPdfIntoViewer(curViewer, activePdfBytes, activePdfFileName, ++pdfMountGen);
+        });
+
+        box.append(msg, resumeBtn);
+        v.appendChild(box);
+    };
+
+    if (handle && typeof handle.destroy === "function") {
+        handle.destroy().catch(() => {}).finally(renderPausedPlaceholder);
+    } else {
+        renderPausedPlaceholder();
+    }
+}
+
+function updateIdFrontBackButton() {
+    const btn = document.getElementById("btn-id-front-back");
+    if (!btn) return;
+    const editor = document.getElementById("editor");
+    const showRichReadOnly = Boolean(
+        current &&
+        !isMediaType(current.meta) &&
+        !(state.mode === "offline" && current.cached === false) &&
+        !editMode &&
+        !quickCopyOpen &&
+        editor
+    );
+    if (!showRichReadOnly) {
+        btn.hidden = true;
+        return;
+    }
+    const images = extractEmbeddedImagesFromElement(editor);
+    btn.hidden = images.length < 2;
+}
+
+function onOpenFrontBackIdViewer() {
+    if (editMode || quickCopyOpen || !current || isMediaType(current.meta)) return;
+    const editor = document.getElementById("editor");
+    if (!editor) return;
+    const images = extractEmbeddedImagesFromElement(editor);
+    if (images.length < 2) return;
+    if (activeIdViewerHandle && typeof activeIdViewerHandle.close === "function") {
+        try { activeIdViewerHandle.close(); } catch (_) {}
+        activeIdViewerHandle = null;
+    }
+    activeIdViewerHandle = openFrontBackIdViewer(images, {
+        noteName: current.name || "",
+        onClose: () => {
+            activeIdViewerHandle = null;
+        },
+    });
+}
+
 function clearStaleMediaViewer() {
+    void cleanupActiveMediaViewers({ clearPdfBytes: true });
     const viewer = document.getElementById("media-viewer");
     if (!viewer) return;
+    viewer.classList.remove("is-pdf-viewer");
     viewer.innerHTML = "";
     viewer.hidden = true;
 }
@@ -2392,22 +2597,36 @@ function appendMediaInfoButton(viewer) {
 }
 
 function showEditor(html) {
+    void cleanupActiveMediaViewers({ clearPdfBytes: true });
+    closeCharGridModal();
+    closeRotatePasswordModal();
+    closeSaveTemplateModal();
     closeInNoteFind();
     closeQuickCopyMode();
     hideTocPopover();
     clearSecretRevealTimers();
     clearAllTotpIntervals();
     clearLuhnWarning();
-    document.getElementById("media-viewer").hidden = true;
+    const viewer = document.getElementById("media-viewer");
+    if (viewer) {
+        viewer.classList.remove("is-pdf-viewer");
+        viewer.innerHTML = "";
+        viewer.hidden = true;
+    }
     const wrap = document.getElementById("editor-wrap");
     wrap.hidden = false;
     const editor = document.getElementById("editor");
     editor.innerHTML = html;
     decorateEmbeds(editor);
     refreshNoteToc();
+    updateIdFrontBackButton();
 }
 
 function showMedia(dataUrl, fileType) {
+    void cleanupActiveMediaViewers({ clearPdfBytes: true });
+    closeCharGridModal();
+    closeRotatePasswordModal();
+    closeSaveTemplateModal();
     closeInNoteFind();
     closeQuickCopyMode();
     hideTocPopover();
@@ -2416,6 +2635,7 @@ function showMedia(dataUrl, fileType) {
     clearLuhnWarning();
     document.getElementById("editor-wrap").hidden = true;
     const viewer = document.getElementById("media-viewer");
+    viewer.classList.remove("is-pdf-viewer");
     viewer.hidden = false;
     viewer.innerHTML = "";
     appendMediaInfoButton(viewer);
@@ -2435,11 +2655,14 @@ function showMedia(dataUrl, fileType) {
         viewer.appendChild(audio);
     }
     refreshNoteToc();
+    updateIdFrontBackButton();
 }
 
-// Show a centered informational message inside #media-viewer (used for
-// undisplayable uploaded files and oversized files skipped from the offline cache).
-function showViewerMessage(text) {
+function showPdf(dataUrl) {
+    void cleanupActiveMediaViewers({ clearPdfBytes: true });
+    closeCharGridModal();
+    closeRotatePasswordModal();
+    closeSaveTemplateModal();
     closeInNoteFind();
     closeQuickCopyMode();
     hideTocPopover();
@@ -2449,6 +2672,32 @@ function showViewerMessage(text) {
     document.getElementById("editor-wrap").hidden = true;
     const viewer = document.getElementById("media-viewer");
     viewer.hidden = false;
+
+    const bytes = decodeDataUrlBytes(dataUrl) || new Uint8Array(0);
+    activePdfBytes = bytes;
+    activePdfFileName = (current && current.name) || "";
+    mountPdfIntoViewer(viewer, bytes, activePdfFileName, ++pdfMountGen);
+    refreshNoteToc();
+    updateIdFrontBackButton();
+}
+
+// Show a centered informational message inside #media-viewer (used for
+// undisplayable uploaded files and oversized files skipped from the offline cache).
+function showViewerMessage(text) {
+    void cleanupActiveMediaViewers({ clearPdfBytes: true });
+    closeCharGridModal();
+    closeRotatePasswordModal();
+    closeSaveTemplateModal();
+    closeInNoteFind();
+    closeQuickCopyMode();
+    hideTocPopover();
+    clearSecretRevealTimers();
+    clearAllTotpIntervals();
+    clearLuhnWarning();
+    document.getElementById("editor-wrap").hidden = true;
+    const viewer = document.getElementById("media-viewer");
+    viewer.classList.remove("is-pdf-viewer");
+    viewer.hidden = false;
     viewer.innerHTML = "";
     appendMediaInfoButton(viewer);
     const msg = document.createElement("div");
@@ -2456,9 +2705,10 @@ function showViewerMessage(text) {
     msg.textContent = text;
     viewer.appendChild(msg);
     refreshNoteToc();
+    updateIdFrontBackButton();
 }
 
-// For an uploaded note that isn't image/audio (a detected non-media type, or
+// For an uploaded note that isn't image/audio/PDF (a detected non-media type, or
 // UNKNOWN): we don't render its contents, just show a centered prompt to
 // download it (e.g. via the export utility). See instructions/UI/main-page.md.
 function showUndisplayable() {
@@ -2812,7 +3062,14 @@ function setEditMode(enabled) {
 
     if (editMode) {
         closeQuickCopyMode();
+        closeCharGridModal();
+        if (activeIdViewerHandle) {
+            try { activeIdViewerHandle.close(); } catch (_) {}
+            activeIdViewerHandle = null;
+        }
         clearAllTotpIntervals();
+    } else {
+        closeRotatePasswordModal();
     }
 
     if (wrap) {
@@ -2855,6 +3112,7 @@ function setEditMode(enabled) {
     }
     updateButtons();
     refreshNoteToc();
+    updateIdFrontBackButton();
 }
 
 async function hasUnsavedChanges() {
@@ -3543,6 +3801,7 @@ function updateButtons() {
         tocBtn.hidden = !showToc;
         if (!showToc) hideTocPopover();
     }
+    updateIdFrontBackButton();
 
     const tbNew = document.getElementById("tb-new");
     const tbUpload = document.getElementById("tb-upload");
@@ -3710,11 +3969,19 @@ function releaseAllTimerSuspensions() {
 
 // --- sensitive-note auto-re-lock & QR transfer auto-close on background ------
 function onVisibilityChange() {
-    if (document.visibilityState === "hidden") {
+    if (document.visibilityState === "hidden" || document.hidden) {
         // Best-effort encrypted crash-recovery draft flush for dirty normal text notes (skips Sensitive Notes).
         flushPendingDraftNow();
-        // Never let a sensitive QR transfer modal linger while tab is backgrounded.
+        // Never let a sensitive QR transfer modal, char grid, ID viewer, or PDF canvas linger while tab is backgrounded.
         closeQrTransferModal();
+        closeCharGridModal();
+        if (activeIdViewerHandle) {
+            try { activeIdViewerHandle.close(); } catch (_) {}
+            activeIdViewerHandle = null;
+        }
+        if (activePdfViewerHandle && !isSessionSuspended()) {
+            pausePdfViewerForPrivacy();
+        }
         if (current && current.sensitive && !isSessionSuspended()) {
             sensitiveHiddenAt = Date.now();
         }
@@ -3733,6 +4000,14 @@ function onVisibilityChange() {
 }
 
 function onMainWindowBlur() {
+    closeCharGridModal();
+    if (activeIdViewerHandle) {
+        try { activeIdViewerHandle.close(); } catch (_) {}
+        activeIdViewerHandle = null;
+    }
+    if (activePdfViewerHandle && !isSessionSuspended()) {
+        pausePdfViewerForPrivacy();
+    }
     if (state.settingsJson?.blur_on_window_blur === true && !isSessionSuspended()) {
         closeQrTransferModal();
     }
@@ -3741,6 +4016,10 @@ function onMainWindowBlur() {
 function relockSensitiveNote() {
     if (current) current.notePassword = null;
     closeQrTransferModal();
+    closeCharGridModal();
+    closeRotatePasswordModal();
+    closeSaveTemplateModal();
+    void cleanupActiveMediaViewers({ clearPdfBytes: true });
     closeInNoteFind();
     closeQuickCopyMode();
     hideTocPopover();
@@ -3754,6 +4033,7 @@ function relockSensitiveNote() {
     const wrap = document.getElementById("editor-wrap");
     if (editor) editor.innerHTML = "";
     if (viewer) {
+        viewer.classList.remove("is-pdf-viewer");
         viewer.innerHTML = "";
         viewer.hidden = true;
     }
@@ -3887,6 +4167,7 @@ function toggleQuickCopyMode() {
 }
 
 function closeQuickCopyMode() {
+    closeCharGridModal();
     clearQuickCopyTotpIntervals();
     quickCopyRowCopyHandlers = [];
     quickCopyRelay = null;
@@ -3906,6 +4187,243 @@ function closeQuickCopyMode() {
         btn.setAttribute("aria-pressed", "false");
     }
     refreshNoteToc();
+    updateIdFrontBackButton();
+}
+
+function closeCharGridModal() {
+    if (!activeCharGridClose) return;
+    const fn = activeCharGridClose;
+    activeCharGridClose = null;
+    try { fn(); } catch (_) {}
+}
+
+function openCharGridModal({ secret = "", getSecret = null, label = "" } = {}) {
+    closeCharGridModal();
+
+    const DURATION_MS = 10_000;
+    let closed = false;
+    let secretValue = typeof secret === "string" ? secret : "";
+    let tickInterval = null;
+    let closeTimeout = null;
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "char-grid-modal";
+    dialog.className = "modal-dialog char-grid-dialog";
+    dialog.setAttribute("aria-labelledby", "char-grid-title");
+
+    const card = document.createElement("div");
+    card.className = "native-modal-card char-grid-card";
+
+    const header = document.createElement("div");
+    header.className = "char-grid-header";
+
+    const titleEl = document.createElement("h1");
+    titleEl.id = "char-grid-title";
+    titleEl.className = "modal-title";
+    titleEl.textContent = label && !state.shoulderSurfing
+        ? `Character Grid \u2014 ${label}`
+        : "Character Grid";
+
+    const countdownEl = document.createElement("span");
+    countdownEl.id = "char-grid-countdown";
+    countdownEl.className = "char-grid-countdown";
+    countdownEl.setAttribute("aria-live", "polite");
+    countdownEl.textContent = "10s";
+    countdownEl.hidden = true;
+
+    header.append(titleEl, countdownEl);
+
+    const progressTrack = document.createElement("div");
+    progressTrack.className = "char-grid-progress";
+    progressTrack.hidden = true;
+    const progressFill = document.createElement("div");
+    progressFill.className = "char-grid-progress-fill";
+    progressFill.style.width = "100%";
+    progressTrack.appendChild(progressFill);
+
+    const bodyArea = document.createElement("div");
+    bodyArea.className = "char-grid-body";
+
+    const gridContainer = document.createElement("div");
+    gridContainer.className = "char-grid-cells";
+    gridContainer.setAttribute("role", "list");
+    gridContainer.setAttribute("aria-label", "Numbered characters");
+
+    const actions = document.createElement("div");
+    actions.className = "modal-actions";
+
+    const closeBtn = document.createElement("button");
+    closeBtn.id = "btn-char-grid-close";
+    closeBtn.type = "button";
+    closeBtn.className = "btn btn-tonal";
+    closeBtn.textContent = state.shoulderSurfing ? "Cancel" : "Close";
+    actions.appendChild(closeBtn);
+
+    card.append(header, progressTrack, bodyArea, actions);
+    dialog.appendChild(card);
+
+    const onVisibility = () => {
+        if (document.hidden || document.visibilityState === "hidden") {
+            closeAndScrub();
+        }
+    };
+    const onBlur = () => {
+        closeAndScrub();
+    };
+    const onCancel = (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        closeAndScrub();
+    };
+    const onClose = () => {
+        closeAndScrub();
+    };
+
+    function closeAndScrub() {
+        if (closed) return;
+        closed = true;
+        if (tickInterval !== null) {
+            clearInterval(tickInterval);
+            tickInterval = null;
+        }
+        if (closeTimeout !== null) {
+            clearTimeout(closeTimeout);
+            closeTimeout = null;
+        }
+        document.removeEventListener("visibilitychange", onVisibility);
+        window.removeEventListener("blur", onBlur);
+        dialog.removeEventListener("cancel", onCancel);
+        dialog.removeEventListener("close", onClose);
+
+        secretValue = "";
+        gridContainer.replaceChildren();
+        bodyArea.replaceChildren();
+        dialog.returnValue = "";
+        if (dialog.open && typeof dialog.close === "function") {
+            try { dialog.close(); } catch (_) {}
+        }
+        dialog.remove();
+        if (activeCharGridClose === closeAndScrub) activeCharGridClose = null;
+    }
+
+    async function revealGridAndStartTimer() {
+        if (closed) return;
+        let resolved = secretValue;
+        if (typeof getSecret === "function") {
+            try {
+                resolved = await getSecret();
+            } catch (_) {
+                resolved = "";
+            }
+        }
+        if (closed) return;
+        secretValue = typeof resolved === "string" ? resolved : "";
+        const cells = buildCharacterGrid(secretValue);
+        if (cells.length === 0) {
+            closeAndScrub();
+            return;
+        }
+
+        bodyArea.replaceChildren();
+        gridContainer.replaceChildren();
+
+        for (const item of cells) {
+            const cell = document.createElement("div");
+            cell.className = `char-grid-cell kind-${item.kind}`;
+            cell.setAttribute("role", "listitem");
+            cell.setAttribute("aria-label", item.ariaLabel);
+
+            const posSpan = document.createElement("span");
+            posSpan.className = "char-grid-pos";
+            posSpan.textContent = String(item.index);
+
+            const valSpan = document.createElement("span");
+            valSpan.className = "char-grid-val";
+            valSpan.textContent = item.char === " " ? "\u2423" : item.char;
+
+            cell.append(posSpan, valSpan);
+            gridContainer.appendChild(cell);
+        }
+
+        const legend = document.createElement("p");
+        legend.className = "muted small char-grid-hint";
+        legend.textContent = `${cells.length} character${cells.length === 1 ? "" : "s"} \u00b7 Auto-closes in 10s, on tab switch, or on window blur.`;
+
+        bodyArea.append(gridContainer, legend);
+        countdownEl.hidden = false;
+        countdownEl.textContent = "10s";
+        progressTrack.hidden = false;
+        progressFill.style.width = "100%";
+        closeBtn.textContent = "Close";
+
+        const expiresAt = Date.now() + DURATION_MS;
+        tickInterval = setInterval(() => {
+            if (closed) return;
+            const remaining = Math.max(0, expiresAt - Date.now());
+            const secs = Math.ceil(remaining / 1000);
+            countdownEl.textContent = `${secs}s`;
+            progressFill.style.width = `${Math.max(0, (remaining / DURATION_MS) * 100).toFixed(1)}%`;
+            if (remaining <= 0) {
+                closeAndScrub();
+            }
+        }, 100);
+        closeTimeout = setTimeout(() => {
+            closeAndScrub();
+        }, DURATION_MS);
+    }
+
+    if (state.shoulderSurfing) {
+        const warnMsg = document.createElement("p");
+        warnMsg.className = "char-grid-confirm-msg";
+        warnMsg.textContent = "Shoulder-Surfing Mode is ON. Reveal numbered character grid for 10 seconds?";
+
+        const confirmBtn = document.createElement("button");
+        confirmBtn.id = "btn-char-grid-confirm";
+        confirmBtn.type = "button";
+        confirmBtn.className = "btn btn-primary";
+        confirmBtn.textContent = "Reveal for 10s";
+        confirmBtn.setAttribute("autofocus", "");
+        confirmBtn.addEventListener("click", () => {
+            confirmBtn.disabled = true;
+            confirmBtn.remove();
+            void revealGridAndStartTimer();
+        });
+
+        bodyArea.appendChild(warnMsg);
+        actions.appendChild(confirmBtn);
+    } else {
+        closeBtn.setAttribute("autofocus", "");
+    }
+
+    closeBtn.addEventListener("click", closeAndScrub);
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("close", onClose);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", onBlur);
+
+    activeCharGridClose = closeAndScrub;
+    document.body.appendChild(dialog);
+    if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+    } else {
+        dialog.setAttribute("open", "");
+    }
+
+    if (!state.shoulderSurfing) {
+        void revealGridAndStartTimer();
+    }
+}
+
+function buildQuickCopyGridButton({ secret = "", getSecret = null, rowLabel = "" } = {}) {
+    const gridBtn = document.createElement("button");
+    gridBtn.type = "button";
+    gridBtn.className = "btn btn-tonal btn-sm quick-copy-grid-btn";
+    gridBtn.textContent = "#123";
+    gridBtn.title = "Show numbered character grid (10s)";
+    gridBtn.setAttribute("aria-label", "Show numbered character grid");
+    gridBtn.addEventListener("click", () => {
+        openCharGridModal({ secret, getSecret, label: rowLabel });
+    });
+    return gridBtn;
 }
 
 function buildQuickCopyActionLink(action) {
@@ -3963,6 +4481,11 @@ function openQuickCopyMode() {
     const btn = document.getElementById("btn-copy-lines");
     if (!editor || !qcv) return;
 
+    if (activeIdViewerHandle) {
+        try { activeIdViewerHandle.close(); } catch (_) {}
+        activeIdViewerHandle = null;
+    }
+    closeCharGridModal();
     closeInNoteFind();
     hideTocPopover();
     clearQuickCopyTotpIntervals();
@@ -4159,6 +4682,17 @@ function openQuickCopyMode() {
                     actions.appendChild(copyLineBtn);
                 }
 
+                actions.appendChild(
+                    buildQuickCopyGridButton({
+                        getSecret: () => computeTotp(totpSpec.secret, {
+                            timestampMs: Date.now(),
+                            period: totpSpec.period,
+                            digits: totpSpec.digits,
+                            algorithm: totpSpec.algorithm,
+                        }),
+                        rowLabel: totpTitle,
+                    })
+                );
                 actions.appendChild(buildQuickCopyQrButton(rowValue, totpTitle));
             } else if (item.kind === "kv") {
                 const cardCandidate = detectCardCandidate(item.value, { label: item.label });
@@ -4220,6 +4754,9 @@ function openQuickCopyMode() {
                         if (linkEl) actions.appendChild(linkEl);
                     }
                 }
+                if (copyPayload) {
+                    actions.appendChild(buildQuickCopyGridButton({ secret: copyPayload, rowLabel: item.label }));
+                }
                 actions.appendChild(buildQuickCopyQrButton(copyPayload, item.label));
             } else {
                 const cardCandidate = !isMasked ? detectCardCandidate(item.fullText) : null;
@@ -4261,6 +4798,9 @@ function openQuickCopyMode() {
                         const linkEl = buildQuickCopyActionLink(act);
                         if (linkEl) actions.appendChild(linkEl);
                     }
+                }
+                if (copyPayload) {
+                    actions.appendChild(buildQuickCopyGridButton({ secret: copyPayload, rowLabel: "" }));
                 }
                 actions.appendChild(buildQuickCopyQrButton(copyPayload, ""));
             }
@@ -4311,6 +4851,7 @@ function openQuickCopyMode() {
     qcv.hidden = false;
     const tocBtn = document.getElementById("btn-note-toc");
     if (tocBtn) tocBtn.hidden = true;
+    updateIdFrontBackButton();
     if (btn) {
         btn.classList.add("is-active");
         btn.setAttribute("aria-pressed", "true");
@@ -4697,19 +5238,91 @@ function insertChecklistItem() {
     markDirty();
 }
 
+function localYYYYMMDD(d = new Date()) {
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 function insertTodayDate() {
     if (!editMode) return;
-    const d = new Date();
-    const pad = (n) => String(n).padStart(2, "0");
-    const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-    insertPlainTextAtCursor(stamp);
+    insertPlainTextAtCursor(localYYYYMMDD());
     markDirty();
+}
+
+function attachCustomTemplateDeleteButtons(customTemplates) {
+    if (!Array.isArray(customTemplates) || customTemplates.length === 0) return;
+    const modalCard = document.querySelector("#overlay-root .template-picker-modal");
+    if (!modalCard) return;
+    const listEl = modalCard.querySelector(".template-options");
+    if (!listEl) return;
+
+    const byId = new Map(customTemplates.map((t) => [t.id, t]));
+    const customBtns = Array.from(listEl.querySelectorAll(".template-option-custom[data-template-id]"));
+    const isOffline = state.mode === "offline";
+
+    for (const btn of customBtns) {
+        const tplId = btn.dataset.templateId;
+        const tpl = byId.get(tplId);
+        if (!tpl) continue;
+
+        const row = document.createElement("div");
+        row.className = "template-custom-row";
+        btn.parentNode.insertBefore(row, btn);
+        row.appendChild(btn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-tonal btn-sm template-custom-del-btn";
+        delBtn.dataset.deleteTemplateId = tpl.id;
+        delBtn.textContent = "\u{1F5D1}\uFE0F";
+        delBtn.title = isOffline
+            ? "Connect & Sync Google to delete custom templates"
+            : `Delete custom template "${tpl.name}"`;
+        delBtn.setAttribute("aria-label", `Delete custom template ${tpl.name}`);
+        delBtn.disabled = isOffline;
+
+        delBtn.addEventListener("click", async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (state.mode === "offline" || delBtn.disabled) return;
+            const confirmed = await showConfirm(
+                `Delete custom template "${tpl.name}"?`,
+                "Delete Custom Template"
+            );
+            if (!confirmed) return;
+
+            delBtn.disabled = true;
+            try {
+                const currentList = normalizeCustomTemplates(state.settingsJson && state.settingsJson.custom_templates);
+                const updatedList = currentList.filter((item) => item.id !== tpl.id);
+                const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
+                if (updatedList.length > 0) nextSettings.custom_templates = updatedList;
+                else delete nextSettings.custom_templates;
+                await persistSettingsJson(nextSettings);
+                row.remove();
+                if (!listEl.querySelector(".template-option-custom")) {
+                    const secTitle = listEl.querySelector(".template-picker-section-title");
+                    if (secTitle) secTitle.remove();
+                }
+                void flashStatus("Custom template deleted", 1200);
+            } catch (err) {
+                console.error("Failed to delete custom template", err);
+                delBtn.disabled = false;
+                await showAlert("Could not delete this custom template. Please try again.", "Error");
+            }
+        });
+
+        row.appendChild(delBtn);
+    }
 }
 
 async function onInsertTemplate() {
     if (!editMode) return;
     const savedRange = saveEditorRange();
-    const html = await showTemplatePickerModal();
+    const customTemplates = normalizeCustomTemplates(state.settingsJson && state.settingsJson.custom_templates);
+    const modalPromise = showTemplatePickerModal(customTemplates);
+    attachCustomTemplateDeleteButtons(customTemplates);
+    const html = await modalPromise;
     if (!html || !editMode || !current) return;
     const clean = sanitizeHtml(html);
     if (!clean) return;
@@ -4761,6 +5374,244 @@ function onOpenPasswordGenerator() {
             markDirty();
         },
     });
+}
+
+// --- #30 1-Tap Rotate Password with Old-Password Safety Line -----------------
+function closeRotatePasswordModal() {
+    if (!activeRotatePwClose) return;
+    const fn = activeRotatePwClose;
+    activeRotatePwClose = null;
+    try { fn(); } catch (_) {}
+}
+
+function onOpenRotatePasswordModal() {
+    if (!editMode || !current || isMediaType(current.meta)) return;
+    closeRotatePasswordModal();
+
+    let closed = false;
+    let previewValue = "";
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "rotate-password-modal";
+    dialog.className = "modal-dialog rotate-pw-dialog";
+    dialog.setAttribute("aria-labelledby", "rotate-pw-title");
+
+    const card = document.createElement("div");
+    card.className = "native-modal-card rotate-pw-card";
+
+    const titleEl = document.createElement("h1");
+    titleEl.id = "rotate-pw-title";
+    titleEl.className = "modal-title";
+    titleEl.textContent = "Rotate Password";
+
+    const hintEl = document.createElement("p");
+    hintEl.className = "muted small rotate-pw-hint";
+    hintEl.textContent =
+        "Replaces the active Password: line with a strong generated password and archives the previous password masked with today's date.";
+
+    const previewBox = document.createElement("div");
+    previewBox.className = "rotate-pw-preview-box";
+
+    const previewCode = document.createElement("code");
+    previewCode.id = "rotate-pw-preview";
+    previewCode.className = "rotate-pw-preview";
+
+    const previewMeta = document.createElement("div");
+    previewMeta.className = "rotate-pw-preview-meta";
+
+    const strengthEl = document.createElement("span");
+    strengthEl.id = "rotate-pw-strength";
+    strengthEl.className = "pwgen-entropy";
+
+    const regenBtn = document.createElement("button");
+    regenBtn.id = "btn-rotate-pw-regen";
+    regenBtn.type = "button";
+    regenBtn.className = "btn btn-tonal btn-sm";
+    regenBtn.textContent = "Regenerate";
+
+    previewMeta.append(strengthEl, regenBtn);
+    previewBox.append(previewCode, previewMeta);
+
+    const lenRow = document.createElement("div");
+    lenRow.className = "rotate-pw-len-row";
+
+    const lenLabel = document.createElement("label");
+    lenLabel.className = "field-label";
+    lenLabel.setAttribute("for", "rotate-pw-len");
+    lenLabel.textContent = "Length (8\u201364)";
+
+    const lenInput = document.createElement("input");
+    lenInput.id = "rotate-pw-len";
+    lenInput.type = "number";
+    lenInput.min = "8";
+    lenInput.max = "64";
+    lenInput.value = "20";
+    lenInput.className = "text-input rotate-pw-len-input";
+
+    lenRow.append(lenLabel, lenInput);
+
+    const checksWrap = document.createElement("div");
+    checksWrap.className = "pwgen-checks rotate-pw-checks";
+
+    const makeCheck = (id, labelText) => {
+        const lbl = document.createElement("label");
+        lbl.className = "pwgen-check";
+        const cb = document.createElement("input");
+        cb.id = id;
+        cb.type = "checkbox";
+        cb.checked = true;
+        lbl.append(cb, document.createTextNode(" " + labelText));
+        checksWrap.appendChild(lbl);
+        return cb;
+    };
+
+    const upperCb = makeCheck("rotate-pw-upper", "Uppercase (A\u2013Z)");
+    const lowerCb = makeCheck("rotate-pw-lower", "Lowercase (a\u2013z)");
+    const digitsCb = makeCheck("rotate-pw-digits", "Digits (0\u20139)");
+    const symbolsCb = makeCheck("rotate-pw-symbols", "Symbols (!@#\u2026)");
+
+    const errEl = document.createElement("p");
+    errEl.id = "rotate-pw-error";
+    errEl.className = "error-msg inline-error";
+    errEl.setAttribute("role", "alert");
+    errEl.hidden = true;
+
+    const actions = document.createElement("div");
+    actions.className = "modal-actions";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.id = "btn-rotate-pw-cancel";
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-tonal";
+    cancelBtn.textContent = "Cancel";
+
+    const applyBtn = document.createElement("button");
+    applyBtn.id = "btn-rotate-pw-apply";
+    applyBtn.type = "button";
+    applyBtn.className = "btn btn-primary btn-filled";
+    applyBtn.textContent = "Apply & Archive Old Password";
+    applyBtn.setAttribute("autofocus", "");
+
+    actions.append(cancelBtn, applyBtn);
+    card.append(titleEl, hintEl, previewBox, lenRow, checksWrap, errEl, actions);
+    dialog.appendChild(card);
+
+    function setError(msg) {
+        if (msg) {
+            errEl.textContent = msg;
+            errEl.hidden = false;
+        } else {
+            errEl.textContent = "";
+            errEl.hidden = true;
+        }
+    }
+
+    let lastGeneratedLen = 20;
+
+    function regenerate() {
+        setError("");
+        try {
+            const rawLen = Number(lenInput.value);
+            const safeLen = Number.isFinite(rawLen) ? Math.min(64, Math.max(8, Math.round(rawLen))) : 20;
+            const res = generateRandomPassword({
+                length: safeLen,
+                upper: upperCb.checked,
+                lower: lowerCb.checked,
+                digits: digitsCb.checked,
+                symbols: symbolsCb.checked,
+            });
+            lastGeneratedLen = safeLen;
+            previewValue = res.value;
+            previewCode.textContent = res.value;
+            strengthEl.textContent = `${res.entropyBits} bits \u00b7 ${strengthLabel(res.entropyBits)}`;
+            applyBtn.disabled = false;
+        } catch (err) {
+            previewValue = "";
+            previewCode.textContent = "";
+            strengthEl.textContent = "0 bits \u00b7 Weak";
+            applyBtn.disabled = true;
+            setError((err && err.message) || "Select at least one character set.");
+        }
+    }
+
+    const onCancel = (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        closeDialog();
+    };
+    const onClose = () => {
+        closeDialog();
+    };
+
+    function closeDialog() {
+        if (closed) return;
+        closed = true;
+        dialog.removeEventListener("cancel", onCancel);
+        dialog.removeEventListener("close", onClose);
+        previewValue = "";
+        previewCode.textContent = "";
+        dialog.returnValue = "";
+        if (dialog.open && typeof dialog.close === "function") {
+            try { dialog.close(); } catch (_) {}
+        }
+        dialog.remove();
+        if (activeRotatePwClose === closeDialog) activeRotatePwClose = null;
+    }
+
+    regenBtn.addEventListener("click", regenerate);
+    lenInput.addEventListener("input", regenerate);
+    lenInput.addEventListener("change", () => {
+        const rawLen = Number(lenInput.value);
+        const clamped = Number.isFinite(rawLen) ? Math.min(64, Math.max(8, Math.round(rawLen))) : 20;
+        lenInput.value = String(clamped);
+        if (clamped !== lastGeneratedLen || !previewValue) {
+            regenerate();
+        }
+    });
+    [upperCb, lowerCb, digitsCb, symbolsCb].forEach((cb) => cb.addEventListener("change", regenerate));
+    cancelBtn.addEventListener("click", closeDialog);
+    applyBtn.addEventListener("click", () => {
+        if (!editMode || !current || isMediaType(current.meta) || !previewValue) return;
+        const editor = document.getElementById("editor");
+        if (!editor) return;
+
+        const res = rotatePasswordInHtml(readEditorContent(), previewValue, {
+            dateStr: localYYYYMMDD(),
+        });
+        if (!res || !res.updated) {
+            setError(
+                res && res.reason === "no_password_line"
+                    ? "No active Password: line found in this note. Add a 'Password:' line first."
+                    : "Could not rotate password."
+            );
+            return;
+        }
+
+        editor.innerHTML = sanitizeHtml(res.html);
+        decorateEmbeds(editor);
+        syncChecklists(editor);
+        markDirty();
+        scheduleLuhnCheck();
+        refreshNoteToc();
+        closeDialog();
+
+        const msg = res.archivedOld
+            ? "Password rotated (old password archived masked)."
+            : "Password rotated.";
+        announceSr(msg);
+        void flashStatus(msg, 1800);
+    });
+
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("close", onClose);
+
+    activeRotatePwClose = closeDialog;
+    regenerate();
+    document.body.appendChild(dialog);
+    if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+    } else {
+        dialog.setAttribute("open", "");
+    }
 }
 
 // --- encrypted pins, tags & settings persistence -----------------------------
@@ -4942,6 +5793,20 @@ async function persistSettingsJson(nextSettings, { silent = false } = {}) {
         cleaned.note_sort_order = resolvedSort;
     }
 
+    // Wave 7 (#32 & #34): omit default/empty keys so fresh-vault settings.json stays identical.
+    if (typeof cleaned.scratchpad_note_id === "string" && cleaned.scratchpad_note_id.trim()) {
+        cleaned.scratchpad_note_id = cleaned.scratchpad_note_id.trim();
+    } else {
+        delete cleaned.scratchpad_note_id;
+    }
+
+    const normTemplates = normalizeCustomTemplates(cleaned.custom_templates);
+    if (normTemplates.length > 0) {
+        cleaned.custom_templates = normTemplates;
+    } else {
+        delete cleaned.custom_templates;
+    }
+
     let cipher;
     const doSave = async () => {
         cipher = encryptVerified(JSON.stringify(cleaned), filePassword());
@@ -4998,6 +5863,7 @@ async function openNoteInfoModal() {
     const isMedia = isMediaType(note.meta);
     let openRevisionsAfter = false;
     let openDeadDropAfter = false;
+    let openSaveTemplateAfter = false;
     let duplicateNoteAfter = false;
     let openCalendarIcsAfter = null;
     let jumpToNoteAfter = null;
@@ -5150,6 +6016,30 @@ async function openNoteInfoModal() {
             actionsRow.appendChild(deadDropBtn);
         }
     }
+
+    const isLockedSensitive = isMarkedSensitive(note.meta) && (!note.sensitive || !note.notePassword);
+    const saveTplBtn = document.createElement("button");
+    saveTplBtn.id = "btn-save-template";
+    saveTplBtn.type = "button";
+    saveTplBtn.className = "btn btn-secondary btn-tonal btn-sm";
+    saveTplBtn.textContent = "Save as Custom Template";
+    saveTplBtn.disabled = isMedia || isLockedSensitive || isOffline || note.cached === false;
+    if (isMedia) {
+        saveTplBtn.title = "Custom templates are supported for text notes only";
+    } else if (isLockedSensitive) {
+        saveTplBtn.title = "Unlock this Sensitive Note first to save it as a template";
+    } else if (isOffline) {
+        saveTplBtn.title = "Connect & Sync Google to save custom templates";
+    } else if (note.cached === false) {
+        saveTplBtn.title = "Note content is not available locally";
+    }
+    saveTplBtn.addEventListener("click", () => {
+        if (saveTplBtn.disabled) return;
+        openSaveTemplateAfter = true;
+        closeThisModal();
+    });
+    actionsRow.appendChild(saveTplBtn);
+
     body.appendChild(actionsRow);
 
     // Encrypted Tags section
@@ -5570,9 +6460,247 @@ async function openNoteInfoModal() {
         await openRevisionsModal(note);
     } else if (openDeadDropAfter) {
         await openDeadDropModal(note, currentTextContent);
+    } else if (openSaveTemplateAfter) {
+        await openSaveTemplateModal(note, currentTextContent);
     } else if (openCalendarIcsAfter) {
         await openCalendarIcsModal(openCalendarIcsAfter);
     }
+}
+
+function closeSaveTemplateModal() {
+    if (typeof activeSaveTplClose === "function") {
+        const fn = activeSaveTplClose;
+        activeSaveTplClose = null;
+        try {
+            fn();
+        } catch (_) {
+            // ignore
+        }
+    }
+    const existing = document.getElementById("save-template-modal");
+    if (existing) {
+        try {
+            if (existing.open && typeof existing.close === "function") existing.close();
+            existing.returnValue = "";
+        } catch (_) {
+            // ignore
+        }
+        existing.remove();
+    }
+}
+
+async function openSaveTemplateModal(note, rawHtml) {
+    if (!note || state.mode !== "online" || isMediaType(note.meta)) return;
+    if (isMarkedSensitive(note.meta) && (!note.sensitive || !note.notePassword)) return;
+
+    closeSaveTemplateModal();
+
+    const sourceHtml = typeof rawHtml === "string" ? rawHtml : "";
+    const secretScan = detectTemplateSecrets(sourceHtml);
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "save-template-modal";
+    dialog.className = "modal-dialog save-template-dialog";
+    dialog.setAttribute("aria-labelledby", "save-tpl-title");
+
+    const card = document.createElement("div");
+    card.className = "native-modal-card";
+
+    const title = document.createElement("h1");
+    title.id = "save-tpl-title";
+    title.className = "modal-title";
+    title.textContent = "Save as Custom Template";
+    card.appendChild(title);
+
+    const nameLabel = document.createElement("label");
+    nameLabel.className = "field-label";
+    nameLabel.setAttribute("for", "save-tpl-name");
+    nameLabel.textContent = "Template Name";
+
+    const nameInput = document.createElement("input");
+    nameInput.id = "save-tpl-name";
+    nameInput.type = "text";
+    nameInput.className = "text-input";
+    nameInput.maxLength = 60;
+    nameInput.autocomplete = "off";
+    nameInput.placeholder = "e.g. Server Credentials";
+    nameInput.value = String(note.name || "").trim().slice(0, 60);
+    card.append(nameLabel, nameInput);
+
+    let stripCheckbox = null;
+    if (secretScan && secretScan.hasSecrets) {
+        const warnBox = document.createElement("div");
+        warnBox.id = "save-tpl-secret-warning";
+        warnBox.className = "auth-notice is-warning";
+        warnBox.setAttribute("role", "status");
+
+        const warnTitle = document.createElement("strong");
+        const cnt = typeof secretScan.count === "number" ? secretScan.count : secretScan.warnings.length;
+        warnTitle.textContent = `Potential secrets detected (${cnt}):`;
+        warnBox.appendChild(warnTitle);
+
+        const warnList = document.createElement("ul");
+        warnList.className = "save-tpl-warning-list";
+        for (const msg of secretScan.warnings || []) {
+            const li = document.createElement("li");
+            li.textContent = String(msg);
+            warnList.appendChild(li);
+        }
+        warnBox.appendChild(warnList);
+        card.appendChild(warnBox);
+
+        const stripRow = document.createElement("label");
+        stripRow.className = "checkbox-row save-tpl-strip-row";
+
+        stripCheckbox = document.createElement("input");
+        stripCheckbox.id = "save-tpl-strip-secrets";
+        stripCheckbox.type = "checkbox";
+        stripCheckbox.checked = true;
+
+        const stripText = document.createElement("span");
+        stripText.textContent = "Replace detected secrets with safe placeholders";
+
+        stripRow.append(stripCheckbox, stripText);
+        card.appendChild(stripRow);
+    }
+
+    const errorEl = document.createElement("p");
+    errorEl.id = "save-tpl-error";
+    errorEl.className = "error-msg inline-error";
+    errorEl.setAttribute("role", "alert");
+    errorEl.hidden = true;
+    card.appendChild(errorEl);
+
+    const actions = document.createElement("div");
+    actions.className = "modal-actions";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.id = "btn-save-tpl-cancel";
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-tonal";
+    cancelBtn.textContent = "Cancel";
+
+    const confirmBtn = document.createElement("button");
+    confirmBtn.id = "btn-save-tpl-confirm";
+    confirmBtn.type = "button";
+    confirmBtn.className = "btn btn-filled btn-primary";
+    confirmBtn.textContent = "Save Template";
+
+    actions.append(cancelBtn, confirmBtn);
+    card.appendChild(actions);
+    dialog.appendChild(card);
+
+    let closed = false;
+    let saving = false;
+
+    const setError = (msg) => {
+        if (!msg) {
+            errorEl.textContent = "";
+            errorEl.hidden = true;
+            return;
+        }
+        errorEl.textContent = msg;
+        errorEl.hidden = false;
+    };
+
+    const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (activeSaveTplClose === cleanup) activeSaveTplClose = null;
+        try {
+            if (dialog.open && typeof dialog.close === "function") dialog.close();
+            dialog.returnValue = "";
+        } catch (_) {
+            // ignore
+        }
+        dialog.remove();
+    };
+
+    activeSaveTplClose = cleanup;
+
+    dialog.addEventListener("cancel", (ev) => {
+        if (saving) {
+            ev.preventDefault();
+            return;
+        }
+        ev.preventDefault();
+        cleanup();
+    });
+
+    dialog.addEventListener("close", () => {
+        cleanup();
+    });
+
+    cancelBtn.addEventListener("click", () => {
+        if (saving) return;
+        cleanup();
+    });
+
+    const handleConfirm = async () => {
+        if (saving || closed) return;
+        if (state.mode !== "online") {
+            setError("Connect & Sync Google to save custom templates.");
+            return;
+        }
+        setError("");
+        const candidateName = nameInput.value.trim();
+        let candidateHtml = sourceHtml;
+        if (stripCheckbox && stripCheckbox.checked && secretScan && secretScan.hasSecrets) {
+            candidateHtml = stripTemplateSecrets(candidateHtml);
+        }
+        candidateHtml = sanitizeHtml(candidateHtml);
+
+        const existing = normalizeCustomTemplates(state.settingsJson && state.settingsJson.custom_templates);
+        const validation = validateCustomTemplate(
+            { name: candidateName, html: candidateHtml },
+            existing
+        );
+        if (!validation.ok) {
+            setError(validation.error || "Could not validate custom template.");
+            nameInput.focus();
+            return;
+        }
+
+        saving = true;
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        nameInput.disabled = true;
+        if (stripCheckbox) stripCheckbox.disabled = true;
+        try {
+            await persistSettingsJson({
+                ...(state.settingsJson || DEFAULT_SETTINGS),
+                custom_templates: [...existing, validation.template],
+            });
+            saving = false;
+            cleanup();
+            await flashStatus("Custom template saved", 1400);
+        } catch (err) {
+            console.error("Failed to save custom template", err);
+            saving = false;
+            confirmBtn.disabled = false;
+            cancelBtn.disabled = false;
+            nameInput.disabled = false;
+            if (stripCheckbox) stripCheckbox.disabled = false;
+            setError("Could not save custom template. Check your connection and try again.");
+        }
+    };
+
+    confirmBtn.addEventListener("click", handleConfirm);
+    nameInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+            ev.preventDefault();
+            handleConfirm();
+        }
+    });
+
+    document.body.appendChild(dialog);
+    if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+    } else {
+        dialog.setAttribute("open", "");
+    }
+    nameInput.focus();
+    nameInput.select();
 }
 
 async function openRevisionsModal(note) {
@@ -7473,8 +8601,258 @@ async function processPendingIntent() {
         return;
     }
 
+    if (intent.type === "scratchpad") {
+        await openQuickScratchpad();
+        return;
+    }
+
     if (intent.type === "share" && intent.shareId) {
         await handleShareIntent(intent.shareId);
+    }
+}
+
+function formatLocalScratchpadTimestamp(now = new Date()) {
+    const yyyy = String(now.getFullYear());
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mi = String(now.getMinutes()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd} ${hh}:${mi} \u2014\u00a0`;
+}
+
+function isScratchpadEligibleEntry(entry) {
+    if (!entry || !entry.id) return false;
+    const meta = entry.meta || entry.appProperties || {};
+    if (isMarkedSensitive(meta)) return false;
+    if (isMediaType(meta)) return false;
+    return true;
+}
+
+function placeCaretAtEndOfNode(node) {
+    const editor = document.getElementById("editor");
+    if (!editor) return;
+    editor.focus();
+    try {
+        const sel = window.getSelection();
+        if (!sel) return;
+        const range = document.createRange();
+        const target = node || editor;
+        range.selectNodeContents(target);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+    } catch (_) {
+        // Ignore selection errors if detached
+    }
+}
+
+export async function openQuickScratchpad() {
+    if (!document.getElementById("file-select")) return;
+
+    const configuredId = typeof state.settingsJson?.scratchpad_note_id === "string"
+        ? state.settingsJson.scratchpad_note_id.trim()
+        : "";
+    let target = configuredId
+        ? entries.find((e) => e.id === configuredId && isScratchpadEligibleEntry(e)) || null
+        : null;
+    if (!target) {
+        target = entries.find(
+            (e) =>
+                isScratchpadEligibleEntry(e) &&
+                typeof e.name === "string" &&
+                e.name.trim().toLowerCase() === "scratchpad"
+        ) || null;
+    }
+
+    const ts = formatLocalScratchpadTimestamp();
+    const offlineReadOnly = state.mode === "offline" && !canOfflineWrite();
+
+    if (offlineReadOnly) {
+        if (target && target.cached !== false) {
+            if (!current || current.id !== target.id) {
+                if (current && !(await confirmLeaveIfDirty())) return;
+                const res = await loadNote(target);
+                if (res === "shown") {
+                    shownSelection = target.name;
+                    const sel = document.getElementById("file-select");
+                    if (sel) sel.value = target.name;
+                    if (state.shoulderSurfing || currentSortOrder === "recent") rebuildSelect(target.name);
+                    else renderSidebar();
+                }
+            }
+            await showAlert(
+                "Offline read-only mode: Connect & Sync (or enable Offline Edit Outbox) to edit Scratchpad.",
+                "Read-Only (Offline)"
+            );
+            return;
+        }
+        await showAlert(
+            "Connect & Sync (or enable Offline Edit Outbox) to create your Scratchpad.",
+            "Read-Only (Offline)"
+        );
+        return;
+    }
+
+    if (target) {
+        if (state.mode === "offline" && target.cached === false) {
+            await showAlert(
+                "Scratchpad is not cached offline. Connect & Sync Google to open and edit it.",
+                "Offline mode"
+            );
+            return;
+        }
+        if (!current || current.id !== target.id) {
+            if (current && !(await confirmLeaveIfDirty())) return;
+            const res = await loadNote(target);
+            if (res !== "shown") return;
+            shownSelection = target.name;
+            const sel = document.getElementById("file-select");
+            if (sel) sel.value = target.name;
+            if (state.shoulderSurfing || currentSortOrder === "recent") rebuildSelect(target.name);
+            else renderSidebar();
+        }
+        if (quickCopyOpen) closeQuickCopyMode();
+        setEditMode(true);
+        const editor = document.getElementById("editor");
+        if (editor) {
+            const line = document.createElement("div");
+            line.textContent = ts;
+            editor.appendChild(line);
+            placeCaretAtEndOfNode(line);
+            markDirty();
+        }
+        return;
+    }
+
+    // Create a new normal text Scratchpad note
+    if (current && !(await confirmLeaveIfDirty())) return;
+    let name = "Scratchpad";
+    if (entries.some((e) => typeof e.name === "string" && e.name.toLowerCase() === name.toLowerCase())) {
+        let suffix = 2;
+        while (
+            entries.some(
+                (e) => typeof e.name === "string" && e.name.toLowerCase() === `scratchpad ${suffix}`
+            )
+        ) {
+            suffix++;
+        }
+        name = `Scratchpad ${suffix}`;
+    }
+
+    const initialHtml = `<div>${escapeHtml(ts)}</div>`;
+    try {
+        const stamp = nowStamp();
+        const meta = {
+            DateTimeCreated: stamp,
+            DateTimeModified: stamp,
+            CreationMethod: "new",
+            FileType: "richtext",
+        };
+        if (state.mode === "offline") {
+            const tempId = `offline-${crypto.randomUUID()}`;
+            const queued = await withStatus("Creating Scratchpad offline...", () =>
+                enqueueOfflineOutboxOp(
+                    {
+                        type: "create",
+                        targetId: tempId,
+                        tempId,
+                        name,
+                        contentHtml: initialHtml,
+                        isSensitive: false,
+                        appProperties: meta,
+                        updatedAt: Date.now(),
+                    },
+                    filePassword(),
+                    state.activeAccountKey
+                )
+            );
+            entries.push({
+                id: tempId,
+                name,
+                meta,
+                appProperties: meta,
+                cached: true,
+                localKey: queued.entry.localKey,
+                size: queued.entry.size,
+                modifiedTime: queued.entry.modifiedTime,
+                md5Checksum: null,
+                pendingOfflineSync: true,
+            });
+            sortEntries();
+            current = {
+                id: tempId,
+                name,
+                meta,
+                sensitive: false,
+                notePassword: null,
+                cached: true,
+                localKey: queued.entry.localKey,
+                approxBytes: queued.entry.size,
+                baseModifiedTime: null,
+                baseMd5Checksum: null,
+                baseContentHash: null,
+                pendingOfflineSync: true,
+            };
+            state.currentNoteId = current.id;
+            notePlainTextCache.set(tempId, ts.trim());
+            if (state.ramNoteTexts) state.ramNoteTexts.set(tempId, initialHtml);
+            state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(
+                () => state.pendingOutboxCount + 1
+            );
+            updateOfflineBar();
+            shownSelection = name;
+            rebuildSelect(name);
+            sensitiveHiddenAt = null;
+            displayNote(meta, initialHtml);
+            recordRecentNote(current.id);
+            savedContentHtml = initialHtml;
+            await snapshotContentHash();
+            dirty = false;
+            disarmUnsavedGuards();
+            setEditMode(true);
+            const editor = document.getElementById("editor");
+            placeCaretAtEndOfNode(editor && editor.lastElementChild ? editor.lastElementChild : editor);
+            return;
+        }
+
+        let cipherBytes = 0;
+        const created = await withStatus("Creating Scratchpad...", async () => {
+            const cipher = encryptData(initialHtml, filePassword());
+            cipherBytes = utf8Encoder.encode(cipher).byteLength;
+            const res = await createTextFile(name, cipher, state.folders.entries, meta);
+            await writeThroughUpsert(res.id, name, meta, cipher);
+            return res;
+        });
+        entries.push({ id: created.id, name, meta });
+        sortEntries();
+        current = {
+            id: created.id,
+            name,
+            meta,
+            sensitive: false,
+            notePassword: null,
+            cached: true,
+            localKey: null,
+            approxBytes: cipherBytes,
+        };
+        state.currentNoteId = current.id;
+        notePlainTextCache.set(created.id, ts.trim());
+        if (state.ramNoteTexts) state.ramNoteTexts.set(created.id, initialHtml);
+        shownSelection = name;
+        rebuildSelect(name);
+        sensitiveHiddenAt = null;
+        displayNote(meta, initialHtml);
+        recordRecentNote(current.id);
+        savedContentHtml = initialHtml;
+        await snapshotContentHash();
+        dirty = false;
+        disarmUnsavedGuards();
+        setEditMode(true);
+        const editor = document.getElementById("editor");
+        placeCaretAtEndOfNode(editor && editor.lastElementChild ? editor.lastElementChild : editor);
+    } catch (e) {
+        console.error(e);
+        await showAlert("Could not create the Scratchpad note.", "Error");
     }
 }
 
@@ -9531,6 +10909,10 @@ async function executeBulkAction(action, selectedIds) {
                 const pruned = prevSelected.filter((id) => !removedSet.has(id));
                 if (pruned.length > 0) nextSettings.offline_selected_ids = pruned;
                 else delete nextSettings.offline_selected_ids;
+            }
+
+            if (nextSettings.scratchpad_note_id && removedSet.has(nextSettings.scratchpad_note_id)) {
+                delete nextSettings.scratchpad_note_id;
             }
 
             if (trashDays > 0) {

@@ -5,12 +5,13 @@
 // with `node enotesmgr-export-cli.js` and needs NO npm install (only Node 18+
 // built-ins).
 //
-// It decrypts the user's eNotes notes and dumps them to a fresh output dir, in
+// It decrypts the user's eNotesMgr notes and dumps them to a fresh output dir, in
 // three modes (run it with --help for the full help):
 //   online    (-m on):  read every note from Google Drive using an export token,
 //                       and write them DECRYPTED locally — OR, with -x, mirror the
 //                       whole 'eNotes Manager' Drive tree locally, still encrypted.
-//   offline   (-m off): read a local config.json + local encrypted note file(s).
+//   offline   (-m off): read a local config.json + local encrypted note file(s),
+//                       or a browser-exported .enotesmgr-backup.json backup file.
 //   sensitive (-m sensitive): decrypt "<name>.sensitive" files (sensitive notes
 //                       that the other modes wrote still locked with their own
 //                       note password) - asks each note's password.
@@ -71,9 +72,24 @@ function parseArgs(argv) {
             case "-c": a.c = v; i++; break;
             case "-n": a.n = v; i++; break;
             case "-d": a.d = v; i++; break;
+            case "-b": case "--backup":
+                a.bGiven = true;
+                if (v !== undefined && !v.startsWith("-")) { a.b = v; i++; }
+                else a.b = "";
+                break;
+            case "-o": case "--out":
+                a.oGiven = true;
+                if (v !== undefined && !v.startsWith("-")) { a.o = v; i++; }
+                else a.o = "";
+                break;
+            case "--include-trash": a.includeTrash = true; break;
             case "-s": a.s = v; i++; break;
             case "-x": a.x = true; break; // flag, no value
             case "-h": case "--help": a.h = true; break;
+            default:
+                if (k.startsWith("--backup=")) { a.bGiven = true; a.b = k.slice("--backup=".length); }
+                else if (k.startsWith("--out=")) { a.oGiven = true; a.o = k.slice("--out=".length); }
+                break;
         }
     }
     return a;
@@ -95,6 +111,8 @@ const USAGE =
     "             config.json is not downloadable from the Google Drive website (the app\n" +
     "             keeps its data in Drive's hidden app-data area): '-m on -x' is the way.\n" +
     "             Use the master password that was in use when that copy was made.\n" +
+    "             Or decrypt a browser-exported backup (.enotesmgr-backup.json):\n" +
+    "               -b <file.enotesmgr-backup.json> [--include-trash] [-o <out-dir>]\n" +
     "  Sensitive: node enotesmgr-export-cli.js -m sensitive [-s <file.sensitive | folder>]\n" +
     "             decrypt sensitive notes, which the modes above export still locked with\n" +
     "             their own password as <name>.sensitive (asks each note's password).\n" +
@@ -130,6 +148,9 @@ USAGE - what do you want to do?
 
   Read notes from that copy, offline:
       node enotesmgr-export-cli.js -m off
+
+  Read notes from a browser-exported backup (.enotesmgr-backup.json), offline:
+      node enotesmgr-export-cli.js -m off -b <backup.enotesmgr-backup.json>
 
   Open my sensitive notes (<name>.sensitive files):
       node enotesmgr-export-cli.js -m sensitive
@@ -170,10 +191,16 @@ MODES
 
   -m off
       Works offline (no internet): decrypts notes from a copy made with
-      '-m on -x' and saves them in a new folder 'eNotes Manager Export_<date>'.
-      Asks for: the copy's config.json, one note file or the whole folder of
-      notes, and the master password that was in use when the copy was made
-      (anything not given as an option).
+      '-m on -x' OR from a browser-exported '.enotesmgr-backup.json' backup
+      file, and saves them in a new folder 'eNotes Manager Export_<date>' (or
+      the folder given with -o / --out).
+      For a '-m on -x' copy, asks for: the copy's config.json, one note file
+      or the whole folder of notes, and the master password that was in use
+      when the copy was made (anything not given as an option).
+      For a '.enotesmgr-backup.json' backup (via -b / --backup, or auto-
+      detected when passed to -c without -d), asks for the master password
+      that was in use when the backup was exported. Pass --include-trash to
+      also decrypt trashed notes into a 'Trash' subfolder.
 
   -m sensitive
       Opens sensitive notes. The modes above save a sensitive note still
@@ -229,11 +256,22 @@ OPTIONS
   -t <token>    (-m on) the export token. Without it you are asked to paste it.
   -x            (-m on) make the encrypted copy instead of decrypting.
   -c <file>     (-m off) the config.json of a copy, e.g.
-                "eNotes Manager_<date>/Config/config.json"
+                "eNotes Manager_<date>/Config/config.json" (or a
+                '.enotesmgr-backup.json' backup file when -d is not given).
   -d <folder>   (-m off) a folder of note files, e.g.
                 "eNotes Manager_<date>/Entries"
   -n <file>     (-m off) one note file from that folder (if -d is given too,
                 -d wins).
+  -b <file>, --backup <file>
+                (-m off) a browser-exported '.enotesmgr-backup.json' backup
+                file to decrypt offline (no -c or -d needed).
+  --include-trash
+                (-m off with -b / backup file) also decrypt trashed notes into
+                a 'Trash' subfolder of the output directory (created only if
+                there are trashed notes).
+  -o <folder>, --out <folder>
+                (-m off) output directory for decrypted files (defaults to
+                'eNotes Manager Export_<date>').
   -s <path>     (-m sensitive) a .sensitive file, or a folder holding them
                 (e.g. an 'eNotes Manager Export_<date>' folder).
   -h, --help    show this help.
@@ -252,6 +290,8 @@ WHERE config.json COMES FROM
   and give '-m off' its Config/config.json and its Entries folder. A copy is
   a snapshot: run '-m on -x' again to include newer notes. It opens with the
   master password that was in use when the copy was made.
+  You can also download a single-file encrypted backup ('.enotesmgr-backup.json')
+  from Settings in the app and decrypt it offline with '-m off -b <file>'.
 
 
 WHAT YOU GET
@@ -293,6 +333,9 @@ EXAMPLES
 
   Read notes from that copy later, offline:
       node enotesmgr-export-cli.js -m off -c "eNotes Manager_20260110_0930/Config/config.json" -d "eNotes Manager_20260110_0930/Entries"
+
+  Decrypt a browser-exported backup file, offline (including Trash):
+      node enotesmgr-export-cli.js -m off -b "enotesmgr-backup-2026-12-28.enotesmgr-backup.json" --include-trash
 
   Then open the sensitive notes it saved:
       node enotesmgr-export-cli.js -m sensitive -s "eNotes Manager Export_20260110_0945"
@@ -370,6 +413,19 @@ function makeRootDir(prefix = "eNotes Manager Export") {
     mkdirSync(dir, { recursive: true, mode: DIR_MODE });
     return dir;
 }
+function validateOutArg(args) {
+    if (!args.oGiven) return;
+    if (!args.o) throw new Error("Missing output directory path for -o / --out.");
+    if (existsSync(args.o) && !statSync(args.o).isDirectory()) {
+        throw new Error(`Output path exists and is not a directory: ${args.o}`);
+    }
+}
+function ensureOutputDir(args) {
+    if (!args.oGiven) return makeRootDir();
+    validateOutArg(args);
+    mkdirSync(args.o, { recursive: true, mode: DIR_MODE });
+    return args.o;
+}
 
 // --- output files ----------------------------------------------------------
 // Avoid overwriting: if `filename` already exists in `dir`, add a " (n)" suffix.
@@ -389,7 +445,8 @@ function uniquePath(dir, filename) {
 // Returns the path written.
 function writeNote(rootDir, noteName, content) {
     const { filename, bytes } = buildNoteExport(noteName, content);
-    const out = uniquePath(rootDir, filename);
+    const safeFilename = filename === "." || filename === ".." ? "_" + filename : filename;
+    const out = uniquePath(rootDir, safeFilename);
     writeFileSync(out, bytes, { mode: FILE_MODE });
     if (isSensitiveContent(content)) sensitiveCount++;
     return out;
@@ -622,11 +679,205 @@ async function resolvePath(preset, query, validate, errMsg) {
     }
 }
 
+// --- browser-exported .enotesmgr-backup.json offline decryption --------------
+// Matches www/js/lib/vaultBackup.js ("enotesmgr-backup-v1"): stores ONLY the
+// encrypted Drive ciphertext blobs verbatim (config, optional settings, entries,
+// trash). No plaintext or passwords ever appear in the backup JSON.
+const BACKUP_SCHEMA_VERSION = "enotesmgr-backup-v1";
+const BACKUP_PLAINTEXT_PREFIX_RE = /^(?:\{|\[|<|"|data:|<<eNotesMgr-)/i;
+const BACKUP_PLAINTEXT_MARKER_RE = /(?:<script\b|<\/[a-z]+>|"file_password"\s*:)/i;
+
+function isPlainObject(v) {
+    return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function assertBackupCiphertext(value, fieldName) {
+    if (typeof value !== "string" || value.trim().length === 0) {
+        throw new Error(`Invalid backup file: ${fieldName} must be a non-empty encrypted ciphertext string.`);
+    }
+    const trimmed = value.trim();
+    if (BACKUP_PLAINTEXT_PREFIX_RE.test(trimmed) || BACKUP_PLAINTEXT_MARKER_RE.test(trimmed)) {
+        throw new Error(`Security check failed: ${fieldName} appears to contain unencrypted plaintext instead of ciphertext.`);
+    }
+    return value;
+}
+
+function normalizeBackupItems(rawList, listName) {
+    return rawList.map((item, idx) => {
+        const label = `${listName}[${idx}]`;
+        if (!isPlainObject(item)) {
+            throw new Error(`Invalid backup file: ${label} must be an object.`);
+        }
+        if (typeof item.name !== "string" || item.name.trim().length === 0 || item.name.includes("\0")) {
+            throw new Error(`Invalid backup file: ${label}.name must be a non-empty string.`);
+        }
+        const cipher = assertBackupCiphertext(item.cipher, `${label}.cipher`);
+        return { name: item.name, cipher };
+    });
+}
+
+function parseBackupPayload(jsonText) {
+    if (typeof jsonText !== "string" || jsonText.trim().length === 0) {
+        throw new Error("Backup file is empty or unreadable.");
+    }
+    const clean = jsonText.startsWith("\uFEFF") ? jsonText.slice(1) : jsonText;
+    let raw;
+    try {
+        raw = JSON.parse(clean);
+    } catch {
+        throw new Error("Backup file is not valid JSON or is corrupted.");
+    }
+    if (!isPlainObject(raw)) {
+        throw new Error("Invalid backup file: expected a JSON object at top level.");
+    }
+    if (typeof raw.schema !== "string" || raw.schema.trim().length === 0) {
+        throw new Error("Invalid backup file: missing schema version.");
+    }
+    if (raw.schema !== BACKUP_SCHEMA_VERSION) {
+        throw new Error(`Unsupported backup schema version "${raw.schema}". Expected "${BACKUP_SCHEMA_VERSION}".`);
+    }
+    if (!isPlainObject(raw.config)) {
+        throw new Error("Invalid backup file: missing encrypted config section.");
+    }
+    const configCipher = assertBackupCiphertext(raw.config.cipher, "config.cipher");
+    if (raw.settings !== null && raw.settings !== undefined) {
+        if (!isPlainObject(raw.settings)) {
+            throw new Error("Invalid backup file: corrupted settings section.");
+        }
+        assertBackupCiphertext(raw.settings.cipher, "settings.cipher");
+    }
+    if (!Array.isArray(raw.entries)) {
+        throw new Error("Invalid backup file: missing or invalid entries list.");
+    }
+    if (raw.trash !== undefined && !Array.isArray(raw.trash)) {
+        throw new Error("Invalid backup file: missing or invalid trash list.");
+    }
+    const entries = normalizeBackupItems(raw.entries, "entries");
+    const trash = normalizeBackupItems(raw.trash || [], "trash");
+    if (raw.counts !== undefined && raw.counts !== null) {
+        if (!isPlainObject(raw.counts)) {
+            throw new Error("Invalid backup file: corrupted counts metadata.");
+        }
+        if (
+            (raw.counts.entries !== undefined && raw.counts.entries !== entries.length) ||
+            (raw.counts.trash !== undefined && raw.counts.trash !== trash.length)
+        ) {
+            throw new Error("Backup file appears truncated or corrupted (entry count mismatch).");
+        }
+    }
+    return {
+        schema: BACKUP_SCHEMA_VERSION,
+        exportedAt: typeof raw.exportedAt === "string" ? raw.exportedAt : "",
+        accountEmailHint: typeof raw.accountEmailHint === "string" ? raw.accountEmailHint : "",
+        configCipher,
+        entries,
+        trash,
+    };
+}
+
+function looksLikeBackupFile(filePath, rawText) {
+    if (typeof filePath === "string" && filePath.toLowerCase().endsWith(".enotesmgr-backup.json")) {
+        return true;
+    }
+    const clean = (rawText || "").startsWith("\uFEFF") ? rawText.slice(1).trimStart() : (rawText || "").trimStart();
+    if (!clean.startsWith("{")) return false;
+    try {
+        const parsed = JSON.parse(clean);
+        if (!isPlainObject(parsed)) return false;
+        if (typeof parsed.schema === "string" && parsed.schema.startsWith("enotesmgr-backup")) return true;
+        if (Array.isArray(parsed.entries) && (isPlainObject(parsed.config) || typeof parsed.config === "string")) return true;
+    } catch { /* not JSON */ }
+    return false;
+}
+
+async function runOfflineBackup(backupPath, args, preReadText = null) {
+    validateOutArg(args);
+    if (!backupPath) {
+        throw new Error("Missing backup file path for -b / --backup.");
+    }
+    if (!existsSync(backupPath) || !statSync(backupPath).isFile()) {
+        throw new Error(`Backup file not found: ${backupPath}`);
+    }
+    const rawText = preReadText !== null ? preReadText : readFileSync(backupPath, "utf8");
+    const backup = parseBackupPayload(rawText);
+
+    const filePassword = await unlockFilePassword(backup.configCipher);
+    const rootDir = ensureOutputDir(args);
+    console.log("Output directory: " + rootDir);
+
+    let exportedEntries = 0;
+    let exportedTrash = 0;
+    let trashSensitiveCount = 0;
+    let trashDir = null;
+    const failed = [];
+
+    console.log(`Exporting ${backup.entries.length} note(s) from backup...`);
+    for (const item of backup.entries) {
+        try {
+            const content = decryptData(item.cipher, filePassword);
+            console.log("  saved " + writeNote(rootDir, item.name, content));
+            exportedEntries++;
+        } catch (err) {
+            const msg = err && err.message ? err.message : String(err);
+            failed.push({ section: "entries", name: item.name, error: msg });
+            console.error(`  FAILED '${item.name}': ${msg}`);
+        }
+    }
+
+    if (args.includeTrash && backup.trash.length > 0) {
+        console.log(`Exporting ${backup.trash.length} trashed note(s) from backup into Trash/...`);
+        for (const item of backup.trash) {
+            try {
+                const content = decryptData(item.cipher, filePassword);
+                if (!trashDir) {
+                    const desired = join(rootDir, "Trash");
+                    trashDir = (existsSync(desired) && !statSync(desired).isDirectory())
+                        ? uniquePath(rootDir, "Trash")
+                        : desired;
+                    mkdirSync(trashDir, { recursive: true, mode: DIR_MODE });
+                }
+                console.log("  saved " + writeNote(trashDir, item.name, content));
+                if (isSensitiveContent(content)) trashSensitiveCount++;
+                exportedTrash++;
+            } catch (err) {
+                const msg = err && err.message ? err.message : String(err);
+                failed.push({ section: "trash", name: item.name, error: msg });
+                console.error(`  FAILED Trash/'${item.name}': ${msg}`);
+            }
+        }
+    } else if (!args.includeTrash && backup.trash.length > 0) {
+        console.log(`Note: ${backup.trash.length} trashed note(s) in this backup were not exported (pass --include-trash to include them).`);
+    }
+
+    console.log(
+        `\nBackup export summary: ${exportedEntries} of ${backup.entries.length} note(s) exported` +
+        (args.includeTrash ? `, ${exportedTrash} of ${backup.trash.length} trashed note(s) exported` : "") +
+        (failed.length ? `, ${failed.length} failed` : "") + "."
+    );
+    sensitiveHint(rootDir);
+    if (trashSensitiveCount > 0 && trashDir) {
+        console.log(`(Trashed sensitive notes are in '${trashDir}': run node enotesmgr-export-cli.js -m sensitive -s "${trashDir}")`);
+    }
+    if (failed.length > 0) {
+        const names = failed.map((f) => (f.section === "trash" ? `Trash/${f.name}` : f.name)).join(", ");
+        throw new Error(`Could not decrypt ${failed.length} backup note(s): ${names}.`);
+    }
+}
+
 // Offline mode is an interactive wizard: any of -c / -n / -d not supplied on the
 // command line is asked for at the prompt. (-d still beats -n if both flags are
-// given.)
+// given.) With -b / --backup (or a .enotesmgr-backup.json file passed to -c
+// without -d or -n), decrypts the single-file browser backup directly.
 async function runOffline(args) {
+    if (args.bGiven) {
+        return runOfflineBackup(args.b, args);
+    }
+    validateOutArg(args);
     const configPath = await resolvePath(args.c, "Path to your config.json: ", isFile, "File not found");
+    const configRaw = readFileSync(configPath, "utf8");
+    if (!args.d && !args.n && looksLikeBackupFile(configPath, configRaw)) {
+        return runOfflineBackup(configPath, args, configRaw);
+    }
 
     let dirPath = args.d || null;
     let filePath = args.n || null;
@@ -643,9 +894,9 @@ async function runOffline(args) {
         filePath = await resolvePath(filePath, "Path to the encrypted note file: ", isFile, "File not found");
     }
 
-    const rootDir = makeRootDir();
+    const rootDir = ensureOutputDir(args);
     console.log("Output directory: " + rootDir);
-    const filePassword = await unlockFilePassword(readFileSync(configPath, "utf8"));
+    const filePassword = await unlockFilePassword(configRaw);
 
     const files = dirPath
         ? readdirSync(dirPath).map((f) => join(dirPath, f)).filter((p) => statSync(p).isFile())
@@ -718,7 +969,7 @@ async function unlockFilePassword(configCipher) {
     const master = await promptHidden("Master password (hidden): ");
     try {
         const fp = JSON.parse(decryptData(configCipher, master)).file_password;
-        if (!fp) throw new Error("no file_password");
+        if (typeof fp !== "string" || !fp) throw new Error("no file_password");
         return fp;
     } catch {
         throw new Error("Could not decrypt config.json — wrong master password or wrong/corrupt config file.");
@@ -1204,11 +1455,13 @@ function nextDeviceEpoch(settings) {
 }
 
 // Transform decrypted settings.json right before re-encrypting & uploading after -m rotate:
-//   - Remap Drive-ID-keyed metadata (pinned_ids, note_tags, note_expiries via entriesIdMap;
+//   - Remap Drive-ID-keyed metadata (pinned_ids, note_tags, note_expiries,
+//     offline_selected_ids, scratchpad_note_id via entriesIdMap;
 //     trashed_notes via trashIdMap) from old Drive file IDs to the newly created Drive file IDs.
 //   - Bump device_epoch idempotently to targetDeviceEpoch so offline trusted devices invalidate
 //     stale pre-rotation caches upon reconnection.
-//   - Preserve all other settings fields verbatim.
+//   - Preserve all other settings fields (offline_cache_scope, note_sort_order, custom_templates,
+//     unknown future keys, etc.) verbatim.
 function buildRotatedSettings(settings, { entriesIdMap, trashIdMap, targetDeviceEpoch, remapEntries = true, remapTrash = true }) {
     if (!settings || typeof settings !== "object") return null;
     const out = { ...settings };
@@ -1230,6 +1483,32 @@ function buildRotatedSettings(settings, { entriesIdMap, trashIdMap, targetDevice
         } else {
             delete out.pinned_ids;
         }
+    }
+
+    if (remapEntries && Object.prototype.hasOwnProperty.call(settings, "offline_selected_ids")) {
+        if (Array.isArray(settings.offline_selected_ids)) {
+            const seen = new Set();
+            const mapped = [];
+            for (const oldId of settings.offline_selected_ids) {
+                if (typeof oldId !== "string") continue;
+                const newId = entriesIdMap.get(oldId);
+                if (newId && !seen.has(newId)) {
+                    seen.add(newId);
+                    mapped.push(newId);
+                }
+            }
+            if (mapped.length > 0) out.offline_selected_ids = mapped;
+            else delete out.offline_selected_ids;
+        } else {
+            delete out.offline_selected_ids;
+        }
+    }
+
+    if (remapEntries && Object.prototype.hasOwnProperty.call(settings, "scratchpad_note_id")) {
+        const oldId = typeof settings.scratchpad_note_id === "string" ? settings.scratchpad_note_id.trim() : "";
+        const newId = oldId ? entriesIdMap.get(oldId) : null;
+        if (newId) out.scratchpad_note_id = newId;
+        else delete out.scratchpad_note_id;
     }
 
     if (remapEntries && Object.prototype.hasOwnProperty.call(settings, "note_tags")) {

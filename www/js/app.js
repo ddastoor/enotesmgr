@@ -212,6 +212,13 @@ export async function logout(options = {}) {
     // (The status spinner is kept: it is reused, and navigate() hides it.)
     document.querySelectorAll("#overlay-root > .modal-backdrop, #overlay-root > .drawer-backdrop")
         .forEach((el) => el.remove());
+    document.querySelectorAll("dialog.modal-dialog").forEach((dlg) => {
+        try {
+            dlg.returnValue = "";
+            if (dlg.open && typeof dlg.close === "function") dlg.close();
+        } catch (_) {}
+        dlg.remove();
+    });
     const container = document.getElementById("app");
     if (container) container.innerHTML = "";
     hideStatus();
@@ -604,6 +611,7 @@ export function parseHashIntent(rawHash) {
         if (action === "search") return { type: "search", query: "" };
         if (action === "new") return { type: "new" };
         if (action === "pwgen") return { type: "pwgen" };
+        if (action === "scratchpad") return { type: "scratchpad" };
     }
 
     return null;
