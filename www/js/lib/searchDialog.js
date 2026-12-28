@@ -4,24 +4,41 @@
 // grouping, and on-demand RAM full-text search over normal (non-sensitive)
 // notes. Renders into #overlay-root so it floats above the main page.
 
+import {
+    extractHostname,
+    extractRegistrableDomain,
+    isLoopbackHost,
+    scoreDomainSearchMatch,
+} from "./loginParser.js";
+
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
+
+function isDomainQuery(rawQuery) {
+    const trimmed = typeof rawQuery === "string" ? rawQuery.trim() : "";
+    if (!trimmed) return false;
+    const host = extractHostname(trimmed);
+    if (!host) return false;
+    return isLoopbackHost(host) || Boolean(extractRegistrableDomain(host));
+}
 
 // names: an array of note names, pre-sorted by the caller.
 // sensitive (optional): a Set of the names that are sensitive notes; they are
 // listed with a padlock after the name (like the file selector). Filtering and
 // the returned value only ever use the plain name.
 // opts (optional):
-//   pinnedNames     - Set<string> of pinned note names
-//   recentNames     - string[] of RAM-only recent note names (newest first)
-//   tagsByName      - Map<string, string[]> of noteName -> encrypted tags
-//   onContentSearch - async (query, onProgress) => Array<{ name, snippet }>
-//   expiringNames   - Set<string> of note names with expired/soon expiry dates
-//   expiringCount   - number of expired/soon expiry items for badge display
-//   shoulderSurfing - boolean; mask inactive note titles when true
-//   activeNoteName  - string; currently open note name (unmasked in shoulder-surfing mode)
-//   sortOrder       - "alpha" | "modified" | "recent"
-//   onSortChange    - async (order) => string[] (returns newly sorted note names)
-//   onBulkAction    - async (action, selectedNames) => { ok, updatedNames?, pinnedNames?, tagsByName?, exitBulk? }
+//   pinnedNames       - Set<string> of pinned note names
+//   recentNames       - string[] of RAM-only recent note names (newest first)
+//   tagsByName        - Map<string, string[]> of noteName -> encrypted tags
+//   onContentSearch   - async (query, onProgress) => Array<{ name, snippet }>
+//   expiringNames     - Set<string> of note names with expired/soon expiry dates
+//   expiringCount     - number of expired/soon expiry items for badge display
+//   shoulderSurfing   - boolean; mask inactive note titles when true
+//   activeNoteName    - string; currently open note name (unmasked in shoulder-surfing mode)
+//   sortOrder         - "alpha" | "modified" | "recent"
+//   onSortChange      - async (order) => string[] (returns newly sorted note names)
+//   onBulkAction      - async (action, selectedNames) => { ok, updatedNames?, pinnedNames?, tagsByName?, exitBulk? }
+//   getNoteHtmlByName - (name) => string; returns RAM-cached normal note HTML for smart domain search
+//   onWarmDomainCache - (onWarmed, isStillOpen) => void; opportunistically warms normal notes into RAM
 export function showNoteSearch(names, sensitive = null, opts = {}) {
     const {
         pinnedNames = null,
@@ -35,6 +52,8 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
         sortOrder = "alpha",
         onSortChange = null,
         onBulkAction = null,
+        getNoteHtmlByName = null,
+        onWarmDomainCache = null,
     } = opts || {};
 
     let currentNames = Array.isArray(names) ? names.slice() : [];
@@ -389,7 +408,27 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
             return Array.isArray(listForNote) && listForNote.includes(activeTag);
         }
 
-        function createSearchItem(name, idx, snippet = "") {
+        let domainCacheWarmStarted = false;
+
+        function triggerDomainCacheWarm() {
+            if (domainCacheWarmStarted || typeof onWarmDomainCache !== "function") return;
+            domainCacheWarmStarted = true;
+            try {
+                onWarmDomainCache(
+                    () => {
+                        if (settled || !backdrop.isConnected || fullTextMode) return;
+                        if (isDomainQuery(input.value)) {
+                            renderList();
+                        }
+                    },
+                    () => !settled && backdrop.isConnected
+                );
+            } catch (_) {
+                /* best-effort non-blocking warm */
+            }
+        }
+
+        function createSearchItem(name, idx, snippet = "", matchType = null) {
             const li = document.createElement("li");
             li.className = "search-item" + (bulkMode && selectedBulkNames.has(name) ? " is-bulk-selected" : "");
             li.setAttribute("role", "option");
@@ -437,6 +476,13 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
                 target.appendChild(lock);
             }
 
+            if (!isMaskedTitle && (matchType === "domain" || matchType === "title")) {
+                const pill = document.createElement("span");
+                pill.className = `search-match-pill search-match-pill-${matchType}`;
+                pill.textContent = matchType === "domain" ? "Domain" : "Title match";
+                target.appendChild(pill);
+            }
+
             const noteTags = tagsMap.get(name);
             if (!isMaskedTitle && Array.isArray(noteTags) && noteTags.length > 0) {
                 const wrap = document.createElement("span");
@@ -479,8 +525,47 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
 
         function renderList() {
             // Blank or whitespace-only search is treated as empty -> show all.
-            const q = input.value.trim().toLowerCase();
+            const rawQ = input.value.trim();
+            const q = rawQ.toLowerCase();
             const filteredPool = (activeTag || filterExpiringOnly) ? currentNames.filter(matchesActiveFilters) : currentNames.slice();
+
+            if (rawQ && isDomainQuery(rawQ)) {
+                triggerDomainCacheWarm();
+                const scored = [];
+                for (let origIdx = 0; origIdx < filteredPool.length; origIdx++) {
+                    const name = filteredPool[origIdx];
+                    const noteHtml = typeof getNoteHtmlByName === "function"
+                        ? (getNoteHtmlByName(name) || "")
+                        : "";
+                    const res = scoreDomainSearchMatch(rawQ, name, noteHtml);
+                    if (res && res.matched) {
+                        scored.push({
+                            name,
+                            rank: res.rank || 0,
+                            matchType: res.matchType || null,
+                            origIdx,
+                        });
+                    }
+                }
+                scored.sort((a, b) => (b.rank - a.rank) || (a.origIdx - b.origIdx));
+
+                list.textContent = "";
+                filtered = [];
+
+                if (scored.length === 0) {
+                    renderEmpty("No matching notes");
+                    return;
+                }
+
+                scored.forEach((item, i) => {
+                    filtered.push(item.name);
+                    list.appendChild(createSearchItem(item.name, i, "", item.matchType));
+                });
+                activeIdx = 0;
+                paintActive();
+                return;
+            }
+
             const matched = q
                 ? filteredPool.filter((n) => n.toLowerCase().includes(q))
                 : filteredPool;

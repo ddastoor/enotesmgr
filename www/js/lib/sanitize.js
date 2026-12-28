@@ -14,15 +14,19 @@ const DROP_TAGS = new Set([
     "video", "source", "track",
 ]);
 
-// Safe rich-text, structure, table, media, and checklist elements.
+// Safe rich-text, structure, table, media, link, and checklist elements.
 const ALLOWED_TAGS = new Set([
-    "b", "strong", "i", "em", "u", "s", "strike", "del", "ins",
+    "a", "b", "strong", "i", "em", "u", "s", "strike", "del", "ins",
     "sub", "sup", "code", "pre", "p", "div", "br", "hr",
     "ul", "ol", "li", "blockquote",
     "h1", "h2", "h3", "h4", "h5", "h6",
     "span", "img", "audio", "input",
     "table", "thead", "tbody", "tr", "td", "th",
 ]);
+
+const SAFE_LINK_PROTOCOLS = new Set(["https:", "http:", "mailto:", "tel:"]);
+// eslint-disable-next-line no-control-regex
+const LINK_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 // Void elements that never take children.
 const VOID_TAGS = new Set(["br", "hr", "img", "input"]);
@@ -35,6 +39,29 @@ const ALLOWED_CLASSES = new Set([
     "checklist-row",
     "checklist-box",
 ]);
+
+function parseSafeLinkHref(rawHref) {
+    if (typeof rawHref !== "string" || LINK_CONTROL_CHAR_RE.test(rawHref)) return null;
+    const trimmed = rawHref.trim();
+    if (!trimmed) return null;
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return null;
+    }
+    if (!SAFE_LINK_PROTOCOLS.has(parsed.protocol)) return null;
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        if (!parsed.hostname) return null;
+    } else if (parsed.protocol === "mailto:") {
+        const addr = parsed.pathname.trim();
+        if (!addr || !addr.includes("@")) return null;
+    } else if (parsed.protocol === "tel:") {
+        const num = parsed.pathname.trim();
+        if (!num || !/\d/.test(num)) return null;
+    }
+    return parsed.href;
+}
 
 function isSafeImageDataUrl(src) {
     if (typeof src !== "string") return false;
@@ -93,10 +120,26 @@ function sanitizeNode(node, targetParent, doc) {
         return;
     }
 
-    // Unlisted tags (e.g. <a>, <font>, <section>, <article>) are unwrapped so
-    // pasted prose is preserved while links and dangerous attributes are stripped.
+    // Unlisted tags (e.g. <font>, <section>, <article>) are unwrapped so
+    // pasted prose is preserved while dangerous attributes are stripped.
     if (!ALLOWED_TAGS.has(tag)) {
         appendSanitizedChildren(node, targetParent, doc);
+        return;
+    }
+
+    // Special element: <a> — allow only strict http(s)/mailto/tel hrefs with
+    // rel="noopener noreferrer"; unwrap unsafe/missing-href anchors into plain text.
+    if (tag === "a") {
+        const safeHref = parseSafeLinkHref(node.getAttribute("href"));
+        if (!safeHref) {
+            appendSanitizedChildren(node, targetParent, doc);
+            return;
+        }
+        const cleanLink = doc.createElement("a");
+        cleanLink.setAttribute("href", safeHref);
+        cleanLink.setAttribute("rel", "noopener noreferrer");
+        appendSanitizedChildren(node, cleanLink, doc);
+        targetParent.appendChild(cleanLink);
         return;
     }
 

@@ -5544,4 +5544,321 @@ dialog.id-viewer-dialog {
     }
 }
 
+/* ============================================================================
+   Phase 3 Wave 8: Chrome Companion Extension Card, Smart Domain Search Pills,
+   Single-Note Login Converter & Batch Login Conversion Wizard
+   ============================================================================ */
+
+/* Smart #q=<domain> Search Match Pill */
+.search-match-pill {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 8px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.45;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+
+.search-match-pill-domain {
+    background: #dcfce7;
+    color: #166534;
+    border: 1px solid rgba(22, 101, 52, 0.25);
+}
+
+.search-match-pill-title {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+    border: 1px solid rgba(124, 95, 208, 0.25);
+}
+
+:root[data-theme="dark"] .search-match-pill-domain {
+    background: #153c25;
+    color: #bbf7d0;
+    border-color: rgba(134, 239, 172, 0.28);
+}
+
+:root[data-theme="dark"] .search-match-pill-title {
+    background: rgba(124, 95, 208, 0.28);
+    color: #dfd2ff;
+    border-color: rgba(182, 157, 240, 0.32);
+}
+
+/* Single-Note & Batch Login Converter Dialogs */
+dialog.login-convert-dialog {
+    max-width: min(640px, calc(100vw - 24px));
+}
+
+.lc-subtitle,
+.bc-progress {
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--on-surface-muted);
+    margin: -4px 0 4px;
+    word-break: break-word;
+}
+
+.bc-progress {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+    align-self: flex-start;
+}
+
+:root[data-theme="dark"] .bc-progress {
+    color: #dfd2ff;
+}
+
+.lc-entries-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.lc-entry-card {
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--outline);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.lc-entry-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.lc-entry-title {
+    font-size: 0.86rem;
+    font-weight: 800;
+    color: var(--accent-deep);
+}
+
+:root[data-theme="dark"] .lc-entry-title {
+    color: var(--accent);
+}
+
+.lc-field-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 10px;
+}
+
+.lc-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.lc-field-full {
+    grid-column: 1 / -1;
+}
+
+.lc-field label {
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: var(--on-surface-muted);
+}
+
+.lc-field .text-input {
+    padding: 8px 10px;
+    font-size: 0.9rem;
+}
+
+.lc-pw-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.lc-pw-wrap .lc-password {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.lc-pw-toggle {
+    flex: 0 0 auto;
+    min-width: 38px;
+    padding: 7px 10px;
+}
+
+.lc-add-row {
+    display: flex;
+    justify-content: flex-start;
+}
+
+.lc-notes-preview-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 2px;
+}
+
+.lc-notes-preview-label {
+    font-size: 0.8rem;
+    font-weight: 800;
+    color: var(--on-surface-muted);
+}
+
+.lc-notes-preview {
+    max-height: 140px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 0.82rem;
+    color: var(--on-surface-muted);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.lc-notes-preview-line {
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.4;
+}
+
+.lc-save-copy-row {
+    margin-top: 2px;
+    font-size: 0.9rem;
+}
+
+.bc-actions-row {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+.batch-convert-status {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--outline);
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--on-surface);
+}
+
+.batch-convert-status[hidden] {
+    display: none !important;
+}
+
+/* Settings: Desktop Chrome Companion Extension Card */
+.ext-companion-box {
+    margin-top: 14px;
+    padding: 14px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--outline);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.ext-companion-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.ext-companion-title {
+    margin: 0;
+    font-size: 0.96rem;
+    font-weight: 800;
+    color: var(--on-surface);
+}
+
+.ext-bridge-status {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 800;
+    background: var(--surface);
+    color: var(--on-surface-muted);
+    border: 1px solid var(--outline);
+}
+
+.ext-bridge-status.is-connected {
+    background: #dcfce7;
+    color: #166534;
+    border-color: rgba(22, 101, 52, 0.35);
+}
+
+:root[data-theme="dark"] .ext-bridge-status.is-connected {
+    background: #153c25;
+    color: #bbf7d0;
+    border-color: rgba(134, 239, 172, 0.35);
+}
+
+.ext-download-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+}
+
+#btn-download-ext-zip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-decoration: none;
+    font-weight: 800;
+}
+
+.ext-install-steps {
+    margin: 0;
+    padding-left: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 0.86rem;
+    line-height: 1.45;
+    color: var(--on-surface);
+}
+
+.ext-install-steps code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.84em;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+}
+
+.ext-bridge-toggle-row {
+    margin-top: 2px;
+}
+
+@media (max-width: 768px) {
+    .lc-field-grid {
+        grid-template-columns: 1fr;
+    }
+    .bc-actions-row {
+        justify-content: stretch;
+    }
+    .bc-actions-row .btn {
+        flex: 1 1 auto;
+    }
+}
+
+
 

@@ -157,9 +157,30 @@ import {
     DEFAULT_NOTE_SORT_ORDER,
     buildLoginRelaySequence,
 } from "../lib/noteTools.js";
+import { buildLoginConversionPlan } from "../lib/loginParser.js";
 import { openMenu } from "./menu.js";
 
 export { DEFAULT_TRASH_DAYS, resolveTrashDays };
+
+export function getUnlockedSensitiveNoteForBridge() {
+    if (!current || !current.sensitive || !current.notePassword || isMediaType(current.meta)) {
+        return null;
+    }
+    if (state.mode === "offline" && current.cached === false) return null;
+    const editor = document.getElementById("editor");
+    if (!editor) return null;
+    const html = readEditorContent();
+    if (typeof html !== "string" || isSensitiveContent(html) || html.trimStart().startsWith("data:")) {
+        return null;
+    }
+    return {
+        id: current.id,
+        name: current.name,
+        html,
+        isSensitive: true,
+        isUnlocked: true,
+    };
+}
 
 // --- page-local state --------------------------------------------------------
 let entries = [];          // [{id, name, meta, ...}] sorted (pinned first, then chosen sort order)
@@ -240,6 +261,8 @@ let activeIdViewerHandle = null;
 let activeCharGridClose = null;
 let activeRotatePwClose = null;
 let activeSaveTplClose = null;
+// Wave 8 (single-note Structure as Login converter modal)
+let activeLoginConvertClose = null;
 
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 const utf8Encoder = new TextEncoder();
@@ -939,6 +962,7 @@ export function teardown() {
     closeCharGridModal();
     closeRotatePasswordModal();
     closeSaveTemplateModal();
+    closeLoginConvertModal();
     void cleanupActiveMediaViewers({ clearPdfBytes: true });
     clearAllTotpIntervals();
     clearLuhnWarning();
@@ -1375,6 +1399,96 @@ async function onSearch(initialQuery = "") {
     );
     const expiringCount = vaultExpiries.expired + vaultExpiries.soon;
 
+    const entryByName = new Map(entries.map((e) => [e.name, e]));
+
+    const getNoteHtmlByName = (name) => {
+        const entry = entryByName.get(name);
+        if (!entry || isMarkedSensitive(entry.meta) || isMediaType(entry.meta)) return "";
+        const html = state.ramNoteTexts && state.ramNoteTexts.get(entry.id);
+        if (typeof html !== "string" || isSensitiveContent(html) || html.trimStart().startsWith("data:")) {
+            return "";
+        }
+        return html;
+    };
+
+    const onWarmDomainCache = (onWarmed, isStillOpen) => {
+        const fp = filePassword();
+        if (!fp) return;
+        const candidates = entries.filter(
+            (e) =>
+                e &&
+                e.id &&
+                !isMarkedSensitive(e.meta) &&
+                !isMediaType(e.meta) &&
+                !(state.ramNoteTexts && state.ramNoteTexts.has(e.id))
+        );
+        if (candidates.length === 0) return;
+
+        (async () => {
+            let warmedLocal = false;
+            const uncachedOnline = [];
+            for (const e of candidates) {
+                if (!filePassword() || (typeof isStillOpen === "function" && !isStillOpen())) return;
+                if (e.cached !== false && e.localKey && isLocalVaultSupported()) {
+                    try {
+                        const cipher = await readCachedEntryCipher(e.localKey, state.activeAccountKey);
+                        if (!filePassword() || (typeof isStillOpen === "function" && !isStillOpen())) return;
+                        if (typeof cipher === "string") {
+                            const stored = decryptData(cipher, fp);
+                            if (!isSensitiveContent(stored)) {
+                                const parsed = (e.meta && e.meta.FileType)
+                                    ? { meta: e.meta, content: stored }
+                                    : parseNote(stored);
+                                if (!isMediaType(parsed.meta) && !parsed.content.trimStart().startsWith("data:")) {
+                                    if (state.ramNoteTexts) state.ramNoteTexts.set(e.id, parsed.content);
+                                    warmedLocal = true;
+                                }
+                            }
+                            continue;
+                        }
+                    } catch (_) {
+                        /* skip unreadable cached entry */
+                    }
+                }
+                if (state.mode === "online") {
+                    uncachedOnline.push(e);
+                }
+            }
+            if (warmedLocal && typeof onWarmed === "function" && (typeof isStillOpen !== "function" || isStillOpen())) {
+                onWarmed();
+            }
+
+            if (state.mode === "online" && entries.length <= 150 && uncachedOnline.length > 0) {
+                let warmedRemote = false;
+                for (const e of uncachedOnline) {
+                    if (!filePassword() || (typeof isStillOpen === "function" && !isStillOpen())) return;
+                    if (state.ramNoteTexts && state.ramNoteTexts.has(e.id)) continue;
+                    try {
+                        const cipher = await downloadText(e.id);
+                        if (!filePassword() || (typeof isStillOpen === "function" && !isStillOpen())) return;
+                        if (typeof cipher === "string") {
+                            const stored = decryptData(cipher, fp);
+                            if (!isSensitiveContent(stored)) {
+                                const parsed = (e.meta && e.meta.FileType)
+                                    ? { meta: e.meta, content: stored }
+                                    : parseNote(stored);
+                                if (!isMediaType(parsed.meta) && !parsed.content.trimStart().startsWith("data:")) {
+                                    if (state.ramNoteTexts) state.ramNoteTexts.set(e.id, parsed.content);
+                                    warmedRemote = true;
+                                }
+                            }
+                        }
+                    } catch (_) {
+                        /* skip individual remote fetch failures cleanly */
+                    }
+                }
+                if (warmedRemote && typeof onWarmed === "function" && (typeof isStillOpen !== "function" || isStillOpen())) {
+                    onWarmed();
+                }
+            }
+        })().catch(() => {});
+    };
+
     const searchPromise = showNoteSearch(
         entries.map((e) => e.name), // entries are pre-sorted
         new Set(entries.filter((e) => isMarkedSensitive(e.meta)).map((e) => e.name)),
@@ -1383,6 +1497,8 @@ async function onSearch(initialQuery = "") {
             recentNames,
             tagsByName,
             onContentSearch: runRamContentSearch,
+            getNoteHtmlByName,
+            onWarmDomainCache,
             expiringNames,
             expiringCount,
             shoulderSurfing: state.shoulderSurfing,
@@ -2601,6 +2717,7 @@ function showEditor(html) {
     closeCharGridModal();
     closeRotatePasswordModal();
     closeSaveTemplateModal();
+    closeLoginConvertModal();
     closeInNoteFind();
     closeQuickCopyMode();
     hideTocPopover();
@@ -2627,6 +2744,7 @@ function showMedia(dataUrl, fileType) {
     closeCharGridModal();
     closeRotatePasswordModal();
     closeSaveTemplateModal();
+    closeLoginConvertModal();
     closeInNoteFind();
     closeQuickCopyMode();
     hideTocPopover();
@@ -2663,6 +2781,7 @@ function showPdf(dataUrl) {
     closeCharGridModal();
     closeRotatePasswordModal();
     closeSaveTemplateModal();
+    closeLoginConvertModal();
     closeInNoteFind();
     closeQuickCopyMode();
     hideTocPopover();
@@ -2688,6 +2807,7 @@ function showViewerMessage(text) {
     closeCharGridModal();
     closeRotatePasswordModal();
     closeSaveTemplateModal();
+    closeLoginConvertModal();
     closeInNoteFind();
     closeQuickCopyMode();
     hideTocPopover();
@@ -4019,6 +4139,7 @@ function relockSensitiveNote() {
     closeCharGridModal();
     closeRotatePasswordModal();
     closeSaveTemplateModal();
+    closeLoginConvertModal();
     void cleanupActiveMediaViewers({ clearPdfBytes: true });
     closeInNoteFind();
     closeQuickCopyMode();
@@ -5864,6 +5985,7 @@ async function openNoteInfoModal() {
     let openRevisionsAfter = false;
     let openDeadDropAfter = false;
     let openSaveTemplateAfter = false;
+    let openConvertLoginAfter = false;
     let duplicateNoteAfter = false;
     let openCalendarIcsAfter = null;
     let jumpToNoteAfter = null;
@@ -6039,6 +6161,29 @@ async function openNoteInfoModal() {
         closeThisModal();
     });
     actionsRow.appendChild(saveTplBtn);
+
+    const convertLoginBtn = document.createElement("button");
+    convertLoginBtn.id = "btn-convert-login";
+    convertLoginBtn.type = "button";
+    convertLoginBtn.className = "btn btn-secondary btn-sm";
+    convertLoginBtn.textContent = "\u{1F4CB} Structure as Login";
+    const convertOfflineBlocked = isOffline && (!canOfflineWrite() || note.cached === false);
+    convertLoginBtn.disabled = isMedia || isLockedSensitive || convertOfflineBlocked;
+    if (isMedia) {
+        convertLoginBtn.title = "Login structuring is supported for text notes only";
+    } else if (isLockedSensitive) {
+        convertLoginBtn.title = "Unlock this Sensitive Note first to structure it as a login";
+    } else if (isOffline && note.cached === false) {
+        convertLoginBtn.title = "Note content is not available locally";
+    } else if (convertOfflineBlocked) {
+        convertLoginBtn.title = "Connect & Sync Google (or enable offline editing in Settings) to structure this note";
+    }
+    convertLoginBtn.addEventListener("click", () => {
+        if (convertLoginBtn.disabled) return;
+        openConvertLoginAfter = true;
+        closeThisModal();
+    });
+    actionsRow.appendChild(convertLoginBtn);
 
     body.appendChild(actionsRow);
 
@@ -6462,6 +6607,8 @@ async function openNoteInfoModal() {
         await openDeadDropModal(note, currentTextContent);
     } else if (openSaveTemplateAfter) {
         await openSaveTemplateModal(note, currentTextContent);
+    } else if (openConvertLoginAfter) {
+        await openLoginConvertModal(note, currentTextContent);
     } else if (openCalendarIcsAfter) {
         await openCalendarIcsModal(openCalendarIcsAfter);
     }
@@ -6701,6 +6848,662 @@ async function openSaveTemplateModal(note, rawHtml) {
     }
     nameInput.focus();
     nameInput.select();
+}
+
+// --- Phase 3 Wave 8: Single-Note "Structure as Login" Converter --------------
+
+function closeLoginConvertModal() {
+    if (typeof activeLoginConvertClose === "function") {
+        const fn = activeLoginConvertClose;
+        activeLoginConvertClose = null;
+        try {
+            fn();
+        } catch (_) {
+            // ignore
+        }
+    }
+    const existing = document.getElementById("login-convert-modal");
+    if (existing) {
+        try {
+            existing.returnValue = "";
+            if (existing.open && typeof existing.close === "function") existing.close();
+        } catch (_) {
+            // ignore
+        }
+        existing.remove();
+    }
+}
+
+function describePreservedBlock(blockHtml) {
+    if (typeof blockHtml !== "string" || !blockHtml.trim()) return "";
+    const doc = new DOMParser().parseFromString(blockHtml, "text/html");
+    const body = doc && doc.body;
+    if (!body) return "";
+    const imgCount = body.querySelectorAll("img").length;
+    const audioCount = body.querySelectorAll("audio").length;
+    const text = (body.textContent || "").replace(/\s+/g, " ").trim();
+    const parts = [];
+    if (text) parts.push(text);
+    if (imgCount > 0) parts.push(imgCount === 1 ? "[Embedded image]" : `[${imgCount} embedded images]`);
+    if (audioCount > 0) parts.push(audioCount === 1 ? "[Embedded audio]" : `[${audioCount} embedded audio clips]`);
+    return parts.join(" ");
+}
+
+function buildLoginCopyName(baseName) {
+    const cleanBase = String(baseName || "Untitled").trim() || "Untitled";
+    const existingLower = new Set(
+        entries.map((e) => (typeof e?.name === "string" ? e.name.trim().toLowerCase() : ""))
+    );
+    let candidate = `${cleanBase} (Login)`;
+    if (!existingLower.has(candidate.toLowerCase())) return candidate;
+    let n = 2;
+    while (existingLower.has(`${cleanBase} (Login ${n})`.toLowerCase())) {
+        n++;
+    }
+    return `${cleanBase} (Login ${n})`;
+}
+
+function createLoginConvertCard(entry, index, onRemove) {
+    const card = document.createElement("div");
+    card.className = "lc-entry-card";
+
+    const header = document.createElement("div");
+    header.className = "lc-entry-header";
+
+    const title = document.createElement("span");
+    title.className = "lc-entry-title";
+    title.textContent = `Login #${index + 1}`;
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn btn-tonal btn-xs lc-remove-entry";
+    removeBtn.textContent = "Remove";
+    removeBtn.addEventListener("click", () => {
+        if (typeof onRemove === "function") onRemove(card);
+    });
+
+    header.append(title, removeBtn);
+
+    const grid = document.createElement("div");
+    grid.className = "lc-field-grid";
+
+    const makeField = (labelText, clsName, value, placeholder, opts = {}) => {
+        const wrap = document.createElement("div");
+        wrap.className = "lc-field" + (opts.full ? " lc-field-full" : "");
+        const lbl = document.createElement("label");
+        lbl.textContent = labelText;
+        const input = document.createElement("input");
+        input.type = opts.type || "text";
+        input.className = `text-input ${clsName}`;
+        input.autocomplete = opts.autocomplete || "off";
+        input.spellcheck = false;
+        input.placeholder = placeholder;
+        input.value = typeof value === "string" ? value : "";
+        if (opts.autofocus) input.setAttribute("autofocus", "");
+        wrap.append(lbl, input);
+        return { wrap, input };
+    };
+
+    const labelField = makeField("Label", "lc-label", entry?.label || "", "e.g. Personal, Work");
+    const websiteField = makeField("Website", "lc-website", entry?.website || "", "https://example.com", {
+        autofocus: index === 0,
+    });
+    const usernameField = makeField("Username / Email", "lc-username", entry?.username || "", "Username or email");
+
+    const pwWrap = document.createElement("div");
+    pwWrap.className = "lc-field";
+    const pwLabel = document.createElement("label");
+    pwLabel.textContent = "Password";
+    const pwInputRow = document.createElement("div");
+    pwInputRow.className = "lc-pw-wrap";
+    const pwInput = document.createElement("input");
+    pwInput.type = "password";
+    pwInput.className = "text-input lc-password";
+    pwInput.autocomplete = "new-password";
+    pwInput.spellcheck = false;
+    pwInput.placeholder = "Password";
+    pwInput.value = typeof entry?.password === "string" ? entry.password : "";
+    const pwToggle = document.createElement("button");
+    pwToggle.type = "button";
+    pwToggle.className = "btn btn-tonal btn-sm lc-pw-toggle";
+    pwToggle.textContent = "\u{1F441}";
+    pwToggle.setAttribute("aria-label", "Show password");
+    pwToggle.setAttribute("aria-pressed", "false");
+    pwToggle.addEventListener("click", () => {
+        const show = pwInput.type === "password";
+        pwInput.type = show ? "text" : "password";
+        pwToggle.setAttribute("aria-pressed", String(show));
+        pwToggle.setAttribute("aria-label", show ? "Hide password" : "Show password");
+    });
+    pwInputRow.append(pwInput, pwToggle);
+    pwWrap.append(pwLabel, pwInputRow);
+
+    const totpField = makeField(
+        "2FA / TOTP (optional)",
+        "lc-totp",
+        entry?.totpRaw || entry?.totpSpec?.raw || entry?.totpSpec?.secret || "",
+        "Base32 secret or otpauth://totp/...",
+        { full: true }
+    );
+
+    grid.append(labelField.wrap, websiteField.wrap, usernameField.wrap, pwWrap, totpField.wrap);
+    card.append(header, grid);
+    return card;
+}
+
+async function openLoginConvertModal(note, rawHtml) {
+    if (!note || isMediaType(note.meta)) return;
+    if (isMarkedSensitive(note.meta) && (!note.sensitive || !note.notePassword)) return;
+    if (state.mode === "offline" && (!canOfflineWrite() || note.cached === false)) return;
+
+    closeLoginConvertModal();
+
+    const sourceHtml = typeof rawHtml === "string" ? rawHtml : "";
+    const plan = buildLoginConversionPlan(sourceHtml, note.name || "");
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "login-convert-modal";
+    dialog.className = "modal-dialog login-convert-dialog";
+    dialog.setAttribute("aria-labelledby", "lc-title");
+
+    const card = document.createElement("div");
+    card.className = "native-modal-card";
+
+    const titleEl = document.createElement("h1");
+    titleEl.id = "lc-title";
+    titleEl.className = "modal-title";
+    titleEl.textContent = "Structure as Login";
+
+    const subtitleEl = document.createElement("p");
+    subtitleEl.className = "lc-subtitle";
+    subtitleEl.textContent = note.name || "Untitled";
+
+    card.append(titleEl, subtitleEl);
+
+    if (plan.logins.length === 0) {
+        const hint = document.createElement("p");
+        hint.className = "muted small";
+        hint.textContent = "No credentials were auto-detected — fill in any login fields below to organize this note.";
+        card.appendChild(hint);
+    } else if (plan.alreadyStructured) {
+        const hint = document.createElement("p");
+        hint.className = "muted small";
+        hint.textContent = "This note is already structured as a Login Template. Review or edit any fields below.";
+        card.appendChild(hint);
+    }
+
+    const entriesListEl = document.createElement("div");
+    entriesListEl.className = "lc-entries-list";
+    card.appendChild(entriesListEl);
+
+    let saving = false;
+    let closed = false;
+
+    const renumberCards = () => {
+        const cards = entriesListEl.querySelectorAll(".lc-entry-card");
+        cards.forEach((c, i) => {
+            const t = c.querySelector(".lc-entry-title");
+            if (t) t.textContent = `Login #${i + 1}`;
+        });
+    };
+
+    const appendCard = (entry) => {
+        const idx = entriesListEl.querySelectorAll(".lc-entry-card").length;
+        const cardEl = createLoginConvertCard(entry, idx, (target) => {
+            if (saving) return;
+            target.remove();
+            renumberCards();
+        });
+        entriesListEl.appendChild(cardEl);
+        return cardEl;
+    };
+
+    const seedLogins = plan.logins.length > 0
+        ? plan.logins
+        : [{ label: note.name || "", website: "", username: "", password: "", totpRaw: "" }];
+    for (const login of seedLogins) {
+        appendCard(login);
+    }
+
+    const addRow = document.createElement("div");
+    addRow.className = "lc-add-row";
+    const addEntryBtn = document.createElement("button");
+    addEntryBtn.id = "btn-lc-add-entry";
+    addEntryBtn.type = "button";
+    addEntryBtn.className = "btn btn-tonal btn-sm";
+    addEntryBtn.textContent = "+ Add another login";
+    addEntryBtn.addEventListener("click", () => {
+        if (saving) return;
+        const newCard = appendCard({ label: "", website: "", username: "", password: "", totpRaw: "" });
+        const focusEl = newCard.querySelector(".lc-website") || newCard.querySelector(".lc-label");
+        if (focusEl) focusEl.focus();
+    });
+    addRow.appendChild(addEntryBtn);
+    card.appendChild(addRow);
+
+    // Read-only Preserved Notes preview (strictly textContent, zero untrusted innerHTML).
+    const notesWrap = document.createElement("div");
+    notesWrap.className = "lc-notes-preview-wrap";
+    const notesLabel = document.createElement("div");
+    notesLabel.className = "lc-notes-preview-label";
+    const notesPreview = document.createElement("div");
+    notesPreview.id = "lc-notes-preview";
+    notesPreview.className = "lc-notes-preview";
+    const preservedBlocks = Array.isArray(plan.remainingBlocks) ? plan.remainingBlocks : [];
+    if (preservedBlocks.length === 0) {
+        notesLabel.textContent = "Preserved under Notes: (0 extra blocks)";
+        const emptyLine = document.createElement("div");
+        emptyLine.className = "lc-notes-preview-line muted small";
+        emptyLine.textContent = "No extra unconsumed lines or media.";
+        notesPreview.appendChild(emptyLine);
+    } else {
+        notesLabel.textContent = `Preserved under Notes: (${preservedBlocks.length} block${preservedBlocks.length === 1 ? "" : "s"} kept verbatim)`;
+        for (const block of preservedBlocks) {
+            const text = describePreservedBlock(block);
+            if (!text) continue;
+            const lineEl = document.createElement("div");
+            lineEl.className = "lc-notes-preview-line";
+            lineEl.textContent = text;
+            notesPreview.appendChild(lineEl);
+        }
+    }
+    notesWrap.append(notesLabel, notesPreview);
+    card.appendChild(notesWrap);
+
+    const saveCopyLabel = document.createElement("label");
+    saveCopyLabel.className = "checkbox-row lc-save-copy-row";
+    const saveCopyCheckbox = document.createElement("input");
+    saveCopyCheckbox.id = "convert-save-copy";
+    saveCopyCheckbox.type = "checkbox";
+    saveCopyCheckbox.checked = false;
+    const saveCopyText = document.createElement("span");
+    saveCopyText.textContent = "Save as separate copy instead";
+    saveCopyLabel.append(saveCopyCheckbox, saveCopyText);
+    card.appendChild(saveCopyLabel);
+
+    const errorEl = document.createElement("p");
+    errorEl.id = "lc-error";
+    errorEl.className = "error-msg inline-error";
+    errorEl.setAttribute("role", "alert");
+    errorEl.hidden = true;
+    card.appendChild(errorEl);
+
+    const actions = document.createElement("div");
+    actions.className = "modal-actions";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.id = "btn-lc-cancel";
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-tonal";
+    cancelBtn.textContent = "Cancel";
+
+    const applyBtn = document.createElement("button");
+    applyBtn.id = "btn-lc-apply";
+    applyBtn.type = "button";
+    applyBtn.className = "btn btn-filled btn-primary";
+    applyBtn.textContent = "Apply Conversion";
+
+    actions.append(cancelBtn, applyBtn);
+    card.appendChild(actions);
+    dialog.appendChild(card);
+
+    const setError = (msg) => {
+        if (!msg) {
+            errorEl.textContent = "";
+            errorEl.hidden = true;
+            return;
+        }
+        errorEl.textContent = msg;
+        errorEl.hidden = false;
+    };
+
+    const setSaving = (nextSaving) => {
+        saving = nextSaving;
+        applyBtn.disabled = nextSaving;
+        cancelBtn.disabled = nextSaving;
+        addEntryBtn.disabled = nextSaving;
+        saveCopyCheckbox.disabled = nextSaving;
+    };
+
+    const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (activeLoginConvertClose === cleanup) activeLoginConvertClose = null;
+        try {
+            dialog.returnValue = "";
+            if (dialog.open && typeof dialog.close === "function") dialog.close();
+        } catch (_) {
+            // ignore
+        }
+        entriesListEl.textContent = "";
+        notesPreview.textContent = "";
+        dialog.remove();
+    };
+
+    activeLoginConvertClose = cleanup;
+
+    dialog.addEventListener("cancel", (ev) => {
+        if (saving) {
+            ev.preventDefault();
+            return;
+        }
+        ev.preventDefault();
+        cleanup();
+    });
+
+    dialog.addEventListener("close", () => {
+        cleanup();
+    });
+
+    cancelBtn.addEventListener("click", () => {
+        if (saving) return;
+        cleanup();
+    });
+
+    applyBtn.addEventListener("click", async () => {
+        if (saving || closed) return;
+        setError("");
+
+        const editedEntries = Array.from(entriesListEl.querySelectorAll(".lc-entry-card")).map((cardEl) => ({
+            label: (cardEl.querySelector(".lc-label")?.value || "").trim(),
+            website: (cardEl.querySelector(".lc-website")?.value || "").trim(),
+            username: (cardEl.querySelector(".lc-username")?.value || "").trim(),
+            password: (cardEl.querySelector(".lc-password")?.value || "").trim(),
+            totpRaw: (cardEl.querySelector(".lc-totp")?.value || "").trim(),
+        }));
+
+        const hasAnyInput = editedEntries.some(
+            (r) => r.website || r.username || r.password || r.totpRaw
+        );
+        if (!hasAnyInput) {
+            setError("Enter at least one credential field (website, username, password, or 2FA secret) before applying.");
+            return;
+        }
+
+        const nextPlan = buildLoginConversionPlan(sourceHtml, note.name || "", editedEntries);
+        if (!nextPlan.canConvert || !nextPlan.html) {
+            setError("Enter at least one valid website URL, username, password, or 2FA secret.");
+            return;
+        }
+
+        const finalHtml = sanitizeHtml(nextPlan.html);
+        const saveAsCopy = Boolean(saveCopyCheckbox.checked);
+        const isOfflineSave = canOfflineWrite();
+        if (state.mode !== "online" && !isOfflineSave) {
+            setError("Connect & Sync Google (or enable offline editing in Settings) to apply this conversion.");
+            return;
+        }
+
+        setSaving(true);
+        try {
+            const fp = filePassword();
+            const isSens = Boolean(note.sensitive && note.notePassword);
+            const stamp = nowStamp();
+
+            if (saveAsCopy) {
+                const copyName = buildLoginCopyName(note.name);
+                const copyMeta = {
+                    DateTimeCreated: stamp,
+                    DateTimeModified: stamp,
+                    CreationMethod: "new",
+                    FileType: "richtext",
+                    ...(isSens ? { Sensitive: "yes" } : {}),
+                };
+
+                if (isOfflineSave) {
+                    const tempId = `offline-${crypto.randomUUID()}`;
+                    const acctKey = state.activeAccountKey;
+                    const queued = await withStatus("Saving structured copy offline...", async () => {
+                        const opPayload = isSens
+                            ? {
+                                type: "create",
+                                targetId: tempId,
+                                tempId,
+                                name: copyName,
+                                sealedContent: sealContent(finalHtml, { sensitive: true, notePassword: note.notePassword }),
+                                isSensitive: true,
+                                appProperties: copyMeta,
+                                updatedAt: Date.now(),
+                            }
+                            : {
+                                type: "create",
+                                targetId: tempId,
+                                tempId,
+                                name: copyName,
+                                contentHtml: finalHtml,
+                                isSensitive: false,
+                                appProperties: copyMeta,
+                                updatedAt: Date.now(),
+                            };
+                        return enqueueOfflineOutboxOp(opPayload, fp, acctKey);
+                    });
+                    entries.push({
+                        id: tempId,
+                        name: copyName,
+                        meta: copyMeta,
+                        appProperties: copyMeta,
+                        cached: true,
+                        localKey: queued.entry.localKey,
+                        size: queued.entry.size,
+                        modifiedTime: queued.entry.modifiedTime,
+                        md5Checksum: null,
+                        pendingOfflineSync: true,
+                    });
+                    sortEntries();
+                    current = {
+                        id: tempId,
+                        name: copyName,
+                        meta: copyMeta,
+                        sensitive: isSens,
+                        notePassword: isSens ? note.notePassword : null,
+                        cached: true,
+                        localKey: queued.entry.localKey,
+                        approxBytes: queued.entry.size,
+                        baseModifiedTime: null,
+                        baseMd5Checksum: null,
+                        baseContentHash: null,
+                        pendingOfflineSync: true,
+                    };
+                    state.currentNoteId = current.id;
+                    if (!isSens) {
+                        notePlainTextCache.set(tempId, htmlToPlainText(finalHtml));
+                        if (state.ramNoteTexts) state.ramNoteTexts.set(tempId, finalHtml);
+                    }
+                    state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(
+                        () => state.pendingOutboxCount + 1
+                    );
+                    updateOfflineBar();
+                } else {
+                    let cipherBytes = 0;
+                    const created = await withStatus("Saving structured copy...", async () => {
+                        const payload = isSens
+                            ? sealContent(finalHtml, { sensitive: true, notePassword: note.notePassword })
+                            : finalHtml;
+                        const cipher = encryptVerified(payload, fp);
+                        cipherBytes = utf8Encoder.encode(cipher).byteLength;
+                        const res = await createTextFile(copyName, cipher, state.folders.entries, copyMeta);
+                        await writeThroughUpsert(res.id, copyName, copyMeta, cipher);
+                        return res;
+                    });
+                    entries.push({
+                        id: created.id,
+                        name: copyName,
+                        meta: copyMeta,
+                        modifiedTime: new Date().toISOString(),
+                    });
+                    sortEntries();
+                    current = {
+                        id: created.id,
+                        name: copyName,
+                        meta: copyMeta,
+                        sensitive: isSens,
+                        notePassword: isSens ? note.notePassword : null,
+                        cached: true,
+                        localKey: null,
+                        approxBytes: cipherBytes,
+                    };
+                    state.currentNoteId = current.id;
+                    if (!isSens) {
+                        notePlainTextCache.set(created.id, htmlToPlainText(finalHtml));
+                        if (state.ramNoteTexts) state.ramNoteTexts.set(created.id, finalHtml);
+                    }
+                }
+
+                setSaving(false);
+                cleanup();
+                cancelDraftAutosave();
+                lastDraftedKey = null;
+                hideDraftRecoveryBanner();
+                rebuildSelect(copyName);
+                shownSelection = copyName;
+                sensitiveHiddenAt = null;
+                displayNote(copyMeta, finalHtml);
+                recordRecentNote(current.id);
+                savedContentHtml = finalHtml;
+                await snapshotContentHash();
+                current.baseContentHash = savedContentHash;
+                dirty = false;
+                disarmUnsavedGuards();
+                setEditMode(false);
+                refreshNoteToc();
+                updateButtons();
+                await flashStatus(`Saved structured copy "${copyName}"`, 1500);
+                return;
+            }
+
+            // Default: update current note in place (preserves Google Drive revision history).
+            const nextMeta = {
+                ...(note.meta || {}),
+                FileType: "richtext",
+                DateTimeModified: stamp,
+                ...(isSens ? { Sensitive: "yes" } : {}),
+            };
+            const wasQuickCopy = quickCopyOpen;
+            const wasEdit = editMode;
+
+            if (isOfflineSave) {
+                const acctKey = state.activeAccountKey;
+                const savedNoteId = note.id;
+                let pendingCount = state.pendingOutboxCount;
+                const queued = await withStatus("Saving offline...", async () => {
+                    const existingOps = await listOfflineOutboxOps(fp, acctKey).catch(() => []);
+                    const priorForNote = existingOps.filter((x) => x.op && x.op.targetId === savedNoteId);
+                    const hasPriorCreate = priorForNote.some((x) => x.op.type === "create");
+                    const firstPrior = priorForNote[0] ? priorForNote[0].op : null;
+
+                    const payloadFields = isSens
+                        ? { sealedContent: sealContent(finalHtml, note), isSensitive: true }
+                        : { contentHtml: finalHtml, isSensitive: false };
+
+                    const opPayload = hasPriorCreate
+                        ? {
+                            type: "create",
+                            targetId: savedNoteId,
+                            tempId: (firstPrior && firstPrior.tempId) || savedNoteId,
+                            name: note.name,
+                            ...payloadFields,
+                            appProperties: nextMeta,
+                            updatedAt: Date.now(),
+                        }
+                        : {
+                            type: "update",
+                            targetId: savedNoteId,
+                            name: note.name,
+                            ...payloadFields,
+                            appProperties: nextMeta,
+                            baseModifiedTime: firstPrior?.baseModifiedTime ?? note.baseModifiedTime ?? null,
+                            baseMd5Checksum: firstPrior?.baseMd5Checksum ?? note.baseMd5Checksum ?? null,
+                            baseContentHash: firstPrior?.baseContentHash ?? note.baseContentHash ?? savedContentHash ?? null,
+                            updatedAt: Date.now(),
+                        };
+
+                    const res = await enqueueOfflineOutboxOp(opPayload, fp, acctKey);
+                    for (const prev of priorForNote) {
+                        await removeOfflineOutboxOp(prev.opId).catch(() => {});
+                    }
+                    cancelDraftAutosave();
+                    lastDraftedKey = null;
+                    await purgeNoteDraft(savedNoteId);
+                    pendingCount = await countOfflineOutboxOps(acctKey).catch(() => state.pendingOutboxCount);
+                    return res;
+                });
+
+                note.meta = nextMeta;
+                note.localKey = queued.entry.localKey;
+                note.approxBytes = queued.entry.size;
+                note.pendingOfflineSync = true;
+                const listed = entries.find((x) => x.id === note.id);
+                if (listed) {
+                    listed.meta = nextMeta;
+                    listed.appProperties = nextMeta;
+                    listed.localKey = queued.entry.localKey;
+                    listed.size = queued.entry.size;
+                    listed.pendingOfflineSync = true;
+                }
+                state.pendingOutboxCount = pendingCount;
+                updateOfflineBar();
+            } else {
+                let cipherBytes = note.approxBytes ?? null;
+                await withStatus("Saving...", async () => {
+                    const payload = sealContent(finalHtml, note);
+                    const cipher = encryptVerified(payload, fp);
+                    cipherBytes = utf8Encoder.encode(cipher).byteLength;
+                    await updateTextFile(note.id, cipher, nextMeta);
+                    await writeThroughUpsert(note.id, note.name, nextMeta, cipher);
+                    cancelDraftAutosave();
+                    lastDraftedKey = null;
+                    await purgeNoteDraft(note.id);
+                });
+                note.meta = nextMeta;
+                note.approxBytes = cipherBytes;
+                const listed = entries.find((x) => x.id === note.id);
+                if (listed) listed.meta = nextMeta;
+            }
+
+            if (!isSens) {
+                notePlainTextCache.set(note.id, htmlToPlainText(finalHtml));
+                if (state.ramNoteTexts) state.ramNoteTexts.set(note.id, finalHtml);
+            }
+
+            setSaving(false);
+            cleanup();
+            hideDraftRecoveryBanner();
+            displayNote(nextMeta, finalHtml);
+            savedContentHtml = finalHtml;
+            await snapshotContentHash();
+            if (current && current.id === note.id) {
+                current.meta = nextMeta;
+                current.baseContentHash = savedContentHash;
+            }
+            dirty = false;
+            disarmUnsavedGuards();
+            setEditMode(wasEdit);
+            refreshNoteToc();
+            if (wasQuickCopy && !wasEdit) {
+                openQuickCopyMode();
+            }
+            if (currentSortOrder === "modified") {
+                sortEntries();
+                rebuildSelect(note.name);
+            } else {
+                renderSidebar();
+            }
+            await flashStatus("Structured as Login Template", 1500);
+        } catch (err) {
+            console.error("Failed to convert note as login", err);
+            setSaving(false);
+            setError("Could not save the converted note. Please check your connection and try again.");
+        }
+    });
+
+    document.body.appendChild(dialog);
+    if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+    } else {
+        dialog.setAttribute("open", "");
+    }
+    const firstFocus = entriesListEl.querySelector(".lc-website") || entriesListEl.querySelector(".lc-label");
+    if (firstFocus) firstFocus.focus();
 }
 
 async function openRevisionsModal(note) {

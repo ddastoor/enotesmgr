@@ -86,21 +86,46 @@ console.log("\n=== 1. Manifest V3 Schema & Asset Integrity ===");
   }
   ok(!perms.includes("identity"), "permissions excludes 'identity' (zero-OAuth design)");
   ok(!perms.includes("<all_urls>"), "permissions excludes '<all_urls>'");
+
+  const hostPerms = Array.isArray(manifest.host_permissions)
+    ? manifest.host_permissions
+    : [];
   ok(
-    !("host_permissions" in manifest) || (manifest.host_permissions || []).length === 0,
-    "no broad mandatory host_permissions declared"
+    hostPerms.includes("https://*/*") &&
+      hostPerms.includes("http://127.0.0.1/*") &&
+      hostPerms.includes("http://localhost/*"),
+    "host_permissions declares https://*/*, http://127.0.0.1/*, and http://localhost/*"
+  );
+  ok(
+    !hostPerms.includes("<all_urls>") && !hostPerms.includes("http://*/*"),
+    "host_permissions excludes '<all_urls>' and broad plaintext http://*/*"
   );
 
   const optHosts = Array.isArray(manifest.optional_host_permissions)
     ? manifest.optional_host_permissions
     : [];
   ok(
-    optHosts.includes("https://*/*") && optHosts.includes("http://*/*"),
-    "optional_host_permissions declares https://*/* and http://*/*"
-  );
-  ok(
     !optHosts.includes("<all_urls>"),
     "optional_host_permissions excludes '<all_urls>'"
+  );
+
+  const contentScripts = Array.isArray(manifest.content_scripts)
+    ? manifest.content_scripts
+    : [];
+  const vaultBridgeCs = contentScripts.find((cs) => cs.js?.includes("content/vault-bridge.js"));
+  const inlineSuggestCs = contentScripts.find((cs) => cs.js?.includes("content/inline-suggest.js"));
+  ok(
+    Boolean(vaultBridgeCs) &&
+      vaultBridgeCs.all_frames === false &&
+      vaultBridgeCs.run_at === "document_idle",
+    "content_scripts registers top-frame-only content/vault-bridge.js at document_idle"
+  );
+  ok(
+    Boolean(inlineSuggestCs) &&
+      inlineSuggestCs.all_frames === false &&
+      inlineSuggestCs.run_at === "document_idle" &&
+      !inlineSuggestCs.matches?.includes("<all_urls>"),
+    "content_scripts registers top-frame-only content/inline-suggest.js at document_idle without <all_urls>"
   );
 
   // Surface declarations
@@ -130,6 +155,7 @@ console.log("\n=== 1. Manifest V3 Schema & Asset Integrity ===");
     manifest.action?.default_popup,
     manifest.side_panel?.default_path,
     manifest.background?.service_worker,
+    ...contentScripts.flatMap((cs) => cs.js || []),
   ].filter(Boolean);
 
   for (const rel of new Set(manifestRefs)) {
@@ -142,6 +168,8 @@ console.log("\n=== 1. Manifest V3 Schema & Asset Integrity ===");
     "lib/domain.js",
     "lib/companion-ui.js",
     "content/autofill.js",
+    "content/vault-bridge.js",
+    "content/inline-suggest.js",
     "popup/popup.html",
     "popup/popup.js",
     "popup/popup.css",

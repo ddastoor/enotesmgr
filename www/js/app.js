@@ -2,13 +2,16 @@
 // Navigation is purely in-memory (single page app); we never change the URL so
 // the OAuth redirect/popup flow stays simple.
 
-import { state, resetState, DEFAULT_SETTINGS } from "./state.js";
+import { state, resetState, filePassword, DEFAULT_SETTINGS } from "./state.js";
 import { hideStatus, showAlert } from "./lib/dialogs.js";
 import {
     clearFileIdCache,
     setAuthRefreshHandler,
     getUserInfoWithToken,
+    downloadText,
+    listChildren,
 } from "./drive.js";
+import { decryptData } from "./crypto/crypto.js";
 import { requestAccessTokenWithHint } from "./lib/google.js";
 import { clearClipboardOnLogout } from "./lib/clipboard.js";
 import {
@@ -20,7 +23,15 @@ import {
     isTrustedVaultExpired,
     forgetDevice,
     clearEditDrafts,
+    readDecryptedManifest,
+    readCachedEntryCipher,
 } from "./lib/localVault.js";
+import { isSensitiveContent } from "./lib/sensitiveNote.js";
+import { computeTotp } from "./lib/totp.js";
+import {
+    initExtensionBridge,
+    notifyVaultLocked,
+} from "./lib/extensionBridge.js";
 
 import * as login from "./pages/login.js";
 import * as setup from "./pages/setup.js";
@@ -44,6 +55,7 @@ let currentPage = null;
 // Monotonic navigation/logout generation counters to drop stale async transitions.
 let navGen = 0;
 let logoutGen = 0;
+let logoutInFlightCount = 0;
 
 export function navigate(pageName, params = {}) {
     navGen++;
@@ -165,44 +177,53 @@ export async function logout(options = {}) {
     logoutGen++;
     const prevAccountKey = state.activeAccountKey;
 
-    stopSessionTimer();
+    // Immediately notify the companion extension and purge RAM match tokens
+    // synchronously BEFORE any async draft flush or key wipe so open autofill
+    // popups/sidepanels clear instantaneously.
+    logoutInFlightCount++;
+    try {
+        notifyVaultLocked();
+        stopSessionTimer();
 
-    const shouldPurgeDrafts = opts.purgeDrafts !== false && opts.flushDraftBeforeLock !== true;
-    if (shouldPurgeDrafts) {
-        if (isLocalVaultSupported()) {
-            await clearEditDrafts(prevAccountKey).catch((e) =>
-                console.error("Failed to clear edit drafts on logout", e)
-            );
+        const shouldPurgeDrafts = opts.purgeDrafts !== false && opts.flushDraftBeforeLock !== true;
+        if (shouldPurgeDrafts) {
+            if (isLocalVaultSupported()) {
+                await clearEditDrafts(prevAccountKey).catch((e) =>
+                    console.error("Failed to clear edit drafts on logout", e)
+                );
+            }
+        } else if (opts.flushDraftBeforeLock === true && typeof beforeAutoLockHandler === "function") {
+            try {
+                await Promise.resolve(beforeAutoLockHandler());
+            } catch (e) {
+                console.error("Failed to flush unsaved draft before auto-lock", e);
+            }
         }
-    } else if (opts.flushDraftBeforeLock === true && typeof beforeAutoLockHandler === "function") {
-        try {
-            await Promise.resolve(beforeAutoLockHandler());
-        } catch (e) {
-            console.error("Failed to flush unsaved draft before auto-lock", e);
+
+        // Best-effort clipboard wipe if a secret countdown is active.
+        clearClipboardOnLogout().catch(() => {});
+
+        // Tear down the active page first (before clearing state) so guards such as
+        // beforeunload/popstate are always removed and inactivity auto-logout is never blocked.
+        const prevPage = currentPage;
+        currentPage = null;
+        if (prevPage && prevPage.teardown) {
+            try {
+                prevPage.teardown();
+            } catch (e) {
+                console.error("Page teardown error during logout", e);
+            }
         }
+
+        removePrivacyCurtain();
+        resetState();
+        state.entries = [];
+        applyNoteFontSize();
+        delete document.documentElement.dataset.shoulderSurfing;
+        clearFileIdCache();
+    } finally {
+        logoutInFlightCount = Math.max(0, logoutInFlightCount - 1);
     }
-
-    // Best-effort clipboard wipe if a secret countdown is active.
-    clearClipboardOnLogout().catch(() => {});
-
-    // Tear down the active page first (before clearing state) so guards such as
-    // beforeunload/popstate are always removed and inactivity auto-logout is never blocked.
-    const prevPage = currentPage;
-    currentPage = null;
-    if (prevPage && prevPage.teardown) {
-        try {
-            prevPage.teardown();
-        } catch (e) {
-            console.error("Page teardown error during logout", e);
-        }
-    }
-
-    removePrivacyCurtain();
-    resetState();
-    state.entries = [];
-    applyNoteFontSize();
-    delete document.documentElement.dataset.shoulderSurfing;
-    clearFileIdCache();
     // Wipe any printable emergency recovery sheet from document.body immediately on logout.
     const printSheet = document.getElementById("print-recovery-sheet");
     if (printSheet) printSheet.remove();
@@ -646,6 +667,244 @@ function captureHashIntent({ dispatchIfMain = false } = {}) {
     return intent;
 }
 
+// ---- Live Chrome Companion Extension Bridge (Wave 8) ------------------------
+
+const LEGACY_META_BEGIN = "[metadata begin]";
+const LEGACY_META_END = "[metadata end]";
+const BRIDGE_ONLINE_FETCH_MAX_ENTRIES = 150;
+
+function stripLegacyMetaHeader(text) {
+    if (typeof text !== "string") return "";
+    const b = text.indexOf(LEGACY_META_BEGIN);
+    const e = text.indexOf(LEGACY_META_END);
+    if (b === -1 || e === -1 || e < b) return text;
+    let rest = text.slice(e + LEGACY_META_END.length);
+    if (rest.startsWith("\r\n")) rest = rest.slice(2);
+    else if (rest.startsWith("\n")) rest = rest.slice(1);
+    return rest;
+}
+
+function isBinaryEntryMeta(meta) {
+    return Boolean(meta && meta.FileType && meta.FileType !== "richtext");
+}
+
+function isMarkedSensitiveMeta(meta) {
+    return Boolean(meta && meta.Sensitive === "yes");
+}
+
+async function collectVaultNotesForBridge() {
+    const myLogoutGen = logoutGen;
+    const fp = filePassword();
+    if (!fp || logoutInFlightCount > 0) return [];
+
+    const isStillUnlocked = () =>
+        myLogoutGen === logoutGen &&
+        logoutInFlightCount === 0 &&
+        Boolean(filePassword());
+
+    const unlockedSens =
+        typeof main.getUnlockedSensitiveNoteForBridge === "function"
+            ? main.getUnlockedSensitiveNoteForBridge()
+            : null;
+
+    let entryList = Array.isArray(state.entries) && state.entries.length > 0
+        ? state.entries.slice()
+        : [];
+
+    if (entryList.length === 0) {
+        try {
+            if (state.mode === "offline" && isLocalVaultSupported()) {
+                const manifest = await readDecryptedManifest(fp, state.activeAccountKey);
+                if (!isStillUnlocked()) return [];
+                if (manifest && Array.isArray(manifest.entries)) {
+                    entryList = manifest.entries.map((f) => ({
+                        id: f.id,
+                        name: f.name,
+                        meta: f.appProperties || null,
+                        appProperties: f.appProperties || null,
+                        cached: f.cached !== false,
+                        localKey: f.localKey || null,
+                    }));
+                }
+            } else if (state.mode === "online" && state.folders && state.folders.entries) {
+                const files = await listChildren(state.folders.entries);
+                if (!isStillUnlocked()) return [];
+                entryList = files.map((f) => ({
+                    id: f.id,
+                    name: f.name,
+                    meta: f.appProperties || null,
+                }));
+            }
+        } catch (_) {
+            /* best-effort fallback when entries are not yet loaded */
+        }
+    }
+
+    if (!isStillUnlocked()) return [];
+
+    const trashedObj =
+        state.settingsJson &&
+        state.settingsJson.trashed_notes &&
+        typeof state.settingsJson.trashed_notes === "object"
+            ? state.settingsJson.trashed_notes
+            : null;
+
+    const activeEntries = entryList.filter(
+        (e) => e && e.id && !(trashedObj && Object.prototype.hasOwnProperty.call(trashedObj, e.id))
+    );
+    const allowOnlineFetch =
+        state.mode === "online" && activeEntries.length <= BRIDGE_ONLINE_FETCH_MAX_ENTRIES;
+
+    const results = [];
+    const seenIds = new Set();
+
+    for (const e of activeEntries) {
+        if (!isStillUnlocked()) return [];
+        const meta = e.meta || e.appProperties || null;
+
+        // Skip binary / non-richtext notes completely.
+        if (isBinaryEntryMeta(meta)) continue;
+
+        // Sensitive Notes: ONLY expose if currently unlocked in RAM; NEVER decrypt locked ones.
+        if (isMarkedSensitiveMeta(meta)) {
+            if (unlockedSens && unlockedSens.id === e.id && typeof unlockedSens.html === "string") {
+                results.push({
+                    id: e.id,
+                    name: e.name || unlockedSens.name || "",
+                    html: unlockedSens.html,
+                    isSensitive: true,
+                    isUnlocked: true,
+                });
+                seenIds.add(e.id);
+            }
+            continue;
+        }
+
+        // 1. Check in-RAM decrypted cache first.
+        if (state.ramNoteTexts && state.ramNoteTexts.has(e.id)) {
+            const cachedHtml = state.ramNoteTexts.get(e.id);
+            if (
+                typeof cachedHtml === "string" &&
+                !isSensitiveContent(cachedHtml) &&
+                !cachedHtml.trimStart().startsWith("data:")
+            ) {
+                results.push({
+                    id: e.id,
+                    name: e.name || "",
+                    html: cachedHtml,
+                    isSensitive: false,
+                    isUnlocked: true,
+                });
+                seenIds.add(e.id);
+            }
+            continue;
+        }
+
+        // 2. Check encrypted IndexedDB local cache if available.
+        if (e.cached !== false && e.localKey && isLocalVaultSupported()) {
+            try {
+                const cipher = await readCachedEntryCipher(e.localKey, state.activeAccountKey);
+                if (!isStillUnlocked()) return [];
+                if (typeof cipher === "string") {
+                    const stored = decryptData(cipher, fp);
+                    if (!isSensitiveContent(stored)) {
+                        const content = meta && meta.FileType ? stored : stripLegacyMetaHeader(stored);
+                        if (!content.trimStart().startsWith("data:")) {
+                            if (state.ramNoteTexts) state.ramNoteTexts.set(e.id, content);
+                            results.push({
+                                id: e.id,
+                                name: e.name || "",
+                                html: content,
+                                isSensitive: false,
+                                isUnlocked: true,
+                            });
+                            seenIds.add(e.id);
+                        }
+                    }
+                    continue;
+                }
+            } catch (_) {
+                /* fall through or skip gracefully */
+            }
+        }
+
+        // 3. Online fetch for normal text notes (capped at 150 entries to stay fast).
+        if (allowOnlineFetch) {
+            try {
+                const cipher = await downloadText(e.id);
+                if (!isStillUnlocked()) return [];
+                if (typeof cipher === "string") {
+                    const stored = decryptData(cipher, fp);
+                    if (!isSensitiveContent(stored)) {
+                        const content = meta && meta.FileType ? stored : stripLegacyMetaHeader(stored);
+                        if (!content.trimStart().startsWith("data:")) {
+                            if (state.ramNoteTexts) state.ramNoteTexts.set(e.id, content);
+                            results.push({
+                                id: e.id,
+                                name: e.name || "",
+                                html: content,
+                                isSensitive: false,
+                                isUnlocked: true,
+                            });
+                            seenIds.add(e.id);
+                        }
+                    }
+                }
+            } catch (_) {
+                /* skip individual Drive fetch failures gracefully */
+            }
+        }
+    }
+
+    if (
+        isStillUnlocked() &&
+        unlockedSens &&
+        unlockedSens.id &&
+        !seenIds.has(unlockedSens.id) &&
+        typeof unlockedSens.html === "string"
+    ) {
+        results.push({
+            id: unlockedSens.id,
+            name: unlockedSens.name || "",
+            html: unlockedSens.html,
+            isSensitive: true,
+            isUnlocked: true,
+        });
+    }
+
+    return isStillUnlocked() ? results : [];
+}
+
+function startExtensionBridge() {
+    initExtensionBridge({
+        isUnlocked: () =>
+            logoutInFlightCount === 0 &&
+            Boolean(filePassword() && (state.mode === "online" || state.mode === "offline")),
+        isBridgeDisabled: () => state.settingsJson?.extension_bridge_disabled === true,
+        getVaultNotes: collectVaultNotesForBridge,
+        computeLiveTotp: async (totpSpec) => {
+            if (!totpSpec || typeof totpSpec.secret !== "string" || !totpSpec.secret) return "";
+            return computeTotp(totpSpec.secret, {
+                period: totpSpec.period,
+                digits: totpSpec.digits,
+                algorithm: totpSpec.algorithm,
+            });
+        },
+        onBridgeDetected: () => {
+            const badge = document.getElementById("set-ext-bridge-status");
+            if (badge) {
+                badge.textContent = "Connected";
+                badge.classList.add("is-connected");
+            }
+            try {
+                window.dispatchEvent(new CustomEvent("enotesmgr:bridge-detected", { detail: { detected: true } }));
+            } catch (_) {
+                /* ignore if CustomEvent unavailable */
+            }
+        },
+    });
+}
+
 // ---- Boot -------------------------------------------------------------------
 
 // Refuse to run inside another site's frame (clickjacking: a hostile page could
@@ -661,6 +920,7 @@ function isFramed() {
 }
 
 async function boot() {
+    startExtensionBridge();
     captureHashIntent({ dispatchIfMain: false });
     window.addEventListener("hashchange", () => {
         captureHashIntent({ dispatchIfMain: true });

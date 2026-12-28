@@ -64,6 +64,7 @@ import {
     formatSafeSyncError,
     cacheUpdatedSettings,
     cacheUpdatedConfig,
+    cacheUpsertedNote,
     cacheDeletedNote,
     deleteEditDraft,
     resolveTtlDays,
@@ -104,8 +105,11 @@ import {
     formatCombinedEntriesAsNoteHtml,
 } from "../lib/csvImport.js";
 import { isSensitiveContent } from "../lib/sensitiveNote.js";
+import { sanitizeHtml } from "../lib/sanitize.js";
 import { runLocalPasswordAudit, runHibpBreachCheck } from "../lib/breachAudit.js";
 import { findDuplicateLoginClusters } from "../lib/duplicateAudit.js";
+import { buildLoginConversionPlan, isAlreadyStructuredLogin } from "../lib/loginParser.js";
+import { notifyVaultLocked, isExtensionDetected } from "../lib/extensionBridge.js";
 import { computeLineDiff, htmlToDiffLines } from "../lib/diff.js";
 import { normalizeCustomTemplates } from "../lib/templates.js";
 import { reconnectOfflineSession } from "../lib/reconnect.js";
@@ -129,6 +133,8 @@ let loadGeneration = 0;
 let lastAuditCandidates = [];
 let lastDuplicateAuditState = null;
 let activeDupDiffClose = null;
+let activeBatchConvertClose = null;
+let bridgeDetectedHandler = null;
 
 function hasOpenOverlay() {
     return Boolean(document.querySelector("#overlay-root > .modal-backdrop, #overlay-root > .drawer-backdrop, dialog[open]"));
@@ -452,9 +458,11 @@ export function render(container) {
                         <button id="btn-audit-passwords" type="button" class="btn btn-tonal">Audit Passwords (Local)</button>
                         <button id="btn-audit-hibp" type="button" class="btn btn-tonal">Check Breaches (HIBP)</button>
                         <button id="btn-audit-duplicates" type="button" class="btn btn-secondary">Find Duplicate Notes</button>
+                        <button id="btn-batch-convert-logins" type="button" class="btn btn-secondary">Scan &amp; Convert Login Notes</button>
                     </div>
                     <div id="audit-results" class="audit-results" hidden></div>
                     <div id="set-dup-audit-results" class="dup-audit-results" hidden></div>
+                    <div id="set-batch-convert-status" class="batch-convert-status" role="status" aria-live="polite" hidden></div>
                 </div>
 
                 <div id="set-error" class="inline-error"></div>
@@ -520,6 +528,8 @@ export function render(container) {
         backupRestoreInput: container.querySelector("#backup-restore-input"),
         csvImportBtn: container.querySelector("#btn-csv-import"),
         csvImportInput: container.querySelector("#csv-import-input"),
+        extBridgeStatus: container.querySelector("#set-ext-bridge-status"),
+        extBridgeEnabledCheckbox: container.querySelector("#set-ext-bridge-enabled"),
         hygieneRecovery: container.querySelector("#hygiene-recovery"),
         hygieneTotp: container.querySelector("#hygiene-totp"),
         hygieneOffline: container.querySelector("#hygiene-offline"),
@@ -527,8 +537,10 @@ export function render(container) {
         auditPasswordsBtn: container.querySelector("#btn-audit-passwords"),
         auditHibpBtn: container.querySelector("#btn-audit-hibp"),
         auditDuplicatesBtn: container.querySelector("#btn-audit-duplicates"),
+        batchConvertLoginsBtn: container.querySelector("#btn-batch-convert-logins"),
         auditResults: container.querySelector("#audit-results"),
         dupAuditResults: container.querySelector("#set-dup-audit-results"),
+        batchConvertStatus: container.querySelector("#set-batch-convert-status"),
         saveBtn: container.querySelector("#set-save"),
         cancelBtn: container.querySelector("#set-cancel"),
         err: container.querySelector("#set-error"),
@@ -1105,6 +1117,19 @@ export function render(container) {
     refs.auditDuplicatesBtn.addEventListener("click", () =>
         onRunDuplicateAudit(refs, { selectiveState, renderSelectivePicker, renderScratchpadSelect })
     );
+    if (refs.batchConvertLoginsBtn) {
+        refs.batchConvertLoginsBtn.addEventListener("click", () =>
+            onRunBatchLoginConvert(refs, { selectiveState, renderSelectivePicker, renderScratchpadSelect })
+        );
+    }
+
+    bridgeDetectedHandler = () => {
+        if (refs.extBridgeStatus && refs.extBridgeStatus.isConnected) {
+            refs.extBridgeStatus.textContent = "Connected";
+            refs.extBridgeStatus.classList.add("is-connected");
+        }
+    };
+    window.addEventListener("enotesmgr:bridge-detected", bridgeDetectedHandler);
 
     // Escape dismisses the settings page, same as pressing Cancel (unless a modal is open).
     escHandler = (e) => {
@@ -1120,6 +1145,14 @@ export function teardown() {
     if (activeDupDiffClose) {
         try { activeDupDiffClose(); } catch (_) {}
         activeDupDiffClose = null;
+    }
+    if (activeBatchConvertClose) {
+        try { activeBatchConvertClose(); } catch (_) {}
+        activeBatchConvertClose = null;
+    }
+    if (bridgeDetectedHandler) {
+        window.removeEventListener("enotesmgr:bridge-detected", bridgeDetectedHandler);
+        bridgeDetectedHandler = null;
     }
     if (escHandler) {
         document.removeEventListener("keydown", escHandler);
@@ -1187,6 +1220,9 @@ function populateFieldsFromSettings(refs, settingsObj, selectiveState) {
     refs.offlineOutboxCheckbox.checked = cur.offline_edit_outbox === true;
     refs.maxFailedAttemptsSelect.value = String(resolveMaxFailedAttempts(cur));
     refs.requireOverrideNewDeviceCheckbox.checked = cur.require_override_on_new_device === true;
+    if (refs.extBridgeEnabledCheckbox) {
+        refs.extBridgeEnabledCheckbox.checked = cur.extension_bridge_disabled !== true;
+    }
 }
 
 async function loadSettings(
@@ -1236,7 +1272,9 @@ async function loadSettings(
         refs.backupExportBtn,
         refs.backupRestoreBtn,
         refs.csvImportBtn,
+        refs.extBridgeEnabledCheckbox,
         refs.auditHibpBtn,
+        refs.batchConvertLoginsBtn,
     ];
 
     // Disable online controls synchronously BEFORE any await (offline stays disabled;
@@ -1327,6 +1365,9 @@ async function onSave(refs, wave5State, selectiveState) {
         refs.requireOverrideNewDeviceCheckbox.checked &&
         (!wave5State || wave5State.hasOverrideKey)
     );
+    const extBridgeEnabled = refs.extBridgeEnabledCheckbox
+        ? Boolean(refs.extBridgeEnabledCheckbox.checked)
+        : true;
 
     const prevSettings = state.settingsJson || {};
     const prevMaxMb = resolveMaxOfflineFileMb(prevSettings);
@@ -1462,6 +1503,13 @@ async function onSave(refs, wave5State, selectiveState) {
         delete nextSettings.require_override_on_new_device;
     }
 
+    // Wave 8: Chrome Companion Bridge Kill Switch — omit key when enabled (default) for 0-byte settings.json parity.
+    if (extBridgeEnabled) {
+        delete nextSettings.extension_bridge_disabled;
+    } else {
+        nextSettings.extension_bridge_disabled = true;
+    }
+
     if (
         !nextSettings.note_expiries ||
         typeof nextSettings.note_expiries !== "object" ||
@@ -1509,6 +1557,9 @@ async function onSave(refs, wave5State, selectiveState) {
         // Commit in-memory state ONLY after Drive write succeeds.
         state.settingsJson = nextSettings;
         state.offlineOutboxEnabled = Boolean(nextSettings.offline_edit_outbox);
+        if (nextSettings.extension_bridge_disabled === true) {
+            notifyVaultLocked();
+        }
         applyTheme();
         applyNoteFontSize();
         if (state.trustedDevice && isLocalVaultSupported()) {
@@ -4081,10 +4132,106 @@ function buildCompanionSection(section) {
     codePreview.id = "bookmarklet-code-preview";
     codePreview.className = "bookmarklet-code-preview";
 
-    const extNote = document.createElement("p");
-    extNote.className = "settings-hint";
-    extNote.textContent =
-        "Desktop Chrome companion: for 1-click PC login lookup and form fill, open chrome://extensions, enable Developer mode, and click Load unpacked on the chrome-extension/ folder.";
+    // Wave 8: Desktop Chrome Companion Extension card (1-click ZIP download, 5-step PC guide, live status & kill switch)
+    const extBox = document.createElement("div");
+    extBox.className = "ext-companion-box";
+
+    const extHeader = document.createElement("div");
+    extHeader.className = "ext-companion-header";
+
+    const extTitle = document.createElement("h3");
+    extTitle.className = "ext-companion-title";
+    extTitle.textContent = "Desktop Chrome Companion Extension (PC)";
+
+    const bridgeStatus = document.createElement("span");
+    bridgeStatus.id = "set-ext-bridge-status";
+    bridgeStatus.className = "ext-bridge-status" + (isExtensionDetected() ? " is-connected" : "");
+    bridgeStatus.setAttribute("role", "status");
+    bridgeStatus.setAttribute("aria-live", "polite");
+    bridgeStatus.textContent = isExtensionDetected() ? "Connected" : "Not detected in this tab";
+
+    extHeader.append(extTitle, bridgeStatus);
+
+    const extIntro = document.createElement("p");
+    extIntro.className = "settings-hint";
+    extIntro.textContent =
+        "Install the local Manifest V3 Chrome extension for live domain-matched login autofill and 6-digit 2FA codes straight from your unlocked eNotesMgr tab (zero secrets stored in extension storage).";
+
+    const downloadRow = document.createElement("div");
+    downloadRow.className = "ext-download-row";
+
+    const downloadLink = document.createElement("a");
+    downloadLink.id = "btn-download-ext-zip";
+    downloadLink.className = "btn btn-primary btn-sm";
+    downloadLink.href = "./downloads/eNotesMgr-Companion-Chrome.zip";
+    downloadLink.download = "eNotesMgr-Companion-Chrome.zip";
+    downloadLink.textContent = "Download Chrome Extension (.zip)";
+
+    downloadRow.appendChild(downloadLink);
+
+    const stepsList = document.createElement("ol");
+    stepsList.id = "set-ext-install-steps";
+    stepsList.className = "ext-install-steps";
+
+    const addStep = (parts) => {
+        const li = document.createElement("li");
+        for (const p of parts) {
+            if (typeof p === "string") {
+                li.appendChild(document.createTextNode(p));
+            } else if (p && p.code) {
+                const c = document.createElement("code");
+                c.textContent = p.code;
+                li.appendChild(c);
+            } else if (p && p.strong) {
+                const s = document.createElement("strong");
+                s.textContent = p.strong;
+                li.appendChild(s);
+            }
+        }
+        stepsList.appendChild(li);
+    };
+
+    addStep([
+        "Download ",
+        { code: "eNotesMgr-Companion-Chrome.zip" },
+        " above and unzip it to a permanent folder on your PC.",
+    ]);
+    addStep([
+        "Open ",
+        { code: "chrome://extensions" },
+        " in Google Chrome (or another Chromium browser).",
+    ]);
+    addStep([
+        "Turn on ",
+        { strong: "Developer mode" },
+        " using the toggle in the top-right corner.",
+    ]);
+    addStep([
+        "Click ",
+        { strong: "Load unpacked" },
+        " and select the extracted ",
+        { code: "eNotesMgr-Companion" },
+        " folder.",
+    ]);
+    addStep([
+        "Pin the eNotesMgr Companion icon (or press ",
+        { code: "Alt+Shift+E" },
+        " on any login page) and keep this eNotesMgr tab unlocked.",
+    ]);
+
+    const bridgeToggleLabel = document.createElement("label");
+    bridgeToggleLabel.className = "checkbox-row ext-bridge-toggle-row";
+
+    const bridgeToggleCb = document.createElement("input");
+    bridgeToggleCb.id = "set-ext-bridge-enabled";
+    bridgeToggleCb.type = "checkbox";
+    bridgeToggleCb.checked = state.settingsJson?.extension_bridge_disabled !== true;
+
+    const bridgeToggleText = document.createElement("span");
+    bridgeToggleText.textContent = "Allow Chrome Companion Extension live autofill bridge";
+
+    bridgeToggleLabel.append(bridgeToggleCb, bridgeToggleText);
+    extBox.append(extHeader, extIntro, downloadRow, stepsList, bridgeToggleLabel);
 
     let currentCode = "";
     const refreshCode = () => {
@@ -4116,7 +4263,690 @@ function buildCompanionSection(section) {
         }
     });
 
-    section.append(heading, intro, urlRow, actionsRow, codePreview, extNote);
+    section.append(heading, intro, urlRow, actionsRow, codePreview, extBox);
 }
+
+// --- Phase 3 Wave 8: Batch "Scan & Convert Login Notes" Wizard ---------------
+
+function describeBatchPreservedBlock(blockHtml) {
+    if (typeof blockHtml !== "string" || !blockHtml.trim()) return "";
+    const doc = new DOMParser().parseFromString(blockHtml, "text/html");
+    const body = doc && doc.body;
+    if (!body) return "";
+    const imgCount = body.querySelectorAll("img").length;
+    const audioCount = body.querySelectorAll("audio").length;
+    const text = (body.textContent || "").replace(/\s+/g, " ").trim();
+    const parts = [];
+    if (text) parts.push(text);
+    if (imgCount > 0) parts.push(imgCount === 1 ? "[Embedded image]" : `[${imgCount} embedded images]`);
+    if (audioCount > 0) parts.push(audioCount === 1 ? "[Embedded audio]" : `[${audioCount} embedded audio clips]`);
+    return parts.join(" ");
+}
+
+function buildBatchLoginCopyName(baseName, usedNamesLower) {
+    const cleanBase = String(baseName || "Untitled").trim() || "Untitled";
+    let candidate = `${cleanBase} (Login)`;
+    if (!usedNamesLower.has(candidate.toLowerCase())) {
+        usedNamesLower.add(candidate.toLowerCase());
+        return candidate;
+    }
+    let idx = 2;
+    while (usedNamesLower.has(`${cleanBase} (Login ${idx})`.toLowerCase())) {
+        idx++;
+    }
+    candidate = `${cleanBase} (Login ${idx})`;
+    usedNamesLower.add(candidate.toLowerCase());
+    return candidate;
+}
+
+function createBatchLoginCard(entry, index, onRemove) {
+    const card = document.createElement("div");
+    card.className = "lc-entry-card";
+
+    const header = document.createElement("div");
+    header.className = "lc-entry-header";
+
+    const title = document.createElement("span");
+    title.className = "lc-entry-title";
+    title.textContent = `Login #${index + 1}`;
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn btn-tonal btn-xs lc-remove-entry";
+    removeBtn.textContent = "Remove";
+    removeBtn.addEventListener("click", () => {
+        if (typeof onRemove === "function") onRemove(card);
+    });
+
+    header.append(title, removeBtn);
+
+    const grid = document.createElement("div");
+    grid.className = "lc-field-grid";
+
+    const makeField = (labelText, clsName, value, placeholder, opts = {}) => {
+        const wrap = document.createElement("div");
+        wrap.className = "lc-field" + (opts.full ? " lc-field-full" : "");
+        const lbl = document.createElement("label");
+        lbl.textContent = labelText;
+        const input = document.createElement("input");
+        input.type = opts.type || "text";
+        input.className = `text-input ${clsName}`;
+        input.autocomplete = opts.autocomplete || "off";
+        input.spellcheck = false;
+        input.placeholder = placeholder;
+        input.value = typeof value === "string" ? value : "";
+        if (opts.autofocus) input.setAttribute("autofocus", "");
+        wrap.append(lbl, input);
+        return { wrap, input };
+    };
+
+    const labelField = makeField("Label", "lc-label", entry?.label || "", "e.g. Personal, Work");
+    const websiteField = makeField("Website", "lc-website", entry?.website || "", "https://example.com", {
+        autofocus: index === 0,
+    });
+    const usernameField = makeField("Username / Email", "lc-username", entry?.username || "", "Username or email");
+
+    const pwWrap = document.createElement("div");
+    pwWrap.className = "lc-field";
+    const pwLabel = document.createElement("label");
+    pwLabel.textContent = "Password";
+    const pwInputRow = document.createElement("div");
+    pwInputRow.className = "lc-pw-wrap";
+    const pwInput = document.createElement("input");
+    pwInput.type = "password";
+    pwInput.className = "text-input lc-password";
+    pwInput.autocomplete = "new-password";
+    pwInput.spellcheck = false;
+    pwInput.placeholder = "Password";
+    pwInput.value = typeof entry?.password === "string" ? entry.password : "";
+    const pwToggle = document.createElement("button");
+    pwToggle.type = "button";
+    pwToggle.className = "btn btn-tonal btn-sm lc-pw-toggle";
+    pwToggle.textContent = "\u{1F441}";
+    pwToggle.setAttribute("aria-label", "Show password");
+    pwToggle.setAttribute("aria-pressed", "false");
+    pwToggle.addEventListener("click", () => {
+        const show = pwInput.type === "password";
+        pwInput.type = show ? "text" : "password";
+        pwToggle.setAttribute("aria-pressed", String(show));
+        pwToggle.setAttribute("aria-label", show ? "Hide password" : "Show password");
+    });
+    pwInputRow.append(pwInput, pwToggle);
+    pwWrap.append(pwLabel, pwInputRow);
+
+    const totpField = makeField(
+        "2FA / TOTP (optional)",
+        "lc-totp",
+        entry?.totpRaw || entry?.totpSpec?.raw || entry?.totpSpec?.secret || "",
+        "Base32 secret or otpauth://totp/...",
+        { full: true }
+    );
+
+    grid.append(labelField.wrap, websiteField.wrap, usernameField.wrap, pwWrap, totpField.wrap);
+    card.append(header, grid);
+    return card;
+}
+
+function collectBatchEditedEntries(entriesListEl) {
+    return Array.from(entriesListEl.querySelectorAll(".lc-entry-card")).map((cardEl) => ({
+        label: (cardEl.querySelector(".lc-label")?.value || "").trim(),
+        website: (cardEl.querySelector(".lc-website")?.value || "").trim(),
+        username: (cardEl.querySelector(".lc-username")?.value || "").trim(),
+        password: (cardEl.querySelector(".lc-password")?.value || "").trim(),
+        totpRaw: (cardEl.querySelector(".lc-totp")?.value || "").trim(),
+    }));
+}
+
+async function scanNotesForBatchLoginConversion() {
+    const fp = filePassword();
+    if (!fp || state.mode === "offline" || !state.folders || !state.folders.entries) {
+        return { candidates: [], skippedSensitive: 0, allNamesLower: new Set() };
+    }
+
+    const trashedObj =
+        state.settingsJson &&
+        state.settingsJson.trashed_notes &&
+        typeof state.settingsJson.trashed_notes === "object"
+            ? state.settingsJson.trashed_notes
+            : null;
+
+    // Optional lookup of localKey for fast cached decryption before Drive download.
+    const localKeyById = new Map();
+    if (state.trustedDevice && isLocalVaultSupported()) {
+        try {
+            const manifest = await readDecryptedManifest(fp, state.activeAccountKey);
+            if (manifest && Array.isArray(manifest.entries)) {
+                for (const m of manifest.entries) {
+                    if (m && m.id && m.cached !== false && m.localKey) {
+                        localKeyById.set(m.id, m.localKey);
+                    }
+                }
+            }
+        } catch (_) {
+            /* fall back to Drive download */
+        }
+    }
+
+    const driveFiles = await listChildren(state.folders.entries);
+    const allNamesLower = new Set(
+        driveFiles
+            .map((f) => (typeof f?.name === "string" ? f.name.trim().toLowerCase() : ""))
+            .filter(Boolean)
+    );
+
+    const candidates = [];
+    let skippedSensitive = 0;
+
+    for (const f of driveFiles) {
+        if (!f || !f.id) continue;
+        if (trashedObj && Object.prototype.hasOwnProperty.call(trashedObj, f.id)) continue;
+
+        const props = f.appProperties || {};
+        if (props.Sensitive === "yes") {
+            skippedSensitive++;
+            continue;
+        }
+        if (props.FileType && props.FileType !== "richtext") {
+            continue;
+        }
+
+        let html = null;
+        if (state.ramNoteTexts && state.ramNoteTexts.has(f.id)) {
+            const cached = state.ramNoteTexts.get(f.id);
+            if (typeof cached === "string") {
+                if (isSensitiveContent(cached)) {
+                    skippedSensitive++;
+                    continue;
+                }
+                html = cached;
+            }
+        }
+
+        if (html === null && localKeyById.has(f.id)) {
+            try {
+                const cipher = await readCachedEntryCipher(localKeyById.get(f.id), state.activeAccountKey);
+                if (typeof cipher === "string") {
+                    const stored = decryptData(cipher, fp);
+                    if (isSensitiveContent(stored)) {
+                        skippedSensitive++;
+                        continue;
+                    }
+                    const content = props.FileType ? stored : stripLegacyMetaHeader(stored);
+                    if (!content.trimStart().startsWith("data:")) {
+                        html = content;
+                        if (state.ramNoteTexts) state.ramNoteTexts.set(f.id, content);
+                    }
+                }
+            } catch (_) {
+                /* fall back to Drive download */
+            }
+        }
+
+        if (html === null) {
+            try {
+                const cipher = await downloadText(f.id);
+                const stored = decryptData(cipher, fp);
+                if (isSensitiveContent(stored)) {
+                    skippedSensitive++;
+                    continue;
+                }
+                const content = props.FileType ? stored : stripLegacyMetaHeader(stored);
+                if (content.trimStart().startsWith("data:")) continue;
+                html = content;
+                if (state.ramNoteTexts) state.ramNoteTexts.set(f.id, content);
+            } catch (_) {
+                continue;
+            }
+        }
+
+        if (!html || html.trimStart().startsWith("data:")) continue;
+        if (isAlreadyStructuredLogin(html)) continue;
+
+        const plan = buildLoginConversionPlan(html, f.name || "Untitled");
+        if (!plan.hasCredentials || !plan.canConvert) continue;
+
+        candidates.push({
+            id: f.id,
+            name: f.name || "Untitled",
+            meta: props,
+            html,
+            plan,
+        });
+    }
+
+    return { candidates, skippedSensitive, allNamesLower };
+}
+
+function formatBatchSummary(stats, skippedSensitive) {
+    const parts = [
+        `Converted ${stats.converted} note${stats.converted === 1 ? "" : "s"}`,
+        `saved ${stats.copies} ${stats.copies === 1 ? "copy" : "copies"}`,
+        `skipped ${stats.skipped}`,
+    ];
+    let msg = `${parts.join(", ")}.`;
+    if (skippedSensitive > 0) {
+        msg += ` (${skippedSensitive} locked sensitive note${skippedSensitive === 1 ? "" : "s"} left untouched.)`;
+    }
+    return msg;
+}
+
+function openBatchConvertWizardModal({ candidates, skippedSensitive, allNamesLower, refs, hooks }) {
+    if (activeBatchConvertClose) {
+        try { activeBatchConvertClose(); } catch (_) {}
+        activeBatchConvertClose = null;
+    }
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "batch-convert-modal";
+    dialog.className = "modal-dialog login-convert-dialog";
+    dialog.setAttribute("aria-labelledby", "bc-title");
+
+    const card = document.createElement("div");
+    card.className = "native-modal-card";
+
+    const titleEl = document.createElement("h1");
+    titleEl.id = "bc-title";
+    titleEl.className = "modal-title";
+    titleEl.textContent = "Scan & Convert Login Notes";
+
+    const progressEl = document.createElement("span");
+    progressEl.id = "bc-progress";
+    progressEl.className = "bc-progress";
+
+    card.append(titleEl, progressEl);
+
+    if (skippedSensitive > 0) {
+        const sensNote = document.createElement("p");
+        sensNote.className = "muted small";
+        sensNote.textContent = `Skipped ${skippedSensitive} locked sensitive note${skippedSensitive === 1 ? "" : "s"} (never decrypted silently).`;
+        card.appendChild(sensNote);
+    }
+
+    const entriesListEl = document.createElement("div");
+    entriesListEl.className = "lc-entries-list";
+    card.appendChild(entriesListEl);
+
+    const addRow = document.createElement("div");
+    addRow.className = "lc-add-row";
+    const addEntryBtn = document.createElement("button");
+    addEntryBtn.id = "btn-bc-add-entry";
+    addEntryBtn.type = "button";
+    addEntryBtn.className = "btn btn-tonal btn-sm";
+    addEntryBtn.textContent = "+ Add another login";
+    addRow.appendChild(addEntryBtn);
+    card.appendChild(addRow);
+
+    const notesWrap = document.createElement("div");
+    notesWrap.className = "lc-notes-preview-wrap";
+    const notesLabel = document.createElement("div");
+    notesLabel.className = "lc-notes-preview-label";
+    const notesPreview = document.createElement("div");
+    notesPreview.id = "bc-notes-preview";
+    notesPreview.className = "lc-notes-preview";
+    notesWrap.append(notesLabel, notesPreview);
+    card.appendChild(notesWrap);
+
+    const errorEl = document.createElement("p");
+    errorEl.id = "bc-error";
+    errorEl.className = "error-msg inline-error";
+    errorEl.setAttribute("role", "alert");
+    errorEl.hidden = true;
+    card.appendChild(errorEl);
+
+    const actions = document.createElement("div");
+    actions.className = "modal-actions bc-actions-row";
+
+    const doneBtn = document.createElement("button");
+    doneBtn.id = "btn-bc-done";
+    doneBtn.type = "button";
+    doneBtn.className = "btn btn-tonal";
+    doneBtn.textContent = "Close / Done";
+
+    const skipBtn = document.createElement("button");
+    skipBtn.id = "btn-bc-skip";
+    skipBtn.type = "button";
+    skipBtn.className = "btn btn-tonal";
+    skipBtn.textContent = "Skip";
+
+    const saveCopyBtn = document.createElement("button");
+    saveCopyBtn.id = "btn-bc-save-copy";
+    saveCopyBtn.type = "button";
+    saveCopyBtn.className = "btn btn-secondary";
+    saveCopyBtn.textContent = "Save as Copy & Next";
+
+    const applyBtn = document.createElement("button");
+    applyBtn.id = "btn-bc-apply";
+    applyBtn.type = "button";
+    applyBtn.className = "btn btn-filled btn-primary";
+    applyBtn.textContent = "Apply & Next";
+
+    actions.append(doneBtn, skipBtn, saveCopyBtn, applyBtn);
+    card.appendChild(actions);
+    dialog.appendChild(card);
+
+    let currentIdx = 0;
+    let busy = false;
+    let closed = false;
+    const stats = { converted: 0, copies: 0, skipped: 0 };
+
+    const setError = (msg) => {
+        if (!msg) {
+            errorEl.textContent = "";
+            errorEl.hidden = true;
+            return;
+        }
+        errorEl.textContent = msg;
+        errorEl.hidden = false;
+    };
+
+    const setBusy = (nextBusy) => {
+        busy = nextBusy;
+        applyBtn.disabled = nextBusy;
+        saveCopyBtn.disabled = nextBusy;
+        skipBtn.disabled = nextBusy;
+        doneBtn.disabled = nextBusy;
+        addEntryBtn.disabled = nextBusy;
+    };
+
+    const renumberCards = () => {
+        const cards = entriesListEl.querySelectorAll(".lc-entry-card");
+        cards.forEach((c, i) => {
+            const t = c.querySelector(".lc-entry-title");
+            if (t) t.textContent = `Login #${i + 1}`;
+        });
+    };
+
+    const appendCard = (entry) => {
+        const idx = entriesListEl.querySelectorAll(".lc-entry-card").length;
+        const cardEl = createBatchLoginCard(entry, idx, (target) => {
+            if (busy) return;
+            target.remove();
+            renumberCards();
+        });
+        entriesListEl.appendChild(cardEl);
+        return cardEl;
+    };
+
+    const renderCandidate = () => {
+        const cand = candidates[currentIdx];
+        if (!cand) return;
+        setError("");
+        progressEl.textContent = `Candidate ${currentIdx + 1} of ${candidates.length} \u2014 ${cand.name}`;
+        entriesListEl.textContent = "";
+
+        const seedLogins = cand.plan.logins && cand.plan.logins.length > 0
+            ? cand.plan.logins
+            : [{ label: cand.name, website: "", username: "", password: "", totpRaw: "" }];
+        for (const login of seedLogins) {
+            appendCard(login);
+        }
+
+        const blocks = Array.isArray(cand.plan.remainingBlocks) ? cand.plan.remainingBlocks : [];
+        notesPreview.textContent = "";
+        if (blocks.length === 0) {
+            notesLabel.textContent = "Preserved under Notes: (0 extra blocks)";
+            const emptyLine = document.createElement("div");
+            emptyLine.className = "lc-notes-preview-line muted small";
+            emptyLine.textContent = "No extra unconsumed lines or media.";
+            notesPreview.appendChild(emptyLine);
+        } else {
+            notesLabel.textContent = `Preserved under Notes: (${blocks.length} block${blocks.length === 1 ? "" : "s"} kept verbatim)`;
+            for (const block of blocks) {
+                const text = describeBatchPreservedBlock(block);
+                if (!text) continue;
+                const lineEl = document.createElement("div");
+                lineEl.className = "lc-notes-preview-line";
+                lineEl.textContent = text;
+                notesPreview.appendChild(lineEl);
+            }
+        }
+    };
+
+    const updateSummaryBanner = () => {
+        if (refs.batchConvertStatus && refs.batchConvertStatus.isConnected) {
+            refs.batchConvertStatus.textContent = formatBatchSummary(stats, skippedSensitive);
+            refs.batchConvertStatus.hidden = false;
+        }
+    };
+
+    const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (activeBatchConvertClose === cleanup) activeBatchConvertClose = null;
+        dialog.removeEventListener("cancel", onCancel);
+        dialog.removeEventListener("close", onClose);
+        try {
+            dialog.returnValue = "";
+            if (dialog.open && typeof dialog.close === "function") dialog.close();
+        } catch (_) {}
+        entriesListEl.textContent = "";
+        notesPreview.textContent = "";
+        dialog.remove();
+        updateSummaryBanner();
+    };
+
+    const onCancel = (ev) => {
+        if (busy) {
+            ev.preventDefault();
+            return;
+        }
+        ev.preventDefault();
+        cleanup();
+    };
+    const onClose = () => cleanup();
+
+    const advanceOrFinish = () => {
+        currentIdx++;
+        if (currentIdx >= candidates.length) {
+            cleanup();
+        } else {
+            renderCandidate();
+        }
+    };
+
+    const buildSanitizedHtmlForCurrent = () => {
+        const cand = candidates[currentIdx];
+        const edited = collectBatchEditedEntries(entriesListEl);
+        const hasAnyInput = edited.some((r) => r.website || r.username || r.password || r.totpRaw);
+        if (!hasAnyInput) {
+            setError("Enter at least one credential field (website, username, password, or 2FA secret) before applying.");
+            return null;
+        }
+        const nextPlan = buildLoginConversionPlan(cand.html, cand.name, edited);
+        if (!nextPlan.canConvert || !nextPlan.html) {
+            setError("Enter at least one valid website URL, username, password, or 2FA secret.");
+            return null;
+        }
+        return sanitizeHtml(nextPlan.html);
+    };
+
+    applyBtn.addEventListener("click", async () => {
+        if (busy || closed) return;
+        setError("");
+        const cand = candidates[currentIdx];
+        if (!cand) return;
+        const finalHtml = buildSanitizedHtmlForCurrent();
+        if (!finalHtml) return;
+
+        setBusy(true);
+        try {
+            const fp = filePassword();
+            const stamp = nowStamp();
+            const nextMeta = {
+                ...(cand.meta || {}),
+                FileType: "richtext",
+                DateTimeModified: stamp,
+            };
+            const cipher = encryptVerified(finalHtml, fp);
+            await updateTextFile(cand.id, cipher, nextMeta);
+
+            if (state.trustedDevice && isLocalVaultSupported()) {
+                await cacheUpsertedNote({
+                    accountKey: state.activeAccountKey,
+                    filePassword: fp,
+                    entry: {
+                        id: cand.id,
+                        name: cand.name,
+                        appProperties: nextMeta,
+                        modifiedTime: new Date().toISOString(),
+                        size: cipher.length,
+                    },
+                    cipher,
+                    settingsJson: state.settingsJson,
+                }).catch(() => {});
+            }
+            if (isLocalVaultSupported()) {
+                await deleteEditDraft(cand.id, state.activeAccountKey).catch(() => {});
+            }
+            if (state.ramNoteTexts) state.ramNoteTexts.set(cand.id, finalHtml);
+            if (Array.isArray(state.entries)) {
+                const match = state.entries.find((e) => e && e.id === cand.id);
+                if (match) match.meta = nextMeta;
+            }
+            stats.converted++;
+            setBusy(false);
+            advanceOrFinish();
+        } catch (err) {
+            console.error("Batch login convert apply failed", err);
+            setBusy(false);
+            setError("Could not save converted note. Please retry or skip this note.");
+        }
+    });
+
+    saveCopyBtn.addEventListener("click", async () => {
+        if (busy || closed) return;
+        setError("");
+        const cand = candidates[currentIdx];
+        if (!cand) return;
+        const finalHtml = buildSanitizedHtmlForCurrent();
+        if (!finalHtml) return;
+
+        setBusy(true);
+        try {
+            const fp = filePassword();
+            const stamp = nowStamp();
+            const copyName = buildBatchLoginCopyName(cand.name, allNamesLower);
+            const copyMeta = {
+                DateTimeCreated: stamp,
+                DateTimeModified: stamp,
+                CreationMethod: "new",
+                FileType: "richtext",
+            };
+            const cipher = encryptVerified(finalHtml, fp);
+            const created = await createTextFile(copyName, cipher, state.folders.entries, copyMeta);
+
+            if (state.trustedDevice && isLocalVaultSupported()) {
+                await cacheUpsertedNote({
+                    accountKey: state.activeAccountKey,
+                    filePassword: fp,
+                    entry: {
+                        id: created.id,
+                        name: copyName,
+                        appProperties: copyMeta,
+                        modifiedTime: new Date().toISOString(),
+                        size: cipher.length,
+                    },
+                    cipher,
+                    settingsJson: state.settingsJson,
+                }).catch(() => {});
+            }
+
+            const newEntry = {
+                id: created.id,
+                name: copyName,
+                meta: copyMeta,
+                modifiedTime: new Date().toISOString(),
+            };
+            if (Array.isArray(state.entries)) {
+                state.entries.push(newEntry);
+            } else {
+                state.entries = [newEntry];
+            }
+            if (hooks && hooks.selectiveState && Array.isArray(hooks.selectiveState.entries)) {
+                hooks.selectiveState.entries.push(newEntry);
+            }
+            if (state.ramNoteTexts) state.ramNoteTexts.set(created.id, finalHtml);
+            if (hooks && typeof hooks.renderSelectivePicker === "function") hooks.renderSelectivePicker();
+            if (hooks && typeof hooks.renderScratchpadSelect === "function") {
+                hooks.renderScratchpadSelect(state.settingsJson && state.settingsJson.scratchpad_note_id);
+            }
+
+            stats.copies++;
+            setBusy(false);
+            advanceOrFinish();
+        } catch (err) {
+            console.error("Batch login convert save copy failed", err);
+            setBusy(false);
+            setError("Could not save structured copy. Please retry or skip this note.");
+        }
+    });
+
+    skipBtn.addEventListener("click", () => {
+        if (busy || closed) return;
+        stats.skipped++;
+        advanceOrFinish();
+    });
+
+    doneBtn.addEventListener("click", () => {
+        if (busy || closed) return;
+        cleanup();
+    });
+
+    addEntryBtn.addEventListener("click", () => {
+        if (busy || closed) return;
+        const newCard = appendCard({ label: "", website: "", username: "", password: "", totpRaw: "" });
+        const focusEl = newCard.querySelector(".lc-website") || newCard.querySelector(".lc-label");
+        if (focusEl) focusEl.focus();
+    });
+
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("close", onClose);
+
+    activeBatchConvertClose = cleanup;
+    renderCandidate();
+    document.body.appendChild(dialog);
+    if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+    } else {
+        dialog.setAttribute("open", "");
+    }
+}
+
+async function onRunBatchLoginConvert(refs, hooks) {
+    if (!refs.batchConvertLoginsBtn || state.mode === "offline") return;
+    refs.batchConvertLoginsBtn.disabled = true;
+    try {
+        const result = await withStatus("Scanning login notes...", () =>
+            scanNotesForBatchLoginConversion()
+        );
+        if (!refs.batchConvertStatus || !refs.batchConvertStatus.isConnected) return;
+
+        if (result.candidates.length === 0) {
+            let msg = "No unstructured login notes found (all login notes are already structured).";
+            if (result.skippedSensitive > 0) {
+                msg += ` Skipped ${result.skippedSensitive} locked sensitive note${result.skippedSensitive === 1 ? "" : "s"}.`;
+            }
+            refs.batchConvertStatus.textContent = msg;
+            refs.batchConvertStatus.hidden = false;
+            return;
+        }
+
+        openBatchConvertWizardModal({
+            candidates: result.candidates,
+            skippedSensitive: result.skippedSensitive,
+            allNamesLower: result.allNamesLower,
+            refs,
+            hooks,
+        });
+    } catch (err) {
+        console.error("Batch login scan failed", err);
+        await showAlert("Could not scan notes for login conversion right now. Please try again.", "Scan & Convert Login Notes");
+    } finally {
+        if (refs.batchConvertLoginsBtn && refs.batchConvertLoginsBtn.isConnected && state.mode !== "offline") {
+            refs.batchConvertLoginsBtn.disabled = false;
+        }
+    }
+}
+
 
 

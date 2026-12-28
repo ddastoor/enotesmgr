@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "eNotesMgr Companion",
-  "version": "1.0.0",
-  "description": "Zero-OAuth companion for eNotesMgr: look up logins by active domain and fill login forms on explicit click.",
+  "version": "2.0.0",
+  "description": "Zero-OAuth companion for eNotesMgr: inline login suggestions, 1-click fill, and live 2FA copy from your unlocked vault.",
   "icons": {
     "16": "icons/icon-16.png",
     "48": "icons/icon-48.png",
@@ -30,9 +30,39 @@
     "sidePanel",
     "storage"
   ],
-  "optional_host_permissions": [
+  "host_permissions": [
     "https://*/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": [
     "http://*/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://ddastoor.github.io/enotesmgr/*",
+        "http://127.0.0.1/*",
+        "http://localhost/*"
+      ],
+      "js": [
+        "content/vault-bridge.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*/*",
+        "http://127.0.0.1/*",
+        "http://localhost/*"
+      ],
+      "js": [
+        "content/inline-suggest.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
   ],
   "commands": {
     "open-side-panel": {

@@ -2234,14 +2234,16 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             const lockedAfterBadOverride = (await page5.locator("#mp-lockout-card").count()) > 0;
             await advanceNegClock();
 
-            // Malformed .key file upload
+            // Malformed .key file upload (wait for new #mp-cooldown-banner too so we never read stale error text from step above before file.text() resolves)
             await page5.setInputFiles("#mp-lockout-keyfile-input", {
                 name: "malformed.key",
                 mimeType: "text/plain",
                 buffer: Buffer.from("totally-malformed-override-key-garbage!!!\n", "utf8"),
             });
             await page5.waitForFunction(
-                () => (document.getElementById("mp-lockout-error")?.textContent || "").trim().length > 0,
+                () =>
+                    Boolean(document.getElementById("mp-cooldown-banner")) &&
+                    (document.getElementById("mp-lockout-error")?.textContent || "").trim().length > 0,
                 null,
                 { timeout: 15000 }
             );
@@ -2253,7 +2255,9 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             await page5.fill("#mp-lockout-override-input", "9999999999999999");
             await page5.click("#btn-lockout-override-submit");
             await page5.waitForFunction(
-                () => (document.getElementById("mp-lockout-error")?.textContent || "").includes("Invalid recovery code"),
+                () =>
+                    Boolean(document.getElementById("mp-cooldown-banner")) &&
+                    (document.getElementById("mp-lockout-error")?.textContent || "").includes("Invalid recovery code"),
                 null,
                 { timeout: 15000 }
             );

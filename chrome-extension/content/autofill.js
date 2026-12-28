@@ -53,6 +53,10 @@
    * @param {HTMLInputElement} el
    * @returns {boolean}
    */
+  const CLIP_ZERO_RE = /rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)/i;
+  let totpClearTimer = null;
+  let pendingTotpClearCode = "";
+
   function isVisibleEditableInput(el) {
     if (!el || el.tagName !== "INPUT") {
       return false;
@@ -66,6 +70,13 @@
       return false;
     }
 
+    if (el.getAttribute("aria-hidden") === "true") {
+      return false;
+    }
+    if (typeof el.closest === "function" && el.closest('[aria-hidden="true"], [hidden], [inert]')) {
+      return false;
+    }
+
     const style = window.getComputedStyle(el);
     if (
       !style ||
@@ -76,6 +87,9 @@
     ) {
       return false;
     }
+    if (typeof style.clip === "string" && CLIP_ZERO_RE.test(style.clip)) {
+      return false;
+    }
 
     const rects = el.getClientRects();
     if (!rects || rects.length === 0) {
@@ -83,7 +97,16 @@
     }
 
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    if (rect.width < 16 || rect.height < 12) {
+      return false;
+    }
+    if (
+      (typeof rect.right === "number" && rect.right <= 0) ||
+      (typeof rect.bottom === "number" && rect.bottom <= 0)
+    ) {
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -315,13 +338,56 @@
     }, 2500);
   }
 
+  function scheduleTotpClipboardClear(totpCode) {
+    if (!totpCode) return;
+    if (totpClearTimer !== null) {
+      clearTimeout(totpClearTimer);
+      totpClearTimer = null;
+    }
+    pendingTotpClearCode = totpCode;
+    totpClearTimer = setTimeout(() => {
+      totpClearTimer = null;
+      const expected = pendingTotpClearCode;
+      pendingTotpClearCode = "";
+      (async () => {
+        try {
+          if (
+            expected &&
+            typeof navigator !== "undefined" &&
+            navigator.clipboard &&
+            typeof navigator.clipboard.readText === "function" &&
+            typeof navigator.clipboard.writeText === "function"
+          ) {
+            const current = await navigator.clipboard.readText();
+            if (current === expected) {
+              await navigator.clipboard.writeText("");
+            }
+          }
+        } catch {
+          // Clipboard read permission may be unavailable; never clobber unrelated data.
+        }
+      })();
+    }, 30000);
+  }
+
   /**
    * Batches DOM value injection inside requestAnimationFrame to keep page rendering responsive.
    *
    * @param {string} username
    * @param {string} password
+   * @param {string} [totpCode]
    */
-  async function fillCredentials(username, password) {
+  async function fillCredentials(username, password, totpCode = "") {
+    if (window.top && window.top !== window) {
+      return {
+        ok: false,
+        filledCount: 0,
+        filledUsername: false,
+        filledPassword: false,
+        error: "Autofill is restricted to top-level frames.",
+      };
+    }
+
     const hasUsername = Boolean(username);
     const hasPassword = Boolean(password);
     const { usernameField, passwordField } = findLoginFields(hasUsername, hasPassword);
@@ -341,18 +407,25 @@
         }
 
         const filledCount = (filledUsername ? 1 : 0) + (filledPassword ? 1 : 0);
+        const totpSuffix = totpCode ? " & copied 2FA code" : "";
         if (filledUsername && filledPassword) {
-          showFillToast("Filled username & password via eNotesMgr", "success");
+          showFillToast(`Filled username & password${totpSuffix} via eNotesMgr`, "success");
         } else if (filledPassword) {
-          showFillToast("Filled password via eNotesMgr", "success");
+          showFillToast(`Filled password${totpSuffix} via eNotesMgr`, "success");
         } else if (filledUsername) {
-          showFillToast("Filled username via eNotesMgr", "success");
+          showFillToast(`Filled username${totpSuffix} via eNotesMgr`, "success");
+        } else if (totpCode) {
+          showFillToast("Copied 2FA code via eNotesMgr", "success");
         } else {
           showFillToast("No visible login form found (eNotesMgr)", "warn");
         }
         resolve(filledCount);
       });
     });
+
+    if (totpCode) {
+      scheduleTotpClipboardClear(totpCode);
+    }
 
     const filledCount = (filledUsername ? 1 : 0) + (filledPassword ? 1 : 0);
     return {
@@ -363,7 +436,10 @@
     };
   }
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (chrome.runtime?.id && sender?.id !== chrome.runtime.id) {
+      return false;
+    }
     if (!message || message.type !== "FILL_CREDENTIALS") {
       return false;
     }
@@ -372,7 +448,8 @@
       try {
         const result = await fillCredentials(
           typeof message.username === "string" ? message.username : "",
-          typeof message.password === "string" ? message.password : ""
+          typeof message.password === "string" ? message.password : "",
+          typeof message.totpCode === "string" ? message.totpCode : ""
         );
         sendResponse(result);
       } catch (err) {

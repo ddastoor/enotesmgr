@@ -2,7 +2,7 @@
 
 A curated backlog of future feature and architecture ideas for **eNotesMgr** — preserving its core principles: **zero-knowledge client-side encryption** (WASM `libsodium` + WebCrypto), **zero custom backend servers** (static GitHub Pages + Google Drive `appDataFolder`), and **offline-first reliability**.
 
-> **Status:** Items **#1–#20** and **Bonus A & B** are implemented in Waves 1–4 on `feature/phase3-potentials`; **#21–#34** are newly added Round 2 backlog candidates (not yet scheduled or implemented). Each item notes its real-world benefit, zero-knowledge & feasibility assessment, existing modules it can reuse, and honest caveats.
+> **Status:** Items **#1–#20** and **Bonus A & B** are implemented in Waves 1–4; **#21–#28** are implemented in Wave 6; **#29–#34** are implemented in Wave 7; and **#35–#36** are implemented in Wave 8 on `feature/phase3-potentials`. The **Future / Native Android Backlog** section tracks system-level native Android autofill parked until the native Android branch is revived. Each item notes its real-world benefit, zero-knowledge & feasibility assessment, existing modules it can reuse, and honest caveats.
 
 ---
 
@@ -32,20 +32,23 @@ A curated backlog of future feature and architecture ideas for **eNotesMgr** —
 | 20 | Multi-Account / Multi-Vault Switcher (Personal + Work / Family) | Data Safety & Multi-Vault | Isolated `localVault.js` DBs |
 | **A** | **Bonus:** Desktop Split-View Sidebar (`>= 1024px`) | Architecture & UX | Responsive CSS, note index |
 | **B** | **Bonus:** Encrypted Offline Edit Outbox | Architecture & UX | IndexedDB queue, Drive diff |
-| 21 | Sticky "Connect & Sync Google" Bar Inside Settings | Round 2 — Convenience | `settings.js`, `google.js` |
-| 22 | Selective Offline Caching ("Pinned / Selected Notes Only" vs. All Notes) | Round 2 — Convenience | `settings.js`, `localVault.js` |
-| 23 | Encrypted Unsaved Draft Recovery (Crash / Background Eviction Safety) | Round 2 — Convenience | `localVault.js`, `crypto.js`, `main.js` |
-| 24 | 2-Step Mobile Login Relay ("Next: Copy Password" Floating Thumb Bar) | Round 2 — Convenience | Quick-Copy, `main.js`, `clipboard.js` |
-| 25 | In-Note "Jump to Section" Table of Contents (`📑`) | Round 2 — Convenience | `main.js`, `smartNote.js` |
-| 26 | Duplicate Note + "Split Selection Into New Note" | Round 2 — Convenience | `main.js`, `drive.js`, `ⓘ Note Info` |
-| 27 | Note List Sort (`A–Z` · `Recently Modified` · `Recent`) & Bulk Organization | Round 2 — Convenience | `searchDialog.js`, `meta.js`, Sidebar |
-| 28 | PC Hands-Free Quick-Copy Keyboard Shortcuts (`Q` + `1–9` Keys) | Round 2 — Convenience | `main.js`, `clipboard.js`, `totp.js` |
-| 29 | Numbered Character-Position Viewer (`#123` Grid) | Round 2 — Convenience | Quick-Copy, `main.js`, `smartNote.js` |
-| 30 | 1-Tap "Rotate Password" With Automatic Old-Password Safety Line | Round 2 — Convenience | `pwgen.js`, `main.js`, `smartNote.js` |
-| 31 | In-RAM Encrypted PDF & Front/Back ID Viewer | Round 2 — Convenience | `drive.js`, `localVault.js`, `fileType.js` |
-| 32 | One-Tap Timestamped "Quick Scratchpad / Inbox" Note | Round 2 — Convenience | `manifest.json`, `menu.js`, `main.js` |
-| 33 | Duplicate / Overlapping Login Detector (Vault Hygiene) | Round 2 — Convenience | `breachAudit.js`, `diff.js`, `settings.js` |
-| 34 | Custom Encrypted Templates | Round 2 — Convenience | `templates.js`, `settings.json`, `sanitize.js` |
+| 21 | Sticky "Connect & Sync Google" Bar Inside Settings *(Wave 6 — Implemented)* | Round 2 — Convenience | `settings.js`, `google.js` |
+| 22 | Selective Offline Caching ("Pinned / Selected Notes Only" vs. All Notes) *(Wave 6 — Implemented)* | Round 2 — Convenience | `settings.js`, `localVault.js` |
+| 23 | Encrypted Unsaved Draft Recovery (Crash / Background Eviction Safety) *(Wave 6 — Implemented)* | Round 2 — Convenience | `localVault.js`, `crypto.js`, `main.js` |
+| 24 | 2-Step Mobile Login Relay ("Next: Copy Password" Floating Thumb Bar) *(Wave 6 — Implemented)* | Round 2 — Convenience | Quick-Copy, `main.js`, `clipboard.js` |
+| 25 | In-Note "Jump to Section" Table of Contents (`📑`) *(Wave 6 — Implemented)* | Round 2 — Convenience | `main.js`, `smartNote.js` |
+| 26 | Duplicate Note + "Split Selection Into New Note" *(Wave 6 — Implemented)* | Round 2 — Convenience | `main.js`, `drive.js`, `ⓘ Note Info` |
+| 27 | Note List Sort (`A–Z` · `Recently Modified` · `Recent`) & Bulk Organization *(Wave 6 — Implemented)* | Round 2 — Convenience | `searchDialog.js`, `meta.js`, Sidebar |
+| 28 | PC Hands-Free Quick-Copy Keyboard Shortcuts (`Q` + `1–9` Keys) *(Wave 6 — Implemented)* | Round 2 — Convenience | `main.js`, `clipboard.js`, `totp.js` |
+| 29 | Numbered Character-Position Viewer (`#123` Grid) *(Wave 7 — Implemented)* | Round 2 — Convenience | Quick-Copy, `main.js`, `smartNote.js` |
+| 30 | 1-Tap "Rotate Password" With Automatic Old-Password Safety Line *(Wave 7 — Implemented)* | Round 2 — Convenience | `pwgen.js`, `main.js`, `smartNote.js` |
+| 31 | In-RAM Encrypted PDF & Front/Back ID Viewer *(Wave 7 — Implemented)* | Round 2 — Convenience | `drive.js`, `localVault.js`, `fileType.js` |
+| 32 | One-Tap Timestamped "Quick Scratchpad / Inbox" Note *(Wave 7 — Implemented)* | Round 2 — Convenience | `manifest.json`, `menu.js`, `main.js` |
+| 33 | Duplicate / Overlapping Login Detector (Vault Hygiene) *(Wave 7 — Implemented)* | Round 2 — Convenience | `duplicateAudit.js`, `diff.js`, `settings.js` |
+| 34 | Custom Encrypted Templates *(Wave 7 — Implemented)* | Round 2 — Convenience | `templates.js`, `settings.json`, `sanitize.js` |
+| 35 | Free-Flowing Note → Login Template Converter *(Wave 8 — Implemented)* | Wave 8 — Conversion & Autofill | `loginParser.js`, `templates.js`, `main.js` |
+| 36 | Live PC Chrome Inline Autofill & Extension ZIP *(Wave 8 — Implemented)* | Wave 8 — Conversion & Autofill | `extensionBridge.js`, `loginParser.js`, MV3 |
+| **F1** | **Future / Native Android:** Native Android `AutofillService` *(Parked)* | Future / Native Android Backlog | Android `AutofillService`, BiometricPrompt |
 
 ---
 
@@ -212,7 +215,7 @@ A curated backlog of future feature and architecture ideas for **eNotesMgr** —
 
 ---
 
-## Round 2 — Day-to-Day Convenience Backlog (#21–#34)
+## Round 2 — Day-to-Day Convenience (#21–#34 — Implemented in Waves 6 & 7)
 
 ### 21. Sticky "Connect & Sync Google" Bar Inside Settings
 - **What it does:** Upgrades the static top offline notice (`#set-offline-notice`) in `www/js/pages/settings.js` into a sticky top bar (`position: sticky`) paired with a direct 1-tap **Connect & Sync Google** button. When scrolling down to TOTP, Passkey/WebAuthn, Security, or Vault Backup sections while offline, the notice stays visible so disabled controls are immediately explained and reconnection takes one tap without leaving Settings.
@@ -299,3 +302,30 @@ A curated backlog of future feature and architecture ideas for **eNotesMgr** —
 - **Real-world benefit:** Lets users standardize their own recurring personal, financial, or travel record structures without manually duplicating and scrubbing filled-in notes every time.
 - **Zero-knowledge & feasibility:** Serializes custom template titles, descriptions, and sanitized HTML skeletons (`www/js/lib/sanitize.js`) directly inside encrypted `settings.json` on Google Drive (`appDataFolder`) and Trusted Device offline cache (`www/js/lib/localVault.js`), extending `showTemplatePickerModal` in `www/js/lib/templates.js` with save, rename, and delete controls.
 - **Caveats:** Enforce sensible count and per-template size limits so `settings.json` stays fast to decrypt and sync, warn users before saving a template if real secrets appear un-scrubbed (offering to blank masked/password values automatically), and always pass custom templates through `sanitize.js` on save and insertion.
+
+---
+
+## Wave 8 — Login Conversion & Live PC Browser Autofill (#35–#36 — Implemented)
+
+### 35. Free-Flowing Note → Login Template Converter
+- **What it does:** Parses legacy free-flowing notes (plain text, rich HTML, `<div>`/`<p>`/`<br>`/`<li>`, HTML tables, and multi-login blocks) via `www/js/lib/loginParser.js` into standardized **Login Template** structure (`Website:`, `Username:`, masked `<span class="secret-mask">` `Password:`, and optional `TOTP:`), backed by a single-note preview/edit converter and a batch conversion wizard that automatically skips already-structured Login Templates.
+- **Real-world benefit:** Upgrades years of unstructured password notes into clean, domain-indexed Login Templates in seconds without manual copy-paste or risking lost banking/recovery data — immediately powering smart `#q=<domain>` search, Quick-Copy, and live autofill.
+- **Zero-knowledge & feasibility:** 100% local pure-ESM HTML/block parser + strict allowlist sanitizer running in browser RAM with zero network calls. Strictly skips locked Sensitive Notes and binary attachments, excludes non-password secrets (`Previous password`, `2FA`/`Recovery`/`Backup`, `Card`/`CVV`/`Card PIN`/`ATM PIN`, `PAN`, `Passport`, `SSN`, `Aadhaar`, `IFSC`, `Account Number`, `Routing`) and placeholders (`••••`/`****`/`your-password`/`<password>`), and preserves **100% of every unconsumed line/block** (including raster `<img>` embeds, safe links, IFSC codes, customer-care numbers, security Q&As, and `Previous password` archives) verbatim under `Notes:`.
+- **Caveats:** Unusual multi-account layouts benefit from a quick pass in the editable conversion preview before saving; batch conversion writes standard encrypted note updates to Drive (or the offline edit outbox), so very large vaults should convert incrementally.
+
+### 36. Live PC Chrome Inline Autofill & Extension ZIP
+- **What it does:** Pairs a zero-secret, session-scoped `window.postMessage` bridge (`www/js/lib/extensionBridge.js`) inside eNotesMgr with a local, downloadable **Manifest V3 Chrome Companion Extension ZIP** (`chrome-extension/`) that detects desktop login forms, queries matching vault entries via public-suffix-aware anti-phishing domain matching (plus explicit user confirmation for title-brand fallback matches), and fills username, password, and live 6-digit TOTP codes inline.
+- **Real-world benefit:** Brings one-click desktop browser autofill straight from an unlocked eNotesMgr tab without handing passwords to browser cloud sync or introducing any third-party backend server.
+- **Zero-knowledge & feasibility:** Zero secrets are ever cached in `chrome.storage` or sent during discovery: `ENOTESMGR_QUERY_MATCHES` returns metadata-only ephemeral RAM tokens (`matchId`, `noteTitle`, `username`, `domain`, `matchType`, `hasPassword`, `hasTotp`), while `ENOTESMGR_FETCH_CREDENTIAL` enforces exact same-origin/source verification, a 128-bit cryptographic `sessionNonce`, unlocked vault state, and strict eTLD+1 anti-phishing validation (rejecting punycode `xn--`, non-loopback raw IPs, subdomain/suffix lookalikes, and unconfirmed title matches). Live 6-digit TOTP codes are computed locally (never exporting raw Base32 seeds), and locking the vault immediately purges all RAM match tokens, rotates the `sessionNonce`, and broadcasts `ENOTESMGR_VAULT_LOCKED`.
+- **Caveats:** Desktop Chrome/Chromium only (loaded unpacked from the Settings extension ZIP or local folder); requires an unlocked eNotesMgr tab in the same browser profile, strictly skips locked Sensitive Notes, and never autofills cross-origin untrusted iframes.
+
+---
+
+## Future / Native Android Backlog
+
+### F1. Native Android `AutofillService` (System-Level App Autofill — Parked)
+- **What it does:** Implements Android's native `android.service.autofill.AutofillService` API inside a dedicated native Android companion app so eNotesMgr can autofill credentials directly inside **native third-party Android apps** (such as Instagram, banking apps, and non-browser login screens) as well as Android Chrome, backed by Android `BiometricPrompt` unlock and verified app package matching (`androidapp://` + Digital Asset Links).
+- **Real-world benefit:** Closes the mobile autofill gap where browser PWAs and desktop Chrome extensions cannot inject credentials into native Android applications like Instagram or native banking apps.
+- **Zero-knowledge & feasibility:** Would reuse eNotesMgr's exact zero-knowledge encrypted Google Drive `appDataFolder` / `libsodium` vault format and `loginParser.js` domain/brand matching rules, keeping decryption keys strictly in Android Keystore / RAM with zero third-party relay servers.
+- **Status & caveats:** **Parked until the native Android branch is revived.** Web PWAs cannot register as an Android system `AutofillService`, so shipping this requires reviving and maintaining a signed native Android APK/AAB codebase, Play Store or side-load distribution, and native `libsodium` + Google Sign-In plumbing alongside the static PWA.
+
