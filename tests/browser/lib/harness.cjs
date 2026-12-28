@@ -143,13 +143,19 @@ async function driveRoute(route) {
         const f = drive.get(decodeURIComponent(mm[1]));
         if (!f) return json({ error: "not found" }, 404);
         if (m === "GET" && url.searchParams.get("alt") === "media") {
+            if (typeof f.mimeType === "string" && f.mimeType.startsWith("application/vnd.google-apps.")) {
+                return json({ error: { code: 403, message: "Only files with binary content can be downloaded." } }, 403);
+            }
             if (drive.failSettingsDownload && f.name === "settings.json") return json({ error: "injected failure" }, 500);
-            // Simulated slow / failing Drive: global.slowDownloads = { "<name>": [ms | "fail", ...] }
+            // Simulated slow / failing Drive: global.slowDownloads = { "<name>": [ms | "fail" | "fail:<status>", ...] }
             // makes the next downloads of <name> take that long (the content is the one at the time
             // of the request, as over a slow connection), or fail with a server error.
             const plan = global.slowDownloads && global.slowDownloads[f.name];
             const step = plan && plan.length ? plan.shift() : 0;
             if (step === "fail") return json({ error: "injected failure" }, 500);
+            if (typeof step === "string" && /^fail:\d{3}$/.test(step)) {
+                return json({ error: "injected failure" }, Number(step.slice(5)));
+            }
             const body = f.content;
             if (step > 0) await new Promise((r) => setTimeout(r, step));
             return route.fulfill({ status: 200, contentType: "text/plain", body });

@@ -1851,5 +1851,398 @@ console.log("\n7. file_password key rotation auto-purge on syncVaultFromDrive & 
     }
 }
 
+// ============================================================================
+// 8. Sync Resilience: fastUtf8ByteLength, formatSafeSyncError, Cursor GC & Rollback
+// ============================================================================
+console.log("8. Sync resilience: fastUtf8ByteLength, formatSafeSyncError, streaming cursor, key healing & orphan rollback");
+{
+    // 8a. Zero-copy fastUtf8ByteLength matches TextEncoder / Buffer.byteLength exactly
+    const sampleAscii = "QWERTYUIOPasdfghjkl1234567890+/=".repeat(1000);
+    const sampleUtf8 = "Hello café 日本語 🔐🚀 — naïve";
+    ok(V.fastUtf8ByteLength("") === 0 && V.fastUtf8ByteLength(null) === 0, "fastUtf8ByteLength handles empty and non-string inputs");
+    ok(
+        V.fastUtf8ByteLength(sampleAscii) === sampleAscii.length &&
+            V.fastUtf8ByteLength(sampleAscii) === Buffer.byteLength(sampleAscii, "utf8"),
+        "fastUtf8ByteLength returns exact ASCII length without allocation"
+    );
+    ok(
+        V.fastUtf8ByteLength(sampleUtf8) === Buffer.byteLength(sampleUtf8, "utf8"),
+        "fastUtf8ByteLength matches UTF-8 byte length for multi-byte & emoji strings"
+    );
+
+    // 8b. formatSafeSyncError: helpful safe diagnostics with ZERO secret leakage
+    const secrets = [
+        "SuperSecretMasterPw!",
+        "secret-note-title",
+        "alice@private.example",
+        "eyJhbGciOiFakeToken",
+        "raw-drive-error-body-xyz",
+    ];
+    const assertZeroSecrets = (formatted, label) => {
+        const leaked = secrets.filter((s) => formatted.includes(s));
+        ok(
+            leaked.length === 0,
+            `${label} leaks zero secrets (${formatted})` + (leaked.length ? " LEAKED: " + leaked.join(",") : "")
+        );
+    };
+
+    const quotaErr = Object.assign(new Error(`Quota exceeded for ${secrets[1]} ${secrets[2]}`), {
+        name: "QuotaExceededError",
+        syncStep: "storeEntry",
+    });
+    const quotaMsg = V.formatSafeSyncError(quotaErr);
+    ok(quotaMsg.includes("quota") && quotaMsg.includes("step: storeEntry"), `QuotaExceededError formatted safely: ${quotaMsg}`);
+    assertZeroSecrets(quotaMsg, "QuotaExceededError");
+
+    const http503Err = Object.assign(new Error(`Drive API error 503: ${secrets[4]} ${secrets[3]}`), {
+        status: 503,
+        syncStep: "download",
+    });
+    const http503Msg = V.formatSafeSyncError(http503Err);
+    ok(http503Msg.includes("HTTP 503") && http503Msg.includes("step: download"), `HTTP 503 formatted safely: ${http503Msg}`);
+    assertZeroSecrets(http503Msg, "HTTP 503");
+
+    const http403Err = Object.assign(new Error(`Drive API error 403: ${secrets[1]}`), {
+        status: 403,
+        syncStep: "download",
+    });
+    const http403Msg = V.formatSafeSyncError(http403Err);
+    ok(http403Msg.includes("HTTP 403") && http403Msg.includes("step: download"), `HTTP 403 formatted safely: ${http403Msg}`);
+    assertZeroSecrets(http403Msg, "HTTP 403");
+
+    const http429Err = Object.assign(new Error(`Drive API error 429: ${secrets[4]}`), {
+        status: 429,
+        syncStep: "listEntries",
+    });
+    const http429Msg = V.formatSafeSyncError(http429Err);
+    ok(http429Msg.includes("HTTP 429") && http429Msg.includes("step: listEntries"), `HTTP 429 formatted safely: ${http429Msg}`);
+    assertZeroSecrets(http429Msg, "HTTP 429");
+
+    const netErr = Object.assign(new TypeError(`Failed to fetch https://googleapis.com/${secrets[1]}?token=${secrets[3]}`), {
+        syncStep: "download",
+    });
+    const netMsg = V.formatSafeSyncError(netErr);
+    ok(netMsg.includes("network") && netMsg.includes("step: download"), `network TypeError formatted safely: ${netMsg}`);
+    assertZeroSecrets(netMsg, "network TypeError");
+
+    const blockedErr = Object.assign(new Error(`Blocked ${secrets[0]}`), {
+        name: "BlockedError",
+        syncStep: "openDb",
+    });
+    const blockedMsg = V.formatSafeSyncError(blockedErr);
+    ok(blockedMsg.includes("blocked") && blockedMsg.includes("step: openDb"), `BlockedError formatted safely: ${blockedMsg}`);
+    assertZeroSecrets(blockedMsg, "BlockedError");
+
+    const encErr = Object.assign(new Error("ENCRYPT_VERIFY_FAILED"), { syncStep: "encryptManifest" });
+    const encMsg = V.formatSafeSyncError(encErr);
+    ok(encMsg.includes("encryption") && encMsg.includes("step: encryptManifest"), `ENCRYPT_VERIFY_FAILED formatted safely: ${encMsg}`);
+
+    const hostileErr = {
+        name: secrets[0],
+        message: secrets.join(" "),
+        syncStep: "evil-" + secrets[1],
+    };
+    const hostileMsg = V.formatSafeSyncError(hostileErr);
+    ok(hostileMsg === "Error, step: unknown", `hostile/arbitrary error name & step sanitized to allow-list (${hostileMsg})`);
+    assertZeroSecrets(hostileMsg, "hostile error");
+
+    // 8c. Streaming openCursor() on vault_entries (throws if getAll() is ever invoked!) + orphan rollback + Google Apps filter + corrupted device_key healing
+    function createCursorOnlyEntriesMock() {
+        const stores = new Map();
+        let entriesGetAllCalls = 0;
+        let entriesCursorCalls = 0;
+        const fire = (req, val) =>
+            queueMicrotask(() => {
+                req.result = val;
+                if (req.onsuccess) req.onsuccess();
+            });
+        const idb = {
+            open(_name, version = 1) {
+                const req = {};
+                const db = {
+                    objectStoreNames: { contains: (n) => stores.has(n) },
+                    createObjectStore(n, opts = {}) {
+                        const def = { keyPath: opts.keyPath || null, indexes: new Map(), data: new Map() };
+                        stores.set(n, def);
+                        return {
+                            createIndex(idxName, idxKeyPath, idxOpts = {}) {
+                                def.indexes.set(idxName, { keyPath: idxKeyPath, opts: idxOpts });
+                            },
+                        };
+                    },
+                    transaction() {
+                        const tx = {};
+                        const storeObj = (name) => {
+                            const s = stores.get(name);
+                            if (!s) throw new Error(`Missing object store: ${name}`);
+                            return {
+                                indexNames: { contains: (idxName) => s.indexes.has(idxName) },
+                                index(idxName) {
+                                    const idx = s.indexes.get(idxName);
+                                    return {
+                                        getAll(queryVal) {
+                                            const matches = [];
+                                            for (const val of s.data.values()) {
+                                                if (val && val[idx.keyPath] === queryVal) matches.push(structuredClone(val));
+                                            }
+                                            const r = {};
+                                            fire(r, matches);
+                                            return r;
+                                        },
+                                    };
+                                },
+                                get(k) {
+                                    const r = {};
+                                    const v = s.data.get(k);
+                                    fire(r, v === undefined ? undefined : structuredClone(v));
+                                    return r;
+                                },
+                                getAll() {
+                                    if (name === "vault_entries") {
+                                        entriesGetAllCalls++;
+                                        throw new Error("getAll() must not be called on vault_entries when openCursor exists");
+                                    }
+                                    const r = {};
+                                    fire(r, Array.from(s.data.values()).map((v) => structuredClone(v)));
+                                    return r;
+                                },
+                                openCursor() {
+                                    if (name === "vault_entries") entriesCursorCalls++;
+                                    const items = Array.from(s.data.entries()).map(([k, v]) => [k, structuredClone(v)]);
+                                    let idx = 0;
+                                    const r = {};
+                                    const emit = () => {
+                                        queueMicrotask(() => {
+                                            if (idx >= items.length) {
+                                                r.result = null;
+                                                if (r.onsuccess) r.onsuccess();
+                                                return;
+                                            }
+                                            const [k, v] = items[idx++];
+                                            r.result = {
+                                                key: k,
+                                                value: v,
+                                                continue() {
+                                                    emit();
+                                                },
+                                                delete() {
+                                                    s.data.delete(k);
+                                                },
+                                            };
+                                            if (r.onsuccess) r.onsuccess();
+                                        });
+                                    };
+                                    emit();
+                                    return r;
+                                },
+                                put(v, k) {
+                                    const key = s.keyPath ? v[s.keyPath] : k;
+                                    s.data.set(key, structuredClone(v));
+                                    const r = {};
+                                    fire(r, key);
+                                    return r;
+                                },
+                                delete(k) {
+                                    s.data.delete(k);
+                                    const r = {};
+                                    fire(r, undefined);
+                                    return r;
+                                },
+                                clear() {
+                                    s.data.clear();
+                                    const r = {};
+                                    fire(r, undefined);
+                                    return r;
+                                },
+                                getAllKeys() {
+                                    const r = {};
+                                    fire(r, Array.from(s.data.keys()));
+                                    return r;
+                                },
+                            };
+                        };
+                        queueMicrotask(() => {
+                            if (tx.oncomplete) tx.oncomplete();
+                        });
+                        return {
+                            objectStore: storeObj,
+                            set oncomplete(fn) { tx.oncomplete = fn; },
+                            set onerror(fn) { tx.onerror = fn; },
+                            set onabort(fn) { tx.onabort = fn; },
+                        };
+                    },
+                    close() {},
+                };
+                queueMicrotask(() => {
+                    req.result = db;
+                    if (req.onupgradeneeded && stores.size === 0) {
+                        req.onupgradeneeded({ oldVersion: 0, newVersion: version });
+                    }
+                    if (req.onsuccess) req.onsuccess();
+                });
+                return req;
+            },
+        };
+        return {
+            idb,
+            stores,
+            getEntriesGetAllCalls: () => entriesGetAllCalls,
+            getEntriesCursorCalls: () => entriesCursorCalls,
+        };
+    }
+
+    const cursorMock = createCursorOnlyEntriesMock();
+    globalThis.indexedDB = cursorMock.idb;
+    try {
+        const fp = "cursor-resilience-fp";
+        const cfg = C.encryptVerified(JSON.stringify({ file_password: fp }), "CursorMaster1!");
+        const set = C.encryptVerified(JSON.stringify({ offline_cache_ttl_days: 30 }), fp);
+        const c1 = C.encryptVerified("<div>Note One</div>", fp);
+        const c2 = C.encryptVerified("<div>Note Two Partial</div>", fp);
+
+        // Google-Apps folder & doc in entriesList are skipped cleanly without calling downloadFn
+        const downloadedIds = [];
+        const s1 = await V.syncVaultFromDrive({
+            accountKey: "primary",
+            filePassword: fp,
+            configCipher: cfg,
+            settingsCipher: set,
+            settingsJson: { offline_cache_ttl_days: 30 },
+            accountEmail: "cursor@test.example",
+            username: "cursor",
+            fullName: "Cursor Test",
+            entriesList: [
+                { id: "folder-1", name: "Subdir", mimeType: "application/vnd.google-apps.folder" },
+                { id: "doc-1", name: "GoogleDoc", mimeType: "application/vnd.google-apps.document" },
+                { id: "n1", name: "note-1", mimeType: "text/plain", modifiedTime: "2026-05-01T00:00:00Z", md5Checksum: "m1" },
+            ],
+            downloadFn: async (id) => {
+                downloadedIds.push(id);
+                if (id !== "n1") throw new Error("unexpected download for " + id);
+                return c1;
+            },
+        });
+        const storedEntriesAfterS1 = Array.from(cursorMock.stores.get("vault_entries").data.values());
+        const stats1 = await V.getCachedVaultStats("primary");
+        ok(
+            s1.syncedCount === 1 &&
+                deepEq(downloadedIds, ["n1"]) &&
+                storedEntriesAfterS1.length === 1 &&
+                storedEntriesAfterS1[0].byteLength === c1.length &&
+                stats1.cachedEntryCount === 1 &&
+                stats1.totalBytes === c1.length &&
+                cursorMock.getEntriesGetAllCalls() === 0 &&
+                cursorMock.getEntriesCursorCalls() >= 2,
+            "streaming openCursor() sync + getCachedVaultStats skips Google-Apps items, persists byteLength, and NEVER calls getAll() on vault_entries"
+        );
+
+        // Mid-sync download failure rolls back newly written partial entries (zero orphans leaked!)
+        const keysBeforeFail = Array.from(cursorMock.stores.get("vault_entries").data.keys());
+        let caughtErr = null;
+        try {
+            await V.syncVaultFromDrive({
+                accountKey: "primary",
+                filePassword: fp,
+                configCipher: cfg,
+                settingsCipher: set,
+                settingsJson: { offline_cache_ttl_days: 30 },
+                accountEmail: "cursor@test.example",
+                username: "cursor",
+                fullName: "Cursor Test",
+                entriesList: [
+                    { id: "n1", name: "note-1", mimeType: "text/plain", modifiedTime: "2026-05-01T00:00:00Z", md5Checksum: "m1" },
+                    { id: "n2", name: "note-2", mimeType: "text/plain", modifiedTime: "2026-05-02T00:00:00Z", md5Checksum: "m2" },
+                    { id: "n3", name: "note-3-fail", mimeType: "text/plain", modifiedTime: "2026-05-03T00:00:00Z", md5Checksum: "m3" },
+                ],
+                downloadFn: async (id) => {
+                    if (id === "n2") return c2;
+                    const err = new Error("Drive API error 503: upstream unavailable");
+                    err.status = 503;
+                    throw err;
+                },
+            });
+        } catch (err) {
+            caughtErr = err;
+        }
+        const keysAfterFail = Array.from(cursorMock.stores.get("vault_entries").data.keys());
+        const manifestAfterFail = await V.readDecryptedManifest(fp, "primary");
+        ok(
+            Boolean(caughtErr) &&
+                caughtErr.status === 503 &&
+                caughtErr.syncStep === "download" &&
+                deepEq(keysAfterFail, keysBeforeFail) &&
+                manifestAfterFail &&
+                manifestAfterFail.entries.length === 1 &&
+                manifestAfterFail.entries[0].id === "n1",
+            "mid-sync download failure tags syncStep='download', rolls back partial n2 blob (0 orphans), and preserves prior manifest"
+        );
+
+        // Precomputed existingManifest option skips redundant manifest probe and reuses n1 with 0 downloads
+        let precomputedDl = 0;
+        const sPre = await V.syncVaultFromDrive({
+            accountKey: "primary",
+            filePassword: fp,
+            configCipher: cfg,
+            settingsCipher: set,
+            settingsJson: { offline_cache_ttl_days: 30 },
+            accountEmail: "cursor@test.example",
+            username: "cursor",
+            fullName: "Cursor Test",
+            existingManifest: manifestAfterFail,
+            precomputedKeyRotated: false,
+            entriesList: [
+                { id: "n1", name: "note-1", mimeType: "text/plain", modifiedTime: "2026-05-01T00:00:00Z", md5Checksum: "m1" },
+            ],
+            downloadFn: async () => {
+                precomputedDl++;
+                return c1;
+            },
+        });
+        ok(
+            sPre.syncedCount === 1 && precomputedDl === 0,
+            "syncVaultFromDrive honors precomputed existingManifest and reuses unchanged entry with 0 downloads"
+        );
+
+        // Corrupted device_key[acctKey] is detected and cleanly regenerated during sync
+        cursorMock.stores.get("device_key").data.set("primary", { corrupted: true });
+        await V.syncVaultFromDrive({
+            accountKey: "primary",
+            filePassword: fp,
+            configCipher: cfg,
+            settingsCipher: set,
+            settingsJson: { offline_cache_ttl_days: 30 },
+            accountEmail: "cursor@test.example",
+            username: "cursor",
+            fullName: "Cursor Test",
+            entriesList: [
+                { id: "n1", name: "note-1", mimeType: "text/plain", modifiedTime: "2026-05-01T00:00:00Z", md5Checksum: "m1" },
+            ],
+            downloadFn: async () => c1,
+        });
+        const healedKey = cursorMock.stores.get("device_key").data.get("primary");
+        const healedMeta = await V.getTrustedDeviceMeta("primary");
+        ok(
+            healedKey &&
+                healedKey.type === "secret" &&
+                healedKey.algorithm?.name === "AES-GCM" &&
+                Array.isArray(healedKey.usages) &&
+                healedKey.usages.includes("encrypt") &&
+                healedKey.usages.includes("decrypt") &&
+                healedMeta &&
+                healedMeta.configCipher === cfg,
+            "corrupted device_key record is detected and cleanly regenerated as valid AES-GCM CryptoKey"
+        );
+
+        // forgetDevice() uses streaming cursor (zero getAll() calls on vault_entries)
+        await V.forgetDevice("primary");
+        ok(
+            cursorMock.stores.get("vault_entries").data.size === 0 && cursorMock.getEntriesGetAllCalls() === 0,
+            "forgetDevice() purges vault_entries via streaming cursor with zero getAll() calls"
+        );
+    } finally {
+        delete globalThis.indexedDB;
+    }
+}
+
 console.log(`\nSummary: ${passed} passed, ${failures} failed`);
 if (failures > 0) process.exit(1);

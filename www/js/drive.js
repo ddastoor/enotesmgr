@@ -7,12 +7,32 @@ import { DRIVE_SPACES } from "./lib/driveConfig.js";
 const API = "https://www.googleapis.com/drive/v3";
 const UPLOAD = "https://www.googleapis.com/upload/drive/v3";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
+const GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps.";
+const TRANSIENT_RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
+const TRANSIENT_RETRY_DELAYS_MS = [400, 1200];
 
 let authRefreshHandler = null;
 let inFlightRefresh = null;
 
 export function setAuthRefreshHandler(fn) {
     authRefreshHandler = typeof fn === "function" ? fn : null;
+}
+
+function isIdempotentGet(fetchOptions) {
+    const method = fetchOptions && fetchOptions.method;
+    return !method || String(method).toUpperCase() === "GET";
+}
+
+function isGoogleAppsMime(mimeType) {
+    return typeof mimeType === "string" && mimeType.toLowerCase().startsWith(GOOGLE_APPS_MIME_PREFIX);
+}
+
+function jitteredRetryDelay(baseMs) {
+    return Math.max(50, Math.round(baseMs * (0.8 + Math.random() * 0.4)));
+}
+
+function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function authHeaders(extra = {}) {
@@ -37,8 +57,26 @@ function cloneHeadersWithAuth(headers, token) {
 }
 
 async function driveFetch(url, options = {}) {
-    const { _retried = false, ...fetchOptions } = options;
-    const res = await fetch(url, fetchOptions);
+    const { _retried = false, _transientAttempt = 0, ...fetchOptions } = options;
+    const canRetryTransient =
+        isIdempotentGet(fetchOptions) &&
+        _transientAttempt < TRANSIENT_RETRY_DELAYS_MS.length;
+
+    let res;
+    try {
+        res = await fetch(url, fetchOptions);
+    } catch (fetchErr) {
+        if (canRetryTransient && fetchErr instanceof TypeError) {
+            await sleepMs(jitteredRetryDelay(TRANSIENT_RETRY_DELAYS_MS[_transientAttempt]));
+            return driveFetch(url, {
+                ...fetchOptions,
+                _retried,
+                _transientAttempt: _transientAttempt + 1,
+            });
+        }
+        throw fetchErr;
+    }
+
     if (
         res.status === 401 &&
         !_retried &&
@@ -62,9 +100,25 @@ async function driveFetch(url, options = {}) {
                 ...fetchOptions,
                 headers: nextHeaders,
                 _retried: true,
+                _transientAttempt,
             });
         }
     }
+
+    if (canRetryTransient && TRANSIENT_RETRY_STATUSES.has(res.status)) {
+        try {
+            if (res.body && typeof res.body.cancel === "function") {
+                await res.body.cancel();
+            }
+        } catch (_) {}
+        await sleepMs(jitteredRetryDelay(TRANSIENT_RETRY_DELAYS_MS[_transientAttempt]));
+        return driveFetch(url, {
+            ...fetchOptions,
+            _retried,
+            _transientAttempt: _transientAttempt + 1,
+        });
+    }
+
     if (!res.ok) {
         const text = await res.text().catch(() => "");
         const err = new Error(`Drive API error ${res.status}: ${text}`);
@@ -139,18 +193,23 @@ export async function listChildren(parentId) {
     return out;
 }
 
-// List all non-trashed children of parentId with sync metadata fields.
+// List all non-trashed downloadable children of parentId with sync metadata fields.
+// Excludes folders and Google Workspace native files (application/vnd.google-apps.*),
+// which cannot be downloaded via alt=media.
 // Returns [{id,name,mimeType,appProperties,modifiedTime,size,md5Checksum}].
 export async function listChildrenForSync(parentId) {
     const out = [];
     let pageToken = null;
     do {
-        const q = `'${parentId}' in parents and trashed=false`;
+        const q = `'${parentId}' in parents and trashed=false and mimeType != '${FOLDER_MIME}'`;
         let url = `${API}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,mimeType,appProperties,modifiedTime,size,md5Checksum)&pageSize=1000&spaces=${DRIVE_SPACES}`;
         if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
         const res = await driveFetch(url, { headers: authHeaders() });
         const data = await res.json();
-        (data.files || []).forEach((f) => out.push(f));
+        (data.files || []).forEach((f) => {
+            if (!f || isGoogleAppsMime(f.mimeType)) return;
+            out.push(f);
+        });
         pageToken = data.nextPageToken;
     } while (pageToken);
     return out;

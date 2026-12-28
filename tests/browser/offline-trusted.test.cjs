@@ -5,7 +5,7 @@
 // leading/trailing spaces in master password), PWA manifest & Service Worker.
 // Usage: node offline-trusted.test.cjs <baseUrl>   (normally via ../run-all.mjs)
 const {
-    chromium, fs, drive, ok, finish, newPage, modal, clickModal, login, unlockInput, onMain, logout,
+    chromium, fs, drive, folderByName, driveLog, ok, finish, newPage, modal, clickModal, login, unlockInput, onMain, logout,
 } = require("./lib/harness.cjs");
 const path = require("path");
 const crypto = require("crypto");
@@ -495,7 +495,7 @@ const isVaultEmpty = (d) =>
 
     // limitMb === 0 with an uncached entry (cached: false) shows 'not cached offline yet' and NEVER '0 MB offline cache limit'
     try {
-        global.slowDownloads = { "huge-backup.bin": ["fail"] };
+        global.slowDownloads = { "huge-backup.bin": ["fail", "fail", "fail"] };
         await page.click("#btn-settings");
         await page.waitForFunction(() => !document.getElementById("set-offline-max-mb").disabled);
         await page.selectOption("#set-offline-max-mb", "0");
@@ -826,13 +826,414 @@ const isVaultEmpty = (d) =>
     await page.waitForSelector("#login-btn");
     ok(drive.size === 0 && isVaultEmpty(await dumpVaultIdb(page)), "Wipe all App Data preserved leading/trailing spaces in master password and cleared Drive + IndexedDB");
 
-    console.log("10. CSP & runtime errors");
+    console.log("10. Real Chromium IDB v2 -> v4 upgrade, streaming cursor GC, 503 retry, Google-Apps skip & orphan rollback");
+    {
+        // Seed a fresh account online (untrusted initially) with 2 notes in Drive.
+        drive.clear();
+        await login(page);
+        await page.fill("#su-pwd", MASTER_PW);
+        await page.fill("#su-pwd2", MASTER_PW);
+        await Promise.all([page.waitForEvent("download"), page.click("#su-finish")]);
+        await clickModal(page, "Recovery codes downloaded", "I've saved them");
+        await onMain(page);
+        await status();
+
+        await page.click("#tb-new");
+        await modal(page, "Enter a name for the new note").locator("input").fill("v2-kept");
+        await clickModal(page, "Enter a name for the new note", "OK");
+        await page.waitForFunction(() => document.querySelector("#file-select").value === "v2-kept");
+        await status();
+        await page.keyboard.type("V2 preserved body 1234");
+        await page.click("#tb-save");
+        await status();
+
+        await page.click("#tb-new");
+        await modal(page, "Enter a name for the new note").locator("input").fill("v2-new");
+        await clickModal(page, "Enter a name for the new note", "OK");
+        await page.waitForFunction(() => document.querySelector("#file-select").value === "v2-new");
+        await status();
+        await page.keyboard.type("V2 newly synced body 5678");
+        await page.click("#tb-save");
+        await status();
+
+        await logout(page);
+
+        const cfgFile = fileByName("config.json");
+        const setFile = fileByName("settings.json");
+        const keptFile = fileByName("v2-kept");
+        const entriesFolder = folderByName("Entries");
+        const FP2 = JSON.parse(C.decryptData(cfgFile.content, MASTER_PW)).file_password;
+
+        const v2KeptLocalKey = "11111111-2222-4333-8444-555555555555";
+        const v2StaleLocalKey = "99999999-8888-4777-8666-555555555555";
+        const v2ManifestPlain = JSON.stringify({
+            schemaVersion: 1,
+            syncedAt: Date.now() - 60_000,
+            totpEnabled: false,
+            entries: [
+                {
+                    id: keptFile.id,
+                    name: keptFile.name,
+                    appProperties: keptFile.appProperties || null,
+                    modifiedTime: keptFile.modifiedTime,
+                    size: Number(keptFile.size),
+                    md5Checksum: keptFile.md5Checksum,
+                    cached: true,
+                    skipReason: null,
+                    localKey: v2KeptLocalKey,
+                },
+                {
+                    id: "deleted-remote-v2-note",
+                    name: "v2-deleted-note",
+                    appProperties: null,
+                    modifiedTime: "2026-01-01T00:00:00.000Z",
+                    size: 64,
+                    md5Checksum: "deadbeef",
+                    cached: true,
+                    skipReason: null,
+                    localKey: v2StaleLocalKey,
+                },
+            ],
+        });
+        const v2ManifestCipher = C.encryptVerified(v2ManifestPlain, FP2);
+        const v2StaleCipher = C.encryptVerified("<div>Stale deleted v2 entry</div>", FP2);
+
+        // 10a. Build a genuine Chromium IndexedDB database at version=2 with ONLY the 4 Phase 1/2 stores
+        // and untagged legacy vault_entries (no accountKey, no byteLength).
+        await page.evaluate(async (seed) => {
+            await new Promise((resolve, reject) => {
+                const del = indexedDB.deleteDatabase("enotesmgr-vault");
+                del.onsuccess = () => resolve();
+                del.onerror = () => reject(del.error);
+                del.onblocked = () => reject(new Error("deleteDatabase blocked"));
+            });
+            const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open("enotesmgr-vault", 2);
+                req.onupgradeneeded = () => {
+                    const d = req.result;
+                    d.createObjectStore("device_meta");
+                    d.createObjectStore("vault_manifest");
+                    d.createObjectStore("vault_entries", { keyPath: "localKey" });
+                    d.createObjectStore("device_key");
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+            try {
+                const key = await crypto.subtle.generateKey(
+                    { name: "AES-GCM", length: 256 },
+                    false,
+                    ["encrypt", "decrypt"]
+                );
+                const toB64 = (bytes) => {
+                    let bin = "";
+                    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+                    return btoa(bin);
+                };
+                const wrap = async (text) => {
+                    const iv = crypto.getRandomValues(new Uint8Array(12));
+                    const ct = await crypto.subtle.encrypt(
+                        { name: "AES-GCM", iv },
+                        key,
+                        new TextEncoder().encode(text)
+                    );
+                    return { wrapped: true, v: 1, iv: toB64(iv), ct: toB64(new Uint8Array(ct)) };
+                };
+                const wrappedCfg = await wrap(seed.configCipher);
+                const wrappedSet = await wrap(seed.settingsCipher);
+                const wrappedMan = await wrap(seed.manifestCipher);
+
+                await new Promise((resolve, reject) => {
+                    const tx = db.transaction(["device_key", "device_meta", "vault_manifest", "vault_entries"], "readwrite");
+                    tx.objectStore("device_key").put(key, "primary");
+                    tx.objectStore("device_meta").put({
+                        schemaVersion: 1,
+                        accountEmail: seed.email,
+                        username: "Test User",
+                        fullName: "Test User",
+                        lastSyncAt: Date.now() - 60_000,
+                        ttlDays: 30,
+                        maxFileMb: 25,
+                        deviceEpoch: 0,
+                        failedMasterAttempts: 0,
+                        failedTotpAttempts: 0,
+                        totpEnabledHint: false,
+                        configCipher: wrappedCfg,
+                        settingsCipher: wrappedSet,
+                        updatedAt: Date.now() - 60_000,
+                    }, "primary");
+                    tx.objectStore("vault_manifest").put({ cipher: wrappedMan }, "primary");
+                    // Deliberately untagged v2 entries (no accountKey, no byteLength).
+                    tx.objectStore("vault_entries").put({ localKey: seed.keptLocalKey, cipher: seed.keptCipher });
+                    tx.objectStore("vault_entries").put({ localKey: seed.staleLocalKey, cipher: seed.staleCipher });
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => reject(tx.error);
+                    tx.onabort = () => reject(tx.error);
+                });
+            } finally {
+                db.close();
+            }
+        }, {
+            email: DEFAULT_EMAIL,
+            configCipher: cfgFile.content,
+            settingsCipher: setFile.content,
+            manifestCipher: v2ManifestCipher,
+            keptLocalKey: v2KeptLocalKey,
+            keptCipher: keptFile.content,
+            staleLocalKey: v2StaleLocalKey,
+            staleCipher: v2StaleCipher,
+        });
+
+        // Reload app offline -> real Chromium upgrades enotesmgr-vault from v2 to v4 losslessly!
+        drive.offline = true;
+        drive.gisOffline = true;
+        await page.reload();
+        await page.waitForSelector("#mp-offline-badge");
+
+        const upgradeInfo = await page.evaluate(async () => {
+            const db = await new Promise((resolve, reject) => {
+                const req = indexedDB.open("enotesmgr-vault");
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+            try {
+                return { version: db.version, stores: Array.from(db.objectStoreNames).sort() };
+            } finally {
+                db.close();
+            }
+        });
+        ok(
+            upgradeInfo.version === 4 &&
+            ["device_key", "device_meta", "lockout_state", "offline_outbox", "vault_entries", "vault_manifest", "vault_prefs", "webauthn_keys"]
+                .every((s) => upgradeInfo.stores.includes(s)),
+            `real Chromium upgraded IndexedDB v2 -> v4 losslessly with all 8 stores (v=${upgradeInfo.version})`
+        );
+
+        // Unlock upgraded v2 vault offline & verify untagged v2 entry decrypts cleanly
+        await unlockInput(page, MASTER_PW);
+        await onMain(page);
+        await status();
+        await page.selectOption("#file-select", "v2-kept");
+        await status();
+        ok(
+            (await page.textContent("#editor")).includes("V2 preserved body 1234"),
+            "v2 -> v4 upgraded vault unlocks offline and decrypts untagged v2 entry cleanly"
+        );
+
+        // Guard IDBObjectStore.prototype.getAll on vault_entries so ANY regression throws immediately!
+        await page.evaluate(() => {
+            window.__vaultEntriesGetAllCalls = 0;
+            const origGetAll = IDBObjectStore.prototype.getAll;
+            IDBObjectStore.prototype.getAll = function (...args) {
+                if (this && this.name === "vault_entries") {
+                    window.__vaultEntriesGetAllCalls++;
+                    throw new DOMException("store.getAll must never be called on vault_entries", "DataError");
+                }
+                return origGetAll.apply(this, args);
+            };
+        });
+
+        // Connect & Sync online on the upgraded v2->v4 vault:
+        // must reuse v2-kept, download v2-new (with byteLength), and GC stale untagged v2 entry via streaming cursor!
+        drive.offline = false;
+        drive.gisOffline = false;
+        await page.click("#btn-connect-sync");
+        await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+        await status();
+
+        // Also open Settings to exercise getCachedVaultStats() via streaming cursor
+        await page.click("#btn-settings");
+        await page.waitForFunction(() => {
+            const t = document.getElementById("hygiene-offline")?.textContent || "";
+            return t.includes("2 cached notes");
+        }, null, { timeout: 15000 });
+        await page.click("#set-cancel");
+        await onMain(page);
+        await status();
+
+        {
+            const getAllCalls = await page.evaluate(() => window.__vaultEntriesGetAllCalls || 0);
+            const dump = await dumpVaultIdb(page);
+            const entryKeys = dump.vault_entries.map((e) => e.key);
+            const newEntryRec = dump.vault_entries.find((e) => e.key !== v2KeptLocalKey);
+            ok(
+                getAllCalls === 0 &&
+                dump.vault_entries.length === 2 &&
+                entryKeys.includes(v2KeptLocalKey) &&
+                !entryKeys.includes(v2StaleLocalKey) &&
+                typeof newEntryRec?.value?.byteLength === "number" &&
+                newEntryRec.value.byteLength > 0,
+                "v2 -> v4 sync + Settings stats used streaming cursor GC (0 getAll() calls on vault_entries, stale v2 entry removed, byteLength persisted)"
+            );
+        }
+
+        // 10b. Transient HTTP 503 retry + stray Google-Apps folder/doc skip during online login sync
+        const strayFolderId = "stray-entries-folder-1";
+        const strayDocId = "stray-entries-doc-1";
+        const retryNoteId = "retry-note-503-id";
+        const retryNoteContent = C.encryptVerified("<div>Recovered cleanly after 503 retry!</div>", FP2);
+        drive.set(strayFolderId, {
+            id: strayFolderId,
+            name: "AccidentalSubfolder",
+            mimeType: "application/vnd.google-apps.folder",
+            parents: [entriesFolder.id],
+            content: "",
+            modifiedTime: new Date().toISOString(),
+        });
+        drive.set(strayDocId, {
+            id: strayDocId,
+            name: "AccidentalGoogleDoc",
+            mimeType: "application/vnd.google-apps.document",
+            parents: [entriesFolder.id],
+            content: "",
+            modifiedTime: new Date().toISOString(),
+        });
+        drive.set(retryNoteId, {
+            id: retryNoteId,
+            name: "retry-note",
+            mimeType: "text/plain",
+            parents: [entriesFolder.id],
+            appProperties: { FileType: "richtext", CreationMethod: "new" },
+            content: retryNoteContent,
+            modifiedTime: new Date().toISOString(),
+            size: String(Buffer.byteLength(retryNoteContent, "utf8")),
+            md5Checksum: crypto.createHash("md5").update(retryNoteContent).digest("hex"),
+        });
+
+        await page.click("#btn-logout");
+        await page.waitForSelector("#mp-google-signin");
+        await page.click("#mp-google-signin");
+        await page.waitForSelector("#login-btn");
+
+        const logBeforeRetry = driveLog.length;
+        try {
+            global.slowDownloads = { "retry-note": ["fail:503"] };
+            await login(page);
+            await page.waitForFunction(() => document.getElementById("mp-trust-device")?.checked === true);
+            await unlockInput(page, MASTER_PW);
+            await onMain(page);
+            await status();
+        } finally {
+            global.slowDownloads = null;
+        }
+
+        const retryLogs = driveLog.slice(logBeforeRetry);
+        const retryDownloadHits = retryLogs.filter((l) => l.includes(`/files/${retryNoteId}?alt=media`)).length;
+        const attemptedStrayDownloads = retryLogs.filter(
+            (l) => l.includes(`/files/${strayFolderId}?alt=media`) || l.includes(`/files/${strayDocId}?alt=media`)
+        ).length;
+        const sawIncompleteModal = (await modal(page, "Offline sync incomplete").count()) > 0;
+        const dumpAfterRetry = await dumpVaultIdb(page);
+        ok(
+            !sawIncompleteModal &&
+            retryDownloadHits === 2 &&
+            attemptedStrayDownloads === 0 &&
+            dumpAfterRetry.vault_entries.length === 3,
+            `transient HTTP 503 auto-retried (${retryDownloadHits} attempts) and stray Google-Apps folder/doc skipped cleanly (0 incomplete alerts, 3 cached entries)`
+        );
+
+        // Verify retry-note is readable offline
+        drive.offline = true;
+        drive.gisOffline = true;
+        await page.reload();
+        await page.waitForSelector("#mp-offline-badge");
+        await unlockInput(page, MASTER_PW);
+        await onMain(page);
+        await status();
+        await page.selectOption("#file-select", "retry-note");
+        await status();
+        ok(
+            (await page.textContent("#editor")).includes("Recovered cleanly after 503 retry!"),
+            "offline unlock reads note synced via automatic 503 retry"
+        );
+
+        // Clean up stray Google-Apps items before 10c
+        drive.delete(strayFolderId);
+        drive.delete(strayDocId);
+
+        // 10c. Persistent download failure rolls back newly written partial blobs (0 orphans)
+        // AND surfaces zero-secret safe diagnostic reason in "Offline sync incomplete" modal.
+        drive.offline = false;
+        drive.gisOffline = false;
+        const keysBeforeAbort = (await dumpVaultIdb(page)).vault_entries.map((e) => e.key).sort();
+
+        const partialOkId = "partial-ok-note-id";
+        const partialOkContent = C.encryptVerified("<div>Partial note that must roll back</div>", FP2);
+        const failingNoteName = "secret-failing-note-DO-NOT-LEAK";
+        const failingNoteId = "persistent-503-note-id";
+        const failingNoteContent = C.encryptVerified("<div>TopSecretBody999</div>", FP2);
+        drive.set(partialOkId, {
+            id: partialOkId,
+            name: "partial-ok-note",
+            mimeType: "text/plain",
+            parents: [entriesFolder.id],
+            appProperties: { FileType: "richtext", CreationMethod: "new" },
+            content: partialOkContent,
+            modifiedTime: new Date().toISOString(),
+            size: String(Buffer.byteLength(partialOkContent, "utf8")),
+            md5Checksum: crypto.createHash("md5").update(partialOkContent).digest("hex"),
+        });
+        drive.set(failingNoteId, {
+            id: failingNoteId,
+            name: failingNoteName,
+            mimeType: "text/plain",
+            parents: [entriesFolder.id],
+            appProperties: { FileType: "richtext", CreationMethod: "new" },
+            content: failingNoteContent,
+            modifiedTime: new Date().toISOString(),
+            size: String(Buffer.byteLength(failingNoteContent, "utf8")),
+            md5Checksum: crypto.createHash("md5").update(failingNoteContent).digest("hex"),
+        });
+
+        await page.click("#btn-logout");
+        await page.waitForSelector("#mp-google-signin");
+        await page.click("#mp-google-signin");
+        await page.waitForSelector("#login-btn");
+
+        let incompleteAlertText = "";
+        try {
+            global.slowDownloads = { [failingNoteName]: ["fail:503", "fail:503", "fail:503", "fail:503"] };
+            await login(page);
+            await page.waitForFunction(() => document.getElementById("mp-trust-device")?.checked === true);
+            await unlockInput(page, MASTER_PW);
+            const incModal = modal(page, "Offline sync incomplete");
+            await incModal.waitFor({ timeout: 20000 });
+            incompleteAlertText = await incModal.textContent();
+            await clickModal(page, "Offline sync incomplete", "OK");
+            await onMain(page);
+            await status();
+        } finally {
+            global.slowDownloads = null;
+        }
+
+        const keysAfterAbort = (await dumpVaultIdb(page)).vault_entries.map((e) => e.key).sort();
+        const forbiddenDiagSecrets = [
+            MASTER_PW, FP2, DEFAULT_EMAIL, failingNoteName, "partial-ok-note", "TopSecretBody999", "injected failure",
+        ];
+        const leakedDiag = forbiddenDiagSecrets.filter((s) => incompleteAlertText.includes(s));
+        ok(
+            JSON.stringify(keysAfterAbort) === JSON.stringify(keysBeforeAbort),
+            `persistent download failure rolled back partial newly written blobs (0 orphan leaks; entries=${keysAfterAbort.length})`
+        );
+        ok(
+            incompleteAlertText.includes("Could not finish syncing") &&
+            incompleteAlertText.includes("Settings") &&
+            incompleteAlertText.includes("HTTP 503") &&
+            incompleteAlertText.includes("step: download") &&
+            leakedDiag.length === 0,
+            `Offline sync incomplete modal displays safe diagnostic (HTTP 503, step: download) with zero secret leakage` +
+            (leakedDiag.length ? " LEAKED: " + leakedDiag.join(",") : "")
+        );
+    }
+
+    console.log("11. CSP & runtime errors");
     ok(page.cspViolations.length === 0, "zero CSP violations" + (page.cspViolations.length ? ": " + page.cspViolations[0] : ""));
     ok(pageErrors.length === 0, "zero pageerrors" + (pageErrors.length ? ": " + pageErrors[0] : ""));
 
     await browser.close();
     finish();
 })().catch((e) => {
+    global.slowDownloads = null;
     drive.offline = false;
     drive.gisOffline = false;
     drive.userEmail = DEFAULT_EMAIL;

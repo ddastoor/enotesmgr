@@ -65,6 +65,7 @@ import {
     readDecryptedManifest,
     readCachedEntryCipher,
     syncVaultFromDrive,
+    formatSafeSyncError,
     cacheUpsertedNote,
     cacheRenamedNote,
     cacheDeletedNote,
@@ -3295,14 +3296,26 @@ async function onConnectAndSync() {
             state.accessToken = null;
             state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => state.pendingOutboxCount);
             updateOfflineBar();
-            await showAlert("Could not upload your pending offline edits. Staying in offline mode.", "Sync failed");
+            const reason = formatSafeSyncError(flushErr);
+            await showAlert(
+                `Could not upload your pending offline edits (${reason}). Staying in offline mode.`,
+                "Sync failed"
+            );
             return;
         }
 
         // 6. Sync from Drive, switch to online mode, update theme/UI, and refresh open view.
         try {
             await withStatus("Syncing with Google Drive...", async () => {
-                const remoteEntries = await listChildrenForSync(state.folders.entries);
+                let remoteEntries;
+                try {
+                    remoteEntries = await listChildrenForSync(state.folders.entries);
+                } catch (listErr) {
+                    if (listErr && typeof listErr === "object" && !listErr.syncStep) {
+                        listErr.syncStep = "listEntries";
+                    }
+                    throw listErr;
+                }
                 await syncVaultFromDrive({
                     accountKey: acctKey,
                     filePassword: filePassword(),
@@ -3320,7 +3333,11 @@ async function onConnectAndSync() {
         } catch (err) {
             console.error(err);
             state.accessToken = null;
-            await showAlert("Could not sync with Google Drive. Staying in offline mode.", "Sync failed");
+            const reason = formatSafeSyncError(err);
+            await showAlert(
+                `Could not sync with Google Drive (${reason}). Staying in offline mode.`,
+                "Sync failed"
+            );
             return;
         }
 

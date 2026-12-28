@@ -55,8 +55,168 @@ const utf8Decoder = new TextDecoder();
 
 let lastOutboxSeq = 0;
 
-function utf8ByteLength(str) {
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const OPEN_DB_BLOCKED_RETRY_MS = 500;
+const OPEN_DB_BLOCKED_TIMEOUT_MS = 1500;
+
+const SAFE_SYNC_STEPS = new Set([
+    "openDb",
+    "listEntries",
+    "readManifest",
+    "readKeys",
+    "download",
+    "storeEntry",
+    "encryptManifest",
+    "commit",
+]);
+
+const SAFE_ERROR_NAMES = new Set([
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "DOMException",
+    "QuotaExceededError",
+    "AbortError",
+    "BlockedError",
+    "ConstraintError",
+    "DataCloneError",
+    "DataError",
+    "InvalidAccessError",
+    "InvalidStateError",
+    "NotFoundError",
+    "NotReadableError",
+    "OperationError",
+    "ReadOnlyError",
+    "SecurityError",
+    "TimeoutError",
+    "TransactionInactiveError",
+    "UnknownError",
+    "VersionError",
+]);
+
+// Zero-copy UTF-8 byte length: ASCII strings (including all base64 ciphertexts)
+// return str.length with zero Uint8Array allocation; non-ASCII falls back to TextEncoder.
+export function fastUtf8ByteLength(str) {
+    if (typeof str !== "string" || str.length === 0) return 0;
+    if (!NON_ASCII_RE.test(str)) return str.length;
     return utf8Encoder.encode(str).byteLength;
+}
+
+function utf8ByteLength(str) {
+    return fastUtf8ByteLength(str);
+}
+
+function isNonDownloadableGoogleAppsMime(mimeType) {
+    return typeof mimeType === "string" && mimeType.toLowerCase().startsWith("application/vnd.google-apps.");
+}
+
+function tagSyncError(err, step) {
+    if (err && typeof err === "object") {
+        if (!err.syncStep && SAFE_SYNC_STEPS.has(step)) {
+            try {
+                err.syncStep = step;
+            } catch (_) {}
+        }
+        return err;
+    }
+    const wrapped = new Error("Sync error");
+    if (SAFE_SYNC_STEPS.has(step)) {
+        wrapped.syncStep = step;
+    }
+    return wrapped;
+}
+
+function getSafeSyncStep(err) {
+    const step = err && typeof err.syncStep === "string" ? err.syncStep : "";
+    return SAFE_SYNC_STEPS.has(step) ? step : "";
+}
+
+function getSafeErrorName(err) {
+    const raw = err && typeof err.name === "string" ? err.name.trim() : "";
+    return SAFE_ERROR_NAMES.has(raw) ? raw : "Error";
+}
+
+// Formats a concise, zero-secret diagnostic reason for user-facing sync alerts.
+// NEVER echoes err.message, raw Drive bodies, emails, passwords, note names, or ciphertexts.
+export function formatSafeSyncError(err) {
+    const step = getSafeSyncStep(err);
+    const stepSuffix = step ? `, step: ${step}` : "";
+
+    if (!err || typeof err !== "object") {
+        return `unexpected error${stepSuffix}`;
+    }
+
+    const name = getSafeErrorName(err);
+    const msg = typeof err.message === "string" ? err.message : "";
+    const status =
+        typeof err.status === "number" && Number.isInteger(err.status) && err.status >= 100 && err.status <= 599
+            ? err.status
+            : null;
+
+    if (name === "QuotaExceededError" || /quota/i.test(msg)) {
+        return `device storage quota exceeded${stepSuffix}`;
+    }
+
+    if (status !== null) {
+        if (status === 401) {
+            return `Google session expired — HTTP 401${stepSuffix}`;
+        }
+        if (status === 403) {
+            return `Google Drive access error — HTTP 403${stepSuffix}`;
+        }
+        if (status === 404) {
+            return `Google Drive file not found — HTTP 404${stepSuffix}`;
+        }
+        if (status === 429) {
+            return `Google Drive rate limit — HTTP 429${stepSuffix}`;
+        }
+        if (status >= 500) {
+            return `Google Drive server error — HTTP ${status}${stepSuffix}`;
+        }
+        return `Google Drive error — HTTP ${status}${stepSuffix}`;
+    }
+
+    if (name === "BlockedError") {
+        return `local storage upgrade blocked by another open tab${stepSuffix}`;
+    }
+    if (name === "VersionError") {
+        return `local storage version mismatch${stepSuffix}`;
+    }
+    if (name === "DataError" || name === "DataCloneError") {
+        return `local storage data error (${name}${stepSuffix})`;
+    }
+    if (name === "UnknownError") {
+        return `local storage read/write error (UnknownError${stepSuffix})`;
+    }
+    if (name === "InvalidStateError" || name === "TransactionInactiveError") {
+        return `local storage connection interrupted (${name}${stepSuffix})`;
+    }
+    if (name === "AbortError") {
+        return `request or storage operation aborted${stepSuffix}`;
+    }
+    if (msg.includes("ENCRYPT_VERIFY_FAILED")) {
+        return `local encryption verification failed${stepSuffix}`;
+    }
+    if (name === "TypeError") {
+        if (
+            step === "listEntries" ||
+            step === "download" ||
+            /fetch|network|load failed|offline/i.test(msg)
+        ) {
+            return `network connection interrupted${stepSuffix}`;
+        }
+        return `unexpected error (TypeError${stepSuffix})`;
+    }
+    if (name === "RangeError" || /out of memory|memory/i.test(msg)) {
+        return `browser memory limit reached (${name}${stepSuffix})`;
+    }
+    if (name === "SecurityError") {
+        return `browser storage access blocked (SecurityError${stepSuffix})`;
+    }
+
+    return `${name}${stepSuffix || ", step: unknown"}`;
 }
 
 function normalizeAccountKey(accountKey) {
@@ -163,12 +323,43 @@ export function isLocalVaultSupported() {
     );
 }
 
-function openDb() {
+function createBlockedError() {
+    if (typeof globalThis.DOMException === "function") {
+        return new globalThis.DOMException(
+            "IndexedDB upgrade blocked by another open tab",
+            "BlockedError"
+        );
+    }
+    const err = new Error("IndexedDB upgrade blocked by another open tab");
+    err.name = "BlockedError";
+    return err;
+}
+
+function openDbAttempt(allowRetryOnBlocked = true) {
     if (!isLocalVaultSupported()) {
         return Promise.reject(new Error("IndexedDB is not supported in this environment"));
     }
     return new Promise((resolve, reject) => {
-        const req = globalThis.indexedDB.open(DB_NAME, DB_VERSION);
+        let settled = false;
+        let blockedTimer = null;
+        const finish = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            if (blockedTimer) {
+                clearTimeout(blockedTimer);
+                blockedTimer = null;
+            }
+            fn(val);
+        };
+
+        let req;
+        try {
+            req = globalThis.indexedDB.open(DB_NAME, DB_VERSION);
+        } catch (err) {
+            finish(reject, err);
+            return;
+        }
+
         req.onupgradeneeded = () => {
             const db = req.result;
             if (!db.objectStoreNames.contains(STORE_META)) {
@@ -199,9 +390,40 @@ function openDb() {
                 db.createObjectStore(STORE_LOCKOUT);
             }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error || new Error("Failed to open local vault database"));
+        req.onblocked = () => {
+            if (settled || blockedTimer) return;
+            const delay = allowRetryOnBlocked ? OPEN_DB_BLOCKED_RETRY_MS : OPEN_DB_BLOCKED_TIMEOUT_MS;
+            blockedTimer = setTimeout(() => {
+                blockedTimer = null;
+                if (settled) return;
+                if (allowRetryOnBlocked) {
+                    finish(resolve, openDbAttempt(false));
+                } else {
+                    finish(reject, createBlockedError());
+                }
+            }, delay);
+        };
+        req.onsuccess = () => {
+            const db = req.result;
+            if (settled) {
+                try { db.close(); } catch (_) {}
+                return;
+            }
+            try {
+                db.onversionchange = () => {
+                    try { db.close(); } catch (_) {}
+                };
+            } catch (_) {}
+            finish(resolve, db);
+        };
+        req.onerror = () => {
+            finish(reject, req.error || new Error("Failed to open local vault database"));
+        };
     });
+}
+
+function openDb() {
+    return openDbAttempt(true);
 }
 
 function reqToPromise(req) {
@@ -224,7 +446,7 @@ async function withDb(fn) {
     try {
         return await fn(db);
     } finally {
-        db.close();
+        try { db.close(); } catch (_) {}
     }
 }
 
@@ -253,6 +475,46 @@ async function getAllStoreValues(store) {
     const keys = await reqToPromise(store.getAllKeys());
     if (!Array.isArray(keys) || keys.length === 0) return [];
     return Promise.all(keys.map((key) => reqToPromise(store.get(key))));
+}
+
+// Streams records one-by-one via IDB openCursor() so large vault_entries stores
+// never exceed Chromium's single-message Mojo IPC / RAM limits. Falls back to
+// getAllStoreValues() ONLY for minimal Node IDB mocks that lack openCursor().
+async function forEachEntryCursor(store, fn) {
+    if (typeof store.openCursor === "function") {
+        return new Promise((resolve, reject) => {
+            let req;
+            try {
+                req = store.openCursor();
+            } catch (err) {
+                reject(err);
+                return;
+            }
+            req.onsuccess = () => {
+                const cursor = req.result;
+                if (!cursor) {
+                    resolve();
+                    return;
+                }
+                try {
+                    fn(cursor.value, cursor);
+                } catch (err) {
+                    reject(err);
+                    return;
+                }
+                try {
+                    cursor.continue();
+                } catch (err) {
+                    reject(err);
+                }
+            };
+            req.onerror = () => reject(req.error || new Error("IndexedDB cursor failed"));
+        });
+    }
+    const values = await getAllStoreValues(store);
+    for (const rec of values) {
+        fn(rec, null);
+    }
 }
 
 async function getOutboxRecordsForAccount(store, accountKey) {
@@ -422,7 +684,7 @@ function hasSubtleCrypto() {
 function bytesToBase64(bytes) {
     const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     let binary = "";
-    const chunkSize = 0x8000;
+    const chunkSize = 0x2000;
     for (let i = 0; i < arr.length; i += chunkSize) {
         const slice = arr.subarray(i, Math.min(i + chunkSize, arr.length));
         binary += String.fromCharCode(...slice);
@@ -439,6 +701,18 @@ function base64ToBytes(b64) {
     return out;
 }
 
+function isValidDeviceWrapKey(key) {
+    if (!key || typeof key !== "object") return false;
+    if (key.type !== "secret") return false;
+    const algName =
+        key.algorithm && typeof key.algorithm.name === "string"
+            ? key.algorithm.name.toUpperCase()
+            : "";
+    if (algName !== "AES-GCM") return false;
+    if (!Array.isArray(key.usages)) return false;
+    return key.usages.includes("encrypt") && key.usages.includes("decrypt");
+}
+
 async function getExistingDeviceWrapKey(db, accountKey = DEFAULT_ACCOUNT_KEY) {
     if (!db.objectStoreNames.contains(STORE_KEY)) return null;
     const acctKey = normalizeAccountKey(accountKey);
@@ -446,7 +720,7 @@ async function getExistingDeviceWrapKey(db, accountKey = DEFAULT_ACCOUNT_KEY) {
     const done = txDone(tx);
     const key = await reqToPromise(tx.objectStore(STORE_KEY).get(acctKey));
     await done;
-    return key || null;
+    return isValidDeviceWrapKey(key) ? key : null;
 }
 
 const keyInitPromises = new Map();
@@ -696,19 +970,19 @@ export async function getCachedVaultStats(accountKey) {
         const tx = db.transaction([STORE_META, STORE_ENTRIES], "readonly");
         const done = txDone(tx);
         const metaReq = reqToPromise(tx.objectStore(STORE_META).get(acctKey));
-        const entriesReq = getAllStoreValues(tx.objectStore(STORE_ENTRIES));
-        const [meta, entries] = await Promise.all([metaReq, entriesReq]);
-        await done;
-
         let cachedEntryCount = 0;
         let totalBytes = 0;
-        for (const rec of entries || []) {
-            if (!rec || !isEntryOwnedByAccount(rec, acctKey)) continue;
+        const scanReq = forEachEntryCursor(tx.objectStore(STORE_ENTRIES), (rec) => {
+            if (!rec || !isEntryOwnedByAccount(rec, acctKey)) return;
             cachedEntryCount++;
-            if (typeof rec.cipher === "string") {
-                totalBytes += utf8ByteLength(rec.cipher);
+            if (typeof rec.byteLength === "number" && Number.isFinite(rec.byteLength) && rec.byteLength >= 0) {
+                totalBytes += rec.byteLength;
+            } else if (typeof rec.cipher === "string") {
+                totalBytes += fastUtf8ByteLength(rec.cipher);
             }
-        }
+        });
+        const [meta] = await Promise.all([metaReq, scanReq]);
+        await done;
 
         return {
             trusted: Boolean(meta),
@@ -857,18 +1131,19 @@ async function purgeAccountStores(db, acctKey) {
         if (hasOutboxStore) readStores.push(STORE_OUTBOX);
         const rtx = db.transaction(readStores, "readonly");
         const rdone = txDone(rtx);
-        const entries = await getAllStoreValues(rtx.objectStore(STORE_ENTRIES));
-        for (const rec of entries) {
+        const entriesScan = forEachEntryCursor(rtx.objectStore(STORE_ENTRIES), (rec) => {
             if (rec && rec.localKey && isEntryOwnedByAccount(rec, acctKey)) {
                 entryKeysToDelete.push(rec.localKey);
             }
-        }
-        if (hasOutboxStore) {
-            const outboxRecs = await getOutboxRecordsForAccount(rtx.objectStore(STORE_OUTBOX), acctKey);
-            for (const op of outboxRecs) {
-                if (op && op.opId) outboxIdsToDelete.push(op.opId);
-            }
-        }
+        });
+        const outboxScan = hasOutboxStore
+            ? getOutboxRecordsForAccount(rtx.objectStore(STORE_OUTBOX), acctKey).then((outboxRecs) => {
+                  for (const op of outboxRecs) {
+                      if (op && op.opId) outboxIdsToDelete.push(op.opId);
+                  }
+              })
+            : Promise.resolve();
+        await Promise.all([entriesScan, outboxScan]);
         await rdone;
     }
 
@@ -1375,23 +1650,48 @@ async function getStoredEntryKeysForAccount(accountKey) {
     return withDb(async (db) => {
         const tx = db.transaction(STORE_ENTRIES, "readonly");
         const done = txDone(tx);
-        const entries = await getAllStoreValues(tx.objectStore(STORE_ENTRIES));
-        await done;
         const keys = new Set();
-        for (const rec of entries) {
+        await forEachEntryCursor(tx.objectStore(STORE_ENTRIES), (rec) => {
             if (rec && rec.localKey && isEntryOwnedByAccount(rec, acctKey)) {
                 keys.add(rec.localKey);
             }
-        }
+        });
+        await done;
         return keys;
     });
 }
 
-async function putSingleEntry(localKey, cipher, accountKey = DEFAULT_ACCOUNT_KEY) {
+async function putSingleEntry(localKey, cipher, accountKey = DEFAULT_ACCOUNT_KEY, byteLength) {
     const acctKey = normalizeAccountKey(accountKey);
+    const resolvedBytes =
+        typeof byteLength === "number" && Number.isFinite(byteLength) && byteLength >= 0
+            ? byteLength
+            : fastUtf8ByteLength(cipher);
     await runTx(STORE_ENTRIES, "readwrite", (tx) => {
-        tx.objectStore(STORE_ENTRIES).put({ localKey, cipher, accountKey: acctKey });
+        tx.objectStore(STORE_ENTRIES).put({
+            localKey,
+            cipher,
+            accountKey: acctKey,
+            byteLength: resolvedBytes,
+        });
     });
+}
+
+async function rollbackWrittenEntries(localKeys) {
+    if (!Array.isArray(localKeys) || localKeys.length === 0) return;
+    try {
+        await withDb(async (db) => {
+            const tx = db.transaction(STORE_ENTRIES, "readwrite");
+            const done = txDone(tx);
+            const store = tx.objectStore(STORE_ENTRIES);
+            for (const key of localKeys) {
+                store.delete(key);
+            }
+            await done;
+        });
+    } catch (_) {
+        /* best-effort rollback: never mask the original sync error */
+    }
 }
 
 export async function syncVaultFromDrive({
@@ -1408,11 +1708,21 @@ export async function syncVaultFromDrive({
     totpEnabled,
     maxFileBytes,
     accountKey,
+    precomputedKeyRotated,
+    existingManifest,
 }) {
-    const { acctKey, existingMeta } = await withDb(async (db) => {
-        const key = await resolveAccountKey(db, accountKey);
-        return { acctKey: key, existingMeta: await readRawDeviceMeta(db, key) };
-    });
+    let acctKey;
+    let existingMeta;
+    try {
+        const res = await withDb(async (db) => {
+            const key = await resolveAccountKey(db, accountKey);
+            return { acctKey: key, existingMeta: await readRawDeviceMeta(db, key) };
+        });
+        acctKey = res.acctKey;
+        existingMeta = res.existingMeta;
+    } catch (err) {
+        throw tagSyncError(err, "openDb");
+    }
 
     const switchedAccount = Boolean(
         existingMeta &&
@@ -1421,26 +1731,34 @@ export async function syncVaultFromDrive({
         !sameEmail(existingMeta.accountEmail, accountEmail)
     );
     if (switchedAccount) {
-        // Only purge this specific accountKey slot; never touch other accounts' vaults.
-        await withDb(async (db) => {
-            await purgeAccountStores(db, acctKey);
-            await deletePrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
-        });
+        try {
+            // Only purge this specific accountKey slot; never touch other accounts' vaults.
+            await withDb(async (db) => {
+                await purgeAccountStores(db, acctKey);
+                await deletePrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
+            });
+        } catch (err) {
+            throw tagSyncError(err, "openDb");
+        }
     }
 
     let fallbackDuressRaw = null;
     let fallbackOverrideAuth = false;
     if (!existingMeta && !switchedAccount) {
-        const prefState = await withDb(async (db) => {
-            const dRec = await readPrefRecord(db, PREF_DURESS_PREFIX + acctKey);
-            const oRec = await readPrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
-            return {
-                duressRaw: dRec && dRec.cipher != null ? dRec.cipher : null,
-                overrideAuth: Boolean(oRec && oRec.authorized),
-            };
-        });
-        fallbackDuressRaw = prefState.duressRaw;
-        fallbackOverrideAuth = prefState.overrideAuth;
+        try {
+            const prefState = await withDb(async (db) => {
+                const dRec = await readPrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+                const oRec = await readPrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
+                return {
+                    duressRaw: dRec && dRec.cipher != null ? dRec.cipher : null,
+                    overrideAuth: Boolean(oRec && oRec.authorized),
+                };
+            });
+            fallbackDuressRaw = prefState.duressRaw;
+            fallbackOverrideAuth = prefState.overrideAuth;
+        } catch (err) {
+            throw tagSyncError(err, "openDb");
+        }
     }
 
     const effectiveMaxBytes = resolveEffectiveMaxFileBytes({
@@ -1452,21 +1770,48 @@ export async function syncVaultFromDrive({
     let prevManifest = null;
     let keyRotated = false;
     if (!switchedAccount) {
-        const probe = await probeStoredManifest(filePassword, acctKey);
-        if (probe.exists) {
-            if (probe.decryptFailed) {
-                keyRotated = true;
-            } else {
-                prevManifest = probe.manifest;
+        if (precomputedKeyRotated !== undefined || existingManifest !== undefined) {
+            keyRotated = Boolean(precomputedKeyRotated);
+            prevManifest = !keyRotated && existingManifest ? normalizeManifest(existingManifest) : null;
+        } else {
+            let probe;
+            try {
+                probe = await probeStoredManifest(filePassword, acctKey);
+            } catch (err) {
+                throw tagSyncError(err, "readManifest");
+            }
+            if (probe.exists) {
+                if (probe.decryptFailed) {
+                    keyRotated = true;
+                } else {
+                    prevManifest = probe.manifest;
+                }
+            } else if (existingMeta && existingMeta.settingsCipher != null) {
+                // Trusted slot without a manifest yet: probe cached settingsCipher
+                // so a rotated file_password still purges stale passkeys / outbox.
+                try {
+                    const cachedSettingsStr = await withDb((db) =>
+                        unwrapLocalBlob(db, existingMeta.settingsCipher, acctKey)
+                    );
+                    if (typeof cachedSettingsStr === "string") {
+                        decryptData(cachedSettingsStr, filePassword);
+                    }
+                } catch (_) {
+                    keyRotated = true;
+                }
             }
         }
     }
     if (keyRotated) {
-        // file_password rotated (e.g. CLI -m rotate even without a device_epoch bump):
-        // purge stale passkey records (which still wrap the old file_password) and
-        // undecryptable offline outbox ops for this account only.
-        await deleteWebAuthnKeyRecord(acctKey);
-        await clearOfflineOutbox(acctKey);
+        try {
+            // file_password rotated (e.g. CLI -m rotate even without a device_epoch bump):
+            // purge stale passkey records (which still wrap the old file_password) and
+            // undecryptable offline outbox ops for this account only.
+            await deleteWebAuthnKeyRecord(acctKey);
+            await clearOfflineOutbox(acctKey);
+        } catch (err) {
+            throw tagSyncError(err, "readManifest");
+        }
     }
 
     const prevById = new Map();
@@ -1477,197 +1822,237 @@ export async function syncVaultFromDrive({
     }
 
     // Only collect localKeys owned by acctKey (untagged v2 entries belong to "primary").
-    const existingKeys = await getStoredEntryKeysForAccount(acctKey);
-    const list = Array.isArray(entriesList) ? entriesList : [];
+    let existingKeys;
+    try {
+        existingKeys = await getStoredEntryKeysForAccount(acctKey);
+    } catch (err) {
+        throw tagSyncError(err, "readKeys");
+    }
+
+    // Filter out non-downloadable Google Drive folders and native Google Workspace files.
+    const rawList = Array.isArray(entriesList) ? entriesList : [];
+    const list = rawList.filter((raw) => raw && raw.id && !isNonDownloadableGoogleAppsMime(raw.mimeType));
     const newEntries = [];
     const keptLocalKeys = new Set();
+    const writtenLocalKeys = [];
     const currentIds = new Set();
 
     let syncedCount = 0;
     let skippedLargeCount = 0;
+    let committed = false;
 
-    for (let i = 0; i < list.length; i++) {
-        const raw = list[i];
-        const id = raw.id;
-        currentIds.add(id);
+    try {
+        for (let i = 0; i < list.length; i++) {
+            const raw = list[i];
+            const id = raw.id;
+            currentIds.add(id);
 
-        const size =
-            raw.size !== undefined && raw.size !== null && raw.size !== "" && Number.isFinite(Number(raw.size))
-                ? Number(raw.size)
-                : null;
-        const normalized = {
-            id,
-            name: raw.name ?? "",
-            appProperties: raw.appProperties ?? null,
-            modifiedTime: raw.modifiedTime ?? null,
-            size,
-            md5Checksum: raw.md5Checksum ?? null,
-        };
+            const size =
+                raw.size !== undefined && raw.size !== null && raw.size !== "" && Number.isFinite(Number(raw.size))
+                    ? Number(raw.size)
+                    : null;
+            const normalized = {
+                id,
+                name: raw.name ?? "",
+                appProperties: raw.appProperties ?? null,
+                modifiedTime: raw.modifiedTime ?? null,
+                size,
+                md5Checksum: raw.md5Checksum ?? null,
+            };
 
-        if (exceedsSizeLimit(size, effectiveMaxBytes)) {
-            skippedLargeCount++;
-            newEntries.push({
-                ...normalized,
-                cached: false,
-                skipReason: "too_large",
-                localKey: null,
-            });
-            if (typeof onProgress === "function") {
-                onProgress({ done: i + 1, total: list.length, entry: normalized });
+            if (exceedsSizeLimit(size, effectiveMaxBytes)) {
+                skippedLargeCount++;
+                newEntries.push({
+                    ...normalized,
+                    cached: false,
+                    skipReason: "too_large",
+                    localKey: null,
+                });
+                if (typeof onProgress === "function") {
+                    onProgress({ done: i + 1, total: list.length, entry: normalized });
+                }
+                continue;
             }
-            continue;
-        }
 
-        const prev = prevById.get(id);
-        if (prev && isCacheEntryUnchanged(prev, normalized) && existingKeys.has(prev.localKey)) {
-            keptLocalKeys.add(prev.localKey);
+            const prev = prevById.get(id);
+            if (prev && isCacheEntryUnchanged(prev, normalized) && existingKeys.has(prev.localKey)) {
+                keptLocalKeys.add(prev.localKey);
+                syncedCount++;
+                newEntries.push({
+                    ...normalized,
+                    cached: true,
+                    skipReason: null,
+                    localKey: prev.localKey,
+                });
+                if (typeof onProgress === "function") {
+                    onProgress({ done: i + 1, total: list.length, entry: normalized });
+                }
+                continue;
+            }
+
+            if (typeof downloadFn !== "function") {
+                throw tagSyncError(
+                    new Error("syncVaultFromDrive requires downloadFn to fetch uncached entries"),
+                    "download"
+                );
+            }
+            let cipher;
+            try {
+                cipher = await downloadFn(id, raw);
+            } catch (err) {
+                throw tagSyncError(err, "download");
+            }
+            const cipherBytes = typeof cipher === "string" ? fastUtf8ByteLength(cipher) : 0;
+
+            if (cipherBytes > effectiveMaxBytes) {
+                skippedLargeCount++;
+                newEntries.push({
+                    ...normalized,
+                    size: normalized.size ?? cipherBytes,
+                    cached: false,
+                    skipReason: "too_large",
+                    localKey: null,
+                });
+                if (typeof onProgress === "function") {
+                    onProgress({ done: i + 1, total: list.length, entry: normalized });
+                }
+                continue;
+            }
+
+            // Write under a fresh localKey before committing the new manifest so an
+            // interrupted sync never corrupts entries referenced by the prior manifest.
+            const localKey = generateLocalKey();
+            try {
+                await putSingleEntry(localKey, cipher, acctKey, cipherBytes);
+            } catch (err) {
+                throw tagSyncError(err, "storeEntry");
+            }
+            writtenLocalKeys.push(localKey);
+            keptLocalKeys.add(localKey);
             syncedCount++;
             newEntries.push({
                 ...normalized,
+                size: normalized.size ?? cipherBytes,
                 cached: true,
                 skipReason: null,
-                localKey: prev.localKey,
+                localKey,
             });
+
             if (typeof onProgress === "function") {
                 onProgress({ done: i + 1, total: list.length, entry: normalized });
             }
-            continue;
         }
 
-        if (typeof downloadFn !== "function") {
-            throw new Error("syncVaultFromDrive requires downloadFn to fetch uncached entries");
-        }
-        const cipher = await downloadFn(id, raw);
-        const cipherBytes = typeof cipher === "string" ? utf8ByteLength(cipher) : 0;
+        const now = Date.now();
+        const resolvedTotp = resolveTotpEnabled(
+            totpEnabled,
+            settingsJson,
+            !switchedAccount && existingMeta ? existingMeta.totpEnabledHint : false
+        );
+        const ttlDays = resolveTtlDays(settingsJson);
+        const maxFileMb =
+            settingsJson !== undefined
+                ? resolveMaxOfflineFileMb(settingsJson)
+                : !switchedAccount && existingMeta && typeof existingMeta.maxFileMb === "number"
+                    ? existingMeta.maxFileMb
+                    : DEFAULT_OFFLINE_MAX_FILE_MB;
+        const maxFailedAttempts =
+            settingsJson !== undefined && settingsJson !== null
+                ? resolveMaxFailedAttempts(settingsJson)
+                : !switchedAccount && existingMeta
+                    ? resolveMaxFailedAttempts({ max_failed_attempts: existingMeta.maxFailedAttempts })
+                    : DEFAULT_MAX_FAILED_ATTEMPTS;
+        const deviceEpoch =
+            typeof settingsJson?.device_epoch === "number" ? settingsJson.device_epoch : 0;
+        const offlineOutboxEnabled =
+            settingsJson !== undefined && settingsJson !== null
+                ? Boolean(settingsJson.offline_edit_outbox)
+                : !switchedAccount && existingMeta
+                    ? Boolean(existingMeta.offlineOutboxEnabled)
+                    : false;
+        const preservedDuressCipher =
+            !switchedAccount && existingMeta
+                ? existingMeta.duressCipher ?? null
+                : fallbackDuressRaw;
+        const preservedOverrideAuthorized =
+            !switchedAccount && existingMeta
+                ? Boolean(existingMeta.overrideAuthorized)
+                : fallbackOverrideAuth;
 
-        if (cipherBytes > effectiveMaxBytes) {
-            skippedLargeCount++;
-            newEntries.push({
-                ...normalized,
-                size: normalized.size ?? cipherBytes,
-                cached: false,
-                skipReason: "too_large",
-                localKey: null,
-            });
-            if (typeof onProgress === "function") {
-                onProgress({ done: i + 1, total: list.length, entry: normalized });
-            }
-            continue;
+        const manifest = normalizeManifest({
+            schemaVersion: 1,
+            syncedAt: now,
+            totpEnabled: resolvedTotp,
+            entries: newEntries,
+        });
+        let manifestCipher;
+        try {
+            manifestCipher = encryptVerified(JSON.stringify(manifest), filePassword);
+        } catch (err) {
+            throw tagSyncError(err, "encryptManifest");
         }
 
-        // Write under a fresh localKey before committing the new manifest so an
-        // interrupted sync never corrupts entries referenced by the prior manifest.
-        const localKey = generateLocalKey();
-        await putSingleEntry(localKey, cipher, acctKey);
-        keptLocalKeys.add(localKey);
-        syncedCount++;
-        newEntries.push({
-            ...normalized,
-            size: normalized.size ?? cipherBytes,
-            cached: true,
-            skipReason: null,
-            localKey,
+        const metaRecord = buildDeviceMetaRecord({
+            accountEmail,
+            username,
+            fullName,
+            lastSyncAt: now,
+            ttlDays,
+            maxFileMb,
+            deviceEpoch,
+            maxFailedAttempts,
+            failedMasterAttempts: 0,
+            failedTotpAttempts: 0,
+            totpEnabledHint: resolvedTotp,
+            offlineOutboxEnabled,
+            duressCipher: preservedDuressCipher,
+            overrideAuthorized: preservedOverrideAuthorized,
+            configCipher,
+            settingsCipher: settingsCipher ?? null,
+            updatedAt: now,
         });
 
-        if (typeof onProgress === "function") {
-            onProgress({ done: i + 1, total: list.length, entry: normalized });
+        // Count deleted notes from prior manifest and remove ONLY unreferenced localKeys owned by acctKey.
+        let removedCount = 0;
+        for (const [prevId] of prevById) {
+            if (!currentIds.has(prevId)) removedCount++;
         }
-    }
 
-    const now = Date.now();
-    const resolvedTotp = resolveTotpEnabled(
-        totpEnabled,
-        settingsJson,
-        !switchedAccount && existingMeta ? existingMeta.totpEnabledHint : false
-    );
-    const ttlDays = resolveTtlDays(settingsJson);
-    const maxFileMb =
-        settingsJson !== undefined
-            ? resolveMaxOfflineFileMb(settingsJson)
-            : !switchedAccount && existingMeta && typeof existingMeta.maxFileMb === "number"
-                ? existingMeta.maxFileMb
-                : DEFAULT_OFFLINE_MAX_FILE_MB;
-    const maxFailedAttempts =
-        settingsJson !== undefined && settingsJson !== null
-            ? resolveMaxFailedAttempts(settingsJson)
-            : !switchedAccount && existingMeta
-                ? resolveMaxFailedAttempts({ max_failed_attempts: existingMeta.maxFailedAttempts })
-                : DEFAULT_MAX_FAILED_ATTEMPTS;
-    const deviceEpoch =
-        typeof settingsJson?.device_epoch === "number" ? settingsJson.device_epoch : 0;
-    const offlineOutboxEnabled =
-        settingsJson !== undefined && settingsJson !== null
-            ? Boolean(settingsJson.offline_edit_outbox)
-            : !switchedAccount && existingMeta
-                ? Boolean(existingMeta.offlineOutboxEnabled)
-                : false;
-    const preservedDuressCipher =
-        !switchedAccount && existingMeta
-            ? existingMeta.duressCipher ?? null
-            : fallbackDuressRaw;
-    const preservedOverrideAuthorized =
-        !switchedAccount && existingMeta
-            ? Boolean(existingMeta.overrideAuthorized)
-            : fallbackOverrideAuth;
-
-    const manifest = normalizeManifest({
-        schemaVersion: 1,
-        syncedAt: now,
-        totpEnabled: resolvedTotp,
-        entries: newEntries,
-    });
-    const manifestCipher = encryptVerified(JSON.stringify(manifest), filePassword);
-
-    const metaRecord = buildDeviceMetaRecord({
-        accountEmail,
-        username,
-        fullName,
-        lastSyncAt: now,
-        ttlDays,
-        maxFileMb,
-        deviceEpoch,
-        maxFailedAttempts,
-        failedMasterAttempts: 0,
-        failedTotpAttempts: 0,
-        totpEnabledHint: resolvedTotp,
-        offlineOutboxEnabled,
-        duressCipher: preservedDuressCipher,
-        overrideAuthorized: preservedOverrideAuthorized,
-        configCipher,
-        settingsCipher: settingsCipher ?? null,
-        updatedAt: now,
-    });
-
-    // Count deleted notes from prior manifest and remove ONLY unreferenced localKeys owned by acctKey.
-    let removedCount = 0;
-    for (const [prevId] of prevById) {
-        if (!currentIds.has(prevId)) removedCount++;
-    }
-
-    const keysToDelete = [];
-    for (const key of existingKeys) {
-        if (!keptLocalKeys.has(key)) keysToDelete.push(key);
-    }
-
-    await withDb(async (db) => {
-        const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher, acctKey);
-        const storedMeta = await wrapMetaBlobs(db, metaRecord, acctKey);
-        const tx = db.transaction([STORE_META, STORE_MANIFEST, STORE_ENTRIES], "readwrite");
-        const done = txDone(tx);
-        const entriesStore = tx.objectStore(STORE_ENTRIES);
-        for (const staleKey of keysToDelete) {
-            entriesStore.delete(staleKey);
+        const keysToDelete = [];
+        for (const key of existingKeys) {
+            if (!keptLocalKeys.has(key)) keysToDelete.push(key);
         }
-        tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
-        tx.objectStore(STORE_META).put(storedMeta, acctKey);
-        await done;
-        if (fallbackDuressRaw !== null) {
-            await deletePrefRecord(db, PREF_DURESS_PREFIX + acctKey);
-        }
-        await resetLockoutCounterPreservingEvents(db, acctKey, now);
-    });
 
-    return { manifest, syncedCount, skippedLargeCount, removedCount, accountKey: acctKey, keyRotated };
+        try {
+            await withDb(async (db) => {
+                const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher, acctKey);
+                const storedMeta = await wrapMetaBlobs(db, metaRecord, acctKey);
+                const tx = db.transaction([STORE_META, STORE_MANIFEST, STORE_ENTRIES], "readwrite");
+                const done = txDone(tx);
+                const entriesStore = tx.objectStore(STORE_ENTRIES);
+                for (const staleKey of keysToDelete) {
+                    entriesStore.delete(staleKey);
+                }
+                tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
+                tx.objectStore(STORE_META).put(storedMeta, acctKey);
+                await done;
+                if (fallbackDuressRaw !== null) {
+                    await deletePrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+                }
+                await resetLockoutCounterPreservingEvents(db, acctKey, now);
+            });
+            committed = true;
+        } catch (err) {
+            throw tagSyncError(err, "commit");
+        }
+
+        return { manifest, syncedCount, skippedLargeCount, removedCount, accountKey: acctKey, keyRotated };
+    } catch (err) {
+        if (!committed && writtenLocalKeys.length > 0) {
+            await rollbackWrittenEntries(writtenLocalKeys);
+        }
+        throw err;
+    }
 }
 
 export async function cacheUpsertedNote({
@@ -1701,7 +2086,7 @@ export async function cacheUpsertedNote({
         settingsJson,
         fallbackMaxFileMb: rawMeta.maxFileMb,
     });
-    const cipherBytes = typeof cipher === "string" ? utf8ByteLength(cipher) : 0;
+    const cipherBytes = typeof cipher === "string" ? fastUtf8ByteLength(cipher) : 0;
     const explicitSize =
         entry.size !== undefined && entry.size !== null && entry.size !== "" && Number.isFinite(Number(entry.size))
             ? Number(entry.size)
@@ -1752,7 +2137,12 @@ export async function cacheUpsertedNote({
         if (tooLarge) {
             if (oldLocalKey) entriesStore.delete(oldLocalKey);
         } else {
-            entriesStore.put({ localKey: newLocalKey, cipher, accountKey: acctKey });
+            entriesStore.put({
+                localKey: newLocalKey,
+                cipher,
+                accountKey: acctKey,
+                byteLength: cipherBytes,
+            });
         }
         tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
         tx.objectStore(STORE_META).put(storedMeta, acctKey);
@@ -2081,6 +2471,7 @@ export async function enqueueOfflineOutboxOp(op, filePassword, accountKey) {
             ? (existing && existing.localKey ? existing.localKey : generateLocalKey())
             : (existing ? existing.localKey : null);
 
+    const entryCipherBytes = entryCipher !== null ? fastUtf8ByteLength(entryCipher) : 0;
     const updatedEntry = {
         id: targetId,
         name: op.name !== undefined ? op.name : (existing ? existing.name : ""),
@@ -2091,7 +2482,7 @@ export async function enqueueOfflineOutboxOp(op, filePassword, accountKey) {
                     ? existing.appProperties
                     : { FileType: "note" },
         modifiedTime: new Date(updatedAt).toISOString(),
-        size: entryCipher !== null ? utf8ByteLength(entryCipher) : (existing ? existing.size : 0),
+        size: entryCipher !== null ? entryCipherBytes : (existing ? existing.size : 0),
         md5Checksum: existing ? existing.md5Checksum : null,
         cached: entryCipher !== null ? true : Boolean(existing && existing.cached),
         skipReason: entryCipher !== null ? null : (existing ? existing.skipReason : null),
@@ -2142,6 +2533,7 @@ export async function enqueueOfflineOutboxOp(op, filePassword, accountKey) {
                 localKey,
                 cipher: entryCipher,
                 accountKey: acctKey,
+                byteLength: entryCipherBytes,
             });
         }
         await wdone;

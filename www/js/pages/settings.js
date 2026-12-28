@@ -57,6 +57,7 @@ import {
     readCachedEntryCipher,
     forgetDevice,
     syncVaultFromDrive,
+    formatSafeSyncError,
     cacheUpdatedSettings,
     cacheUpdatedConfig,
     resolveTtlDays,
@@ -1086,17 +1087,35 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
     refs.hygieneOffline.textContent = "Syncing...";
     try {
         // Multi-account (#20): resolve an isolated per-account slot without replacing other accounts.
-        const acctKey = await resolveAccountKeyForEmail(state.userEmail);
+        let acctKey;
+        try {
+            acctKey = await resolveAccountKeyForEmail(state.userEmail);
+        } catch (dbErr) {
+            if (dbErr && typeof dbErr === "object" && !dbErr.syncStep) {
+                dbErr.syncStep = "openDb";
+            }
+            throw dbErr;
+        }
 
         await withStatus("Syncing offline vault...", async () => {
-            const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
-            if (!cf) throw new Error("Missing config.json in Google Drive");
-            const configCipher = await downloadText(cf.id);
+            let configCipher;
+            let settingsCipher;
+            let entriesList;
+            try {
+                const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
+                if (!cf) throw new Error("Missing config.json in Google Drive");
+                configCipher = await downloadText(cf.id);
 
-            const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
-            const settingsCipher = sf ? await downloadText(sf.id) : null;
+                const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+                settingsCipher = sf ? await downloadText(sf.id) : null;
 
-            const entriesList = await listChildrenForSync(state.folders.entries);
+                entriesList = await listChildrenForSync(state.folders.entries);
+            } catch (listErr) {
+                if (listErr && typeof listErr === "object" && !listErr.syncStep) {
+                    listErr.syncStep = "listEntries";
+                }
+                throw listErr;
+            }
             await syncVaultFromDrive({
                 accountKey: acctKey,
                 filePassword: filePassword(),
@@ -1123,7 +1142,11 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
     } catch (e) {
         console.error("Offline vault sync failed", e);
         await refreshOfflineUi();
-        await showAlert("Could not sync offline cache right now. Please try again.", "Offline sync failed");
+        const reason = formatSafeSyncError(e);
+        await showAlert(
+            `Could not sync offline cache right now (${reason}). Please try again.`,
+            "Offline sync failed"
+        );
     } finally {
         if (refs.trustSyncBtn.isConnected && state.mode !== "offline" && isLocalVaultSupported()) {
             refs.trustSyncBtn.disabled = false;

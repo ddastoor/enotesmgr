@@ -60,6 +60,7 @@ import {
     resetFailedTotpAttempts,
     readDecryptedManifest,
     syncVaultFromDrive,
+    formatSafeSyncError,
     cacheUpdatedConfig,
     loadWebAuthnKeyRecord,
     deleteWebAuthnKeyRecord,
@@ -1692,12 +1693,18 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
 
     // Handle optional trusted-device offline cache sync or removal (isolated per account).
     if (isLocalVaultSupported()) {
-        // Belt-and-suspenders key-rotation cleanup: if !revokedRemotely (e.g. older CLI
-        // rotated file_password without bumping device_epoch) and this account's cached
-        // local manifest cannot decrypt under the newly unlocked filePassword, purge any
-        // stale WebAuthn passkey record and undecryptable offline outbox ops immediately —
-        // even if the user leaves "Trust this device" unchecked on this login.
-        if (!revokedRemotely && existingAcctKey && trustedForThis) {
+        const trustState = typeof getTrustState === "function"
+            ? getTrustState()
+            : { wasTrusted: false, userToggled: false, initDone: true };
+        const trustChecked = Boolean(
+            trustCb && (trustCb.checked || (!trustState.initDone && !trustState.userToggled && trustedForThis))
+        );
+
+        // Belt-and-suspenders key-rotation cleanup: when !trustChecked (or if Drive listing
+        // fails before syncVaultFromDrive runs), probe the cached manifest/settings so a rotated
+        // file_password still purges stale passkeys and undecryptable outbox ops immediately.
+        const purgeStaleIfLocalKeyRotated = async () => {
+            if (revokedRemotely || !existingAcctKey || !trustedForThis) return;
             let localKeyRotated = false;
             try {
                 const cachedManifest = await readDecryptedManifest(cfg.file_password, existingAcctKey);
@@ -1711,23 +1718,34 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
                 await deleteWebAuthnKeyRecord(existingAcctKey).catch(() => {});
                 await clearOfflineOutbox(existingAcctKey).catch(() => {});
             }
-        }
-
-        const trustState = typeof getTrustState === "function"
-            ? getTrustState()
-            : { wasTrusted: false, userToggled: false, initDone: true };
-        const trustChecked = Boolean(
-            trustCb && (trustCb.checked || (!trustState.initDone && !trustState.userToggled && trustedForThis))
-        );
+        };
 
         if (trustChecked) {
+            let reachedSyncVault = false;
             try {
-                const acctKey = existingAcctKey || (await resolveAccountKeyForEmail(state.userEmail));
-                if (revokedRemotely) {
-                    await forgetDevice(acctKey);
+                let acctKey;
+                try {
+                    acctKey = existingAcctKey || (await resolveAccountKeyForEmail(state.userEmail));
+                    if (revokedRemotely) {
+                        await forgetDevice(acctKey);
+                    }
+                } catch (dbErr) {
+                    if (dbErr && typeof dbErr === "object" && !dbErr.syncStep) {
+                        dbErr.syncStep = "openDb";
+                    }
+                    throw dbErr;
                 }
                 await withStatus("Syncing offline vault...", async () => {
-                    const entriesList = await listChildrenForSync(state.folders.entries);
+                    let entriesList;
+                    try {
+                        entriesList = await listChildrenForSync(state.folders.entries);
+                    } catch (listErr) {
+                        if (listErr && typeof listErr === "object" && !listErr.syncStep) {
+                            listErr.syncStep = "listEntries";
+                        }
+                        throw listErr;
+                    }
+                    reachedSyncVault = true;
                     await syncVaultFromDrive({
                         accountKey: acctKey,
                         filePassword: cfg.file_password,
@@ -1755,27 +1773,34 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
                 }
             } catch (syncErr) {
                 console.error("Initial offline vault sync failed", syncErr);
+                if (!reachedSyncVault) {
+                    await purgeStaleIfLocalKeyRotated();
+                }
                 state.trustedDevice = revokedRemotely ? false : trustedForThis;
                 state.lastSyncAt = !revokedRemotely && trustedForThis ? existingMeta.lastSyncAt : null;
                 if (existingAcctKey && state.trustedDevice) {
                     state.activeAccountKey = existingAcctKey;
                 }
+                const reason = formatSafeSyncError(syncErr);
                 await showAlert(
-                    "Could not finish syncing the offline vault right now. You are signed in online and can retry syncing from Settings.",
+                    `Could not finish syncing the offline vault right now (${reason}). You are signed in online and can retry syncing from Settings.`,
                     "Offline sync incomplete"
                 );
             }
-        } else if (existingAcctKey && (revokedRemotely || trustedForThis || trustState.wasTrusted)) {
-            try {
-                await forgetDevice(existingAcctKey);
-            } catch (forgetErr) {
-                console.error("Failed to forget device on untrust", forgetErr);
-            }
-            state.trustedDevice = false;
-            state.lastSyncAt = null;
         } else {
-            state.trustedDevice = false;
-            state.lastSyncAt = null;
+            await purgeStaleIfLocalKeyRotated();
+            if (existingAcctKey && (revokedRemotely || trustedForThis || trustState.wasTrusted)) {
+                try {
+                    await forgetDevice(existingAcctKey);
+                } catch (forgetErr) {
+                    console.error("Failed to forget device on untrust", forgetErr);
+                }
+                state.trustedDevice = false;
+                state.lastSyncAt = null;
+            } else {
+                state.trustedDevice = false;
+                state.lastSyncAt = null;
+            }
         }
     }
 
