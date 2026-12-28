@@ -2,7 +2,7 @@
 
 A curated backlog of future feature and architecture ideas for **eNotesMgr** — preserving its core principles: **zero-knowledge client-side encryption** (WASM `libsodium` + WebCrypto), **zero custom backend servers** (static GitHub Pages + Google Drive `appDataFolder`), and **offline-first reliability**.
 
-> **Status:** Items **#1–#20** and **Bonus A & B** are implemented in Waves 1–4 on `feature/phase3-potentials`; **#21–#28** are newly added Round 2 backlog candidates (not yet scheduled or implemented). Each item notes its real-world benefit, zero-knowledge & feasibility assessment, existing modules it can reuse, and honest caveats.
+> **Status:** Items **#1–#20** and **Bonus A & B** are implemented in Waves 1–4 on `feature/phase3-potentials`; **#21–#34** are newly added Round 2 backlog candidates (not yet scheduled or implemented). Each item notes its real-world benefit, zero-knowledge & feasibility assessment, existing modules it can reuse, and honest caveats.
 
 ---
 
@@ -40,6 +40,12 @@ A curated backlog of future feature and architecture ideas for **eNotesMgr** —
 | 26 | Duplicate Note + "Split Selection Into New Note" | Round 2 — Convenience | `main.js`, `drive.js`, `ⓘ Note Info` |
 | 27 | Note List Sort (`A–Z` · `Recently Modified` · `Recent`) & Bulk Organization | Round 2 — Convenience | `searchDialog.js`, `meta.js`, Sidebar |
 | 28 | PC Hands-Free Quick-Copy Keyboard Shortcuts (`Q` + `1–9` Keys) | Round 2 — Convenience | `main.js`, `clipboard.js`, `totp.js` |
+| 29 | Numbered Character-Position Viewer (`#123` Grid) | Round 2 — Convenience | Quick-Copy, `main.js`, `smartNote.js` |
+| 30 | 1-Tap "Rotate Password" With Automatic Old-Password Safety Line | Round 2 — Convenience | `pwgen.js`, `main.js`, `smartNote.js` |
+| 31 | In-RAM Encrypted PDF & Front/Back ID Viewer | Round 2 — Convenience | `drive.js`, `localVault.js`, `fileType.js` |
+| 32 | One-Tap Timestamped "Quick Scratchpad / Inbox" Note | Round 2 — Convenience | `manifest.json`, `menu.js`, `main.js` |
+| 33 | Duplicate / Overlapping Login Detector (Vault Hygiene) | Round 2 — Convenience | `breachAudit.js`, `diff.js`, `settings.js` |
+| 34 | Custom Encrypted Templates | Round 2 — Convenience | `templates.js`, `settings.json`, `sanitize.js` |
 
 ---
 
@@ -206,7 +212,7 @@ A curated backlog of future feature and architecture ideas for **eNotesMgr** —
 
 ---
 
-## Round 2 — Day-to-Day Convenience Backlog (#21–#28)
+## Round 2 — Day-to-Day Convenience Backlog (#21–#34)
 
 ### 21. Sticky "Connect & Sync Google" Bar Inside Settings
 - **What it does:** Upgrades the static top offline notice (`#set-offline-notice`) in `www/js/pages/settings.js` into a sticky top bar (`position: sticky`) paired with a direct 1-tap **Connect & Sync Google** button. When scrolling down to TOTP, Passkey/WebAuthn, Security, or Vault Backup sections while offline, the notice stays visible so disabled controls are immediately explained and reconnection takes one tap without leaving Settings.
@@ -257,3 +263,39 @@ A curated backlog of future feature and architecture ideas for **eNotesMgr** —
 - **Real-world benefit:** Delivers fast, hands-free desktop logins straight from keyboard muscle memory with zero browser extension required.
 - **Zero-knowledge & feasibility:** Pure client-side keyboard handler in `www/js/pages/main.js` reusing existing Quick-Copy row indexing, `www/js/lib/clipboard.js` (30s auto-clear), and `www/js/lib/totp.js` (computing fresh 2FA codes at keypress time).
 - **Caveats:** Strictly suppress shortcuts whenever focus is inside `<input>`, `<textarea>`, `[contenteditable]`, Edit mode, or an open dialog, and ignore modified chords (`Ctrl`/`Cmd`/`Alt`) to avoid colliding with browser tab-switching shortcuts.
+
+### 29. Numbered Character-Position Viewer (`#123` Grid)
+- **What it does:** Adds a 1-tap `#123` button on any Quick-Copy row in `www/js/pages/main.js` that displays the value's characters in a monospace indexed grid (`1:K` `2:9` `3:m` …) for 10 seconds, automatically hiding on timer expiry, window blur, note close, or vault lock.
+- **Real-world benefit:** Eliminates finger-counting mistakes on banking partial-character prompts ("enter 3rd, 7th, 11th chars") and makes accurately reading aloud 16-digit account, IFSC, or passport numbers fast and error-free.
+- **Zero-knowledge & feasibility:** Pure ephemeral in-memory DOM rendering inside `www/js/pages/main.js`, reusing Quick-Copy value extraction (`www/js/lib/smartNote.js`) and existing auto-hide/blur listeners with zero clipboard writes, storage changes, or network requests.
+- **Caveats:** Visually exposes characters on screen while the 10-second grid is open — must require an explicit user tap, stay suppressed or warn under Shoulder-Surfing Mode (#16), distinguish visually ambiguous glyphs (`0`/`O`, `1`/`l`/`I`) using a clear slashed-zero monospace font, and index Unicode code points/graphemes cleanly.
+
+### 30. 1-Tap "Rotate Password" With Automatic Old-Password Safety Line
+- **What it does:** Adds a **Rotate Password** action on `Password:` lines in Edit mode (`www/js/pages/main.js`) that generates a strong replacement via `www/js/lib/pwgen.js`, swaps it into the active `Password:` line, and automatically appends `Previous (YYYY-MM-DD): ||<old>||` safely masked at the bottom of the note until confirmed and deleted.
+- **Real-world benefit:** Prevents locking yourself out when a website rejects a new password, times out, or drops a session mid-update after the old password has already been overwritten.
+- **Zero-knowledge & feasibility:** Reuses the existing CSPRNG password generator (`www/js/lib/pwgen.js`), inline `||...||` secret masking (`www/js/lib/smartNote.js`), and standard encrypted note save flow in `www/js/pages/main.js` — 100% client-side in RAM with zero extra metadata schema required.
+- **Caveats:** Clearly distinguish `Previous (YYYY-MM-DD):` lines so Quick-Copy and Breach/Reuse Audits (#13) do not confuse historical fallback entries with the active credential, and surface a gentle reminder to delete stale fallback lines once the password change is confirmed.
+
+### 31. In-RAM Encrypted PDF & Front/Back ID Viewer
+- **What it does:** Renders encrypted PDF attachments (visas, boarding passes, policies) and paired front/back ID image scans directly inside eNotesMgr in RAM — including a side-by-side or quick-flip front/back view — without writing unencrypted decrypted copies to Android `Downloads/`.
+- **Real-world benefit:** Lets you pull up boarding passes, ID cards, or policy PDFs at airports, hotels, or banks on mobile without leaving plaintext documents stranded in device downloads or photo galleries.
+- **Zero-knowledge & feasibility:** Decrypts attachment bytes from Google Drive (`www/js/drive.js`) or the Trusted Device IndexedDB cache (`www/js/lib/localVault.js`) strictly in browser memory via `www/js/crypto/crypto.js` and `www/js/lib/fileType.js`, rendering images via revoked ephemeral Blob URLs / `<canvas>` and PDFs via a bundled local zero-network PDF renderer (never external viewers or cloud previews), purging object URLs and buffers immediately on close, blur, or vault lock.
+- **Caveats:** Android Chrome does not reliably render inline `application/pdf` inside `<iframe>` or `<embed>`, so true cross-platform mobile PDF viewing requires bundling a local static viewer (e.g., `pdf.js` canvas rendering), which increases PWA/Service Worker cache size and requires page-by-page memory limits for large multi-page PDFs.
+
+### 32. One-Tap Timestamped "Quick Scratchpad / Inbox" Note
+- **What it does:** Adds a 1-tap Menu action (`www/js/pages/menu.js`) and Android Home Screen Shortcut (`www/manifest.json`) that jumps straight into a designated inbox note in Edit mode with the cursor placed on a fresh timestamped line (`YYYY-MM-DD HH:MM — `).
+- **Real-world benefit:** Delivers zero-friction mobile capture while walking — jotting down confirmation codes, gate numbers, or private reminders in a single tap without searching for a note, entering Edit mode, scrolling down, and typing the date.
+- **Zero-knowledge & feasibility:** Stores only the designated inbox note's ID inside encrypted `settings.json` and reuses existing PWA shortcut deep-link intent handling (`www/js/app.js`, `www/manifest.json`), note editing in `www/js/pages/main.js`, and the Encrypted Offline Edit Outbox when enabled. Always enforces the full Master Password / Passkey / TOTP unlock gate first.
+- **Caveats:** Must gracefully recover if the designated inbox note was renamed, moved to Trash, deleted, or marked as a Sensitive Note (falling back to creating/re-selecting an inbox note or prompting for the per-note password), and handle offline launches cleanly.
+
+### 33. Duplicate / Overlapping Login Detector (Vault Hygiene)
+- **What it does:** Extends the local **Vault Hygiene** suite (`www/js/lib/breachAudit.js`, `www/js/pages/settings.js`) with a RAM-only scan that flags notes sharing the same normalized website domain, username, or near-duplicate titles (e.g., after CSV imports) and opens the existing side-by-side comparison viewer (`www/js/lib/diff.js`) to merge fields or move stale copies to Trash.
+- **Real-world benefit:** Resolves confusing duplicate credentials ("which of these three bank or shopping notes has my current password?") so Quick-Copy and search consistently return one authoritative entry.
+- **Zero-knowledge & feasibility:** Runs 100% locally in browser RAM over already-decrypted notes and `www/js/lib/smartNote.js` field parsing — zero outbound network calls, reusing existing LCS line-diff rendering (`www/js/lib/diff.js`) and 30-day Encrypted Trash (#17) for safe cleanup.
+- **Caveats:** Sensitive Notes remain locked and excluded from body scanning unless explicitly unlocked by the user; domain normalization should avoid false-positive grouping on distinct multi-tenant subdomains or intentionally separate accounts on the same site (e.g., Personal vs. Work).
+
+### 34. Custom Encrypted Templates
+- **What it does:** Extends the note template system (`www/js/lib/templates.js`) to allow saving any clean note skeleton as a reusable **Custom Template** (e.g., *Insurance Policy*, *Tax Checklist*, *Medical Visit*) stored encrypted inside `settings.json` alongside the 5 built-in templates in `templates.js`.
+- **Real-world benefit:** Lets users standardize their own recurring personal, financial, or travel record structures without manually duplicating and scrubbing filled-in notes every time.
+- **Zero-knowledge & feasibility:** Serializes custom template titles, descriptions, and sanitized HTML skeletons (`www/js/lib/sanitize.js`) directly inside encrypted `settings.json` on Google Drive (`appDataFolder`) and Trusted Device offline cache (`www/js/lib/localVault.js`), extending `showTemplatePickerModal` in `www/js/lib/templates.js` with save, rename, and delete controls.
+- **Caveats:** Enforce sensible count and per-template size limits so `settings.json` stays fast to decrypt and sync, warn users before saving a template if real secrets appear un-scrubbed (offering to blank masked/password values automatically), and always pass custom templates through `sanitize.js` on save and insertion.
