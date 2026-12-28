@@ -2,7 +2,7 @@
 
 A curated backlog of future feature and architecture ideas for **eNotesMgr** — preserving its core principles: **zero-knowledge client-side encryption** (WASM `libsodium` + WebCrypto), **zero custom backend servers** (static GitHub Pages + Google Drive `appDataFolder`), and **offline-first reliability**.
 
-> **Status:** Brainstorm / Backlog (not yet scheduled or implemented). Each item notes its real-world benefit, zero-knowledge & feasibility assessment, existing modules it can reuse, and honest caveats.
+> **Status:** Items **#1–#20** and **Bonus A & B** are implemented in Waves 1–4 on `feature/phase3-potentials`; **#21–#28** are newly added Round 2 backlog candidates (not yet scheduled or implemented). Each item notes its real-world benefit, zero-knowledge & feasibility assessment, existing modules it can reuse, and honest caveats.
 
 ---
 
@@ -32,6 +32,14 @@ A curated backlog of future feature and architecture ideas for **eNotesMgr** —
 | 20 | Multi-Account / Multi-Vault Switcher (Personal + Work / Family) | Data Safety & Multi-Vault | Isolated `localVault.js` DBs |
 | **A** | **Bonus:** Desktop Split-View Sidebar (`>= 1024px`) | Architecture & UX | Responsive CSS, note index |
 | **B** | **Bonus:** Encrypted Offline Edit Outbox | Architecture & UX | IndexedDB queue, Drive diff |
+| 21 | Sticky "Connect & Sync Google" Bar Inside Settings | Round 2 — Convenience | `settings.js`, `google.js` |
+| 22 | Selective Offline Caching ("Pinned / Selected Notes Only" vs. All Notes) | Round 2 — Convenience | `settings.js`, `localVault.js` |
+| 23 | Encrypted Unsaved Draft Recovery (Crash / Background Eviction Safety) | Round 2 — Convenience | `localVault.js`, `crypto.js`, `main.js` |
+| 24 | 2-Step Mobile Login Relay ("Next: Copy Password" Floating Thumb Bar) | Round 2 — Convenience | Quick-Copy, `main.js`, `clipboard.js` |
+| 25 | In-Note "Jump to Section" Table of Contents (`📑`) | Round 2 — Convenience | `main.js`, `smartNote.js` |
+| 26 | Duplicate Note + "Split Selection Into New Note" | Round 2 — Convenience | `main.js`, `drive.js`, `ⓘ Note Info` |
+| 27 | Note List Sort (`A–Z` · `Recently Modified` · `Recent`) & Bulk Organization | Round 2 — Convenience | `searchDialog.js`, `meta.js`, Sidebar |
+| 28 | PC Hands-Free Quick-Copy Keyboard Shortcuts (`Q` + `1–9` Keys) | Round 2 — Convenience | `main.js`, `clipboard.js`, `totp.js` |
 
 ---
 
@@ -195,3 +203,57 @@ A curated backlog of future feature and architecture ideas for **eNotesMgr** —
 - **Real-world benefit:** Upgrades Trusted Device mode from offline read-only access to true offline read/write resilience without risking silent data loss.
 - **Zero-knowledge & feasibility:** Queued deltas/payloads are encrypted with `file_password` before touching IndexedDB, never stored in plaintext. Conflict checks compare remote Drive `md5Checksum` / `modifiedTime` before committing.
 - **Caveats:** Significantly higher state-machine complexity (offline create/edit/delete ordering, rename collisions, Sensitive Note password handling, retry/backoff, and conflict resolution UX). Should remain strictly opt-in and backed by comprehensive failure-injection browser tests.
+
+---
+
+## Round 2 — Day-to-Day Convenience Backlog (#21–#28)
+
+### 21. Sticky "Connect & Sync Google" Bar Inside Settings
+- **What it does:** Upgrades the static top offline notice (`#set-offline-notice`) in `www/js/pages/settings.js` into a sticky top bar (`position: sticky`) paired with a direct 1-tap **Connect & Sync Google** button. When scrolling down to TOTP, Passkey/WebAuthn, Security, or Vault Backup sections while offline, the notice stays visible so disabled controls are immediately explained and reconnection takes one tap without leaving Settings.
+- **Real-world benefit:** Eliminates confusion over why lower Settings controls are disabled while offline, and avoids backing out to the main screen just to reconnect Google Drive.
+- **Zero-knowledge & feasibility:** Pure UI/CSS enhancement in `www/js/pages/settings.js` and `www/css/` reusing the existing Google OAuth reconnect flow (`www/js/lib/google.js`, `syncVaultFromDrive` in `www/js/lib/localVault.js`, and `state.mode === "offline"`). Zero changes to encryption or storage format.
+- **Caveats:** Must keep compact height and clean scroll margins on narrow mobile viewports so the sticky bar never obscures focused form inputs or modal dialogs.
+
+### 22. Selective Offline Caching ("Pinned / Selected Notes Only" vs. All Notes)
+- **What it does:** Adds an offline cache scope setting in `www/js/pages/settings.js` and `www/js/lib/localVault.js` letting users choose between caching **All Eligible Notes** (`<= maxFileMb`, current default) or **Pinned Notes Only** (or explicitly selected notes) on a Trusted Device.
+- **Real-world benefit:** Minimizes local device storage footprint, accelerates initial and incremental mobile syncs on flaky cellular connections, and reduces which encrypted blobs reside on a phone when travelling.
+- **Zero-knowledge & feasibility:** Reuses the existing encrypted pin/metadata store (`www/js/lib/meta.js`), `offline_max_file_mb` preference plumbing in encrypted `settings.json`, and `syncVaultFromDrive` filtering in `www/js/lib/localVault.js`. Uncached notes remain discoverable in the encrypted note index with an "Online only" indicator until reconnected.
+- **Caveats:** Switching from All Notes to Pinned/Selected Only must immediately evict newly excluded note blobs from IndexedDB; pinning or unpinning a note while online should trigger incremental fetch/prune cleanly.
+
+### 23. Encrypted Unsaved Draft Recovery (Crash / Background Eviction Safety)
+- **What it does:** Periodically (~10s interval/debounce) snapshots unsaved editor text into an encrypted local IndexedDB auto-draft record in `www/js/lib/localVault.js`, double-encrypted with `file_password` + the per-account non-extractable `device_key`, and wiped immediately on **Save**, **Discard**, or explicit **Logout**. If Android kills Chrome in the background or inactivity timeout fires mid-edit, reopening the note offers **"Recover unsaved draft? [Restore Draft] [Discard]"**.
+- **Real-world benefit:** Prevents painful data loss when composing or editing long notes on mobile browsers that aggressively evict background tabs or when inactivity lock triggers before tapping Save.
+- **Zero-knowledge & feasibility:** Reuses the exact double-encryption architecture already built for `offline_outbox` in `www/js/lib/localVault.js` (`www/js/crypto/crypto.js` + non-extractable WebCrypto AES-256-GCM `device_key`) and editor dirty-state tracking in `www/js/pages/main.js`. Plaintext drafts never touch `localStorage`, `sessionStorage`, or unencrypted IndexedDB.
+- **Caveats:** Sensitive Notes must either opt out of auto-drafting or encrypt drafts with the per-note Sensitive password (never solely `file_password`) to preserve isolation; Panic/Duress wipes and remote device revocation must also purge stored drafts.
+
+### 24. 2-Step Mobile Login Relay ("Next: Copy Password" Floating Thumb Bar)
+- **What it does:** In Quick-Copy mode (`www/js/pages/main.js`), tapping **Copy** on a `Username:` / `Email:` / `Login:` row pins a large, thumb-reachable **"Next: Tap to Copy Password"** bar at the bottom of the screen (and advances to **"Next: Tap to Copy 2FA Code"** if the note contains a live TOTP entry).
+- **Real-world benefit:** Turns multi-step mobile logins into a single blind thumb tap when switching back from a banking or login app, avoiding tiny row targets on small screens.
+- **Zero-knowledge & feasibility:** Pure ephemeral in-memory UI state in `www/js/pages/main.js`, reusing Quick-Copy field detection (`www/js/lib/smartNote.js`), the existing 30-second auto-clearing clipboard helper (`www/js/lib/clipboard.js`), and live TOTP calculation (`www/js/lib/totp.js`).
+- **Caveats:** Never auto-copy on `visibilitychange` (clipboard writes must stay tied to an explicit user tap); clear the floating bar immediately on note close, lock, or Shoulder-Surfing Mode reset, and never render plaintext secrets in the bar label.
+
+### 25. In-Note "Jump to Section" Table of Contents (`📑`)
+- **What it does:** Adds a compact `📑` heading dropdown in Read-Only (and Edit) mode listing detected bold, `##`, and `===` section titles inside long multi-account or reference notes so users can jump straight to a section in 1 tap without typing into Find.
+- **Real-world benefit:** Makes navigating long grouped notes (e.g., Insurance policies, Tax records, or multi-service account lists) instantaneous on both mobile and desktop.
+- **Zero-knowledge & feasibility:** Pure client-side parsing in RAM reusing the Read-Only rendering pipeline in `www/js/pages/main.js` and `www/js/lib/smartNote.js`; zero storage format or metadata changes required.
+- **Caveats:** Only render the `📑` dropdown when a note contains at least 2–3 detected headings so short notes stay uncluttered, and keep heading heuristics conservative to avoid false positives on ordinary punctuation lines.
+
+### 26. Duplicate Note + "Split Selection Into New Note"
+- **What it does:** Adds two focused note-refactoring actions:
+  1. **Duplicate Note** inside `ⓘ Note Info` for one-tap cloning of templates, recurring checklists, or similar account setups.
+  2. **Extract Selection to New Note** in Edit mode to split highlighted text out of an overgrown mega-note into a separate normal or Sensitive Note (optionally leaving behind a `[[New Note]]` cross-note link) without manual copy/paste dances.
+- **Real-world benefit:** Makes it effortless to reuse note templates and split sprawling notes into clean, separately searchable or Sensitive-protected notes as a vault grows.
+- **Zero-knowledge & feasibility:** Reuses existing note creation, encryption, and Drive upload flows in `www/js/pages/main.js`, `www/js/drive.js`, `www/js/lib/sensitiveNote.js`, and `www/js/lib/meta.js` (respecting the offline edit outbox when enabled).
+- **Caveats:** Always persist the newly extracted note to Drive (or outbox) **before** removing the selected text from the source note so an interrupted save cannot drop data; duplicating or extracting into a Sensitive Note must explicitly confirm per-note password setup.
+
+### 27. Note List Sort (`A–Z` · `Recently Modified` · `Recent`) & Bulk Organization
+- **What it does:** Adds a sort toggle (**`A–Z`** · **`Recently Modified`** · **`Recent`**) to both the Search dialog (`www/js/lib/searchDialog.js`) and Desktop Split-View Sidebar (`www/js/pages/main.js`), paired with a **Select Multiple** batch mode to bulk-tag, bulk-pin, or bulk-move notes to Trash in a single operation.
+- **Real-world benefit:** Surfaces freshly edited or frequently opened notes immediately and removes tedious one-by-one cleanup across dozens of notes — especially helpful right after CSV imports.
+- **Zero-knowledge & feasibility:** Sorting runs 100% locally in RAM over already-decrypted note titles, Drive `modifiedTime`, and local recent-open timestamps; bulk tag/pin/trash updates coalesce into a single encrypted `www/js/lib/meta.js` / `settings.json` write rather than per-note Drive requests.
+- **Caveats:** Keep Pinned note precedence intuitive under each sort mode and require an explicit confirmation summary showing the exact affected count before bulk-moving notes to Trash.
+
+### 28. PC Hands-Free Quick-Copy Keyboard Shortcuts (`Q` + `1–9` Keys)
+- **What it does:** On desktop keyboards, pressing **`Q`** enters Quick-Copy mode and pressing **`1`–`9`** copies Row 1 (e.g., Username), Row 2 (Password), Row 3 (Live 2FA code), etc. directly to the 30-second auto-clearing clipboard without touching the mouse, displaying subtle `[1]`–`[9]` keycap hints beside each row.
+- **Real-world benefit:** Delivers fast, hands-free desktop logins straight from keyboard muscle memory with zero browser extension required.
+- **Zero-knowledge & feasibility:** Pure client-side keyboard handler in `www/js/pages/main.js` reusing existing Quick-Copy row indexing, `www/js/lib/clipboard.js` (30s auto-clear), and `www/js/lib/totp.js` (computing fresh 2FA codes at keypress time).
+- **Caveats:** Strictly suppress shortcuts whenever focus is inside `<input>`, `<textarea>`, `[contenteditable]`, Edit mode, or an open dialog, and ignore modified chords (`Ctrl`/`Cmd`/`Alt`) to avoid colliding with browser tab-switching shortcuts.
