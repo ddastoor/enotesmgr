@@ -531,13 +531,14 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             const getAllAfterSync = await page1.evaluate(() => window.__vaultEntriesGetAllViolations || 0);
             ok(
                 !sawIncomplete1 &&
-                    dbInfoAfterSync.version === 4 &&
-                    dbInfoAfterSync.stores.length === 8 &&
+                    dbInfoAfterSync.version === 5 &&
+                    dbInfoAfterSync.stores.length === 9 &&
+                    dbInfoAfterSync.stores.includes("edit_drafts") &&
                     dbInfoAfterSync.entryKeys.length === 5 &&
                     !dbInfoAfterSync.entryKeys.includes("v2-stale-local-gc") &&
                     !dbInfoAfterSync.entryKeys.includes(largeNotes[4].localKey) &&
                     getAllAfterSync === 0,
-                `v2 -> v4 upgrade & ~${totalDriveMb.toFixed(1)} MB sync succeeded cleanly (v=${dbInfoAfterSync.version}, 5 entries, stale v2 GC'd, 0 incomplete alerts, 0 getAll calls)`
+                `v2 -> v5 upgrade & ~${totalDriveMb.toFixed(1)} MB sync succeeded cleanly (v=${dbInfoAfterSync.version}, 9 stores, 5 entries, stale v2 GC'd, 0 incomplete alerts, 0 getAll calls)`
             );
 
             // Open Settings and verify cached vault stats render accurate MB size with ZERO getAll() calls!
@@ -686,9 +687,9 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             const coopDbInfo = await dumpVaultIdbMeta(pageB);
             ok(
                 versionChangeFiredA &&
-                    coopDbInfo.version === 4 &&
+                    coopDbInfo.version === 5 &&
                     coopBody.includes("Multi-tab cooperative note 777"),
-                "cooperative multi-tab upgrade: Page A received onversionchange & closed, Page B upgraded v2 -> v4 and unlocked cleanly"
+                "cooperative multi-tab upgrade: Page A received onversionchange & closed, Page B upgraded v2 -> v5 and unlocked cleanly"
             );
             await ctx2a.close();
 
@@ -796,8 +797,8 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
                     const retryElapsed = Date.now() - retryStart;
                     const recoveredDb = await dumpVaultIdbMeta(victimPage);
                     ok(
-                        recoveredDb.version === 4 && recoveredDb.entryKeys.length === 1 && retryElapsed < 10000,
-                        `closing blocking tab unblocked retry immediately (${retryElapsed}ms, upgraded to v4, 1 cached note)`
+                        recoveredDb.version === 5 && recoveredDb.entryKeys.length === 1 && retryElapsed < 10000,
+                        `closing blocking tab unblocked retry immediately (${retryElapsed}ms, upgraded to v5, 1 cached note)`
                     );
                 }
             }

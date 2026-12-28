@@ -200,7 +200,7 @@ async function wrapWithKey(key, text) {
 // ============================================================================
 console.log("1. IDB v2 -> v3 lossless upgrade & legacy compatibility");
 {
-    ok(V.DB_VERSION === 4, "DB_VERSION bumped to 4");
+    ok(V.DB_VERSION === 5, "DB_VERSION bumped to 5");
     ok(V.DEFAULT_ACCOUNT_KEY === "primary", 'DEFAULT_ACCOUNT_KEY is "primary"');
 
     const fpA = "alice-v2-file-password";
@@ -289,8 +289,8 @@ console.log("1. IDB v2 -> v3 lossless upgrade & legacy compatibility");
     globalThis.indexedDB = mockV2Upgrade.idb;
     try {
         const activeKey = await V.getActiveAccountKey();
-        ok(activeKey === "primary", 'v2 -> v4 upgrade defaults activeAccountKey to "primary"');
-        ok(mockV2Upgrade.getVersion() === 4, "IDB upgraded from version 2 to version 4");
+        ok(activeKey === "primary", 'v2 -> v5 upgrade defaults activeAccountKey to "primary"');
+        ok(mockV2Upgrade.getVersion() === 5, "IDB upgraded from version 2 to version 5");
         ok(
             mockV2Upgrade.stores.has("vault_prefs") &&
                 mockV2Upgrade.stores.has("webauthn_keys") &&

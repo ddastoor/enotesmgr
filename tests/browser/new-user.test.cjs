@@ -189,6 +189,7 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
             offlineNoticeHidden: document.getElementById("set-offline-notice") ? document.getElementById("set-offline-notice").hidden : null,
             ttlDefault: document.getElementById("set-offline-ttl") ? document.getElementById("set-offline-ttl").value : null,
             maxMbDefault: document.getElementById("set-offline-max-mb") ? document.getElementById("set-offline-max-mb").value : null,
+            offlineScopeDefault: document.getElementById("set-offline-scope") ? document.getElementById("set-offline-scope").value : null,
             fontSizeDefault: document.getElementById("set-font-size") ? document.getElementById("set-font-size").value : null,
             sensitiveRelockDefault: document.getElementById("set-sensitive-relock") ? document.getElementById("set-sensitive-relock").value : null,
             bgLockDefault: document.getElementById("set-bg-lock") ? document.getElementById("set-bg-lock").value : null,
@@ -287,12 +288,13 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         && B.settingsExtra.accountSecuritySection && B.settingsExtra.hygieneSection
         && B.settingsExtra.offlineNoticeHidden === true
         && B.settingsExtra.ttlDefault === "30" && B.settingsExtra.maxMbDefault === "25"
+        && B.settingsExtra.offlineScopeDefault === "all"
         && B.settingsExtra.fontSizeDefault === "Normal" && B.settingsExtra.sensitiveRelockDefault === "30"
         && B.settingsExtra.bgLockDefault === "" && B.settingsExtra.blurWindowDefault === false
         && B.settingsExtra.trashDaysDefault === "30" && B.settingsExtra.shoulderSurfingDefault === false
         && B.settingsExtra.trustStatus === "Not trusted on this device"
         && B.settingsExtra.totpStatus === "Status: Not enabled",
-        "settings screen: Security (Normal font, 30s relock, normal bg lock, blur off, 30d Trash, shoulder-surfing off), Offline (TTL 30, 25 MB cap, not trusted), TOTP (not enabled), Account Security & Hygiene defaults verified");
+        "settings screen: Security (Normal font, 30s relock, normal bg lock, blur off, 30d Trash, shoulder-surfing off), Offline (TTL 30, 25 MB cap, all scope, not trusted), TOTP (not enabled), Account Security & Hygiene defaults verified");
     same("recoveryScreen", "recovery-codes screen identical");
     same("unlockScreen", "unlock screen core identical (aside from opt-in trust checkbox)");
     ok(B.unlockTrustChecked === false, "unlock screen: #mp-trust-device checkbox present and unchecked by default");
@@ -337,14 +339,14 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const removed = (a, b) => a.filter((x) => !b.some((y) => JSON.stringify(y) === JSON.stringify(x)));
     const expectedAddedButtons = [
         "btn-lock", "tb-new-sensitive", "tb-upload-sensitive",
-        "btn-edit-toggle", "btn-note-find", "btn-copy-lines", "btn-note-info",
+        "btn-edit-toggle", "btn-note-find", "btn-note-toc", "btn-copy-lines", "btn-note-info",
         "btn-fmt-mono", "insertUnorderedList", "btn-ins-checklist",
         "btn-ins-date", "btn-ins-template", "btn-mask-secret", "btn-pw-gen",
-        "btn-scan-photo", "btn-record-voice",
+        "btn-scan-photo", "btn-record-voice", "btn-split-selection",
     ];
     const actualAddedButtons = added(A.toolbar, B.toolbar).map((x) => x[0]);
     ok(removed(A.toolbar, B.toolbar).length === 0 && JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons),
-        "main page buttons: all of main's, unchanged, + intentional Phase 1/2/3 controls" + (JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons) ? "" : ` (got ${JSON.stringify(actualAddedButtons)})`));
+        "main page buttons: all of main's, unchanged, + intentional Phase 1/2/3/4 controls" + (JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons) ? "" : ` (got ${JSON.stringify(actualAddedButtons)})`));
     const expectedAddedMenu = [
         "Password Generator",
         "Trash",
@@ -357,12 +359,14 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     ok(removed(A.menu, B.menu).length === 0 && JSON.stringify(actualAddedMenu) === JSON.stringify(expectedAddedMenu),
         "menu: all of main's items, unchanged, + Wave 2 & Sensitive File items" + (JSON.stringify(actualAddedMenu) === JSON.stringify(expectedAddedMenu) ? "" : ` (got ${JSON.stringify(actualAddedMenu)})`));
     const addedHelp = added(A.help, B.help);
-    ok(removed(A.help, B.help).length === 0 && addedHelp.length === 5
+    ok(removed(A.help, B.help).length === 0 && addedHelp.length === 7
         && addedHelp.some((r) => r.startsWith("Ctrl + F") && r.includes("Find in"))
         && addedHelp.some((r) => r.startsWith("E") && r.includes("Read-Only / Edit"))
+        && addedHelp.some((r) => r.startsWith("C") && r.includes("Quick-Copy"))
+        && addedHelp.some((r) => r.startsWith("1–9") && r.includes("Quick-Copy"))
         && addedHelp.some((r) => r.startsWith("L") && r.includes("Lock now"))
         && addedHelp.filter((r) => r.startsWith("Alt + ")).length === 2,
-        "keyboard help: all of main's rows, unchanged, + Ctrl + F (Find in note) + E (Read-Only/Edit) + L (Lock now) + Alt + N / Alt + U" + (addedHelp.length === 5 ? "" : ` (got ${JSON.stringify(addedHelp)})`));
+        "keyboard help: all of main's rows (incl. Q -> Log out), unchanged, + Ctrl + F + E + C + 1–9 + L + Alt + N / Alt + U" + (addedHelp.length === 7 ? "" : ` (got ${JSON.stringify(addedHelp)})`));
 
     console.log("4. Data made by either version opens unchanged in the other");
     const crossCheck = async (snap, url, label, expect) => {

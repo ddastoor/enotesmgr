@@ -63,6 +63,9 @@ import {
     cacheUpdatedConfig,
     resolveTtlDays,
     resolveMaxOfflineFileMb,
+    resolveOfflineCacheScope,
+    DEFAULT_OFFLINE_CACHE_SCOPE,
+    VALID_OFFLINE_CACHE_SCOPES,
     saveWebAuthnKeyRecord,
     loadWebAuthnKeyRecord,
     deleteWebAuthnKeyRecord,
@@ -97,6 +100,9 @@ import {
 } from "../lib/csvImport.js";
 import { isSensitiveContent } from "../lib/sensitiveNote.js";
 import { runLocalPasswordAudit, runHibpBreachCheck } from "../lib/breachAudit.js";
+import { reconnectOfflineSession } from "../lib/reconnect.js";
+import { resolveNoteSortOrder, DEFAULT_NOTE_SORT_ORDER } from "../lib/noteTools.js";
+import { flushOfflineOutboxBeforeSync } from "./main.js";
 import { openRecoverySheetModal } from "./menu.js";
 
 const MIN_TIMEOUT = 60;
@@ -176,9 +182,12 @@ export function render(container) {
             </header>
 
             <section class="settings-scroll">
-                <p id="set-offline-notice" class="auth-notice is-warning"${isOffline ? "" : " hidden"}>
-                    Connect &amp; Sync Google to change synced settings.
-                </p>
+                <div id="set-offline-notice" class="auth-notice is-warning settings-offline-bar"${isOffline ? "" : " hidden"}>
+                    <div class="settings-offline-bar-inner">
+                        <span id="set-offline-notice-text" class="settings-offline-notice-text">Connect &amp; Sync Google to change synced settings.</span>
+                        <button id="btn-set-connect-sync" type="button" class="btn btn-primary btn-sm">Connect &amp; Sync Google</button>
+                    </div>
+                </div>
 
                 <div class="setting-row">
                     <label class="field-label" for="set-timeout">Session Timeout Seconds</label>
@@ -279,12 +288,37 @@ export function render(container) {
                         </select>
                     </div>
                     <div class="setting-row">
+                        <label class="field-label" for="set-offline-scope">Selective Offline Caching</label>
+                        <p class="settings-hint">Choose which notes are cached on this trusted device. Excluded notes remain online-only and previously cached copies are immediately evicted.</p>
+                        <select id="set-offline-scope" class="text-input">
+                            <option value="all">All eligible notes</option>
+                            <option value="pinned">Pinned notes only</option>
+                            <option value="selected">Custom selected notes</option>
+                        </select>
+                    </div>
+                    <div id="set-offline-selected-box" class="offline-selected-box" hidden>
+                        <div class="offline-selected-toolbar">
+                            <input id="set-offline-selected-filter" type="search" class="text-input offline-selected-filter"
+                                   placeholder="Filter notes..." autocomplete="off" autocapitalize="off" spellcheck="false"
+                                   aria-label="Filter notes for selective offline caching" />
+                            <div class="offline-selected-actions">
+                                <button id="btn-set-offline-select-all" type="button" class="btn btn-tonal btn-sm">Select all</button>
+                                <button id="btn-set-offline-clear-all" type="button" class="btn btn-tonal btn-sm">Clear all</button>
+                            </div>
+                        </div>
+                        <div class="offline-selected-meta">
+                            <span id="set-offline-selected-count" class="muted small">0 selected</span>
+                        </div>
+                        <div id="set-offline-selected-list" class="offline-selected-list" role="group" aria-label="Custom selected notes for offline caching"></div>
+                    </div>
+                    <div class="setting-row">
                         <label class="checkbox-row">
                             <input id="set-offline-outbox" type="checkbox" />
                             <span>Allow encrypted offline note editing (syncs when reconnected)</span>
                         </label>
                         <p class="settings-hint">Queues new and edited text notes in an encrypted local outbox while offline. Conflicts are resolved with a colored line diff on Connect &amp; Sync.</p>
                     </div>
+                    <div id="set-offline-status" class="settings-status-row" role="status" aria-live="polite" hidden></div>
                     <div id="set-trust-status" class="settings-status-row"></div>
                     <div class="settings-btn-row">
                         <button id="btn-trust-sync" type="button" class="btn btn-tonal"></button>
@@ -416,6 +450,10 @@ export function render(container) {
     buildCompanionSection(container.querySelector("#set-companion-section"));
 
     const refs = {
+        scrollEl: container.querySelector(".settings-scroll"),
+        offlineNotice: container.querySelector("#set-offline-notice"),
+        offlineNoticeText: container.querySelector("#set-offline-notice-text"),
+        connectSyncBtn: container.querySelector("#btn-set-connect-sync"),
         timeoutInput: container.querySelector("#set-timeout"),
         themeSelect: container.querySelector("#set-theme"),
         fontSizeSelect: container.querySelector("#set-font-size"),
@@ -427,6 +465,14 @@ export function render(container) {
         shoulderSurfingDefaultCheckbox: container.querySelector("#set-shoulder-surfing-default"),
         ttlSelect: container.querySelector("#set-offline-ttl"),
         offlineMaxMbSelect: container.querySelector("#set-offline-max-mb"),
+        offlineScopeSelect: container.querySelector("#set-offline-scope"),
+        offlineSelectedBox: container.querySelector("#set-offline-selected-box"),
+        offlineSelectedFilter: container.querySelector("#set-offline-selected-filter"),
+        offlineSelectAllBtn: container.querySelector("#btn-set-offline-select-all"),
+        offlineClearAllBtn: container.querySelector("#btn-set-offline-clear-all"),
+        offlineSelectedCount: container.querySelector("#set-offline-selected-count"),
+        offlineSelectedList: container.querySelector("#set-offline-selected-list"),
+        offlineStatus: container.querySelector("#set-offline-status"),
         offlineOutboxCheckbox: container.querySelector("#set-offline-outbox"),
         trustStatus: container.querySelector("#set-trust-status"),
         trustSyncBtn: container.querySelector("#btn-trust-sync"),
@@ -466,8 +512,141 @@ export function render(container) {
         err: container.querySelector("#set-error"),
     };
 
-    const generation = ++loadGeneration;
+    let generation = ++loadGeneration;
     const wave5State = { hasOverrideKey: false };
+    const selectiveState = {
+        selectedIds: new Set(),
+        entries: Array.isArray(state.entries) ? state.entries.slice() : [],
+        loadedRemote: false,
+    };
+
+    const getActiveSelectableEntries = () => {
+        const source = Array.isArray(state.entries) && state.entries.length > 0
+            ? state.entries
+            : selectiveState.entries;
+        const trashedObj =
+            state.settingsJson &&
+            state.settingsJson.trashed_notes &&
+            typeof state.settingsJson.trashed_notes === "object"
+                ? state.settingsJson.trashed_notes
+                : null;
+        const seen = new Set();
+        const out = [];
+        for (const item of Array.isArray(source) ? source : []) {
+            if (!item || typeof item.id !== "string" || !item.id || seen.has(item.id)) continue;
+            if (trashedObj && Object.prototype.hasOwnProperty.call(trashedObj, item.id)) continue;
+            seen.add(item.id);
+            out.push({
+                id: item.id,
+                name: typeof item.name === "string" ? item.name : "Untitled",
+                meta: item.meta || item.appProperties || null,
+            });
+        }
+        out.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+        return out;
+    };
+
+    const ensureSelectableEntriesLoaded = async () => {
+        const curGen = generation;
+        if (Array.isArray(state.entries) && state.entries.length > 0) {
+            selectiveState.entries = state.entries.slice();
+            return;
+        }
+        if (state.mode === "offline") {
+            if (vaultSupported && filePassword()) {
+                try {
+                    const manifest = await readDecryptedManifest(filePassword(), state.activeAccountKey);
+                    if (curGen !== loadGeneration) return;
+                    if (manifest && Array.isArray(manifest.entries)) {
+                        selectiveState.entries = manifest.entries.map((f) => ({
+                            id: f.id,
+                            name: f.name,
+                            meta: f.appProperties || null,
+                        }));
+                    }
+                } catch (_) {}
+            }
+            return;
+        }
+        if (!selectiveState.loadedRemote && !Array.isArray(state.entries) && state.folders && state.folders.entries) {
+            selectiveState.loadedRemote = true;
+            try {
+                const files = await listChildren(state.folders.entries);
+                if (curGen !== loadGeneration) return;
+                const mapped = files.map((f) => ({ id: f.id, name: f.name, meta: f.appProperties || null }));
+                state.entries = mapped.slice();
+                selectiveState.entries = mapped;
+            } catch (_) {
+                selectiveState.loadedRemote = false;
+            }
+        }
+    };
+
+    const updateSelectiveCount = () => {
+        if (!refs.offlineSelectedCount) return;
+        const count = selectiveState.selectedIds.size;
+        refs.offlineSelectedCount.textContent = `${count} selected`;
+    };
+
+    const getVisibleFilteredSelectableEntries = () => {
+        const all = getActiveSelectableEntries();
+        const q = (refs.offlineSelectedFilter ? refs.offlineSelectedFilter.value : "").trim().toLowerCase();
+        return q ? all.filter((e) => e.name.toLowerCase().includes(q)) : all;
+    };
+
+    const renderSelectivePicker = () => {
+        if (!refs.offlineSelectedBox || !refs.offlineSelectedList) return;
+        const isSelectedScope = refs.offlineScopeSelect.value === "selected";
+        refs.offlineSelectedBox.hidden = !isSelectedScope;
+        updateSelectiveCount();
+        if (!isSelectedScope) return;
+
+        const all = getActiveSelectableEntries();
+        const visible = getVisibleFilteredSelectableEntries();
+        refs.offlineSelectedList.textContent = "";
+
+        if (all.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "muted small offline-selected-empty";
+            empty.textContent = "No notes in your vault yet.";
+            refs.offlineSelectedList.appendChild(empty);
+            return;
+        }
+        if (visible.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "muted small offline-selected-empty";
+            empty.textContent = "No matching notes.";
+            refs.offlineSelectedList.appendChild(empty);
+            return;
+        }
+
+        const disabled = state.mode === "offline";
+        for (const entry of visible) {
+            const label = document.createElement("label");
+            label.className = "checkbox-row offline-selected-item";
+
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.className = "offline-selected-cb";
+            cb.value = entry.id;
+            cb.dataset.noteId = entry.id;
+            cb.checked = selectiveState.selectedIds.has(entry.id);
+            cb.disabled = disabled;
+            cb.addEventListener("change", () => {
+                if (cb.checked) selectiveState.selectedIds.add(entry.id);
+                else selectiveState.selectedIds.delete(entry.id);
+                updateSelectiveCount();
+            });
+
+            const nameSpan = document.createElement("span");
+            nameSpan.className = "offline-selected-name";
+            const isSens = Boolean(entry.meta && entry.meta.Sensitive === "yes");
+            nameSpan.textContent = isSens ? `${entry.name} \u{1F512}` : entry.name;
+
+            label.append(cb, nameSpan);
+            refs.offlineSelectedList.appendChild(label);
+        }
+    };
 
     const refreshHygieneUi = async ({ fetchRecovery = false, trustedForCurrent = null, accountKey = null } = {}) => {
         if (generation !== loadGeneration || !refs.hygieneTotp.isConnected) return;
@@ -478,7 +657,7 @@ export function render(container) {
         if (state.mode === "offline") {
             refs.hygieneRecovery.textContent = "Available online";
         } else if (fetchRecovery && state.folders.recovery) {
-            if (!refs.hygieneRecovery.textContent) {
+            if (!refs.hygieneRecovery.textContent || refs.hygieneRecovery.textContent === "Available online") {
                 refs.hygieneRecovery.textContent = "Checking...";
             }
             listChildren(state.folders.recovery)
@@ -506,8 +685,14 @@ export function render(container) {
                 : Boolean(state.trustedDevice || stats.trusted);
             if (isTrustedThisAccount) {
                 const limitLabel = stats.maxFileMb === 0 ? "No limit" : `${stats.maxFileMb} MB limit`;
+                const scope = resolveOfflineCacheScope(state.settingsJson);
+                const scopeSuffix = scope === "pinned"
+                    ? ", pinned only"
+                    : scope === "selected"
+                        ? ", custom selection"
+                        : "";
                 refs.hygieneOffline.textContent =
-                    `Trusted · ${stats.cachedEntryCount} cached note${stats.cachedEntryCount === 1 ? "" : "s"} (${formatBytes(stats.totalBytes)}, ${limitLabel})`;
+                    `Trusted · ${stats.cachedEntryCount} cached note${stats.cachedEntryCount === 1 ? "" : "s"} (${formatBytes(stats.totalBytes)}, ${limitLabel}${scopeSuffix})`;
             } else {
                 refs.hygieneOffline.textContent = "Not trusted (0 cached notes)";
             }
@@ -526,6 +711,9 @@ export function render(container) {
         if (state.mode === "offline") {
             refs.totpEnableBtn.disabled = true;
             refs.totpDisableBtn.disabled = true;
+        } else {
+            refs.totpEnableBtn.disabled = false;
+            refs.totpDisableBtn.disabled = false;
         }
         refs.hygieneTotp.textContent = enabled ? "Enabled" : "Not enabled";
     };
@@ -690,19 +878,139 @@ export function render(container) {
 
         refs.forgetBtn.hidden = !trustedForCurrent;
         refs.forgetBtn.disabled = false;
-        if (state.mode === "offline") {
-            refs.trustSyncBtn.disabled = true;
-        }
+        refs.trustSyncBtn.disabled = state.mode === "offline" || !vaultSupported;
         await refreshWebAuthnUi(trustedForCurrent, effectiveAcctKey);
         await refreshDuressUi(trustedForCurrent, effectiveAcctKey);
         await refreshHygieneUi({ trustedForCurrent, accountKey: effectiveAcctKey });
     };
 
+    const onSettingsConnectAndSync = async () => {
+        if (state.mode !== "offline" || !refs.connectSyncBtn || refs.connectSyncBtn.disabled) return;
+        const savedScrollTop = refs.scrollEl ? refs.scrollEl.scrollTop : 0;
+        refs.err.textContent = "";
+        refs.connectSyncBtn.disabled = true;
+        refs.connectSyncBtn.textContent = "Connecting...";
+
+        try {
+            const res = await reconnectOfflineSession({
+                onFlushOutbox: ({ accountKey, filePassword: fp }) =>
+                    flushOfflineOutboxBeforeSync({ fp, acctKey: accountKey, openId: null, openName: "" }),
+                suppressPartialAlert: false,
+            });
+            if (!refs.scrollEl || !refs.scrollEl.isConnected) return;
+
+            if (!res || !res.ok) {
+                refs.connectSyncBtn.disabled = false;
+                refs.connectSyncBtn.textContent = "Connect & Sync Google";
+                if (res && (res.reason === "master_password_cancelled" || res.reason === "totp_cancelled")) {
+                    if (refs.offlineNoticeText) {
+                        refs.offlineNoticeText.textContent =
+                            "Verification cancelled. Connect & Sync Google to change synced settings.";
+                    }
+                }
+                refs.scrollEl.scrollTop = savedScrollTop;
+                return;
+            }
+
+            if (Array.isArray(res.entries)) {
+                const mapped = res.entries.map((f) => ({
+                    id: f.id,
+                    name: f.name,
+                    meta: f.appProperties || null,
+                    modifiedTime: f.modifiedTime || null,
+                }));
+                state.entries = mapped.slice();
+                selectiveState.entries = mapped;
+                selectiveState.loadedRemote = true;
+            }
+
+            if (refs.offlineNotice) refs.offlineNotice.hidden = true;
+            refs.connectSyncBtn.disabled = false;
+            refs.connectSyncBtn.textContent = "Connect & Sync Google";
+            if (refs.offlineNoticeText) {
+                refs.offlineNoticeText.textContent = "Connect & Sync Google to change synced settings.";
+            }
+
+            generation = ++loadGeneration;
+            await loadSettings(
+                refs,
+                generation,
+                refreshTotpUi,
+                refreshOfflineUi,
+                refreshHygieneUi,
+                refreshOverrideKeyUi,
+                wave5State,
+                selectiveState,
+                ensureSelectableEntriesLoaded,
+                renderSelectivePicker
+            );
+            if (!refs.scrollEl || !refs.scrollEl.isConnected) return;
+
+            refs.scrollEl.scrollTop = savedScrollTop;
+            requestAnimationFrame(() => {
+                if (refs.scrollEl && refs.scrollEl.isConnected) {
+                    refs.scrollEl.scrollTop = savedScrollTop;
+                }
+            });
+            await flashStatus("Connected & synced with Google Drive", 1300);
+        } catch (err) {
+            console.error("Reconnect from Settings failed", err);
+            if (refs.connectSyncBtn && refs.connectSyncBtn.isConnected) {
+                refs.connectSyncBtn.disabled = false;
+                refs.connectSyncBtn.textContent = "Connect & Sync Google";
+            }
+            if (refs.scrollEl && refs.scrollEl.isConnected) {
+                refs.scrollEl.scrollTop = savedScrollTop;
+            }
+        }
+    };
+
     // Populate fields immediately and, when online, refresh from Drive.
-    loadSettings(refs, generation, refreshTotpUi, refreshOfflineUi, refreshHygieneUi, refreshOverrideKeyUi, wave5State);
+    loadSettings(
+        refs,
+        generation,
+        refreshTotpUi,
+        refreshOfflineUi,
+        refreshHygieneUi,
+        refreshOverrideKeyUi,
+        wave5State,
+        selectiveState,
+        ensureSelectableEntriesLoaded,
+        renderSelectivePicker
+    );
+
+    refs.connectSyncBtn.addEventListener("click", onSettingsConnectAndSync);
+    refs.offlineScopeSelect.addEventListener("change", async () => {
+        const isSelected = refs.offlineScopeSelect.value === "selected";
+        refs.offlineSelectedBox.hidden = !isSelected;
+        if (isSelected) {
+            await ensureSelectableEntriesLoaded();
+        }
+        renderSelectivePicker();
+    });
+    refs.offlineSelectedFilter.addEventListener("input", renderSelectivePicker);
+    refs.offlineSelectAllBtn.addEventListener("click", () => {
+        if (state.mode === "offline") return;
+        for (const entry of getVisibleFilteredSelectableEntries()) {
+            selectiveState.selectedIds.add(entry.id);
+        }
+        renderSelectivePicker();
+    });
+    refs.offlineClearAllBtn.addEventListener("click", () => {
+        if (state.mode === "offline") return;
+        const q = refs.offlineSelectedFilter.value.trim();
+        if (!q) {
+            selectiveState.selectedIds.clear();
+        } else {
+            for (const entry of getVisibleFilteredSelectableEntries()) {
+                selectiveState.selectedIds.delete(entry.id);
+            }
+        }
+        renderSelectivePicker();
+    });
 
     refs.cancelBtn.addEventListener("click", () => navigate("main"));
-    refs.saveBtn.addEventListener("click", () => onSave(refs, wave5State));
+    refs.saveBtn.addEventListener("click", () => onSave(refs, wave5State, selectiveState));
     refs.trustSyncBtn.addEventListener("click", () => onTrustOrSync(refs, refreshOfflineUi));
     refs.forgetBtn.addEventListener("click", () => onForgetDevice(refreshOfflineUi));
     refs.totpEnableBtn.addEventListener("click", () => onEnableTotp(refreshTotpUi, refreshOfflineUi));
@@ -750,7 +1058,7 @@ export function teardown() {
     }
 }
 
-function populateFieldsFromSettings(refs, settingsObj) {
+function populateFieldsFromSettings(refs, settingsObj, selectiveState) {
     const cur = settingsObj || {};
     refs.timeoutInput.value = cur.session_timeout_seconds || DEFAULT_SETTINGS.session_timeout_seconds;
     refs.themeSelect.value = cur.app_theme || DEFAULT_SETTINGS.app_theme;
@@ -789,6 +1097,24 @@ function populateFieldsFromSettings(refs, settingsObj) {
         ? String(maxMb)
         : String(DEFAULT_OFFLINE_MAX_FILE_MB);
 
+    const scope = resolveOfflineCacheScope(cur);
+    if (refs.offlineScopeSelect) {
+        refs.offlineScopeSelect.value = scope;
+    }
+    if (selectiveState && selectiveState.selectedIds instanceof Set) {
+        selectiveState.selectedIds.clear();
+        if (Array.isArray(cur.offline_selected_ids)) {
+            for (const id of cur.offline_selected_ids) {
+                if (typeof id === "string" && id.trim()) {
+                    selectiveState.selectedIds.add(id.trim());
+                }
+            }
+        }
+    }
+    if (refs.offlineSelectedBox) {
+        refs.offlineSelectedBox.hidden = scope !== "selected";
+    }
+
     refs.offlineOutboxCheckbox.checked = cur.offline_edit_outbox === true;
     refs.maxFailedAttemptsSelect.value = String(resolveMaxFailedAttempts(cur));
     refs.requireOverrideNewDeviceCheckbox.checked = cur.require_override_on_new_device === true;
@@ -801,9 +1127,16 @@ async function loadSettings(
     refreshOfflineUi,
     refreshHygieneUi,
     refreshOverrideKeyUi,
-    wave5State
+    wave5State,
+    selectiveState,
+    ensureSelectableEntriesLoaded,
+    renderSelectivePicker
 ) {
-    populateFieldsFromSettings(refs, state.settingsJson);
+    populateFieldsFromSettings(refs, state.settingsJson, selectiveState);
+    if (refs.offlineScopeSelect && refs.offlineScopeSelect.value === "selected" && typeof ensureSelectableEntriesLoaded === "function") {
+        await ensureSelectableEntriesLoaded();
+    }
+    if (typeof renderSelectivePicker === "function") renderSelectivePicker();
     refreshTotpUi();
 
     const onlineControls = [
@@ -818,6 +1151,9 @@ async function loadSettings(
         refs.shoulderSurfingDefaultCheckbox,
         refs.ttlSelect,
         refs.offlineMaxMbSelect,
+        refs.offlineScopeSelect,
+        refs.offlineSelectAllBtn,
+        refs.offlineClearAllBtn,
         refs.offlineOutboxCheckbox,
         refs.saveBtn,
         refs.trustSyncBtn,
@@ -838,7 +1174,8 @@ async function loadSettings(
     ];
 
     if (state.mode === "offline") {
-        for (const c of onlineControls) c.disabled = true;
+        for (const c of onlineControls) if (c) c.disabled = true;
+        if (typeof renderSelectivePicker === "function") renderSelectivePicker();
         await refreshOverrideKeyUi({ fetchDrive: false });
         await refreshOfflineUi();
         return;
@@ -847,7 +1184,7 @@ async function loadSettings(
     // Until the refresh is done the settings can't be changed or saved: it overwrites the fields
     // (a change made meanwhile would silently be undone) and the settings in memory (a Save made
     // meanwhile would be undone in memory, though stored in Drive). Cancel / Escape still work.
-    for (const c of onlineControls) c.disabled = true;
+    for (const c of onlineControls) if (c) c.disabled = true;
 
     // Start non-blocking recovery codes hygiene count in the background.
     refreshHygieneUi({ fetchRecovery: true });
@@ -858,25 +1195,30 @@ async function loadSettings(
             if (generation !== loadGeneration) return; // the page was left meanwhile
             const json = JSON.parse(decryptData(cipher, filePassword()));
             state.settingsJson = json;
-            populateFieldsFromSettings(refs, json);
+            populateFieldsFromSettings(refs, json, selectiveState);
+            if (refs.offlineScopeSelect && refs.offlineScopeSelect.value === "selected" && typeof ensureSelectableEntriesLoaded === "function") {
+                await ensureSelectableEntriesLoaded();
+            }
+            if (typeof renderSelectivePicker === "function") renderSelectivePicker();
             refreshTotpUi();
         }
     } catch (e) {
         console.error(e);
     } finally {
         if (generation === loadGeneration) {
-            for (const c of onlineControls) c.disabled = false;
+            for (const c of onlineControls) if (c) c.disabled = false;
             const hasOverride = Boolean(wave5State && wave5State.hasOverrideKey);
             refs.requireOverrideNewDeviceCheckbox.disabled = !hasOverride;
             refs.overrideRemoveBtn.disabled = !hasOverride;
             if (!isLocalVaultSupported()) refs.trustSyncBtn.disabled = true;
+            if (typeof renderSelectivePicker === "function") renderSelectivePicker();
             await refreshOfflineUi();
             await refreshOverrideKeyUi({ fetchDrive: true });
         }
     }
 }
 
-async function onSave(refs, wave5State) {
+async function onSave(refs, wave5State, selectiveState) {
     if (state.mode === "offline") return;
     refs.err.textContent = "";
     const value = parseInt(refs.timeoutInput.value, 10);
@@ -903,6 +1245,13 @@ async function onSave(refs, wave5State) {
 
     const prevSettings = state.settingsJson || {};
     const prevMaxMb = resolveMaxOfflineFileMb(prevSettings);
+    const prevScope = resolveOfflineCacheScope(prevSettings);
+    const prevSelectedIds = Array.isArray(prevSettings.offline_selected_ids)
+        ? Array.from(
+              new Set(prevSettings.offline_selected_ids.filter((x) => typeof x === "string" && x.trim()))
+          ).sort()
+        : [];
+
     const nextSettings = {
         ...prevSettings,
         session_timeout_seconds: value,
@@ -919,6 +1268,44 @@ async function onSave(refs, wave5State) {
         delete nextSettings.offline_max_file_mb;
     } else if (Number.isInteger(maxMb) && maxMb >= 0) {
         nextSettings.offline_max_file_mb = maxMb;
+    }
+
+    // Wave 6 (#22): Selective Offline Caching — omit defaults to preserve fresh settings.json parity.
+    const rawScope = refs.offlineScopeSelect ? refs.offlineScopeSelect.value : DEFAULT_OFFLINE_CACHE_SCOPE;
+    const nextScope = VALID_OFFLINE_CACHE_SCOPES.includes(rawScope) ? rawScope : DEFAULT_OFFLINE_CACHE_SCOPE;
+    const trashedObj =
+        prevSettings.trashed_notes && typeof prevSettings.trashed_notes === "object"
+            ? prevSettings.trashed_notes
+            : null;
+    const cleanedSelectedIds =
+        nextScope === "selected" && selectiveState && selectiveState.selectedIds instanceof Set
+            ? Array.from(
+                  new Set(
+                      Array.from(selectiveState.selectedIds)
+                          .map((x) => (typeof x === "string" ? x.trim() : ""))
+                          .filter((id) => id && !(trashedObj && Object.prototype.hasOwnProperty.call(trashedObj, id)))
+                  )
+              )
+            : [];
+
+    if (nextScope === DEFAULT_OFFLINE_CACHE_SCOPE) {
+        delete nextSettings.offline_cache_scope;
+    } else {
+        nextSettings.offline_cache_scope = nextScope;
+    }
+
+    if (nextScope === "selected" && cleanedSelectedIds.length > 0) {
+        nextSettings.offline_selected_ids = cleanedSelectedIds;
+    } else {
+        delete nextSettings.offline_selected_ids;
+    }
+
+    // Wave 6 (#27): preserve non-default note_sort_order, omit when "alpha".
+    const sortOrder = resolveNoteSortOrder(nextSettings);
+    if (sortOrder === DEFAULT_NOTE_SORT_ORDER) {
+        delete nextSettings.note_sort_order;
+    } else {
+        nextSettings.note_sort_order = sortOrder;
     }
 
     // Omit offline_edit_outbox when false (default) to preserve default settings.json parity.
@@ -1007,6 +1394,11 @@ async function onSave(refs, wave5State) {
 
     const nextMaxMb = resolveMaxOfflineFileMb(nextSettings);
     const maxMbChanged = nextMaxMb !== prevMaxMb;
+    const nextSelectedSorted = cleanedSelectedIds.slice().sort();
+    const scopeChanged =
+        nextScope !== prevScope ||
+        nextSelectedSorted.length !== prevSelectedIds.length ||
+        nextSelectedSorted.some((id, i) => id !== prevSelectedIds[i]);
 
     try {
         let cipher;
@@ -1021,7 +1413,11 @@ async function onSave(refs, wave5State) {
         applyNoteFontSize();
         if (state.trustedDevice && isLocalVaultSupported()) {
             const acctKey = state.activeAccountKey;
-            if (maxMbChanged) {
+            if (maxMbChanged || scopeChanged) {
+                if (refs.offlineStatus && refs.offlineStatus.isConnected) {
+                    refs.offlineStatus.hidden = false;
+                    refs.offlineStatus.textContent = "Updating offline cache...";
+                }
                 try {
                     let resyncResult = null;
                     await withStatus("Syncing offline vault...", async () => {
@@ -1041,12 +1437,22 @@ async function onSave(refs, wave5State) {
                             entriesList,
                             downloadFn: (id) => downloadText(id),
                             onProgress: ({ done, total }) => {
-                                if (total > 0) showStatus(`Syncing offline vault (${done}/${total})...`);
+                                const msg = total > 0
+                                    ? `Syncing offline vault (${done}/${total})...`
+                                    : "Syncing offline vault...";
+                                showStatus(msg);
+                                if (refs.offlineStatus && refs.offlineStatus.isConnected) {
+                                    refs.offlineStatus.hidden = false;
+                                    refs.offlineStatus.textContent = msg;
+                                }
                             },
                             totpEnabled: Boolean(nextSettings.totp && nextSettings.totp.enabled),
                         });
                     });
                     state.lastSyncAt = Date.now();
+                    if (refs.offlineStatus && refs.offlineStatus.isConnected) {
+                        refs.offlineStatus.textContent = "Offline cache updated.";
+                    }
                     if (resyncResult && resyncResult.partialFailures > 0) {
                         const failed = resyncResult.partialFailures;
                         const total =
@@ -1061,7 +1467,10 @@ async function onSave(refs, wave5State) {
                         );
                     }
                 } catch (syncErr) {
-                    console.error("Failed to resync offline vault after file size limit change", syncErr);
+                    console.error("Failed to resync offline vault after offline cache settings change", syncErr);
+                    if (refs.offlineStatus && refs.offlineStatus.isConnected) {
+                        refs.offlineStatus.textContent = "Offline cache update deferred — retry Sync Now.";
+                    }
                     try {
                         await cacheUpdatedSettings({
                             accountKey: acctKey,

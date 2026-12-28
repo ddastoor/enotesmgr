@@ -1,4 +1,4 @@
-// Encrypted offline local vault backed by IndexedDB (v4).
+// Encrypted offline local vault backed by IndexedDB (v5).
 // Security invariants:
 // - device_meta[accountKey] NEVER stores plaintext note names, note metadata, or OAuth tokens.
 // - vault_manifest[accountKey] holds only a single ciphertext blob encrypted with file_password
@@ -7,7 +7,7 @@
 //   (untagged v2 entries belong to "primary"); sensitive notes stay double-encrypted.
 // - device_key[accountKey] holds a per-account non-extractable AES-256-GCM WebCrypto CryptoKey
 //   used to wrap device_meta configCipher/settingsCipher/duressCipher, vault_manifest cipher,
-//   webauthn_keys records, and offline_outbox cipher blobs at rest.
+//   webauthn_keys records, offline_outbox cipher blobs, and edit_drafts cipher blobs at rest.
 // - vault_prefs["prefs"] tracks { activeAccountKey: "primary" | "acct:<uuid>" }.
 // - webauthn_keys[accountKey] holds per-account passkey PRF records wrapped with device_key[accountKey].
 // - offline_outbox[opId] holds queued offline note create/update ops encrypted with file_password
@@ -15,6 +15,8 @@
 // - lockout_state[scopeKey] stores per-scope brute-force cooldown, lockout flags, and intrusion
 //   events (survives forgetDevice cache wipes; cleared only by clearLockoutState or
 //   forgetAllDevices({ clearLockout: true })).
+// - edit_drafts[draftKey] holds crash-recovery drafts for standard (non-sensitive) notes encrypted
+//   with file_password AND wrapped with device_key[accountKey]; Sensitive Notes are strictly excluded.
 
 import { encryptVerified, decryptData } from "../crypto/crypto.js";
 import {
@@ -26,11 +28,13 @@ import {
 } from "./lockout.js";
 
 export const DB_NAME = "enotesmgr-vault";
-export const DB_VERSION = 4;
+export const DB_VERSION = 5;
 export const DEFAULT_ACCOUNT_KEY = "primary";
 export const DEFAULT_OFFLINE_MAX_FILE_MB = 25;
 export const MAX_OFFLINE_FILE_BYTES = DEFAULT_OFFLINE_MAX_FILE_MB * 1024 * 1024;
 export const DEFAULT_OFFLINE_TTL_DAYS = 30;
+export const DEFAULT_OFFLINE_CACHE_SCOPE = "all";
+export const VALID_OFFLINE_CACHE_SCOPES = Object.freeze(["all", "pinned", "selected"]);
 export { DEFAULT_MAX_FAILED_ATTEMPTS };
 export const MAX_FAILED_MASTER_ATTEMPTS = DEFAULT_MAX_FAILED_ATTEMPTS;
 export const MAX_FAILED_TOTP_ATTEMPTS = 5;
@@ -44,10 +48,12 @@ const STORE_PREFS = "vault_prefs";
 const STORE_WEBAUTHN = "webauthn_keys";
 const STORE_OUTBOX = "offline_outbox";
 const STORE_LOCKOUT = "lockout_state";
+const STORE_DRAFTS = "edit_drafts";
 const PREFS_KEY = "prefs";
 const PREF_DURESS_PREFIX = "duress_cipher:";
 const PREF_OVERRIDE_AUTH_PREFIX = "override_auth:";
 const OUTBOX_ACCOUNT_INDEX = "by_account";
+const DRAFTS_ACCOUNT_INDEX = "by_account";
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 const utf8Encoder = new TextEncoder();
@@ -403,6 +409,35 @@ export function resolveTtlDays(settingsJson) {
     return DEFAULT_OFFLINE_TTL_DAYS;
 }
 
+export function resolveOfflineCacheScope(settingsJson) {
+    if (settingsJson && typeof settingsJson === "object") {
+        const candidate =
+            settingsJson.offline_cache_scope !== undefined
+                ? settingsJson.offline_cache_scope
+                : settingsJson.offlineCacheScope;
+        if (typeof candidate === "string" && VALID_OFFLINE_CACHE_SCOPES.includes(candidate)) {
+            return candidate;
+        }
+    }
+    return DEFAULT_OFFLINE_CACHE_SCOPE;
+}
+
+export function isNoteInOfflineScope(noteId, settingsJson) {
+    const scope = resolveOfflineCacheScope(settingsJson);
+    if (scope === "all") return true;
+    if (typeof noteId !== "string" || !noteId) return false;
+    if (scope === "pinned") {
+        return Array.isArray(settingsJson?.pinned_ids) && settingsJson.pinned_ids.includes(noteId);
+    }
+    if (scope === "selected") {
+        return (
+            Array.isArray(settingsJson?.offline_selected_ids) &&
+            settingsJson.offline_selected_ids.includes(noteId)
+        );
+    }
+    return true;
+}
+
 function resolveTotpEnabled(explicitVal, settingsJson, fallback = false) {
     if (typeof explicitVal === "boolean") return explicitVal;
     if (settingsJson && typeof settingsJson === "object") {
@@ -541,6 +576,12 @@ function openDbFresh() {
             }
             if (!db.objectStoreNames.contains(STORE_LOCKOUT)) {
                 db.createObjectStore(STORE_LOCKOUT);
+            }
+            if (!db.objectStoreNames.contains(STORE_DRAFTS)) {
+                const ds = db.createObjectStore(STORE_DRAFTS, { keyPath: "draftKey" });
+                if (ds && typeof ds.createIndex === "function") {
+                    ds.createIndex(DRAFTS_ACCOUNT_INDEX, "accountKey", { unique: false });
+                }
             }
         };
         req.onblocked = () => {
@@ -728,6 +769,33 @@ async function getOutboxRecordsForAccount(store, accountKey) {
     return all.filter((rec) => rec && rec.accountKey === acctKey);
 }
 
+function makeDraftKey(accountKey, noteId) {
+    return `${normalizeAccountKey(accountKey)}:${noteId}`;
+}
+
+async function getDraftRecordsForAccount(store, accountKey) {
+    const acctKey = normalizeAccountKey(accountKey);
+    if (
+        typeof store.index === "function" &&
+        store.indexNames &&
+        typeof store.indexNames.contains === "function" &&
+        store.indexNames.contains(DRAFTS_ACCOUNT_INDEX)
+    ) {
+        const idx = store.index(DRAFTS_ACCOUNT_INDEX);
+        if (idx && typeof idx.getAll === "function") {
+            const rows = await reqToPromise(idx.getAll(acctKey));
+            return Array.isArray(rows) ? rows.filter(Boolean) : [];
+        }
+    }
+    const matches = [];
+    await forEachEntryCursor(store, (rec) => {
+        if (rec && rec.accountKey === acctKey) {
+            matches.push(rec);
+        }
+    });
+    return matches;
+}
+
 // ---- Multi-account preference helpers --------------------------------------
 
 async function readActiveAccountKey(db) {
@@ -838,6 +906,9 @@ export async function listTrustedAccounts() {
                         ? value.maxFileMb
                         : DEFAULT_OFFLINE_MAX_FILE_MB,
                 offlineOutboxEnabled: Boolean(value.offlineOutboxEnabled),
+                offlineCacheScope: resolveOfflineCacheScope({
+                    offlineCacheScope: value.offlineCacheScope,
+                }),
                 maxFailedAttempts: resolveMaxFailedAttempts({
                     max_failed_attempts: value.maxFailedAttempts,
                 }),
@@ -1038,6 +1109,7 @@ function buildDeviceMetaRecord({
     failedTotpAttempts,
     totpEnabledHint,
     offlineOutboxEnabled,
+    offlineCacheScope,
     duressCipher,
     overrideAuthorized,
     configCipher,
@@ -1075,6 +1147,7 @@ function buildDeviceMetaRecord({
                 : 0,
         totpEnabledHint: Boolean(totpEnabledHint),
         offlineOutboxEnabled: Boolean(offlineOutboxEnabled),
+        offlineCacheScope: resolveOfflineCacheScope({ offlineCacheScope }),
         duressCipher: duressCipher ?? null,
         overrideAuthorized: Boolean(overrideAuthorized),
         configCipher: configCipher ?? null,
@@ -1113,6 +1186,9 @@ export async function getTrustedDeviceMeta(accountKey) {
                 max_failed_attempts: raw.maxFailedAttempts,
             }),
             offlineOutboxEnabled: Boolean(raw.offlineOutboxEnabled),
+            offlineCacheScope: resolveOfflineCacheScope({
+                offlineCacheScope: raw.offlineCacheScope,
+            }),
             duressCipher,
             overrideAuthorized: Boolean(raw.overrideAuthorized),
             configCipher,
@@ -1153,6 +1229,7 @@ export async function getCachedVaultStats(accountKey) {
             ttlDays: DEFAULT_OFFLINE_TTL_DAYS,
             maxFileMb: DEFAULT_OFFLINE_MAX_FILE_MB,
             maxFailedAttempts: DEFAULT_MAX_FAILED_ATTEMPTS,
+            offlineCacheScope: DEFAULT_OFFLINE_CACHE_SCOPE,
             deviceEpoch: 0,
             cachedEntryCount: 0,
             totalBytes: 0,
@@ -1194,6 +1271,9 @@ export async function getCachedVaultStats(accountKey) {
             }),
             deviceEpoch: meta && typeof meta.deviceEpoch === "number" ? meta.deviceEpoch : 0,
             offlineOutboxEnabled: Boolean(meta && meta.offlineOutboxEnabled),
+            offlineCacheScope: resolveOfflineCacheScope({
+                offlineCacheScope: meta && meta.offlineCacheScope,
+            }),
             cachedEntryCount,
             totalBytes,
         };
@@ -1316,12 +1396,15 @@ async function purgeAccountStores(db, acctKey) {
     const hasWebAuthnStore = db.objectStoreNames.contains(STORE_WEBAUTHN);
     const hasOutboxStore = db.objectStoreNames.contains(STORE_OUTBOX);
     const hasPrefsStore = db.objectStoreNames.contains(STORE_PREFS);
+    const hasDraftsStore = db.objectStoreNames.contains(STORE_DRAFTS);
 
     const entryKeysToDelete = [];
     const outboxIdsToDelete = [];
+    const draftKeysToDelete = [];
     {
         const readStores = [STORE_ENTRIES];
         if (hasOutboxStore) readStores.push(STORE_OUTBOX);
+        if (hasDraftsStore) readStores.push(STORE_DRAFTS);
         const rtx = db.transaction(readStores, "readonly");
         const rdone = txDone(rtx);
         const entriesScan = forEachEntryCursor(rtx.objectStore(STORE_ENTRIES), (rec) => {
@@ -1336,7 +1419,14 @@ async function purgeAccountStores(db, acctKey) {
                   }
               })
             : Promise.resolve();
-        await Promise.all([entriesScan, outboxScan]);
+        const draftsScan = hasDraftsStore
+            ? getDraftRecordsForAccount(rtx.objectStore(STORE_DRAFTS), acctKey).then((draftRecs) => {
+                  for (const draft of draftRecs) {
+                      if (draft && draft.draftKey) draftKeysToDelete.push(draft.draftKey);
+                  }
+              })
+            : Promise.resolve();
+        await Promise.all([entriesScan, outboxScan, draftsScan]);
         await rdone;
     }
 
@@ -1347,6 +1437,7 @@ async function purgeAccountStores(db, acctKey) {
     if (hasWebAuthnStore) writeStores.push(STORE_WEBAUTHN);
     if (hasOutboxStore) writeStores.push(STORE_OUTBOX);
     if (hasPrefsStore) writeStores.push(STORE_PREFS);
+    if (hasDraftsStore) writeStores.push(STORE_DRAFTS);
 
     const wtx = db.transaction(writeStores, "readwrite");
     const wdone = txDone(wtx);
@@ -1369,6 +1460,12 @@ async function purgeAccountStores(db, acctKey) {
         const outboxStore = wtx.objectStore(STORE_OUTBOX);
         for (const opId of outboxIdsToDelete) {
             outboxStore.delete(opId);
+        }
+    }
+    if (hasDraftsStore) {
+        const draftsStore = wtx.objectStore(STORE_DRAFTS);
+        for (const draftKey of draftKeysToDelete) {
+            draftsStore.delete(draftKey);
         }
     }
     await wdone;
@@ -1411,6 +1508,7 @@ export async function forgetAllDevices({ clearLockout = false } = {}) {
         if (db.objectStoreNames.contains(STORE_PREFS)) storeNames.push(STORE_PREFS);
         if (db.objectStoreNames.contains(STORE_WEBAUTHN)) storeNames.push(STORE_WEBAUTHN);
         if (db.objectStoreNames.contains(STORE_OUTBOX)) storeNames.push(STORE_OUTBOX);
+        if (db.objectStoreNames.contains(STORE_DRAFTS)) storeNames.push(STORE_DRAFTS);
         if (clearLockout === true && db.objectStoreNames.contains(STORE_LOCKOUT)) {
             storeNames.push(STORE_LOCKOUT);
         }
@@ -1603,6 +1701,7 @@ export async function saveTrustedConfigAndSettings({
     deviceEpoch,
     totpEnabled,
     offlineOutboxEnabled,
+    offlineCacheScope,
     duressCipher,
     overrideAuthorized,
     lastSyncAt,
@@ -1616,7 +1715,7 @@ export async function saveTrustedConfigAndSettings({
     const existing = await getTrustedDeviceMeta(acctKey).catch(() => null);
     const sameAccount = Boolean(existing && sameEmail(existing.accountEmail, accountEmail));
 
-    // Only purge stale passkey/outbox when configCipher changed AND the cached manifest
+    // Only purge stale passkey/outbox/drafts when configCipher changed AND the cached manifest
     // can no longer decrypt under the new filePassword (proving file_password rotated,
     // not a normal Master Password change where file_password stays unchanged).
     let keyRotated = false;
@@ -1663,6 +1762,15 @@ export async function saveTrustedConfigAndSettings({
                     ? resolveMaxFailedAttempts({ max_failed_attempts: existing.maxFailedAttempts })
                     : DEFAULT_MAX_FAILED_ATTEMPTS;
 
+    const resolvedOfflineCacheScope =
+        typeof offlineCacheScope === "string" && VALID_OFFLINE_CACHE_SCOPES.includes(offlineCacheScope)
+            ? offlineCacheScope
+            : settingsJson !== undefined && settingsJson !== null
+                ? resolveOfflineCacheScope(settingsJson)
+                : sameAccount && existing
+                    ? resolveOfflineCacheScope({ offlineCacheScope: existing.offlineCacheScope })
+                    : DEFAULT_OFFLINE_CACHE_SCOPE;
+
     const record = buildDeviceMetaRecord({
         accountEmail: accountEmail ?? (sameAccount ? existing.accountEmail : null),
         username: username ?? (sameAccount ? existing.username : null),
@@ -1704,6 +1812,7 @@ export async function saveTrustedConfigAndSettings({
                 : settingsJson !== undefined && settingsJson !== null
                     ? Boolean(settingsJson.offline_edit_outbox)
                     : Boolean(sameAccount && existing.offlineOutboxEnabled),
+        offlineCacheScope: resolvedOfflineCacheScope,
         duressCipher:
             duressCipher !== undefined
                 ? duressCipher
@@ -1738,6 +1847,7 @@ export async function saveTrustedConfigAndSettings({
     if (keyRotated) {
         await deleteWebAuthnKeyRecord(acctKey);
         await clearOfflineOutbox(acctKey);
+        await clearEditDrafts(acctKey);
     }
     return { ...record, accountKey: acctKey, keyRotated };
 }
@@ -1998,10 +2108,11 @@ export async function syncVaultFromDrive({
     if (keyRotated) {
         try {
             // file_password rotated (e.g. CLI -m rotate even without a device_epoch bump):
-            // purge stale passkey records (which still wrap the old file_password) and
-            // undecryptable offline outbox ops for this account only.
+            // purge stale passkey records (which still wrap the old file_password),
+            // undecryptable offline outbox ops, and edit drafts for this account only.
             await deleteWebAuthnKeyRecord(acctKey);
             await clearOfflineOutbox(acctKey);
+            await clearEditDrafts(acctKey);
         } catch (err) {
             throw tagSyncError(err, "readManifest");
         }
@@ -2034,6 +2145,7 @@ export async function syncVaultFromDrive({
     let syncedCount = 0;
     let downloadedCount = 0;
     let skippedLargeCount = 0;
+    let skippedScopeCount = 0;
     let committed = false;
 
     const notifyProgress = (payload) => {
@@ -2062,6 +2174,18 @@ export async function syncVaultFromDrive({
                 size,
                 md5Checksum: raw.md5Checksum ?? null,
             };
+
+            if (!isNoteInOfflineScope(id, settingsJson)) {
+                skippedScopeCount++;
+                newEntries.push({
+                    ...normalized,
+                    cached: false,
+                    skipReason: "scope_excluded",
+                    localKey: null,
+                });
+                notifyProgress({ done: i + 1, total: list.length, entry: normalized });
+                continue;
+            }
 
             if (exceedsSizeLimit(size, effectiveMaxBytes)) {
                 skippedLargeCount++;
@@ -2213,6 +2337,12 @@ export async function syncVaultFromDrive({
                 : !switchedAccount && existingMeta
                     ? Boolean(existingMeta.offlineOutboxEnabled)
                     : false;
+        const offlineCacheScope =
+            settingsJson !== undefined && settingsJson !== null
+                ? resolveOfflineCacheScope(settingsJson)
+                : !switchedAccount && existingMeta
+                    ? resolveOfflineCacheScope({ offlineCacheScope: existingMeta.offlineCacheScope })
+                    : DEFAULT_OFFLINE_CACHE_SCOPE;
         const preservedDuressCipher =
             !switchedAccount && existingMeta
                 ? existingMeta.duressCipher ?? null
@@ -2248,6 +2378,7 @@ export async function syncVaultFromDrive({
             failedTotpAttempts: 0,
             totpEnabledHint: resolvedTotp,
             offlineOutboxEnabled,
+            offlineCacheScope,
             duressCipher: preservedDuressCipher,
             overrideAuthorized: preservedOverrideAuthorized,
             configCipher,
@@ -2306,6 +2437,7 @@ export async function syncVaultFromDrive({
             syncedCount,
             downloadedCount,
             skippedLargeCount,
+            skippedScopeCount,
             removedCount,
             partialFailures: failedDownloads.length,
             lastFailureReason: failedDownloads.length > 0 ? formatSafeSyncError(failedDownloads[0].error) : null,
@@ -2346,9 +2478,33 @@ export async function cacheUpsertedNote({
         });
     }
 
+    let effectiveSettingsJson =
+        settingsJson && typeof settingsJson === "object" ? settingsJson : null;
+    if (
+        !effectiveSettingsJson &&
+        resolveOfflineCacheScope({ offlineCacheScope: rawMeta.offlineCacheScope }) !== "all" &&
+        rawMeta.settingsCipher != null &&
+        typeof filePassword === "string" &&
+        filePassword.length > 0
+    ) {
+        try {
+            const settingsCipherStr = await withDb((db) =>
+                unwrapLocalBlob(db, rawMeta.settingsCipher, acctKey)
+            );
+            if (typeof settingsCipherStr === "string") {
+                const parsed = JSON.parse(decryptData(settingsCipherStr, filePassword));
+                if (parsed && typeof parsed === "object") {
+                    effectiveSettingsJson = parsed;
+                }
+            }
+        } catch (_) {
+            /* ignore unreadable or mock settingsCipher */
+        }
+    }
+
     const effectiveMaxBytes = resolveEffectiveMaxFileBytes({
         maxFileBytes,
-        settingsJson,
+        settingsJson: effectiveSettingsJson ?? settingsJson,
         fallbackMaxFileMb: rawMeta.maxFileMb,
     });
     const cipherBytes = typeof cipher === "string" ? fastUtf8ByteLength(cipher) : 0;
@@ -2357,12 +2513,19 @@ export async function cacheUpsertedNote({
             ? Number(entry.size)
             : null;
     const size = explicitSize ?? cipherBytes;
-    const tooLarge = exceedsSizeLimit(explicitSize, effectiveMaxBytes) || cipherBytes > effectiveMaxBytes;
+    const scopeExcluded = Boolean(
+        effectiveSettingsJson && !isNoteInOfflineScope(entry.id, effectiveSettingsJson)
+    );
+    const tooLarge =
+        !scopeExcluded &&
+        (exceedsSizeLimit(explicitSize, effectiveMaxBytes) || cipherBytes > effectiveMaxBytes);
+    const skipCache = scopeExcluded || tooLarge;
+    const skipReason = scopeExcluded ? "scope_excluded" : tooLarge ? "too_large" : null;
 
     const idx = manifest.entries.findIndex((e) => e && e.id === entry.id);
     const existing = idx >= 0 ? manifest.entries[idx] : null;
     const oldLocalKey = existing ? existing.localKey : null;
-    const newLocalKey = tooLarge ? null : (oldLocalKey || generateLocalKey());
+    const newLocalKey = skipCache ? null : (oldLocalKey || generateLocalKey());
 
     const updatedEntry = {
         id: entry.id,
@@ -2376,8 +2539,8 @@ export async function cacheUpsertedNote({
         modifiedTime: entry.modifiedTime ?? new Date(now).toISOString(),
         size,
         md5Checksum: entry.md5Checksum ?? null,
-        cached: !tooLarge,
-        skipReason: tooLarge ? "too_large" : null,
+        cached: !skipCache,
+        skipReason,
         localKey: newLocalKey,
     };
 
@@ -2391,7 +2554,14 @@ export async function cacheUpsertedNote({
         entries: nextEntries,
     });
     const manifestCipher = encryptVerified(JSON.stringify(nextManifest), filePassword);
-    const nextMeta = buildDeviceMetaRecord({ ...rawMeta, lastSyncAt: now, updatedAt: now });
+    const nextMeta = buildDeviceMetaRecord({
+        ...rawMeta,
+        ...(settingsJson !== undefined && settingsJson !== null
+            ? { offlineCacheScope: resolveOfflineCacheScope(settingsJson) }
+            : {}),
+        lastSyncAt: now,
+        updatedAt: now,
+    });
 
     await withDb(async (db) => {
         const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher, acctKey);
@@ -2399,7 +2569,7 @@ export async function cacheUpsertedNote({
         const tx = db.transaction([STORE_META, STORE_MANIFEST, STORE_ENTRIES], "readwrite");
         const done = txDone(tx);
         const entriesStore = tx.objectStore(STORE_ENTRIES);
-        if (tooLarge) {
+        if (skipCache) {
             if (oldLocalKey) entriesStore.delete(oldLocalKey);
         } else {
             entriesStore.put({
@@ -2529,6 +2699,10 @@ export async function cacheUpdatedSettings({
         settingsJson !== undefined && settingsJson !== null
             ? Boolean(settingsJson.offline_edit_outbox)
             : Boolean(meta.offlineOutboxEnabled);
+    const offlineCacheScope =
+        settingsJson !== undefined && settingsJson !== null
+            ? resolveOfflineCacheScope(settingsJson)
+            : resolveOfflineCacheScope({ offlineCacheScope: meta.offlineCacheScope });
 
     let manifestCipher = null;
     if (filePassword) {
@@ -2552,6 +2726,7 @@ export async function cacheUpdatedSettings({
         deviceEpoch,
         totpEnabledHint: resolvedTotp,
         offlineOutboxEnabled,
+        offlineCacheScope,
         duressCipher: meta.duressCipher ?? null,
         overrideAuthorized: Boolean(meta.overrideAuthorized),
         lastSyncAt: now,
@@ -2610,6 +2785,10 @@ export async function cacheUpdatedConfig({
         settingsJson !== undefined && settingsJson !== null
             ? Boolean(settingsJson.offline_edit_outbox)
             : Boolean(meta.offlineOutboxEnabled);
+    const offlineCacheScope =
+        settingsJson !== undefined && settingsJson !== null
+            ? resolveOfflineCacheScope(settingsJson)
+            : resolveOfflineCacheScope({ offlineCacheScope: meta.offlineCacheScope });
 
     let manifestCipher = null;
     if (filePassword) {
@@ -2634,6 +2813,7 @@ export async function cacheUpdatedConfig({
         deviceEpoch,
         totpEnabledHint: resolvedTotp,
         offlineOutboxEnabled,
+        offlineCacheScope,
         duressCipher: meta.duressCipher ?? null,
         overrideAuthorized: Boolean(meta.overrideAuthorized),
         lastSyncAt: now,
@@ -3185,3 +3365,192 @@ export async function isOverrideAuthorized(accountKey) {
     });
 }
 
+// ---- Encrypted Crash-Recovery Edit Drafts CRUD (#23, Wave 6) ---------------
+
+export async function saveEditDraft(
+    { noteId, noteName = "", contentHtml = "", baseHash = null, isSensitive = false } = {},
+    filePassword,
+    accountKey
+) {
+    // Hard Security Guard: Sensitive Notes are NEVER auto-drafted to disk.
+    if (isSensitive === true || Boolean(isSensitive)) {
+        return { saved: false, reason: "sensitive_excluded" };
+    }
+    if (!isLocalVaultSupported()) {
+        return { saved: false, reason: "unsupported" };
+    }
+    if (typeof noteId !== "string" || !noteId.trim()) {
+        return { saved: false, reason: "invalid_note_id" };
+    }
+    if (typeof filePassword !== "string" || !filePassword.length) {
+        throw new Error("saveEditDraft requires filePassword");
+    }
+
+    const cleanNoteId = noteId.trim();
+    const now = Date.now();
+    const payload = {
+        schemaVersion: 1,
+        noteId: cleanNoteId,
+        noteName: typeof noteName === "string" ? noteName : "",
+        contentHtml: typeof contentHtml === "string" ? contentHtml : "",
+        baseHash: typeof baseHash === "string" ? baseHash : (baseHash ?? null),
+        savedAt: now,
+    };
+    const innerCipher = encryptVerified(JSON.stringify(payload), filePassword);
+
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_DRAFTS)) {
+            return { saved: false, reason: "store_unavailable" };
+        }
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const wrappedCipher = await wrapLocalBlob(db, innerCipher, acctKey);
+        const draftKey = makeDraftKey(acctKey, cleanNoteId);
+        const tx = db.transaction(STORE_DRAFTS, "readwrite");
+        const done = txDone(tx);
+        tx.objectStore(STORE_DRAFTS).put({
+            draftKey,
+            accountKey: acctKey,
+            noteId: cleanNoteId,
+            updatedAt: now,
+            cipher: wrappedCipher,
+        });
+        await done;
+        return {
+            saved: true,
+            draftKey,
+            accountKey: acctKey,
+            noteId: cleanNoteId,
+            savedAt: now,
+            updatedAt: now,
+        };
+    });
+}
+
+export async function loadEditDraft(noteId, filePassword, accountKey) {
+    if (
+        !isLocalVaultSupported() ||
+        typeof noteId !== "string" ||
+        !noteId.trim() ||
+        typeof filePassword !== "string" ||
+        !filePassword.length
+    ) {
+        return null;
+    }
+    const cleanNoteId = noteId.trim();
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_DRAFTS)) return null;
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const draftKey = makeDraftKey(acctKey, cleanNoteId);
+        const tx = db.transaction(STORE_DRAFTS, "readonly");
+        const done = txDone(tx);
+        const rec = await reqToPromise(tx.objectStore(STORE_DRAFTS).get(draftKey));
+        await done;
+        if (!rec) return null;
+
+        const deleteCorrupted = async () => {
+            try {
+                const dtx = db.transaction(STORE_DRAFTS, "readwrite");
+                const ddone = txDone(dtx);
+                dtx.objectStore(STORE_DRAFTS).delete(draftKey);
+                await ddone;
+            } catch (_) {
+                /* best-effort cleanup: never crash note load */
+            }
+        };
+
+        try {
+            if (rec.cipher == null) {
+                throw new Error("Missing edit draft ciphertext");
+            }
+            const innerCipher = await unwrapLocalBlob(db, rec.cipher, acctKey);
+            if (typeof innerCipher !== "string" || !innerCipher.length) {
+                throw new Error("Empty edit draft ciphertext");
+            }
+            const plain = decryptData(innerCipher, filePassword);
+            const parsed = JSON.parse(plain);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                throw new Error("Invalid edit draft payload");
+            }
+            if (typeof parsed.noteId === "string" && parsed.noteId !== cleanNoteId) {
+                throw new Error("Edit draft noteId mismatch");
+            }
+            return {
+                schemaVersion: typeof parsed.schemaVersion === "number" ? parsed.schemaVersion : 1,
+                noteId: typeof parsed.noteId === "string" ? parsed.noteId : cleanNoteId,
+                noteName: typeof parsed.noteName === "string" ? parsed.noteName : "",
+                contentHtml: typeof parsed.contentHtml === "string" ? parsed.contentHtml : "",
+                baseHash: parsed.baseHash ?? null,
+                savedAt:
+                    typeof parsed.savedAt === "number"
+                        ? parsed.savedAt
+                        : typeof rec.updatedAt === "number"
+                            ? rec.updatedAt
+                            : null,
+                updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : null,
+                accountKey: acctKey,
+            };
+        } catch (_) {
+            await deleteCorrupted();
+            return null;
+        }
+    });
+}
+
+export async function deleteEditDraft(noteId, accountKey) {
+    if (!isLocalVaultSupported() || typeof noteId !== "string" || !noteId.trim()) return false;
+    const cleanNoteId = noteId.trim();
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_DRAFTS)) return false;
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const draftKey = makeDraftKey(acctKey, cleanNoteId);
+        const tx = db.transaction(STORE_DRAFTS, "readwrite");
+        const done = txDone(tx);
+        tx.objectStore(STORE_DRAFTS).delete(draftKey);
+        await done;
+        return true;
+    });
+}
+
+export async function clearEditDrafts(accountKey) {
+    if (!isLocalVaultSupported()) return 0;
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_DRAFTS)) return 0;
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const rtx = db.transaction(STORE_DRAFTS, "readonly");
+        const rdone = txDone(rtx);
+        const records = await getDraftRecordsForAccount(rtx.objectStore(STORE_DRAFTS), acctKey);
+        await rdone;
+        if (records.length === 0) return 0;
+
+        const wtx = db.transaction(STORE_DRAFTS, "readwrite");
+        const wdone = txDone(wtx);
+        const store = wtx.objectStore(STORE_DRAFTS);
+        for (const rec of records) {
+            if (rec && rec.draftKey) store.delete(rec.draftKey);
+        }
+        await wdone;
+        return records.length;
+    });
+}
+
+export async function listEditDraftNoteIds(accountKey) {
+    if (!isLocalVaultSupported()) return [];
+    return withDb(async (db) => {
+        if (!db.objectStoreNames.contains(STORE_DRAFTS)) return [];
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const tx = db.transaction(STORE_DRAFTS, "readonly");
+        const done = txDone(tx);
+        const records = await getDraftRecordsForAccount(tx.objectStore(STORE_DRAFTS), acctKey);
+        await done;
+        records.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        const seen = new Set();
+        const ids = [];
+        for (const rec of records) {
+            if (rec && typeof rec.noteId === "string" && rec.noteId && !seen.has(rec.noteId)) {
+                seen.add(rec.noteId);
+                ids.push(rec.noteId);
+            }
+        }
+        return ids;
+    });
+}

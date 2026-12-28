@@ -254,10 +254,10 @@ async function createAndSaveNote(page, name, text) {
         const bobFp = JSON.parse(C.decryptData(fileByName("config.json").content, BOB_PW)).file_password;
         let bobDriveSnap = saveDriveSnapshot();
 
-        // Inspect IDB v4: two distinct accounts isolated cleanly
+        // Inspect IDB v5: two distinct accounts isolated cleanly
         const idbBoth = await dumpRawIdb(page);
         ok(
-            idbBoth.version === 4 &&
+            idbBoth.version === 5 &&
                 idbBoth.device_meta.length === 2 &&
                 idbBoth.vault_manifest.length === 2,
             `IDB v${idbBoth.version} stores 2 isolated trusted vaults cleanly (metas=${idbBoth.device_meta.length})`

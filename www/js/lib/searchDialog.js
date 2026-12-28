@@ -19,6 +19,9 @@ const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 //   expiringCount   - number of expired/soon expiry items for badge display
 //   shoulderSurfing - boolean; mask inactive note titles when true
 //   activeNoteName  - string; currently open note name (unmasked in shoulder-surfing mode)
+//   sortOrder       - "alpha" | "modified" | "recent"
+//   onSortChange    - async (order) => string[] (returns newly sorted note names)
+//   onBulkAction    - async (action, selectedNames) => { ok, updatedNames?, pinnedNames?, tagsByName?, exitBulk? }
 export function showNoteSearch(names, sensitive = null, opts = {}) {
     const {
         pinnedNames = null,
@@ -29,32 +32,37 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
         expiringCount = 0,
         shoulderSurfing = false,
         activeNoteName = "",
+        sortOrder = "alpha",
+        onSortChange = null,
+        onBulkAction = null,
     } = opts || {};
 
-    const pinnedSet = pinnedNames instanceof Set
-        ? pinnedNames
+    let currentNames = Array.isArray(names) ? names.slice() : [];
+    let pinnedSet = pinnedNames instanceof Set
+        ? new Set(pinnedNames)
         : new Set(Array.isArray(pinnedNames) ? pinnedNames : []);
     const recentList = Array.isArray(recentNames) ? recentNames : [];
-    const tagsMap = tagsByName instanceof Map ? tagsByName : new Map();
+    let tagsMap = tagsByName instanceof Map ? new Map(tagsByName) : new Map();
     const hasContentSearch = typeof onContentSearch === "function";
     const expiringSet = expiringNames instanceof Set
         ? expiringNames
         : new Set(Array.isArray(expiringNames) ? expiringNames : []);
     const expiringBadgeCount = expiringCount > 0 ? expiringCount : expiringSet.size;
 
-    // Collect sorted unique tags across all known notes.
-    const uniqueTagSet = new Set();
-    for (const n of names) {
-        const list = tagsMap.get(n);
-        if (!Array.isArray(list)) continue;
-        for (const t of list) {
-            const s = String(t).trim();
-            if (s) uniqueTagSet.add(s);
+    const collectUniqueTags = () => {
+        const uniqueTagSet = new Set();
+        for (const n of currentNames) {
+            const listForNote = tagsMap.get(n);
+            if (!Array.isArray(listForNote)) continue;
+            for (const t of listForNote) {
+                const s = String(t).trim();
+                if (s) uniqueTagSet.add(s);
+            }
         }
-    }
-    const uniqueTags = Array.from(uniqueTagSet).sort((a, b) =>
-        a.localeCompare(b, undefined, { sensitivity: "base" })
-    );
+        return Array.from(uniqueTagSet).sort((a, b) =>
+            a.localeCompare(b, undefined, { sensitivity: "base" })
+        );
+    };
 
     return new Promise((resolve) => {
         const mobile = isMobile();
@@ -67,14 +75,29 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
         modal.innerHTML = `
             <input type="text" class="text-input search-input" placeholder="Search notes..."
                    autocomplete="off" autocapitalize="off" spellcheck="false" />
+            <div class="search-controls-row">
+                <select id="search-sort-select" class="sort-select" aria-label="Sort notes">
+                    <option value="alpha">A–Z</option>
+                    <option value="modified">Modified</option>
+                    <option value="recent">Recent</option>
+                </select>
+                <button id="btn-search-bulk" type="button" class="btn btn-secondary btn-xs" aria-pressed="false">Select</button>
+            </div>
+            <div id="search-bulk-bar" class="bulk-action-bar" hidden></div>
             <ul class="search-list" role="listbox" tabindex="0"></ul>
             <div class="modal-actions">
                 <button type="button" class="btn btn-tonal search-cancel">Cancel</button>
             </div>`;
 
         const input = modal.querySelector(".search-input");
+        const sortSelect = modal.querySelector("#search-sort-select");
+        const bulkToggleBtn = modal.querySelector("#btn-search-bulk");
+        const bulkBar = modal.querySelector("#search-bulk-bar");
         const list = modal.querySelector(".search-list");
         const cancelBtn = modal.querySelector(".search-cancel");
+
+        let currentSort = ["alpha", "modified", "recent"].includes(sortOrder) ? sortOrder : "alpha";
+        sortSelect.value = currentSort;
 
         let activeTag = "";
         let filterExpiringOnly = false;
@@ -85,15 +108,28 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
         let filtered = [];        // note names currently shown as .search-item in DOM order
         let activeIdx = -1;       // highlighted index within `filtered`
         let settled = false;
+        let bulkMode = false;
+        let bulkBusy = false;
+        const selectedBulkNames = new Set();
 
         // Optional encrypted tag & Expiring Soon filter chip bar.
-        let tagBar = null;
-        if (uniqueTags.length > 0 || expiringSet.size > 0) {
-            tagBar = document.createElement("div");
-            tagBar.className = "search-tag-bar";
-            tagBar.setAttribute("role", "group");
-            tagBar.setAttribute("aria-label", "Filter notes");
+        const tagBar = document.createElement("div");
+        tagBar.className = "search-tag-bar";
+        tagBar.setAttribute("role", "group");
+        tagBar.setAttribute("aria-label", "Filter notes");
+        list.parentNode.insertBefore(tagBar, list);
 
+        function rebuildTagBar() {
+            const uniqueTags = collectUniqueTags();
+            if (activeTag && !uniqueTags.includes(activeTag)) {
+                activeTag = "";
+            }
+            tagBar.textContent = "";
+            if (uniqueTags.length === 0 && expiringSet.size === 0) {
+                tagBar.hidden = true;
+                return;
+            }
+            tagBar.hidden = false;
             const addChip = (label, value, isActive) => {
                 const chip = document.createElement("button");
                 chip.type = "button";
@@ -104,50 +140,51 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
                 tagBar.appendChild(chip);
             };
             if (uniqueTags.length > 0) {
-                addChip("All", "", true);
+                addChip("All", "", activeTag === "" && !filterExpiringOnly);
             }
             if (expiringSet.size > 0) {
                 const expChip = document.createElement("button");
                 expChip.id = "search-expiry-chip";
                 expChip.type = "button";
-                expChip.className = "search-tag-chip search-expiry-chip";
+                expChip.className = "search-tag-chip search-expiry-chip" + (filterExpiringOnly ? " active" : "");
                 expChip.dataset.expiryChip = "1";
-                expChip.setAttribute("aria-pressed", "false");
+                expChip.setAttribute("aria-pressed", filterExpiringOnly ? "true" : "false");
                 expChip.textContent = `\u23F0 Expiring Soon (${expiringBadgeCount})`;
                 tagBar.appendChild(expChip);
             }
-            for (const tag of uniqueTags) addChip(tag, tag, false);
-
-            tagBar.addEventListener("click", (e) => {
-                const chip = e.target.closest(".search-tag-chip");
-                if (!chip) return;
-                if (chip.dataset.expiryChip === "1") {
-                    filterExpiringOnly = !filterExpiringOnly;
-                    chip.classList.toggle("active", filterExpiringOnly);
-                    chip.setAttribute("aria-pressed", filterExpiringOnly ? "true" : "false");
-                } else {
-                    activeTag = chip.dataset.tag || "";
-                    if (activeTag === "") {
-                        filterExpiringOnly = false;
-                        const expEl = tagBar.querySelector("#search-expiry-chip");
-                        if (expEl) {
-                            expEl.classList.remove("active");
-                            expEl.setAttribute("aria-pressed", "false");
-                        }
-                    }
-                    tagBar.querySelectorAll(".search-tag-chip:not([data-expiry-chip])").forEach((el) => {
-                        const on = (el.dataset.tag || "") === activeTag;
-                        el.classList.toggle("active", on);
-                        el.setAttribute("aria-pressed", on ? "true" : "false");
-                    });
-                }
-                if (fullTextMode) renderFullTextResults();
-                else renderList();
-                input.focus();
-            });
-
-            list.parentNode.insertBefore(tagBar, list);
+            for (const tag of uniqueTags) {
+                addChip(tag, tag, activeTag === tag);
+            }
         }
+        rebuildTagBar();
+
+        tagBar.addEventListener("click", (e) => {
+            const chip = e.target.closest(".search-tag-chip");
+            if (!chip) return;
+            if (chip.dataset.expiryChip === "1") {
+                filterExpiringOnly = !filterExpiringOnly;
+                chip.classList.toggle("active", filterExpiringOnly);
+                chip.setAttribute("aria-pressed", filterExpiringOnly ? "true" : "false");
+            } else {
+                activeTag = chip.dataset.tag || "";
+                if (activeTag === "") {
+                    filterExpiringOnly = false;
+                    const expEl = tagBar.querySelector("#search-expiry-chip");
+                    if (expEl) {
+                        expEl.classList.remove("active");
+                        expEl.setAttribute("aria-pressed", "false");
+                    }
+                }
+                tagBar.querySelectorAll(".search-tag-chip:not([data-expiry-chip])").forEach((el) => {
+                    const on = (el.dataset.tag || "") === activeTag;
+                    el.classList.toggle("active", on);
+                    el.setAttribute("aria-pressed", on ? "true" : "false");
+                });
+            }
+            if (fullTextMode) renderFullTextResults();
+            else renderList();
+            input.focus();
+        });
 
         // Optional RAM full-text search mode bar (normal non-sensitive notes only).
         let fullTextBtn = null;
@@ -172,6 +209,7 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
             list.parentNode.insertBefore(modeBar, list);
 
             fullTextBtn.addEventListener("click", () => {
+                if (bulkMode) setBulkMode(false);
                 fullTextMode = !fullTextMode;
                 fullTextBtn.setAttribute("aria-pressed", fullTextMode ? "true" : "false");
                 fullTextBtn.classList.toggle("is-active", fullTextMode);
@@ -195,6 +233,146 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
             });
         }
 
+        function updateBulkBarUi() {
+            if (!bulkMode) {
+                bulkBar.hidden = true;
+                bulkBar.textContent = "";
+                return;
+            }
+            const countEl = bulkBar.querySelector(".bulk-count");
+            if (countEl) {
+                countEl.textContent = `${selectedBulkNames.size} selected`;
+            }
+            const pinBtn = bulkBar.querySelector("#btn-bulk-pin");
+            if (pinBtn) {
+                const selArr = Array.from(selectedBulkNames);
+                const allPinned = selArr.length > 0 && selArr.every((n) => pinnedSet.has(n));
+                pinBtn.textContent = allPinned ? "Unpin" : "Pin";
+            }
+        }
+
+        async function runBulkAction(action) {
+            if (bulkBusy || typeof onBulkAction !== "function") return;
+            const chosenNames = Array.from(selectedBulkNames);
+            bulkBusy = true;
+            try {
+                const res = await onBulkAction(action, chosenNames);
+                if (settled || !backdrop.isConnected) return;
+                if (res && res.ok) {
+                    if (Array.isArray(res.updatedNames)) {
+                        currentNames = res.updatedNames.slice();
+                    }
+                    if (res.pinnedNames instanceof Set) {
+                        pinnedSet = new Set(res.pinnedNames);
+                    } else if (Array.isArray(res.pinnedNames)) {
+                        pinnedSet = new Set(res.pinnedNames);
+                    }
+                    if (res.tagsByName instanceof Map) {
+                        tagsMap = new Map(res.tagsByName);
+                    }
+                    // Drop any selected names that no longer exist.
+                    const validSet = new Set(currentNames);
+                    for (const n of Array.from(selectedBulkNames)) {
+                        if (!validSet.has(n)) selectedBulkNames.delete(n);
+                    }
+                    rebuildTagBar();
+                    if (res.exitBulk) {
+                        setBulkMode(false);
+                    } else {
+                        updateBulkBarUi();
+                        renderList();
+                    }
+                }
+            } finally {
+                bulkBusy = false;
+            }
+        }
+
+        function setBulkMode(enabled) {
+            bulkMode = Boolean(enabled);
+            selectedBulkNames.clear();
+            bulkToggleBtn.setAttribute("aria-pressed", String(bulkMode));
+            bulkToggleBtn.classList.toggle("is-active", bulkMode);
+            if (bulkMode && fullTextMode) {
+                fullTextMode = false;
+                clearFullTextState();
+                input.placeholder = "Search notes...";
+                if (fullTextBtn) {
+                    fullTextBtn.setAttribute("aria-pressed", "false");
+                    fullTextBtn.classList.remove("is-active");
+                }
+                if (fullTextStatus) fullTextStatus.textContent = "";
+            }
+            if (bulkMode) {
+                bulkBar.textContent = "";
+                const countSpan = document.createElement("span");
+                countSpan.className = "bulk-count";
+                countSpan.textContent = "0 selected";
+
+                const btnsWrap = document.createElement("div");
+                btnsWrap.className = "bulk-action-btns";
+
+                const pinBtn = document.createElement("button");
+                pinBtn.id = "btn-bulk-pin";
+                pinBtn.type = "button";
+                pinBtn.className = "btn btn-tonal btn-xs";
+                pinBtn.textContent = "Pin";
+                pinBtn.addEventListener("click", () => runBulkAction("pin"));
+
+                const tagBtn = document.createElement("button");
+                tagBtn.id = "btn-bulk-tag";
+                tagBtn.type = "button";
+                tagBtn.className = "btn btn-tonal btn-xs";
+                tagBtn.textContent = "Tag";
+                tagBtn.addEventListener("click", () => runBulkAction("tag"));
+
+                const trashBtn = document.createElement("button");
+                trashBtn.id = "btn-bulk-trash";
+                trashBtn.type = "button";
+                trashBtn.className = "btn btn-danger btn-xs";
+                trashBtn.textContent = "Trash";
+                trashBtn.addEventListener("click", () => runBulkAction("trash"));
+
+                const cancelBulkBtn = document.createElement("button");
+                cancelBulkBtn.id = "btn-bulk-cancel";
+                cancelBulkBtn.type = "button";
+                cancelBulkBtn.className = "btn btn-secondary btn-xs";
+                cancelBulkBtn.textContent = "Cancel";
+                cancelBulkBtn.addEventListener("click", () => setBulkMode(false));
+
+                btnsWrap.append(pinBtn, tagBtn, trashBtn, cancelBulkBtn);
+                bulkBar.append(countSpan, btnsWrap);
+                bulkBar.hidden = false;
+                updateBulkBarUi();
+            } else {
+                bulkBar.hidden = true;
+                bulkBar.textContent = "";
+            }
+            renderList();
+        }
+
+        bulkToggleBtn.addEventListener("click", () => {
+            setBulkMode(!bulkMode);
+        });
+
+        sortSelect.addEventListener("change", async () => {
+            const nextOrder = sortSelect.value;
+            currentSort = ["alpha", "modified", "recent"].includes(nextOrder) ? nextOrder : "alpha";
+            if (typeof onSortChange === "function") {
+                try {
+                    const updated = await onSortChange(currentSort);
+                    if (Array.isArray(updated)) {
+                        currentNames = updated.slice();
+                    }
+                } catch (err) {
+                    console.error("Failed to update note sort order", err);
+                }
+            }
+            if (settled || !backdrop.isConnected) return;
+            if (fullTextMode) renderFullTextResults();
+            else renderList();
+        });
+
         function clearFullTextState() {
             fullTextSeq++;
             if (fullTextTimer) {
@@ -213,7 +391,7 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
 
         function createSearchItem(name, idx, snippet = "") {
             const li = document.createElement("li");
-            li.className = "search-item";
+            li.className = "search-item" + (bulkMode && selectedBulkNames.has(name) ? " is-bulk-selected" : "");
             li.setAttribute("role", "option");
             li.dataset.idx = String(idx);
             li.dataset.name = name;
@@ -223,6 +401,22 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
 
             const target = snippet ? document.createElement("div") : li;
             if (snippet) target.className = "search-item-title";
+
+            if (bulkMode) {
+                const cb = document.createElement("input");
+                cb.type = "checkbox";
+                cb.className = "bulk-select-cb";
+                cb.checked = selectedBulkNames.has(name);
+                cb.setAttribute("aria-label", `Select ${displayTitle}`);
+                cb.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    if (cb.checked) selectedBulkNames.add(name);
+                    else selectedBulkNames.delete(name);
+                    li.classList.toggle("is-bulk-selected", cb.checked);
+                    updateBulkBarUi();
+                });
+                target.appendChild(cb);
+            }
 
             if (pinnedSet.has(name)) {
                 const pin = document.createElement("span");
@@ -286,7 +480,7 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
         function renderList() {
             // Blank or whitespace-only search is treated as empty -> show all.
             const q = input.value.trim().toLowerCase();
-            const filteredPool = (activeTag || filterExpiringOnly) ? names.filter(matchesActiveFilters) : names.slice();
+            const filteredPool = (activeTag || filterExpiringOnly) ? currentNames.filter(matchesActiveFilters) : currentNames.slice();
             const matched = q
                 ? filteredPool.filter((n) => n.toLowerCase().includes(q))
                 : filteredPool;
@@ -299,7 +493,7 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
                 return;
             }
 
-            if (!q && (recentList.length > 0 || pinnedSet.size > 0)) {
+            if (!q && currentSort === "alpha" && (recentList.length > 0 || pinnedSet.size > 0)) {
                 const matchedSet = new Set(matched);
                 const recents = [];
                 const seen = new Set();
@@ -337,6 +531,30 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
                     addGroup("Recent", recents);
                     addGroup("Pinned", pinned);
                     addGroup("All Notes", rest);
+                    activeIdx = 0;
+                    paintActive();
+                    return;
+                }
+            }
+
+            if (!q && currentSort !== "alpha" && pinnedSet.size > 0) {
+                const pinned = matched.filter((n) => pinnedSet.has(n));
+                const rest = matched.filter((n) => !pinnedSet.has(n));
+                if (pinned.length > 0) {
+                    appendSectionHeader("Pinned");
+                    for (const name of pinned) {
+                        const idx = filtered.length;
+                        filtered.push(name);
+                        list.appendChild(createSearchItem(name, idx));
+                    }
+                    if (rest.length > 0) {
+                        appendSectionHeader("All Notes");
+                        for (const name of rest) {
+                            const idx = filtered.length;
+                            filtered.push(name);
+                            list.appendChild(createSearchItem(name, idx));
+                        }
+                    }
                     activeIdx = 0;
                     paintActive();
                     return;
@@ -440,17 +658,36 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
             paintActive();
         }
 
+        function toggleBulkItem(li) {
+            const name = li && li.dataset.name;
+            if (!name) return;
+            const cb = li.querySelector(".bulk-select-cb");
+            if (selectedBulkNames.has(name)) {
+                selectedBulkNames.delete(name);
+                if (cb) cb.checked = false;
+                li.classList.remove("is-bulk-selected");
+            } else {
+                selectedBulkNames.add(name);
+                if (cb) cb.checked = true;
+                li.classList.add("is-bulk-selected");
+            }
+            updateBulkBarUi();
+        }
+
         function finish(value) {
             if (settled) return;
             settled = true;
             clearFullTextState();
             filtered = [];
+            selectedBulkNames.clear();
+            bulkBar.textContent = "";
             list.innerHTML = "";
             document.removeEventListener("keydown", onEsc);
             backdrop.remove();
             resolve(value);
         }
         function choose(i) {
+            if (bulkMode) return;
             if (i >= 0 && i < filtered.length) finish(filtered[i]);
         }
 
@@ -502,19 +739,37 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
             }
             else if (e.key === "Home") { e.preventDefault(); setActive(0); }
             else if (e.key === "End") { e.preventDefault(); setActive(filtered.length - 1); }
-            else if (e.key === "Enter") { e.preventDefault(); choose(activeIdx); }
+            else if (e.key === " " && bulkMode) {
+                e.preventDefault();
+                const li = list.querySelector(`.search-item[data-idx="${activeIdx}"]`);
+                if (li) toggleBulkItem(li);
+            }
+            else if (e.key === "Enter") {
+                e.preventDefault();
+                if (bulkMode) {
+                    const li = list.querySelector(`.search-item[data-idx="${activeIdx}"]`);
+                    if (li) toggleBulkItem(li);
+                } else {
+                    choose(activeIdx);
+                }
+            }
         });
 
         // On mobile a single tap selects (no hover/double-click); on PC a single
-        // click highlights and a double-click selects.
+        // click highlights and a double-click selects. In bulk mode, clicking toggles selection.
         list.addEventListener("click", (e) => {
             const li = e.target.closest(".search-item");
             if (!li) return;
+            if (bulkMode) {
+                toggleBulkItem(li);
+                return;
+            }
             const i = Number(li.dataset.idx);
             if (mobile) choose(i);
             else setActive(i);
         });
         list.addEventListener("dblclick", (e) => {
+            if (bulkMode) return;
             const li = e.target.closest(".search-item");
             if (li) choose(Number(li.dataset.idx));
         });
@@ -530,7 +785,14 @@ export function showNoteSearch(names, sensitive = null, opts = {}) {
                 document.removeEventListener("keydown", onEsc);
                 return;
             }
-            if (e.key === "Escape") finish(null);
+            // Ignore Escape while a nested modal (confirm / prompt / alert) sits above Search.
+            if (backdrop.nextElementSibling && backdrop.nextElementSibling.classList && backdrop.nextElementSibling.classList.contains("modal-backdrop")) {
+                return;
+            }
+            if (e.key === "Escape") {
+                if (bulkMode) setBulkMode(false);
+                else finish(null);
+            }
         }
         document.addEventListener("keydown", onEsc);
 

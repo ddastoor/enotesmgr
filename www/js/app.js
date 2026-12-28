@@ -19,6 +19,7 @@ import {
     getTrustedDeviceMeta,
     isTrustedVaultExpired,
     forgetDevice,
+    clearEditDrafts,
 } from "./lib/localVault.js";
 
 import * as login from "./pages/login.js";
@@ -139,16 +140,47 @@ async function routeAfterVaultCheck(gen, fallbackNotice = "", { skipPlainLogin =
     navigate("masterPassword", { mode: "offline" });
 }
 
-// ---- Logout -----------------------------------------------------------------
+// ---- Logout & Encrypted Draft Lifecycle (#23) -------------------------------
+
+let beforeAutoLockHandler = null;
+
+// Register a callback (used by main.js) to flush any dirty normal-note edit
+// draft into encrypted IndexedDB BEFORE inactivity/background auto-lock clears
+// in-RAM keys. Sensitive notes are strictly excluded by the handler.
+export function setBeforeAutoLockHandler(fn) {
+    beforeAutoLockHandler = typeof fn === "function" ? fn : null;
+}
 
 // Invalidate the session silently: drop the token, clear local/session storage,
 // and route to offline unlock (if this device is trusted and unexpired) or login.
 // Does NOT revoke the Google grant and preserves IndexedDB unless forgetDevice is true.
-export function logout(options = {}) {
+// By default (`purgeDrafts !== false`), explicit Lock / Logout wipes encrypted edit
+// drafts for the active account BEFORE wiping in-RAM keys.
+// When `purgeDrafts: false, flushDraftBeforeLock: true` (inactivity / background
+// auto-lock), flushes any dirty normal-note draft BEFORE wiping in-RAM keys so edits
+// survive auto-lock.
+export async function logout(options = {}) {
     const opts = options || {};
     const gen = ++navGen;
     logoutGen++;
     const prevAccountKey = state.activeAccountKey;
+
+    stopSessionTimer();
+
+    const shouldPurgeDrafts = opts.purgeDrafts !== false && opts.flushDraftBeforeLock !== true;
+    if (shouldPurgeDrafts) {
+        if (isLocalVaultSupported()) {
+            await clearEditDrafts(prevAccountKey).catch((e) =>
+                console.error("Failed to clear edit drafts on logout", e)
+            );
+        }
+    } else if (opts.flushDraftBeforeLock === true && typeof beforeAutoLockHandler === "function") {
+        try {
+            await Promise.resolve(beforeAutoLockHandler());
+        } catch (e) {
+            console.error("Failed to flush unsaved draft before auto-lock", e);
+        }
+    }
 
     // Best-effort clipboard wipe if a secret countdown is active.
     clearClipboardOnLogout().catch(() => {});
@@ -165,9 +197,9 @@ export function logout(options = {}) {
         }
     }
 
-    stopSessionTimer();
     removePrivacyCurtain();
     resetState();
+    state.entries = [];
     applyNoteFontSize();
     delete document.documentElement.dataset.shoulderSurfing;
     clearFileIdCache();
@@ -187,6 +219,8 @@ export function logout(options = {}) {
         localStorage.clear();
         sessionStorage.clear();
     } catch (_) {}
+
+    if (gen !== navGen) return;
 
     const noticeParams = opts.notice ? { notice: opts.notice } : {};
     if (opts.forgetDevice) {
@@ -341,16 +375,20 @@ function scheduleTimer() {
     timerId = setTimeout(checkSession, remaining);
 }
 
+function autoLockLogout() {
+    logout({ purgeDrafts: false, flushDraftBeforeLock: true });
+}
+
 // Timer fired, or the page woke up: log out if the timeout really has passed.
 function checkSession() {
-    if (isExpired()) logout();
+    if (isExpired()) autoLockLogout();
     else scheduleTimer();
 }
 
 function onActivity() {
     hasSeenFocus = true;
     if (isExpired()) {
-        logout();
+        autoLockLogout();
         return;
     }
     lastActivity = Date.now();
@@ -372,14 +410,14 @@ function onVisibilityChange() {
         clearBgLockTimer();
         const bgLockSec = backgroundLockSeconds();
         if (bgLockSec === 0) {
-            logout();
+            autoLockLogout();
             return;
         }
         if (typeof bgLockSec === "number" && bgLockSec > 0) {
             bgLockTimerId = setTimeout(() => {
                 bgLockTimerId = null;
                 if (sessionActive && suspendCount === 0 && document.visibilityState === "hidden") {
-                    logout();
+                    autoLockLogout();
                 }
             }, bgLockSec * 1000);
         }
@@ -399,7 +437,7 @@ function onVisibilityChange() {
         suspendCount === 0 &&
         elapsedHidden >= bgLockSec * 1000
     ) {
-        logout();
+        autoLockLogout();
         return;
     }
     checkSession();

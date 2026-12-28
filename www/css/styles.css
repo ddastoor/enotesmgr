@@ -604,14 +604,26 @@ body {
 }
 
 /* ---- Settings / recovery -------------------------------------------------- */
+.settings-page {
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+}
+.settings-page > .app-header,
+.settings-page > .settings-actions {
+    flex-shrink: 0;
+}
 .settings-scroll, .recovery-body {
     flex: 1;
-    overflow: auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
     padding: 16px 22px;
     margin: 0 22px;
     background: var(--surface);
     border-radius: var(--radius-md);
     box-shadow: var(--shadow);
+    scroll-padding-top: 72px;
 }
 .setting-row { display: flex; flex-direction: column; gap: 4px; max-width: 460px; }
 .settings-actions, .recovery-actions { margin: 16px 22px 22px; max-width: 460px; }
@@ -4338,9 +4350,485 @@ svg.privacy-curtain-icon {
     #csv-import-modal,
     .csv-import-modal,
     #share-target-modal,
-    .share-target-modal {
+    .share-target-modal,
+    #split-note-modal,
+    .split-note-modal {
         min-width: 0;
         width: 100%;
         max-width: 100%;
     }
 }
+
+/* ============================================================================
+   Phase 4 Wave 6 UI (#21–#28)
+   ============================================================================ */
+
+/* Shared utilities */
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+.btn-secondary {
+    background: var(--surface-2);
+    color: var(--accent-deep);
+    border: 1px solid var(--outline);
+}
+.btn-secondary:hover:not(:disabled) {
+    background: var(--accent-soft);
+}
+:root[data-theme="dark"] .btn-secondary {
+    color: #c9b6ff;
+    border-color: var(--outline);
+}
+:root[data-theme="dark"] .btn-secondary:hover:not(:disabled) {
+    background: var(--accent-soft);
+}
+
+.btn-xs {
+    padding: 4px 9px;
+    font-size: 0.78rem;
+    border-radius: 8px;
+    min-height: 28px;
+}
+
+.is-offline-guarded {
+    opacity: 0.65;
+    cursor: not-allowed;
+}
+
+/* #21 Sticky Connect & Sync Bar in Settings */
+.settings-offline-bar {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    padding: 0;
+    margin-bottom: 14px;
+    background: transparent;
+    border: 0;
+}
+
+.settings-offline-bar-inner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+    padding: 10px 14px;
+    border-radius: var(--radius-sm);
+    background: #fff6e0;
+    color: #5c3d00;
+    border: 1px solid #e9c97a;
+    transition: box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+:root[data-theme="dark"] .settings-offline-bar-inner {
+    background: #332711;
+    color: #ffe2a8;
+    border-color: #6b501c;
+}
+
+.settings-offline-bar-inner #set-offline-notice-text {
+    flex: 1 1 220px;
+    font-size: 0.88rem;
+    line-height: 1.4;
+}
+
+@supports (container-type: scroll-state) {
+    .settings-offline-bar {
+        container-type: scroll-state;
+        container-name: settings-offline-bar;
+    }
+    @container settings-offline-bar scroll-state(stuck: top) {
+        .settings-offline-bar-inner {
+            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+        }
+    }
+}
+
+/* #22 Selective Offline Caching picker */
+.offline-selected-box {
+    margin-top: 10px;
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--outline);
+    background: var(--surface-2);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.offline-selected-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.offline-selected-filter {
+    flex: 1 1 180px;
+    min-width: 0;
+    padding: 7px 10px;
+    font-size: 0.88rem;
+}
+
+.offline-selected-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.offline-selected-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.offline-selected-list {
+    max-height: 220px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--outline);
+}
+
+.offline-selected-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.88rem;
+    color: var(--on-surface);
+}
+.offline-selected-item:hover {
+    background: var(--surface-2);
+}
+
+.offline-selected-cb {
+    flex: 0 0 auto;
+    width: 16px;
+    height: 16px;
+    accent-color: var(--primary);
+}
+
+.offline-selected-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.offline-selected-empty {
+    padding: 10px 8px;
+    text-align: center;
+}
+
+/* #23 Encrypted Unsaved Draft Recovery Banner */
+.draft-recovery-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 9px 12px;
+    border-bottom: 1px solid #d5c5f6;
+    background: #f3ecff;
+    color: #2f1f59;
+    font-size: 0.88rem;
+}
+
+:root[data-theme="dark"] .draft-recovery-banner {
+    background: #2c2345;
+    border-bottom-color: #4b3d73;
+    color: #e9e1ff;
+}
+
+.draft-recovery-text {
+    flex: 1 1 200px;
+    font-weight: 600;
+}
+
+.draft-recovery-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+/* #24 2-Step Mobile Login Relay Bar inside Quick-Copy */
+#quick-copy-view.has-login-relay,
+.quick-copy-view.has-login-relay {
+    padding-bottom: 4.5rem;
+}
+
+.qc-login-relay {
+    position: sticky;
+    bottom: 8px;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px solid var(--accent-deep);
+    box-shadow: 0 8px 24px rgba(45, 30, 90, 0.22);
+}
+
+:root[data-theme="dark"] .qc-login-relay {
+    background: #252035;
+    border-color: var(--accent);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+#btn-qc-relay-next {
+    flex: 1 1 auto;
+    min-height: 40px;
+    font-weight: 700;
+}
+
+#btn-qc-relay-dismiss {
+    flex: 0 0 auto;
+    min-width: 36px;
+    min-height: 40px;
+}
+
+/* #25 In-Note Jump-to-Section TOC Popover */
+.note-toc-popover {
+    position: fixed;
+    z-index: 40;
+    min-width: 210px;
+    max-width: min(320px, calc(100vw - 16px));
+    max-height: min(340px, 50vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 6px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--outline);
+    background: var(--surface);
+    color: var(--on-surface);
+    box-shadow: 0 12px 32px rgba(30, 20, 60, 0.2);
+}
+
+.note-toc-popover:not(:popover-open):not(.is-open) {
+    display: none;
+}
+
+.note-toc-popover:popover-open,
+.note-toc-popover.is-open {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+:root[data-theme="dark"] .note-toc-popover {
+    background: #231f30;
+    border-color: #463f61;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+/* Gate CSS Anchor Positioning cleanly so unsupported browsers retain JS fallback positioning */
+@supports (position-area: block-end) {
+    #btn-note-toc {
+        anchor-name: --note-toc-anchor;
+    }
+    .note-toc-popover {
+        position-anchor: --note-toc-anchor;
+        inset: auto;
+        margin: 0;
+        margin-block-start: 6px;
+        position-area: block-end span-inline-end;
+        position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+        max-block-size: min(340px, 50dvh);
+    }
+}
+
+.note-toc-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    border: 0;
+    background: transparent;
+    color: var(--on-surface);
+    font: inherit;
+    font-size: 0.88rem;
+    padding: 7px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.note-toc-item:hover,
+.note-toc-item:focus-visible {
+    background: var(--accent-soft);
+    outline: none;
+}
+.note-toc-item.level-1 { font-weight: 700; padding-left: 10px; }
+.note-toc-item.level-2 { font-weight: 600; padding-left: 18px; }
+.note-toc-item.level-3 { font-weight: 500; padding-left: 28px; font-size: 0.84rem; }
+.note-toc-item.level-4 { font-weight: 500; padding-left: 38px; font-size: 0.82rem; color: var(--on-surface-muted); }
+
+/* #26 Split Selection Modal */
+.split-note-modal {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: min(360px, 82vw);
+}
+
+.split-note-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.9rem;
+    cursor: pointer;
+}
+
+.split-note-pwd-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--outline);
+}
+
+/* #27 Note Sort & Bulk Actions */
+.sidebar-controls-row,
+.search-controls-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.sidebar-controls-row {
+    padding: 0 10px;
+}
+
+.sort-select {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 5px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--outline);
+    background: var(--surface);
+    color: var(--on-surface);
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+}
+
+:root[data-theme="dark"] .sort-select,
+:root[data-theme="dark"] .sort-select option {
+    background: var(--surface);
+    color: var(--on-surface);
+}
+
+#btn-sidebar-bulk.is-active,
+#btn-search-bulk.is-active {
+    background: var(--accent-soft);
+    border-color: var(--accent-deep);
+}
+
+.bulk-action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 7px 9px;
+    margin: 0 8px 8px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    border: 1px solid var(--outline);
+}
+
+.search-modal .bulk-action-bar {
+    margin: 0 0 8px;
+}
+
+.bulk-count {
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: var(--on-surface-muted);
+}
+
+.bulk-action-btns {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+}
+
+.bulk-select-cb {
+    flex: 0 0 auto;
+    width: 16px;
+    height: 16px;
+    margin-right: 4px;
+    accent-color: var(--primary);
+    cursor: pointer;
+}
+
+.sidebar-item.is-bulk-item {
+    cursor: pointer;
+}
+
+.sidebar-item.is-bulk-selected,
+.search-item.is-bulk-selected {
+    background: var(--accent-soft);
+    outline: 1px solid var(--accent-deep);
+}
+
+/* #28 PC Quick-Copy Keyboard Shortcut Hints (hidden on touch/mobile) */
+.qc-kbd-hint {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 5px;
+    border-radius: 6px;
+    border: 1px solid var(--outline);
+    background: var(--surface-2);
+    color: var(--on-surface-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.74rem;
+    font-weight: 700;
+    line-height: 1;
+}
+
+:root[data-theme="dark"] .qc-kbd-hint {
+    background: #2c2640;
+    border-color: #4b4269;
+    color: #cfc6ea;
+}
+
+@media (hover: none), (max-width: 767px) {
+    .qc-kbd-hint {
+        display: none !important;
+    }
+}
+

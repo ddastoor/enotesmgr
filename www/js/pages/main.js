@@ -6,6 +6,7 @@ import {
     suspendSessionTimer,
     resumeSessionTimer,
     isSessionSuspended,
+    setBeforeAutoLockHandler,
 } from "../app.js";
 import {
     state,
@@ -75,12 +76,19 @@ import {
     resetFailedTotpAttempts,
     resolveMaxOfflineFileMb,
     resolveMaxOfflineFileBytes,
+    resolveOfflineCacheScope,
+    isNoteInOfflineScope,
+    DEFAULT_OFFLINE_CACHE_SCOPE,
+    VALID_OFFLINE_CACHE_SCOPES,
     enqueueOfflineOutboxOp,
     listOfflineOutboxOps,
     countOfflineOutboxOps,
     removeOfflineOutboxOp,
     GLOBAL_LOCKOUT_SCOPE,
     acknowledgeIntrusionEvents,
+    saveEditDraft,
+    loadEditDraft,
+    deleteEditDraft,
 } from "../lib/localVault.js";
 import { LOCKOUT_FILE_NAME } from "../lib/lockout.js";
 import { computeTotp, verifyTotp } from "../lib/totp.js";
@@ -118,13 +126,27 @@ import { sanitizeHtml } from "../lib/sanitize.js";
 import { copySecretWithAutoClear } from "../lib/clipboard.js";
 import { showPasswordGeneratorModal } from "../lib/pwgen.js";
 import { showTemplatePickerModal } from "../lib/templates.js";
+import {
+    reconnectOfflineSession,
+    formatPartialSyncWarning,
+} from "../lib/reconnect.js";
+import {
+    extractNoteHeadingsFromElement,
+    buildDuplicateNoteName,
+    extractSelectedHtmlFragment,
+    resolveNoteSortOrder,
+    sortVaultEntries,
+    VALID_NOTE_SORT_ORDERS,
+    DEFAULT_NOTE_SORT_ORDER,
+    buildLoginRelaySequence,
+} from "../lib/noteTools.js";
 import { openMenu } from "./menu.js";
 
 export { DEFAULT_TRASH_DAYS, resolveTrashDays };
 
 // --- page-local state --------------------------------------------------------
-let entries = [];          // [{id, name, meta, ...}] sorted (pinned first, then alphabetical)
-let current = null;        // {id, name, meta, sensitive, notePassword, cached?, localKey?, approxBytes?} or null (dummy)
+let entries = [];          // [{id, name, meta, ...}] sorted (pinned first, then chosen sort order)
+let current = null;        // {id, name, meta, sensitive, notePassword, cached?, localKey?, approxBytes?, skipReason?} or null (dummy)
 // A sensitive note (see instructions/sensitive-notes.md) is sensitive from the
 // moment it is created and stays so. While it is the open note it has
 // sensitive: true and notePassword: its own extra password (needed to save it
@@ -147,6 +169,7 @@ let popStateHandler = null;
 let onlineStatusHandler = null;
 let visibilityChangeHandler = null;
 let windowBlurHandler = null;
+let pageHideHandler = null;
 let sensitiveHiddenAt = null;
 let hasUnsavedHistoryEntry = false;
 let reconcileTimer = null;
@@ -156,10 +179,17 @@ let connecting = false;
 let findMatches = [];
 let findIndex = -1;
 let quickCopyOpen = false;
+let quickCopyRowCopyHandlers = [];
+let quickCopyRelay = null;
+let activeRelayNextStep = null;
 let sidebarQuery = "";
 let sidebarActiveTag = "";
 let sidebarExpiringOnly = false;
 let sidebarCollapsed = false;
+let currentSortOrder = DEFAULT_NOTE_SORT_ORDER;
+let sidebarBulkMode = false;
+const sidebarSelectedIds = new Set();
+let sidebarBulkBusy = false;
 let activeQrModalClose = null;
 let activeVoiceRecorder = null;
 const secretRevealTimers = new Map();
@@ -172,6 +202,16 @@ let activePickerRelease = null;
 let intentEventHandler = null;
 let entriesLoaded = false;
 let pendingSharePayload = null;
+
+// Wave 6 (#23 encrypted unsaved drafts & #25 in-note TOC)
+const DRAFT_DEBOUNCE_MS = 10000;
+let draftDebounceTimer = null;
+let lastDraftedKey = null;
+let activeDraftFlush = null;
+let pendingRecoveredDraft = null;
+let tocDebounceTimer = null;
+let currentHeadings = [];
+let tocOutsideClickHandler = null;
 
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 const utf8Encoder = new TextEncoder();
@@ -314,6 +354,15 @@ export function render(container) {
                         <input id="sidebar-search" type="search" class="text-input sidebar-search-input" placeholder="Filter notes..."
                                autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Filter notes in sidebar" />
                     </div>
+                    <div class="sidebar-controls-row">
+                        <select id="sidebar-sort-select" class="sort-select" aria-label="Sort notes">
+                            <option value="alpha">A–Z</option>
+                            <option value="modified">Modified</option>
+                            <option value="recent">Recent</option>
+                        </select>
+                        <button id="btn-sidebar-bulk" type="button" class="btn btn-secondary btn-xs" aria-pressed="false">Select</button>
+                    </div>
+                    <div id="sidebar-bulk-bar" class="bulk-action-bar" hidden></div>
                     <div id="sidebar-tags" class="sidebar-tags" hidden></div>
                     <div id="sidebar-list" class="sidebar-list" role="listbox" aria-label="Notes list"></div>
                 </aside>
@@ -324,9 +373,10 @@ export function render(container) {
                         <div class="editor-toolbar">
                             <button id="btn-edit-toggle" class="edit-toggle-btn" type="button" aria-pressed="false" title="Toggle Read-Only / Edit mode (E)">🔒 Read-Only · Edit</button>
                             <button id="btn-note-find" class="icon-btn-sm" type="button" title="Find in note (Ctrl+F)" aria-label="Find in note" hidden>🔍</button>
+                            <button id="btn-note-toc" class="icon-btn-sm btn-icon" type="button" title="Jump to section" aria-label="Jump to section" aria-haspopup="menu" aria-expanded="false" hidden>📑</button>
                             <button id="btn-copy-lines" class="btn btn-tonal btn-sm" type="button" aria-pressed="false" title="Quick-copy lines &amp; values with 30s auto-clear" hidden>📋 Copy Lines</button>
                             <button id="btn-note-info" class="icon-btn-sm" type="button" title="Note info, pin, tags &amp; versions" aria-label="Note info" hidden>ⓘ</button>
-                            <div class="editor-format-controls" id="editor-format-controls" hidden>
+                            <div class="editor-format-controls editor-format-bar" id="editor-format-controls" hidden>
                                 <button data-cmd="undo" class="fmt-btn fmt-btn-compact" title="Undo" type="button">↶</button>
                                 <button data-cmd="redo" class="fmt-btn fmt-btn-compact" title="Redo" type="button">↷</button>
                                 <button data-cmd="bold" class="fmt-btn" title="Bold" type="button"><b>B</b></button>
@@ -343,8 +393,10 @@ export function render(container) {
                                 <button id="ins-audio" class="fmt-btn" title="Insert Audio from local device" type="button">🔊</button>
                                 <button id="btn-scan-photo" class="fmt-btn" title="Scan document photo (strip EXIF &amp; compress)" type="button">📷</button>
                                 <button id="btn-record-voice" class="fmt-btn" title="Record encrypted voice memo" type="button">🎙️</button>
+                                <button id="btn-split-selection" class="fmt-btn" title="Split selection into new note" aria-label="Split selection into new note" type="button">✂ Split</button>
                             </div>
                         </div>
+                        <div id="note-toc-popover" class="note-toc-popover" popover="auto" role="menu" aria-label="Note sections"></div>
                         <div id="in-note-find" class="in-note-find" hidden>
                             <input id="find-input" type="text" class="text-input find-input" placeholder="Find in note..."
                                    autocomplete="off" autocapitalize="off" spellcheck="false" />
@@ -354,6 +406,13 @@ export function render(container) {
                             <button id="find-close" type="button" class="icon-btn-sm" title="Close find (Esc)" aria-label="Close find">✕</button>
                         </div>
                         <div id="luhn-warning-bar" class="luhn-warning-bar" role="status" aria-live="polite" hidden></div>
+                        <div id="draft-recovery-banner" class="draft-recovery-banner" role="status" hidden>
+                            <span id="draft-recovery-text" class="draft-recovery-text"></span>
+                            <div class="draft-recovery-actions">
+                                <button id="btn-draft-restore" type="button" class="btn btn-primary btn-sm">Restore Draft</button>
+                                <button id="btn-draft-discard" type="button" class="btn btn-secondary btn-sm">Discard</button>
+                            </div>
+                        </div>
                         <!-- spellcheck off: browser "enhanced" / cloud spell checkers
                              (Chrome, Edge) send the typed text to their servers. -->
                         <div id="editor" class="editor is-readonly" contenteditable="false" spellcheck="false"
@@ -373,6 +432,7 @@ export function render(container) {
 
     container.querySelector("#username").textContent = state.username || "";
     container.querySelector("#fullname").textContent = state.fullName || "";
+    ensureSrAnnouncer();
 
     // Header buttons
     container.querySelector("#btn-settings").addEventListener("click", async () => {
@@ -395,11 +455,15 @@ export function render(container) {
     });
     container.querySelector("#btn-lock").addEventListener("click", async () => {
         if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before locking?"))) return;
-        logout();
+        cancelDraftAutosave();
+        if (activeDraftFlush) await activeDraftFlush.catch(() => {});
+        await logout({ purgeDrafts: true });
     });
     container.querySelector("#btn-logout").addEventListener("click", async () => {
         if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before logging out?"))) return;
-        logout();
+        cancelDraftAutosave();
+        if (activeDraftFlush) await activeDraftFlush.catch(() => {});
+        await logout({ purgeDrafts: true });
     });
 
     // Offline banner button
@@ -426,6 +490,15 @@ export function render(container) {
             }
         }
     });
+    const sidebarSortEl = container.querySelector("#sidebar-sort-select");
+    currentSortOrder = resolveNoteSortOrder(state.settingsJson);
+    sidebarSortEl.value = currentSortOrder;
+    sidebarSortEl.addEventListener("change", () => {
+        onChangeSortOrder(sidebarSortEl.value);
+    });
+    container.querySelector("#btn-sidebar-bulk").addEventListener("click", () => {
+        setSidebarBulkMode(!sidebarBulkMode);
+    });
     applySidebarCollapsed(Boolean(state.settingsJson && state.settingsJson.sidebar_collapsed === true));
 
     // Per-note Read-Only / Edit mode toggle & Read-Only bar controls
@@ -435,8 +508,18 @@ export function render(container) {
         if (bar && !bar.hidden) closeInNoteFind();
         else openInNoteFind();
     });
+    container.querySelector("#btn-note-toc").addEventListener("click", onToggleNoteToc);
+    const tocPopoverEl = container.querySelector("#note-toc-popover");
+    tocPopoverEl.addEventListener("toggle", (e) => {
+        const tocBtn = document.getElementById("btn-note-toc");
+        const isOpen = e && e.newState === "open";
+        if (tocBtn) tocBtn.setAttribute("aria-expanded", String(isOpen));
+    });
+    tocPopoverEl.addEventListener("keydown", onTocPopoverKeydown);
     container.querySelector("#btn-copy-lines").addEventListener("click", toggleQuickCopyMode);
     container.querySelector("#btn-note-info").addEventListener("click", () => openNoteInfoModal());
+    container.querySelector("#btn-draft-restore").addEventListener("click", onRestoreDraft);
+    container.querySelector("#btn-draft-discard").addEventListener("click", onDiscardDraft);
 
     // In-note Find bar controls
     const findInputEl = container.querySelector("#find-input");
@@ -535,6 +618,10 @@ export function render(container) {
         e.preventDefault();
     });
     container.querySelector("#btn-record-voice").addEventListener("click", onOpenVoiceMemoModal);
+    container.querySelector("#btn-split-selection").addEventListener("mousedown", (e) => {
+        e.preventDefault(); // preserve selection inside #editor before click reads window.getSelection()
+    });
+    container.querySelector("#btn-split-selection").addEventListener("click", onSplitSelection);
 
     const editorEl = container.querySelector("#editor");
     editorEl.addEventListener("input", () => {
@@ -545,6 +632,7 @@ export function render(container) {
         }
         markDirty();
         scheduleLuhnCheck();
+        scheduleTocRefresh();
     });
 
     // Checklist toggles: interactive only in Edit mode.
@@ -586,11 +674,13 @@ export function render(container) {
             document.execCommand("undo");
             markDirty();
             scheduleLuhnCheck();
+            scheduleTocRefresh();
         } else if (k === "y" || (k === "z" && e.shiftKey)) {
             e.preventDefault();
             document.execCommand("redo");
             markDirty();
             scheduleLuhnCheck();
+            scheduleTocRefresh();
         }
     });
 
@@ -610,15 +700,21 @@ export function render(container) {
     window.addEventListener("online", onlineStatusHandler);
     window.addEventListener("offline", onlineStatusHandler);
 
-    // Sensitive-note background auto-re-lock & QR transfer auto-close.
+    // Sensitive-note background auto-re-lock, QR transfer auto-close, & normal-note draft flush.
     visibilityChangeHandler = onVisibilityChange;
     document.addEventListener("visibilitychange", visibilityChangeHandler);
     windowBlurHandler = onMainWindowBlur;
     window.addEventListener("blur", windowBlurHandler);
+    pageHideHandler = () => {
+        flushPendingDraftNow();
+    };
+    window.addEventListener("pagehide", pageHideHandler);
+    setBeforeAutoLockHandler(() => flushPendingDraftNow());
 
     // Browser tab close / reload guard (only while editing with unsaved changes).
     beforeUnloadHandler = (e) => {
         if (current && editMode && dirty) {
+            flushPendingDraftNow();
             e.preventDefault();
             e.returnValue = "";
         }
@@ -789,6 +885,13 @@ function renderIntrusionAlertBanner(container) {
 export function teardown() {
     // Leaving the main page (settings, recovery codes, logout, session timeout):
     // forget the open sensitive note's password and clean up all listeners/state.
+    cancelDraftAutosave();
+    setBeforeAutoLockHandler(null);
+    hideTocPopover();
+    if (tocDebounceTimer) {
+        clearTimeout(tocDebounceTimer);
+        tocDebounceTimer = null;
+    }
     if (current) current.notePassword = null;
     if (activeVoiceRecorder) {
         try { activeVoiceRecorder.cancel(); } catch (_) {}
@@ -825,6 +928,10 @@ export function teardown() {
         window.removeEventListener("blur", windowBlurHandler);
         windowBlurHandler = null;
     }
+    if (pageHideHandler) {
+        window.removeEventListener("pagehide", pageHideHandler);
+        pageHideHandler = null;
+    }
     if (intentEventHandler) {
         window.removeEventListener("enotesmgr:intent", intentEventHandler);
         intentEventHandler = null;
@@ -835,6 +942,16 @@ export function teardown() {
     }
     entriesLoaded = false;
     pendingSharePayload = null;
+    lastDraftedKey = null;
+    activeDraftFlush = null;
+    pendingRecoveredDraft = null;
+    currentHeadings = [];
+    quickCopyRowCopyHandlers = [];
+    quickCopyRelay = null;
+    activeRelayNextStep = null;
+    sidebarBulkMode = false;
+    sidebarSelectedIds.clear();
+    sidebarBulkBusy = false;
     notePlainTextCache.clear();
     current = null;
     state.currentNoteId = null;
@@ -873,19 +990,32 @@ function clickToolbar(id) {
 
 function onGlobalKeydown(e) {
     if (isMobile()) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (popupOpen()) return; // no shortcuts while another popup is over the page
 
     const editor = document.getElementById("editor");
     const ae = document.activeElement;
     const inEditor = !!(editor && ae && (ae === editor || editor.contains(ae)));
-    const inFormControl = !!(ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA"));
+    const inFormControl = !!(
+        ae &&
+        (ae.tagName === "INPUT" ||
+            ae.tagName === "TEXTAREA" ||
+            ae.tagName === "SELECT" ||
+            ae.isContentEditable ||
+            (typeof ae.closest === "function" && ae.closest("[contenteditable='true']")))
+    );
     const inTextInput = inEditor || inFormControl;
 
     const ctrl = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
 
-    // Escape: close in-note Find bar if open; otherwise drop focus back onto the page.
+    // Escape: close TOC popover or in-note Find bar if open; otherwise drop focus back onto the page.
     if (e.key === "Escape") {
+        if (isTocPopoverOpen()) {
+            e.preventDefault();
+            hideTocPopover({ returnFocus: true });
+            return;
+        }
         const findBar = document.getElementById("in-note-find");
         if (findBar && !findBar.hidden) {
             e.preventDefault();
@@ -931,9 +1061,9 @@ function onGlobalKeydown(e) {
         return;
     }
 
-    // Remaining shortcuts: single keys, no Ctrl/Alt/Meta, and not in text inputs.
+    // Remaining shortcuts: single keys, no Ctrl/Alt/Meta, and not in text inputs or open TOC menu.
     if (ctrl || e.altKey) return;
-    if (inTextInput) return;
+    if (inTextInput || isTocPopoverOpen()) return;
 
     switch (e.key) {
         case "/": e.preventDefault(); clickToolbar("tb-search"); break;
@@ -944,6 +1074,35 @@ function onGlobalKeydown(e) {
             if (toggle && !toggle.disabled && !toggle.hidden && (!wrap || !wrap.hidden)) {
                 e.preventDefault();
                 toggle.click();
+            }
+            break;
+        }
+        case "c": case "C": {
+            const wrap = document.getElementById("editor-wrap");
+            if (
+                !editMode &&
+                current &&
+                !isMediaType(current.meta) &&
+                !(state.mode === "offline" && current.cached === false) &&
+                (!wrap || !wrap.hidden)
+            ) {
+                e.preventDefault();
+                toggleQuickCopyMode();
+            }
+            break;
+        }
+        case "1": case "2": case "3": case "4": case "5":
+        case "6": case "7": case "8": case "9": {
+            if (quickCopyOpen && !editMode) {
+                const rowIdx = Number(e.key) - 1;
+                if (
+                    rowIdx >= 0 &&
+                    rowIdx < quickCopyRowCopyHandlers.length &&
+                    typeof quickCopyRowCopyHandlers[rowIdx] === "function"
+                ) {
+                    e.preventDefault();
+                    quickCopyRowCopyHandlers[rowIdx]();
+                }
             }
             break;
         }
@@ -965,6 +1124,8 @@ function showShortcutsHelp() {
         ["/ &nbsp;or&nbsp; Ctrl + K", "Search notes"],
         ["Ctrl + F", "Find in the current note"],
         ["<kbd>E</kbd>", "Toggle Read-Only / Edit mode"],
+        ["<kbd>C</kbd>", "Toggle Quick-Copy mode"],
+        ["<kbd>1</kbd>–<kbd>9</kbd>", "Copy row 1–9 in Quick-Copy mode"],
         ["Ctrl + S", "Save the current note"],
         ["N", "New note"],
         ["U", "Upload a file"],
@@ -994,13 +1155,18 @@ function showShortcutsHelp() {
 
 // --- entries / selector ------------------------------------------------------
 function sortEntries() {
-    const pinned = getPinnedIds();
-    entries.sort((a, b) => {
-        const ap = pinned.has(a.id) ? 0 : 1;
-        const bp = pinned.has(b.id) ? 0 : 1;
-        if (ap !== bp) return ap - bp;
-        return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    const order = resolveNoteSortOrder(state.settingsJson);
+    currentSortOrder = order;
+    entries = sortVaultEntries(entries, {
+        order,
+        pinnedIds: getPinnedIds(),
+        recentIds: Array.isArray(state.recentNoteIds) ? state.recentNoteIds : [],
     });
+    state.entries = entries.slice();
+    const sortSel = document.getElementById("sidebar-sort-select");
+    if (sortSel && sortSel.value !== order) {
+        sortSel.value = order;
+    }
 }
 
 function rebuildSelect(selectedName = "") {
@@ -1094,6 +1260,9 @@ async function onSelectChange(e) {
         return;
     }
     if (!name) {
+        cancelDraftAutosave();
+        lastDraftedKey = null;
+        hideDraftRecoveryBanner();
         current = null;
         state.currentNoteId = null;
         sensitiveHiddenAt = null;
@@ -1113,7 +1282,7 @@ async function onSelectChange(e) {
         const result = await loadNote(entry);
         if (result === "shown") {
             shownSelection = name;
-            if (state.shoulderSurfing) rebuildSelect(name);
+            if (state.shoulderSurfing || currentSortOrder === "recent") rebuildSelect(name);
             else renderSidebar();
         } else {
             // Opening a note was aborted (Cancel / wrong password / missing cache)
@@ -1127,23 +1296,31 @@ async function onSelectChange(e) {
 // Open the note-search dialog; if the user picks a note, select it in the
 // dropdown and run the normal file-selection flow.
 async function onSearch(initialQuery = "") {
-    const prefillQuery = typeof initialQuery === "string" ? initialQuery.trim() : "";
-    const pinnedIds = getPinnedIds();
-    const tagsById = getNoteTagsMap();
-    const byId = new Map(entries.map((e) => [e.id, e]));
+    // Exit desktop sidebar bulk mode first so #btn-bulk-* IDs stay unique while Search is open.
+    if (sidebarBulkMode) setSidebarBulkMode(false);
 
-    const pinnedNames = new Set(
-        entries.filter((e) => pinnedIds.has(e.id)).map((e) => e.name)
-    );
+    const prefillQuery = typeof initialQuery === "string" ? initialQuery.trim() : "";
+    const buildSearchSnapshots = () => {
+        const pinnedIds = getPinnedIds();
+        const tagsById = getNoteTagsMap();
+        const pinnedNames = new Set(
+            entries.filter((e) => pinnedIds.has(e.id)).map((e) => e.name)
+        );
+        const tagsByName = new Map();
+        for (const e of entries) {
+            const tags = tagsById.get(e.id);
+            if (tags && tags.length) tagsByName.set(e.name, tags);
+        }
+        return { pinnedNames, tagsByName };
+    };
+
+    const { pinnedNames, tagsByName } = buildSearchSnapshots();
+    const byId = new Map(entries.map((e) => [e.id, e]));
     const recentNames = (Array.isArray(state.recentNoteIds) ? state.recentNoteIds : [])
         .map((id) => byId.get(id))
         .filter(Boolean)
-        .map((e) => e.name);
-    const tagsByName = new Map();
-    for (const e of entries) {
-        const tags = tagsById.get(e.id);
-        if (tags && tags.length) tagsByName.set(e.name, tags);
-    }
+        .map((e) => e.name)
+        .slice(0, 5);
 
     const vaultExpiries = collectVaultExpiries(entries, state.settingsJson, state.ramNoteTexts);
     const expiringIds = new Set(
@@ -1168,6 +1345,26 @@ async function onSearch(initialQuery = "") {
             expiringCount,
             shoulderSurfing: state.shoulderSurfing,
             activeNoteName: current ? current.name : "",
+            sortOrder: resolveNoteSortOrder(state.settingsJson),
+            onSortChange: async (nextOrder) => {
+                await onChangeSortOrder(nextOrder);
+                return entries.map((e) => e.name);
+            },
+            onBulkAction: async (action, selectedNames) => {
+                const nameToId = new Map(entries.map((e) => [e.name, e.id]));
+                const ids = (Array.isArray(selectedNames) ? selectedNames : [])
+                    .map((n) => nameToId.get(n))
+                    .filter(Boolean);
+                const res = await executeBulkAction(action, ids);
+                const snap = buildSearchSnapshots();
+                return {
+                    ok: Boolean(res && res.ok),
+                    updatedNames: entries.map((e) => e.name),
+                    pinnedNames: snap.pinnedNames,
+                    tagsByName: snap.tagsByName,
+                    exitBulk: action === "trash",
+                };
+            },
         }
     );
     if (prefillQuery) {
@@ -1190,6 +1387,11 @@ async function onSearch(initialQuery = "") {
 // the dropdown or via search (even the note already open), and on Refresh.
 async function loadNote(entry) {
     try {
+        cancelDraftAutosave();
+        lastDraftedKey = null;
+        hideDraftRecoveryBanner();
+        hideTocPopover();
+
         if (state.mode === "offline" && entry.cached === false) {
             closeInNoteFind();
             closeQuickCopyMode();
@@ -1206,6 +1408,7 @@ async function loadNote(entry) {
                 sensitive: isMarkedSensitive(meta),
                 notePassword: null,
                 cached: false,
+                skipReason: entry.skipReason || null,
                 localKey: entry.localKey || null,
                 approxBytes: typeof entry.size === "number" ? entry.size : null,
                 baseModifiedTime: entry.modifiedTime || null,
@@ -1217,13 +1420,16 @@ async function loadNote(entry) {
             sensitiveHiddenAt = null;
             const limitMb = resolveMaxOfflineFileMb(state.settingsJson);
             showViewerMessage(
-                entry.skipReason === "download_failed"
-                    ? "This note could not be downloaded during the last offline sync. Tap Connect & Sync Google to download it."
-                    : limitMb === 0
-                        ? "This file is not cached offline yet. Tap Connect & Sync Google to view or download it."
-                        : `This file exceeds the ${limitMb} MB offline cache limit. Tap Connect & Sync Google to view or download it.`
+                entry.skipReason === "scope_excluded"
+                    ? "Online only — excluded by Selective Offline Caching settings. Connect & Sync to view."
+                    : entry.skipReason === "download_failed"
+                        ? "This note could not be downloaded during the last offline sync. Tap Connect & Sync Google to download it."
+                        : limitMb === 0
+                            ? "This file is not cached offline yet. Tap Connect & Sync Google to view or download it."
+                            : `This file exceeds the ${limitMb} MB offline cache limit. Tap Connect & Sync Google to view or download it.`
             );
             recordRecentNote(current.id);
+            if (currentSortOrder === "recent") sortEntries();
             savedContentHash = null;
             savedContentHtml = null;
             dirty = false;
@@ -1295,6 +1501,7 @@ async function loadNote(entry) {
             sensitive: notePassword !== null,
             notePassword,
             cached: entry.cached !== false,
+            skipReason: entry.skipReason || null,
             localKey: entry.localKey || null,
             approxBytes: typeof entry.size === "number" ? entry.size : (cipherByteLength ?? utf8Encoder.encode(content).byteLength),
             baseModifiedTime: entry.modifiedTime || null,
@@ -1310,6 +1517,7 @@ async function loadNote(entry) {
         }
         displayNote(meta, content);
         recordRecentNote(current.id);
+        if (currentSortOrder === "recent") sortEntries();
         if (isMediaType(meta)) {
             savedContentHash = null;
             savedContentHtml = null;
@@ -1323,6 +1531,12 @@ async function loadNote(entry) {
         // Existing rich-text notes always open in Read-Only mode without
         // auto-focusing the editor (prevents accidental edits & mobile keyboard popup).
         setEditMode(false);
+        refreshNoteToc();
+
+        // Wave 6 (#23): check for crash/auto-lock recovery draft strictly on normal text notes.
+        if (!current.sensitive && !isMarkedSensitive(meta) && !isMediaType(meta)) {
+            await checkAndShowDraftRecovery(current.id, savedContentHtml);
+        }
         return "shown";
     } catch (e) {
         console.error(e);
@@ -1603,6 +1817,10 @@ async function saveCurrentNote() {
         savedContentHtml = content;
         dirty = false;
         disarmUnsavedGuards();
+        cancelDraftAutosave();
+        lastDraftedKey = null;
+        hideDraftRecoveryBanner();
+        await purgeNoteDraft(current.id);
         return false;
     }
     // Content changed: encrypt the content alone and update the file's metadata
@@ -1610,11 +1828,13 @@ async function saveCurrentNote() {
     const meta = { ...current.meta, DateTimeModified: nowStamp() };
 
     if (isOfflineSave) {
+        const acctKey = state.activeAccountKey;
+        const savedNoteId = current.id;
+        let pendingCount = state.pendingOutboxCount;
         const queued = await withStatus("Saving offline...", async () => {
             const fp = filePassword();
-            const acctKey = state.activeAccountKey;
             const existingOps = await listOfflineOutboxOps(fp, acctKey).catch(() => []);
-            const priorForNote = existingOps.filter((x) => x.op && x.op.targetId === current.id);
+            const priorForNote = existingOps.filter((x) => x.op && x.op.targetId === savedNoteId);
             const hasPriorCreate = priorForNote.some((x) => x.op.type === "create");
             const firstPrior = priorForNote[0] ? priorForNote[0].op : null;
 
@@ -1625,8 +1845,8 @@ async function saveCurrentNote() {
             const opPayload = hasPriorCreate
                 ? {
                     type: "create",
-                    targetId: current.id,
-                    tempId: (firstPrior && firstPrior.tempId) || current.id,
+                    targetId: savedNoteId,
+                    tempId: (firstPrior && firstPrior.tempId) || savedNoteId,
                     name: current.name,
                     ...payloadFields,
                     appProperties: meta,
@@ -1634,7 +1854,7 @@ async function saveCurrentNote() {
                 }
                 : {
                     type: "update",
-                    targetId: current.id,
+                    targetId: savedNoteId,
                     name: current.name,
                     ...payloadFields,
                     appProperties: meta,
@@ -1649,6 +1869,10 @@ async function saveCurrentNote() {
             for (const prev of priorForNote) {
                 await removeOfflineOutboxOp(prev.opId).catch(() => {});
             }
+            cancelDraftAutosave();
+            lastDraftedKey = null;
+            await purgeNoteDraft(savedNoteId);
+            pendingCount = await countOfflineOutboxOps(acctKey).catch(() => state.pendingOutboxCount);
             return res;
         });
 
@@ -1672,19 +1896,29 @@ async function saveCurrentNote() {
         savedContentHtml = content;
         dirty = false;
         disarmUnsavedGuards();
-        state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(() => state.pendingOutboxCount);
+        hideDraftRecoveryBanner();
+        state.pendingOutboxCount = pendingCount;
         updateOfflineBar();
-        renderSidebar();
+        if (currentSortOrder === "modified") {
+            sortEntries();
+            rebuildSelect(current.name);
+        } else {
+            renderSidebar();
+        }
         return true;
     }
 
     let cipherBytes = current.approxBytes ?? null;
+    const savedNoteId = current.id;
     await withStatus("Saving...", async () => {
         // (A sensitive note is locked with its own password first.)
         const cipher = encryptData(sealContent(content, current), filePassword());
         cipherBytes = utf8Encoder.encode(cipher).byteLength;
-        await updateTextFile(current.id, cipher, meta);
-        await writeThroughUpsert(current.id, current.name, meta, cipher);
+        await updateTextFile(savedNoteId, cipher, meta);
+        await writeThroughUpsert(savedNoteId, current.name, meta, cipher);
+        cancelDraftAutosave();
+        lastDraftedKey = null;
+        await purgeNoteDraft(savedNoteId);
     });
     current.meta = meta;
     current.approxBytes = cipherBytes;
@@ -1693,12 +1927,18 @@ async function saveCurrentNote() {
     if (!current.sensitive && !isMediaType(meta)) {
         notePlainTextCache.set(current.id, htmlToPlainText(content));
         if (state.ramNoteTexts) state.ramNoteTexts.set(current.id, content);
-        renderSidebar();
     }
     savedContentHash = hash;
     savedContentHtml = content;
     dirty = false;
     disarmUnsavedGuards();
+    hideDraftRecoveryBanner();
+    if (currentSortOrder === "modified") {
+        sortEntries();
+        rebuildSelect(current.name);
+    } else if (!current.sensitive && !isMediaType(meta)) {
+        renderSidebar();
+    }
     return true;
 }
 
@@ -2046,6 +2286,11 @@ async function onDelete() {
                 }).catch(() => {});
             }
 
+            cancelDraftAutosave();
+            lastDraftedKey = null;
+            hideDraftRecoveryBanner();
+            await purgeNoteDraft(deletedId);
+
             notePlainTextCache.delete(deletedId);
             if (state.ramNoteTexts) state.ramNoteTexts.delete(deletedId);
             entries = entries.filter((x) => x.id !== deletedId);
@@ -2059,8 +2304,12 @@ async function onDelete() {
                 ? state.settingsJson.note_expiries
                 : null;
             const hadExpiry = Boolean(expiriesObj && Object.prototype.hasOwnProperty.call(expiriesObj, deletedId));
+            const prevOfflineSelected = Array.isArray(state.settingsJson && state.settingsJson.offline_selected_ids)
+                ? state.settingsJson.offline_selected_ids
+                : [];
+            const hadOfflineSelected = prevOfflineSelected.includes(deletedId);
 
-            if (trashDays > 0 || pinnedIds.has(deletedId) || tagsById.has(deletedId) || hadExpiry) {
+            if (trashDays > 0 || pinnedIds.has(deletedId) || tagsById.has(deletedId) || hadExpiry || hadOfflineSelected) {
                 const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
                 if (pinnedIds.has(deletedId)) {
                     nextSettings.pinned_ids = Array.from(pinnedIds).filter((id) => id !== deletedId);
@@ -2076,6 +2325,11 @@ async function onDelete() {
                     const nextExp = { ...expiriesObj };
                     delete nextExp[deletedId];
                     nextSettings.note_expiries = nextExp;
+                }
+                if (hadOfflineSelected) {
+                    const prunedSelected = prevOfflineSelected.filter((id) => id !== deletedId);
+                    if (prunedSelected.length > 0) nextSettings.offline_selected_ids = prunedSelected;
+                    else delete nextSettings.offline_selected_ids;
                 }
                 if (trashDays > 0) {
                     const prevTrash = (nextSettings.trashed_notes && typeof nextSettings.trashed_notes === "object" && !Array.isArray(nextSettings.trashed_notes))
@@ -2140,6 +2394,7 @@ function appendMediaInfoButton(viewer) {
 function showEditor(html) {
     closeInNoteFind();
     closeQuickCopyMode();
+    hideTocPopover();
     clearSecretRevealTimers();
     clearAllTotpIntervals();
     clearLuhnWarning();
@@ -2149,11 +2404,13 @@ function showEditor(html) {
     const editor = document.getElementById("editor");
     editor.innerHTML = html;
     decorateEmbeds(editor);
+    refreshNoteToc();
 }
 
 function showMedia(dataUrl, fileType) {
     closeInNoteFind();
     closeQuickCopyMode();
+    hideTocPopover();
     clearSecretRevealTimers();
     clearAllTotpIntervals();
     clearLuhnWarning();
@@ -2177,6 +2434,7 @@ function showMedia(dataUrl, fileType) {
         audio.src = dataUrl;
         viewer.appendChild(audio);
     }
+    refreshNoteToc();
 }
 
 // Show a centered informational message inside #media-viewer (used for
@@ -2184,6 +2442,7 @@ function showMedia(dataUrl, fileType) {
 function showViewerMessage(text) {
     closeInNoteFind();
     closeQuickCopyMode();
+    hideTocPopover();
     clearSecretRevealTimers();
     clearAllTotpIntervals();
     clearLuhnWarning();
@@ -2196,6 +2455,7 @@ function showViewerMessage(text) {
     msg.className = "viewer-message";
     msg.textContent = text;
     viewer.appendChild(msg);
+    refreshNoteToc();
 }
 
 // For an uploaded note that isn't image/audio (a detected non-media type, or
@@ -2390,6 +2650,10 @@ function readEditorContent() {
     }
     unwrapSmartDecorations(clone);
     clone.querySelectorAll(".embed-del, .secret-copy-btn").forEach((el) => el.remove());
+    clone.querySelectorAll('[data-toc-focus="1"]').forEach((el) => {
+        el.removeAttribute("data-toc-focus");
+        el.removeAttribute("tabindex");
+    });
     clone.querySelectorAll(".media-embed.selected")
         .forEach((el) => el.classList.remove("selected"));
     clone.querySelectorAll(".secret-mask.secret-revealed")
@@ -2590,6 +2854,7 @@ function setEditMode(enabled) {
         }
     }
     updateButtons();
+    refreshNoteToc();
 }
 
 async function hasUnsavedChanges() {
@@ -2621,6 +2886,7 @@ function markDirty() {
     if (!editMode || !current || isMediaType(current.meta)) return;
     dirty = true;
     armUnsavedHistoryGuard();
+    scheduleDraftAutosave();
     if (reconcileTimer) clearTimeout(reconcileTimer);
     reconcileTimer = setTimeout(reconcileDirtyState, 120);
 }
@@ -2639,6 +2905,7 @@ async function reconcileDirtyState() {
     if (!current || current.id !== currentId || savedContentHash !== expectedHash) return;
     if (hash === expectedHash) {
         dirty = false;
+        cancelDraftAutosave();
     } else {
         dirty = true;
         armUnsavedHistoryGuard();
@@ -2646,8 +2913,14 @@ async function reconcileDirtyState() {
 }
 
 // Instant in-memory revert of unsaved edits without reloading from Drive or
-// re-prompting for a sensitive note's password.
+// re-prompting for a sensitive note's password. Also wipes any saved edit draft.
 function revertUnsavedChanges() {
+    cancelDraftAutosave();
+    lastDraftedKey = null;
+    hideDraftRecoveryBanner();
+    if (current && current.id) {
+        purgeNoteDraft(current.id).catch(() => {});
+    }
     const editor = document.getElementById("editor");
     if (editor && savedContentHtml !== null) {
         editor.innerHTML = savedContentHtml;
@@ -2678,7 +2951,13 @@ async function onToggleEdit() {
     if (!(await hasUnsavedChanges())) {
         dirty = false;
         disarmUnsavedGuards();
+        cancelDraftAutosave();
+        lastDraftedKey = null;
+        const noteId = current ? current.id : null;
         setEditMode(false);
+        if (noteId) {
+            await purgeNoteDraft(noteId);
+        }
         return;
     }
     const choice = await showYesNo(
@@ -2855,7 +3134,7 @@ async function showOutboxConflictModal({
     });
 }
 
-async function flushOfflineOutboxBeforeSync({ fp, acctKey, openId, openName }) {
+export async function flushOfflineOutboxBeforeSync({ fp, acctKey, openId = null, openName = "" }) {
     const outboxOps = await listOfflineOutboxOps(fp, acctKey);
     if (!outboxOps || outboxOps.length === 0) {
         return { openId, openName, flushedCount: 0 };
@@ -3043,314 +3322,43 @@ async function onConnectAndSync() {
     }
     connecting = true;
     const acctKey = state.activeAccountKey;
+    let prevOpenId = current ? current.id : null;
+    let prevOpenName = current ? current.name : "";
+    const prevOpenSensitive = current ? Boolean(current.sensitive) : false;
+    const prevOpenCached = current ? current.cached !== false : true;
+
     try {
-        // 1. Obtain Google OAuth token hinted with the offline vault's account.
-        let token;
-        try {
-            suspendSessionTimer();
-            try {
-                token = await requestAccessTokenWithHint(state.userEmail);
-            } finally {
-                resumeSessionTimer();
-            }
-        } catch (err) {
-            console.error(err);
-            await showAlert("Google sign-in was cancelled or failed. Staying in offline mode.", "Sign-in failed");
-            return;
-        }
-
-        // 2. Temporarily set accessToken to verify the signed-in Google account matches.
-        state.accessToken = token;
-        let userInfo;
-        try {
-            userInfo = await withStatus("Connecting to Google Drive...", () => getUserInfo());
-        } catch (err) {
-            console.error(err);
-            state.accessToken = null;
-            await showAlert("Could not reach Google Drive. Staying in offline mode.", "Connection failed");
-            return;
-        }
-        const signedInEmail = (userInfo && userInfo.emailAddress) || "";
-        const expectedEmail = state.userEmail || "";
-        if (!signedInEmail || !expectedEmail || signedInEmail.toLowerCase() !== expectedEmail.toLowerCase()) {
-            state.accessToken = null;
-            await showAlert(
-                `Signed-in Google account (${signedInEmail || "unknown"}) does not match the offline vault account (${expectedEmail}). Staying in offline mode.`,
-                "Account mismatch"
-            );
-            return;
-        }
-        if (userInfo.displayName) {
-            state.fullName = userInfo.displayName;
-            const fnEl = document.getElementById("fullname");
-            if (fnEl) fnEl.textContent = state.fullName;
-        }
-
-        // 3. Resolve Drive folder IDs.
-        try {
-            await withStatus("Connecting to Google Drive...", () => ensureFolders());
-        } catch (err) {
-            console.error(err);
-            state.accessToken = null;
-            await showAlert("Could not access your Google Drive folders. Staying in offline mode.", "Connection failed");
-            return;
-        }
-
-        // 4. Verify Drive Config/config.json and Config/settings.json before granting online access.
-        let meta;
-        let configFiles;
-        let driveConfigCipher = null;
-        let driveSettingsCipher = null;
-        try {
-            meta = await getTrustedDeviceMeta(acctKey);
-            await withStatus("Verifying vault...", async () => {
-                configFiles = await findChildren(state.folders.config, CONFIG_FILE_NAME);
-                const settingsFile = await findChild(state.folders.config, SETTINGS_FILE_NAME);
-                if (configFiles.length === 1) {
-                    driveConfigCipher = await downloadText(configFiles[0].id);
-                } else if (configFiles.length > 1) {
-                    const ciphers = await Promise.all(configFiles.map((f) => downloadText(f.id)));
-                    driveConfigCipher = (meta && meta.configCipher && ciphers.find((c) => c === meta.configCipher)) || ciphers[0];
-                }
-                if (settingsFile) {
-                    driveSettingsCipher = await downloadText(settingsFile.id);
-                }
-            });
-        } catch (err) {
-            console.error(err);
-            state.accessToken = null;
-            await showAlert("Could not verify your Google Drive vault. Staying in offline mode.", "Verification failed");
-            return;
-        }
-
-        if (!configFiles || configFiles.length === 0 || !driveConfigCipher) {
-            await forgetDevice(acctKey).catch(() => {});
-            await showAlert(
-                "Your eNotesMgr configuration file was not found on Google Drive. This device's offline cache has been cleared — please sign in again.",
-                "Vault not found"
-            );
-            logout({ forceLogin: true });
-            return;
-        }
-
-        // Fail-closed on Drive settings.json decryption: if it exists and fails to
-        // decrypt with the current file_password, the vault key was rotated remotely.
-        let driveSettings = null;
-        if (driveSettingsCipher !== null) {
-            try {
-                driveSettings = JSON.parse(decryptData(driveSettingsCipher, filePassword()));
-            } catch (_) {
-                await forgetDevice(acctKey).catch(() => {});
-                await showAlert(
-                    "Your vault encryption key changed on Google Drive. Please sign in again.",
-                    "Encryption key changed"
-                );
-                logout({ forceLogin: true });
-                return;
-            }
-        }
-
-        // Remote device-epoch revocation check: if another session revoked all
-        // offline devices, immediately wipe this device's offline vault and sign out.
-        const driveEpoch = typeof driveSettings?.device_epoch === "number" ? driveSettings.device_epoch : 0;
-        const localEpoch = meta && typeof meta.deviceEpoch === "number" ? meta.deviceEpoch : 0;
-        if (driveEpoch > localEpoch) {
-            await forgetDevice(acctKey).catch(() => {});
-            await showAlert(
-                "This device was revoked from another session. Offline data on this device has been cleared.",
-                "Device revoked"
-            );
-            logout({ forceLogin: true });
-            return;
-        }
-
-        // If Drive's config.json changed remotely (e.g., master password reset or key
-        // rotation), require the current master password before upgrading the session.
-        if (meta && meta.configCipher && driveConfigCipher !== meta.configCipher) {
-            let verified = false;
-            let promptError = "";
-            while (!verified) {
-                const enteredMaster = await showPasswordPrompt(
-                    "Your master password or vault configuration changed on Google Drive. Enter your current master password to connect and sync:",
-                    {
-                        title: "Verify Master Password",
-                        okLabel: "Verify",
-                        error: promptError,
-                    }
-                );
-                if (enteredMaster === null) {
-                    state.accessToken = null;
-                    return;
-                }
-                let remoteConfig = null;
-                try {
-                    remoteConfig = await withStatus("Verifying...", async () =>
-                        JSON.parse(decryptData(driveConfigCipher, enteredMaster))
-                    );
-                } catch (_) {
-                    remoteConfig = null;
-                }
-                if (!remoteConfig || typeof remoteConfig.file_password !== "string" || !remoteConfig.file_password) {
-                    promptError = "Incorrect master password. Please try again.";
-                    continue;
-                }
-                if (remoteConfig.file_password !== filePassword()) {
-                    await forgetDevice(acctKey).catch(() => {});
-                    await showAlert(
-                        "Your vault encryption key changed on Google Drive. Please sign in again.",
-                        "Encryption key changed"
-                    );
-                    logout({ forceLogin: true });
-                    return;
-                }
-                verified = true;
-            }
-        }
-
-        // If 2FA is enabled on Drive and either wasn't verified in this session or its
-        // secret changed remotely, require a live 6-digit TOTP code before going online.
-        const driveTotpEnabled = Boolean(driveSettings && driveSettings.totp && driveSettings.totp.enabled);
-        const driveTotpSecret = driveSettings && driveSettings.totp && driveSettings.totp.secret;
-        const localTotpSecret = state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.secret;
-        if (driveTotpEnabled && (!state.totpVerified || driveTotpSecret !== localTotpSecret)) {
-            if (!driveTotpSecret) {
-                state.accessToken = null;
-                await showAlert(
-                    "Two-factor authentication configuration on Google Drive is invalid. Staying in offline mode.",
-                    "Two-Factor Authentication"
-                );
-                return;
-            }
-            let lockedOut = false;
-            const totpPeriod = typeof driveSettings.totp.period === "number" && driveSettings.totp.period > 0
-                ? driveSettings.totp.period
-                : 30;
-            const totpDigits = Number.isInteger(driveSettings.totp.digits) && driveSettings.totp.digits >= 1 && driveSettings.totp.digits <= 10
-                ? driveSettings.totp.digits
-                : 6;
-            const ok = await showTotpPrompt({
-                title: "Two-Factor Authentication",
-                message: "Enter the 6-digit code from your authenticator app to connect and sync.",
-                okLabel: "Verify",
-                onVerify: async (code) => {
-                    const valid = await verifyTotp(driveTotpSecret, code, {
-                        period: totpPeriod,
-                        digits: totpDigits,
-                    });
-                    if (valid) {
-                        await resetFailedTotpAttempts(acctKey).catch(() => {});
-                        return { ok: true };
-                    }
-                    const res = await recordFailedTotpAttempt(acctKey).catch(() => ({ attempts: 0, lockedOut: false }));
-                    if (res.lockedOut) {
-                        lockedOut = true;
-                        return { abort: true };
-                    }
-                    const remaining = Math.max(0, MAX_FAILED_TOTP_ATTEMPTS - res.attempts);
-                    return {
-                        error: remaining > 0
-                            ? `Invalid code. ${remaining} attempt(s) remaining.`
-                            : "Invalid code.",
-                    };
-                },
-            });
-            if (ok !== true) {
-                state.accessToken = null;
-                if (lockedOut) {
-                    await showAlert(
-                        "Too many invalid authenticator codes. Please sign in again later.",
-                        "Two-Factor Authentication"
-                    );
-                    logout({ forceLogin: true });
-                }
-                return;
-            }
-            state.totpVerified = true;
-        }
-
-        // 5. Flush encrypted offline edit outbox BEFORE pulling fresh state from Drive.
-        const effectiveSettings = driveSettings || state.settingsJson;
-        let prevOpenId = current ? current.id : null;
-        let prevOpenName = current ? current.name : "";
-        const prevOpenSensitive = current ? Boolean(current.sensitive) : false;
-        const prevOpenCached = current ? current.cached !== false : true;
-
-        try {
-            const flushResult = await flushOfflineOutboxBeforeSync({
-                fp: filePassword(),
-                acctKey,
-                openId: prevOpenId,
-                openName: prevOpenName,
-            });
-            prevOpenId = flushResult.openId;
-            prevOpenName = flushResult.openName;
-        } catch (flushErr) {
-            console.error("Offline outbox flush failed", flushErr);
-            state.accessToken = null;
-            state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => state.pendingOutboxCount);
-            updateOfflineBar();
-            const reason = formatSafeSyncError(flushErr);
-            await showAlert(
-                `Could not upload your pending offline edits (${reason}). Staying in offline mode.`,
-                "Sync failed"
-            );
-            return;
-        }
-
-        // 6. Sync from Drive, switch to online mode, update theme/UI, and refresh open view.
-        let syncResult = null;
-        try {
-            await withStatus("Syncing with Google Drive...", async () => {
-                let remoteEntries;
-                try {
-                    remoteEntries = await listChildrenForSync(state.folders.entries);
-                } catch (listErr) {
-                    if (listErr && typeof listErr === "object" && !listErr.syncStep) {
-                        listErr.syncStep = "listEntries";
-                    }
-                    throw listErr;
-                }
-                syncResult = await syncVaultFromDrive({
-                    accountKey: acctKey,
-                    filePassword: filePassword(),
-                    configCipher: driveConfigCipher,
-                    settingsCipher: driveSettingsCipher,
-                    settingsJson: effectiveSettings,
-                    accountEmail: state.userEmail,
-                    username: state.username,
-                    fullName: state.fullName,
-                    entriesList: remoteEntries,
-                    downloadFn: (id) => downloadText(id),
-                    onProgress: ({ done, total }) => {
-                        if (total > 0) showStatus(`Syncing offline vault (${done}/${total})...`);
-                    },
-                    totpEnabled: Boolean(effectiveSettings && effectiveSettings.totp && effectiveSettings.totp.enabled),
+        const res = await reconnectOfflineSession({
+            accountKey: acctKey,
+            expectedEmail: state.userEmail,
+            onFlushOutbox: async ({ accountKey, filePassword: fp }) => {
+                const flushRes = await flushOfflineOutboxBeforeSync({
+                    fp,
+                    acctKey: accountKey,
+                    openId: prevOpenId,
+                    openName: prevOpenName,
                 });
-            });
-        } catch (err) {
-            console.error(err);
-            state.accessToken = null;
-            const reason = formatSafeSyncError(err);
-            await showAlert(
-                `Could not sync with Google Drive (${reason}). Staying in offline mode.`,
-                "Sync failed"
-            );
-            return;
-        }
+                if (flushRes) {
+                    prevOpenId = flushRes.openId;
+                    prevOpenName = flushRes.openName;
+                }
+                return flushRes;
+            },
+            onOutboxError: () => {
+                updateOfflineBar();
+            },
+            suppressPartialAlert: true,
+        });
+        if (!res || !res.ok) return;
 
-        state.mode = "online";
-        state.trustedDevice = true;
-        state.activeAccountKey = acctKey;
-        state.settingsJson = effectiveSettings;
-        state.offlineOutboxEnabled = Boolean(effectiveSettings && effectiveSettings.offline_edit_outbox);
-        state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
-        state.lastSyncAt = Date.now();
-        applyTheme();
-        applyNoteFontSize();
+        const effectiveSettings = res.settingsJson || state.settingsJson;
+        currentSortOrder = resolveNoteSortOrder(effectiveSettings);
+        const sortEl = document.getElementById("sidebar-sort-select");
+        if (sortEl) sortEl.value = currentSortOrder;
         applySidebarCollapsed(Boolean(effectiveSettings && effectiveSettings.sidebar_collapsed === true));
         updateOfflineBar();
 
-        // Clear any stale offline limit message before refreshing or loading online.
+        // Clear any stale offline limit/scope message before refreshing or loading online.
         if (!prevOpenCached) {
             clearStaleMediaViewer();
         }
@@ -3400,8 +3408,8 @@ async function onConnectAndSync() {
                         disarmUnsavedGuards();
                         setEditMode(false);
                     } else {
-                        const res = await loadNote(stillThere);
-                        if (res === "shown") {
+                        const loadRes = await loadNote(stillThere);
+                        if (loadRes === "shown") {
                             shownSelection = stillThere.name;
                         } else {
                             current = null;
@@ -3416,8 +3424,8 @@ async function onConnectAndSync() {
                         }
                     }
                 } catch (_) {
-                    const res = await loadNote(stillThere);
-                    if (res === "shown") {
+                    const loadRes = await loadNote(stillThere);
+                    if (loadRes === "shown") {
                         shownSelection = stillThere.name;
                     } else {
                         current = null;
@@ -3432,8 +3440,8 @@ async function onConnectAndSync() {
                     }
                 }
             } else {
-                const res = await loadNote(stillThere);
-                if (res === "shown") {
+                const loadRes = await loadNote(stillThere);
+                if (loadRes === "shown") {
                     shownSelection = stillThere.name;
                 } else {
                     current = null;
@@ -3460,16 +3468,10 @@ async function onConnectAndSync() {
         }
 
         updateButtons();
+        const syncResult = res.syncResult;
         if (syncResult && syncResult.partialFailures > 0) {
-            const failed = syncResult.partialFailures;
-            const total =
-                syncResult.manifest && Array.isArray(syncResult.manifest.entries)
-                    ? syncResult.manifest.entries.length
-                    : syncResult.syncedCount + failed;
-            const noteWord = failed === 1 ? "note" : "notes";
-            const reason = syncResult.lastFailureReason || "network connection interrupted";
             await showAlert(
-                `Synced ${syncResult.syncedCount}/${total} notes offline — ${failed} ${noteWord} could not be downloaded right now (${reason}). Retry Sync Now in Settings to fetch the remaining ${noteWord}.`,
+                formatPartialSyncWarning(syncResult),
                 "Offline sync partially complete"
             );
         } else {
@@ -3532,9 +3534,15 @@ function updateButtons() {
     const findBtn = document.getElementById("btn-note-find");
     const copyLinesBtn = document.getElementById("btn-copy-lines");
     const infoBtn = document.getElementById("btn-note-info");
+    const tocBtn = document.getElementById("btn-note-toc");
     if (findBtn) findBtn.hidden = !showRichTools;
     if (copyLinesBtn) copyLinesBtn.hidden = !showRichTools || editMode;
     if (infoBtn) infoBtn.hidden = !showRichTools;
+    if (tocBtn) {
+        const showToc = showRichTools && !quickCopyOpen && currentHeadings.length >= 2;
+        tocBtn.hidden = !showToc;
+        if (!showToc) hideTocPopover();
+    }
 
     const tbNew = document.getElementById("tb-new");
     const tbUpload = document.getElementById("tb-upload");
@@ -3703,6 +3711,8 @@ function releaseAllTimerSuspensions() {
 // --- sensitive-note auto-re-lock & QR transfer auto-close on background ------
 function onVisibilityChange() {
     if (document.visibilityState === "hidden") {
+        // Best-effort encrypted crash-recovery draft flush for dirty normal text notes (skips Sensitive Notes).
+        flushPendingDraftNow();
         // Never let a sensitive QR transfer modal linger while tab is backgrounded.
         closeQrTransferModal();
         if (current && current.sensitive && !isSessionSuspended()) {
@@ -3733,6 +3743,9 @@ function relockSensitiveNote() {
     closeQrTransferModal();
     closeInNoteFind();
     closeQuickCopyMode();
+    hideTocPopover();
+    cancelDraftAutosave();
+    hideDraftRecoveryBanner();
     clearSecretRevealTimers();
     clearAllTotpIntervals();
     clearLuhnWarning();
@@ -3875,11 +3888,15 @@ function toggleQuickCopyMode() {
 
 function closeQuickCopyMode() {
     clearQuickCopyTotpIntervals();
+    quickCopyRowCopyHandlers = [];
+    quickCopyRelay = null;
+    activeRelayNextStep = null;
     const editor = document.getElementById("editor");
     const qcv = document.getElementById("quick-copy-view");
     const btn = document.getElementById("btn-copy-lines");
     quickCopyOpen = false;
     if (qcv) {
+        qcv.classList.remove("has-login-relay");
         qcv.innerHTML = "";
         qcv.hidden = true;
     }
@@ -3888,6 +3905,7 @@ function closeQuickCopyMode() {
         btn.classList.remove("is-active");
         btn.setAttribute("aria-pressed", "false");
     }
+    refreshNoteToc();
 }
 
 function buildQuickCopyActionLink(action) {
@@ -3946,9 +3964,36 @@ function openQuickCopyMode() {
     if (!editor || !qcv) return;
 
     closeInNoteFind();
+    hideTocPopover();
     clearQuickCopyTotpIntervals();
+    quickCopyRowCopyHandlers = [];
+    activeRelayNextStep = null;
+
     const lines = extractQuickCopyLines(editor);
+    quickCopyRelay = buildLoginRelaySequence(lines);
+    qcv.classList.remove("has-login-relay");
     qcv.innerHTML = "";
+
+    let relayBar = null;
+    let relayNextBtn = null;
+    const hideLoginRelay = () => {
+        activeRelayNextStep = null;
+        if (relayBar) relayBar.hidden = true;
+        qcv.classList.remove("has-login-relay");
+    };
+    const updateLoginRelayAfterCopy = (copiedRowIdx) => {
+        if (!relayBar || !relayNextBtn || !quickCopyRelay) return;
+        const next = quickCopyRelay.getNextAfter(copiedRowIdx);
+        if (!next) {
+            hideLoginRelay();
+            return;
+        }
+        activeRelayNextStep = next;
+        const role = next.role || next.kind;
+        relayNextBtn.textContent = role === "totp" ? "Next: Copy 2FA Code" : "Next: Copy Password";
+        relayBar.hidden = false;
+        qcv.classList.add("has-login-relay");
+    };
 
     if (lines.length === 0) {
         const empty = document.createElement("div");
@@ -3980,10 +4025,12 @@ function openQuickCopyMode() {
                 // Open synchronously inside the click gesture to avoid popup blockers.
                 const safeUrl = parseSafeUrl(loginCombo.url);
                 if (safeUrl) window.open(safeUrl, "_blank", "noopener,noreferrer");
+                const lbl = shoulder ? "Copied" : "Password copied";
                 copySecretWithAutoClear(loginCombo.password, {
-                    label: shoulder ? "Copied" : "Password copied",
+                    label: lbl,
                     seconds: 30,
                 });
+                announceSr(lbl);
             });
 
             comboBar.append(comboInfo, comboBtn);
@@ -4027,9 +4074,19 @@ function openQuickCopyMode() {
             qcv.appendChild(wifiBar);
         }
 
-        for (const item of lines) {
+        for (let idx = 0; idx < lines.length; idx++) {
+            const item = lines[idx];
             const row = document.createElement("div");
             row.className = "quick-copy-row";
+            row.dataset.rowIndex = String(idx);
+
+            if (idx < 9) {
+                const kbd = document.createElement("kbd");
+                kbd.className = "qc-kbd-hint";
+                kbd.setAttribute("aria-hidden", "true");
+                kbd.textContent = String(idx + 1);
+                row.appendChild(kbd);
+            }
 
             const content = document.createElement("div");
             content.className = "quick-copy-content";
@@ -4067,14 +4124,24 @@ function openQuickCopyMode() {
                 copyCodeBtn.textContent = "Copy";
                 actions.appendChild(copyCodeBtn);
 
-                bindLiveTotpWidget({
+                const totpCopyLabel = shoulder ? "Copied" : `${totpTitle} code copied`;
+                const totpHandle = bindLiveTotpWidget({
                     spec: totpSpec,
                     codeEl: codeSpan,
                     timerEl: cdSpan,
                     copyBtn: copyCodeBtn,
                     intervalSet: quickCopyTotpIntervals,
-                    copyLabel: shoulder ? "Copied" : `${totpTitle} code copied`,
+                    copyLabel: totpCopyLabel,
+                    onAfterCopy: () => {
+                        announceSr(totpCopyLabel);
+                        updateLoginRelayAfterCopy(idx);
+                    },
                 });
+                quickCopyRowCopyHandlers[idx] = () => {
+                    if (totpHandle && typeof totpHandle.copyNow === "function") {
+                        totpHandle.copyNow();
+                    }
+                };
 
                 if (item.kind === "kv") {
                     const copyLineBtn = document.createElement("button");
@@ -4082,10 +4149,12 @@ function openQuickCopyMode() {
                     copyLineBtn.className = "btn btn-tonal btn-sm quick-copy-line-btn";
                     copyLineBtn.textContent = "Line";
                     copyLineBtn.addEventListener("click", () => {
+                        const lbl = shoulder ? "Copied" : "Line copied";
                         copySecretWithAutoClear(item.fullText, {
-                            label: shoulder ? "Copied" : "Line copied",
+                            label: lbl,
                             seconds: 30,
                         });
+                        announceSr(lbl);
                     });
                     actions.appendChild(copyLineBtn);
                 }
@@ -4112,26 +4181,34 @@ function openQuickCopyMode() {
 
                 content.append(keySpan, valSpan);
 
+                const doCopyRow = () => {
+                    const lbl = shoulder ? "Copied" : `${item.label} copied`;
+                    copySecretWithAutoClear(copyPayload, {
+                        label: lbl,
+                        seconds: 30,
+                    });
+                    announceSr(lbl);
+                    updateLoginRelayAfterCopy(idx);
+                };
+                quickCopyRowCopyHandlers[idx] = doCopyRow;
+
                 const copyValBtn = document.createElement("button");
                 copyValBtn.type = "button";
                 copyValBtn.className = "btn btn-primary btn-sm quick-copy-btn";
                 copyValBtn.textContent = "Copy";
-                copyValBtn.addEventListener("click", () => {
-                    copySecretWithAutoClear(copyPayload, {
-                        label: shoulder ? "Copied" : `${item.label} copied`,
-                        seconds: 30,
-                    });
-                });
+                copyValBtn.addEventListener("click", doCopyRow);
 
                 const copyLineBtn = document.createElement("button");
                 copyLineBtn.type = "button";
                 copyLineBtn.className = "btn btn-tonal btn-sm quick-copy-line-btn";
                 copyLineBtn.textContent = "Line";
                 copyLineBtn.addEventListener("click", () => {
+                    const lbl = shoulder ? "Copied" : "Line copied";
                     copySecretWithAutoClear(item.fullText, {
-                        label: shoulder ? "Copied" : "Line copied",
+                        label: lbl,
                         seconds: 30,
                     });
+                    announceSr(lbl);
                 });
 
                 actions.append(copyValBtn, copyLineBtn);
@@ -4160,16 +4237,22 @@ function openQuickCopyMode() {
                 txt.textContent = displayVal;
                 content.appendChild(txt);
 
+                const doCopyRow = () => {
+                    const lbl = shoulder ? "Copied" : "Line copied";
+                    copySecretWithAutoClear(copyPayload, {
+                        label: lbl,
+                        seconds: 30,
+                    });
+                    announceSr(lbl);
+                    updateLoginRelayAfterCopy(idx);
+                };
+                quickCopyRowCopyHandlers[idx] = doCopyRow;
+
                 const copyBtn = document.createElement("button");
                 copyBtn.type = "button";
                 copyBtn.className = "btn btn-primary btn-sm quick-copy-btn";
                 copyBtn.textContent = "Copy";
-                copyBtn.addEventListener("click", () => {
-                    copySecretWithAutoClear(copyPayload, {
-                        label: shoulder ? "Copied" : "Line copied",
-                        seconds: 30,
-                    });
-                });
+                copyBtn.addEventListener("click", doCopyRow);
                 actions.appendChild(copyBtn);
 
                 if (!isMasked) {
@@ -4185,11 +4268,49 @@ function openQuickCopyMode() {
             row.append(content, actions);
             qcv.appendChild(row);
         }
+
+        // 2-Step Mobile Login Relay sticky thumb bar (#24)
+        relayBar = document.createElement("div");
+        relayBar.id = "qc-login-relay";
+        relayBar.className = "qc-login-relay";
+        relayBar.hidden = true;
+
+        relayNextBtn = document.createElement("button");
+        relayNextBtn.id = "btn-qc-relay-next";
+        relayNextBtn.type = "button";
+        relayNextBtn.className = "btn btn-primary btn-sm";
+        relayNextBtn.textContent = "Next: Copy Password";
+        relayNextBtn.addEventListener("click", () => {
+            const step = activeRelayNextStep;
+            if (!step) {
+                hideLoginRelay();
+                return;
+            }
+            const handler = quickCopyRowCopyHandlers[step.rowIndex];
+            if (typeof handler === "function") {
+                handler();
+            } else {
+                hideLoginRelay();
+            }
+        });
+
+        const relayDismissBtn = document.createElement("button");
+        relayDismissBtn.id = "btn-qc-relay-dismiss";
+        relayDismissBtn.type = "button";
+        relayDismissBtn.className = "btn btn-secondary btn-sm";
+        relayDismissBtn.setAttribute("aria-label", "Dismiss login relay");
+        relayDismissBtn.textContent = "✕";
+        relayDismissBtn.addEventListener("click", hideLoginRelay);
+
+        relayBar.append(relayNextBtn, relayDismissBtn);
+        qcv.appendChild(relayBar);
     }
 
     quickCopyOpen = true;
     editor.hidden = true;
     qcv.hidden = false;
+    const tocBtn = document.getElementById("btn-note-toc");
+    if (tocBtn) tocBtn.hidden = true;
     if (btn) {
         btn.classList.add("is-active");
         btn.setAttribute("aria-pressed", "true");
@@ -4797,6 +4918,30 @@ async function persistSettingsJson(nextSettings, { silent = false } = {}) {
         delete cleaned.trashed_notes;
     }
 
+    // Wave 6 (#22 & #27): omit default keys so fresh-vault settings.json stays identical.
+    const resolvedScope = resolveOfflineCacheScope(cleaned);
+    if (resolvedScope === DEFAULT_OFFLINE_CACHE_SCOPE) {
+        delete cleaned.offline_cache_scope;
+    } else {
+        cleaned.offline_cache_scope = resolvedScope;
+    }
+    if (resolvedScope === "selected" && Array.isArray(cleaned.offline_selected_ids)) {
+        const uniqSelected = Array.from(
+            new Set(cleaned.offline_selected_ids.filter((x) => typeof x === "string" && x.trim()))
+        );
+        if (uniqSelected.length > 0) cleaned.offline_selected_ids = uniqSelected;
+        else delete cleaned.offline_selected_ids;
+    } else {
+        delete cleaned.offline_selected_ids;
+    }
+
+    const resolvedSort = resolveNoteSortOrder(cleaned);
+    if (resolvedSort === DEFAULT_NOTE_SORT_ORDER) {
+        delete cleaned.note_sort_order;
+    } else {
+        cleaned.note_sort_order = resolvedSort;
+    }
+
     let cipher;
     const doSave = async () => {
         cipher = encryptVerified(JSON.stringify(cleaned), filePassword());
@@ -4827,9 +4972,17 @@ async function persistSettingsJson(nextSettings, { silent = false } = {}) {
 // --- unified Note Info & Actions modal (metadata, pin, tags, versions) -------
 function resolveOfflineCacheLabel(note) {
     if (state.mode === "offline") {
-        return note.cached === false ? "Online only" : "Cached locally";
+        if (note.cached === false) {
+            return note.skipReason === "scope_excluded"
+                ? "Online only (excluded by Selective Offline Caching)"
+                : "Online only";
+        }
+        return "Cached locally";
     }
     if (!state.trustedDevice) return "Not trusted";
+    if (!isNoteInOfflineScope(note.id, state.settingsJson)) {
+        return "Online only (excluded by Selective Offline Caching)";
+    }
     if (note.cached === false) return "Online only";
     if (typeof note.approxBytes === "number") {
         const limitBytes = resolveMaxOfflineFileBytes(state.settingsJson);
@@ -4845,6 +4998,7 @@ async function openNoteInfoModal() {
     const isMedia = isMediaType(note.meta);
     let openRevisionsAfter = false;
     let openDeadDropAfter = false;
+    let duplicateNoteAfter = false;
     let openCalendarIcsAfter = null;
     let jumpToNoteAfter = null;
 
@@ -4866,6 +5020,7 @@ async function openNoteInfoModal() {
 
     const dl = document.createElement("dl");
     dl.className = "info-meta-grid";
+    let offlineCacheDd = null;
     const metaRows = [
         ["Name", note.name],
         ["Created", (note.meta && note.meta.DateTimeCreated) || "—"],
@@ -4880,11 +5035,12 @@ async function openNoteInfoModal() {
         dt.textContent = k;
         const dd = document.createElement("dd");
         dd.textContent = v;
+        if (k === "Offline Cache") offlineCacheDd = dd;
         dl.append(dt, dd);
     }
     body.appendChild(dl);
 
-    // Quick actions row: Pin/Unpin + Previous Versions + Share Encrypted Copy (.html)
+    // Quick actions row: Pin/Unpin + Duplicate Note + Previous Versions + Share Encrypted Copy (.html)
     const actionsRow = document.createElement("div");
     actionsRow.className = "settings-btn-row";
 
@@ -4911,9 +5067,13 @@ async function openNoteInfoModal() {
                 ...(state.settingsJson || DEFAULT_SETTINGS),
                 pinned_ids: Array.from(set),
             });
+            if (resolveOfflineCacheScope(state.settingsJson) === "pinned" && state.trustedDevice) {
+                await syncOfflineCacheForPinChanges([note.id]);
+            }
             sortEntries();
             rebuildSelect(current ? current.name : "");
             paintPinBtn();
+            if (offlineCacheDd) offlineCacheDd.textContent = resolveOfflineCacheLabel(note);
         } catch (err) {
             console.error(err);
             await showAlert("Could not update pinned notes.", "Error");
@@ -4921,6 +5081,46 @@ async function openNoteInfoModal() {
         }
     });
     actionsRow.appendChild(pinBtn);
+
+    const dupBtn = document.createElement("button");
+    dupBtn.id = "btn-duplicate-note";
+    dupBtn.type = "button";
+    dupBtn.className = "btn btn-secondary btn-sm";
+    dupBtn.textContent = "Duplicate Note";
+    const dupOfflineBlocked = isOffline && (!canOfflineWrite() || isMedia || note.cached === false);
+    if (dupOfflineBlocked) {
+        dupBtn.setAttribute("aria-disabled", "true");
+        dupBtn.classList.add("is-offline-guarded");
+        dupBtn.title = "Connect & Sync Google to duplicate this note";
+    }
+    dupBtn.addEventListener("click", async () => {
+        if (state.mode === "offline") {
+            if (!canOfflineWrite()) {
+                await showAlert(
+                    "Connect & Sync Google (or enable offline editing in Settings) to duplicate notes.",
+                    "Offline mode"
+                );
+                return;
+            }
+            if (isMedia) {
+                await showAlert(
+                    "Connect & Sync Google to duplicate uploaded media notes.",
+                    "Offline mode"
+                );
+                return;
+            }
+            if (note.cached === false) {
+                await showAlert(
+                    "Connect & Sync Google to duplicate this online-only note.",
+                    "Offline mode"
+                );
+                return;
+            }
+        }
+        duplicateNoteAfter = true;
+        closeThisModal();
+    });
+    actionsRow.appendChild(dupBtn);
 
     if (!isMedia) {
         const revBtn = document.createElement("button");
@@ -5364,6 +5564,8 @@ async function openNoteInfoModal() {
 
     if (jumpToNoteAfter) {
         selectNoteByName(jumpToNoteAfter);
+    } else if (duplicateNoteAfter) {
+        await duplicateNote(note);
     } else if (openRevisionsAfter) {
         await openRevisionsModal(note);
     } else if (openDeadDropAfter) {
@@ -5629,7 +5831,11 @@ async function openRevisionPreviewModal(note, rev, revHtml) {
 function recordRecentNote(id) {
     if (!id) return;
     if (!Array.isArray(state.recentNoteIds)) state.recentNoteIds = [];
-    state.recentNoteIds = [id, ...state.recentNoteIds.filter((x) => x !== id)].slice(0, 5);
+    state.recentNoteIds = [id, ...state.recentNoteIds.filter((x) => x !== id)].slice(0, 50);
+    if (currentSortOrder === "recent") {
+        sortEntries();
+        rebuildSelect(current ? current.name : shownSelection);
+    }
 }
 
 function htmlToPlainText(html) {
@@ -5830,12 +6036,21 @@ function renderSidebar() {
         return true;
     });
 
+    // Prune stale bulk selections no longer present in entries.
+    if (sidebarSelectedIds.size > 0) {
+        const validIds = new Set(entries.map((e) => e.id));
+        for (const id of Array.from(sidebarSelectedIds)) {
+            if (!validIds.has(id)) sidebarSelectedIds.delete(id);
+        }
+    }
+
     listHost.textContent = "";
     if (filtered.length === 0) {
         const empty = document.createElement("div");
         empty.className = "sidebar-empty";
         empty.textContent = entries.length === 0 ? "No notes yet" : "No matching notes";
         listHost.appendChild(empty);
+        if (sidebarBulkMode) updateSidebarBulkBarUi();
         return;
     }
 
@@ -5852,15 +6067,43 @@ function renderSidebar() {
         for (const e of items) {
             const isActive = Boolean((current && current.id === e.id) || (!current && shownSelection === e.name));
             const maskTitle = Boolean(state.shoulderSurfing && !isActive);
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "sidebar-item" + (isActive ? " is-active" : "");
-            btn.setAttribute("role", "option");
-            btn.setAttribute("aria-selected", String(isActive));
-            btn.dataset.noteName = e.name;
+            const isBulkChecked = sidebarBulkMode && sidebarSelectedIds.has(e.id);
+
+            const itemEl = document.createElement(sidebarBulkMode ? "div" : "button");
+            if (!sidebarBulkMode) {
+                itemEl.type = "button";
+            } else {
+                itemEl.tabIndex = 0;
+            }
+            itemEl.className = "sidebar-item"
+                + (isActive ? " is-active" : "")
+                + (sidebarBulkMode ? " is-bulk-item" : "")
+                + (isBulkChecked ? " is-bulk-selected" : "");
+            itemEl.setAttribute("role", "option");
+            itemEl.setAttribute("aria-selected", String(sidebarBulkMode ? isBulkChecked : isActive));
+            itemEl.dataset.noteName = e.name;
+            itemEl.dataset.noteId = e.id;
 
             const titleRow = document.createElement("div");
             titleRow.className = "sidebar-item-title";
+
+            let cb = null;
+            if (sidebarBulkMode) {
+                cb = document.createElement("input");
+                cb.type = "checkbox";
+                cb.className = "bulk-select-cb";
+                cb.checked = isBulkChecked;
+                cb.setAttribute("aria-label", maskTitle ? "Select note" : `Select ${e.name}`);
+                cb.addEventListener("click", (ev) => ev.stopPropagation());
+                cb.addEventListener("change", () => {
+                    if (cb.checked) sidebarSelectedIds.add(e.id);
+                    else sidebarSelectedIds.delete(e.id);
+                    itemEl.classList.toggle("is-bulk-selected", cb.checked);
+                    itemEl.setAttribute("aria-selected", String(cb.checked));
+                    updateSidebarBulkBarUi();
+                });
+                titleRow.appendChild(cb);
+            }
 
             if (pinnedIds.has(e.id)) {
                 const pin = document.createElement("span");
@@ -5879,7 +6122,7 @@ function renderSidebar() {
                 lock.textContent = "\u{1F512}";
                 titleRow.appendChild(lock);
             }
-            btn.appendChild(titleRow);
+            itemEl.appendChild(titleRow);
 
             const tags = tagsById.get(e.id);
             if (tags && tags.length && !maskTitle) {
@@ -5891,14 +6134,33 @@ function renderSidebar() {
                     badge.textContent = t;
                     tagWrap.appendChild(badge);
                 }
-                btn.appendChild(tagWrap);
+                itemEl.appendChild(tagWrap);
             }
 
-            btn.addEventListener("click", () => {
-                if (current && current.id === e.id && !current.sensitive) return;
-                selectNoteByName(e.name);
-            });
-            listHost.appendChild(btn);
+            if (sidebarBulkMode) {
+                const toggleSelection = () => {
+                    const nextChecked = !sidebarSelectedIds.has(e.id);
+                    if (nextChecked) sidebarSelectedIds.add(e.id);
+                    else sidebarSelectedIds.delete(e.id);
+                    if (cb) cb.checked = nextChecked;
+                    itemEl.classList.toggle("is-bulk-selected", nextChecked);
+                    itemEl.setAttribute("aria-selected", String(nextChecked));
+                    updateSidebarBulkBarUi();
+                };
+                itemEl.addEventListener("click", toggleSelection);
+                itemEl.addEventListener("keydown", (ev) => {
+                    if (ev.key === " " || ev.key === "Enter") {
+                        ev.preventDefault();
+                        toggleSelection();
+                    }
+                });
+            } else {
+                itemEl.addEventListener("click", () => {
+                    if (current && current.id === e.id && !current.sensitive) return;
+                    selectNoteByName(e.name);
+                });
+            }
+            listHost.appendChild(itemEl);
         }
     };
 
@@ -5908,6 +6170,7 @@ function renderSidebar() {
     } else {
         appendSection("", regularItems);
     }
+    if (sidebarBulkMode) updateSidebarBulkBarUi();
 }
 
 // --- Phase 3 Wave 1: Read-Only Runtime Smart Decorators (#2, #5, #18, #19) ---
@@ -5926,7 +6189,7 @@ function clearAllTotpIntervals() {
     clearQuickCopyTotpIntervals();
 }
 
-function bindLiveTotpWidget({ spec, codeEl, timerEl, copyBtn, intervalSet, copyLabel }) {
+function bindLiveTotpWidget({ spec, codeEl, timerEl, copyBtn, intervalSet, copyLabel, onAfterCopy }) {
     let latestCode = "";
     let lastStep = -1;
     let intervalId = null;
@@ -5979,34 +6242,42 @@ function bindLiveTotpWidget({ spec, codeEl, timerEl, copyBtn, intervalSet, copyL
         }
     };
 
+    const copyNow = async () => {
+        let code = latestCode;
+        if (!code) {
+            try {
+                code = await computeTotp(spec.secret, {
+                    timestampMs: Date.now(),
+                    period: spec.period,
+                    digits: spec.digits,
+                    algorithm: spec.algorithm,
+                });
+                latestCode = code;
+            } catch (_) {
+                return;
+            }
+        }
+        copySecretWithAutoClear(code, {
+            label: state.shoulderSurfing ? "Copied" : (copyLabel || "2FA code copied"),
+            seconds: 30,
+        });
+        if (typeof onAfterCopy === "function") {
+            try { onAfterCopy(code); } catch (_) {}
+        }
+    };
+
     if (copyBtn) {
         copyBtn.addEventListener("click", async (e) => {
             e.preventDefault();
             e.stopPropagation();
-            let code = latestCode;
-            if (!code) {
-                try {
-                    code = await computeTotp(spec.secret, {
-                        timestampMs: Date.now(),
-                        period: spec.period,
-                        digits: spec.digits,
-                        algorithm: spec.algorithm,
-                    });
-                    latestCode = code;
-                } catch (_) {
-                    return;
-                }
-            }
-            copySecretWithAutoClear(code, {
-                label: state.shoulderSurfing ? "Copied" : (copyLabel || "2FA code copied"),
-                seconds: 30,
-            });
+            await copyNow();
         });
     }
 
     refresh();
     intervalId = setInterval(refresh, 1000);
     intervalSet.add(intervalId);
+    return { copyNow };
 }
 
 function onWikiLinkClick(targetName) {
@@ -7946,4 +8217,1387 @@ async function appendSharedPayloadToNote(targetId, shareData) {
     disarmUnsavedGuards();
     setEditMode(false);
 }
+
+// --- Wave 6 (#28): Screen Reader Polite Announcer ----------------------------
+function ensureSrAnnouncer() {
+    if (typeof document === "undefined" || !document.body) return null;
+    let el = document.getElementById("sr-announcer");
+    if (!el) {
+        el = document.createElement("div");
+        el.id = "sr-announcer";
+        el.className = "sr-only";
+        el.setAttribute("aria-live", "polite");
+        el.setAttribute("aria-atomic", "true");
+        document.body.appendChild(el);
+    }
+    return el;
+}
+
+function announceSr(message) {
+    const el = ensureSrAnnouncer();
+    if (!el) return;
+    const text = String(message || "").trim();
+    if (!text) return;
+    el.textContent = "";
+    const write = () => {
+        if (el.isConnected) el.textContent = text;
+    };
+    if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(write);
+    } else {
+        setTimeout(write, 0);
+    }
+}
+
+// --- Wave 6 (#23): Encrypted Unsaved Draft Recovery --------------------------
+function canSaveDraftForCurrent() {
+    if (!current || !editMode || !dirty) return false;
+    // Hard security boundary: Sensitive Notes and binary/media notes are NEVER drafted.
+    if (current.sensitive || isMarkedSensitive(current.meta)) return false;
+    if (isMediaType(current.meta)) return false;
+    if (current.cached === false) return false;
+    if (!isLocalVaultSupported()) return false;
+    const fp = filePassword();
+    if (typeof fp !== "string" || !fp.length) return false;
+    return true;
+}
+
+function cancelDraftAutosave() {
+    if (draftDebounceTimer !== null) {
+        clearTimeout(draftDebounceTimer);
+        draftDebounceTimer = null;
+    }
+}
+
+function scheduleDraftAutosave() {
+    cancelDraftAutosave();
+    if (!canSaveDraftForCurrent()) return;
+    draftDebounceTimer = setTimeout(() => {
+        draftDebounceTimer = null;
+        flushPendingDraftNow();
+    }, DRAFT_DEBOUNCE_MS);
+}
+
+function flushPendingDraftNow() {
+    cancelDraftAutosave();
+    if (!canSaveDraftForCurrent()) return Promise.resolve(false);
+    const editor = document.getElementById("editor");
+    if (!editor) return Promise.resolve(false);
+
+    const cleanHtml = sanitizeHtml(readEditorContent());
+    const normalizedSaved = typeof savedContentHtml === "string" ? sanitizeHtml(savedContentHtml) : "";
+    if (cleanHtml === normalizedSaved) return Promise.resolve(false);
+
+    const key = `${current.id}\u0000${cleanHtml}`;
+    if (key === lastDraftedKey) {
+        return activeDraftFlush || Promise.resolve(false);
+    }
+
+    const noteId = current.id;
+    const noteName = current.name;
+    const baseHash = savedContentHash;
+    const fp = filePassword();
+    const acctKey = state.activeAccountKey;
+    lastDraftedKey = key;
+
+    const run = saveEditDraft(
+        {
+            noteId,
+            noteName,
+            contentHtml: cleanHtml,
+            baseHash,
+            isSensitive: false,
+        },
+        fp,
+        acctKey
+    )
+        .then((res) => Boolean(res && res.saved))
+        .catch((err) => {
+            if (lastDraftedKey === key) lastDraftedKey = null;
+            console.error("Failed to save encrypted edit draft", err);
+            return false;
+        })
+        .finally(() => {
+            if (activeDraftFlush === run) activeDraftFlush = null;
+        });
+
+    activeDraftFlush = run;
+    return run;
+}
+
+async function purgeNoteDraft(noteId) {
+    if (activeDraftFlush) {
+        try {
+            await activeDraftFlush;
+        } catch (_) {}
+    }
+    if (noteId) {
+        await deleteEditDraft(noteId, state.activeAccountKey).catch(() => {});
+    }
+}
+
+function hideDraftRecoveryBanner() {
+    pendingRecoveredDraft = null;
+    const banner = document.getElementById("draft-recovery-banner");
+    const textEl = document.getElementById("draft-recovery-text");
+    if (textEl) textEl.textContent = "";
+    if (banner) banner.hidden = true;
+}
+
+async function checkAndShowDraftRecovery(noteId, currentSavedHtml) {
+    if (
+        !noteId ||
+        !current ||
+        current.id !== noteId ||
+        current.sensitive ||
+        isMarkedSensitive(current.meta) ||
+        isMediaType(current.meta) ||
+        !isLocalVaultSupported()
+    ) {
+        hideDraftRecoveryBanner();
+        return;
+    }
+
+    const fp = filePassword();
+    if (typeof fp !== "string" || !fp.length) {
+        hideDraftRecoveryBanner();
+        return;
+    }
+
+    const draft = await loadEditDraft(noteId, fp, state.activeAccountKey).catch(() => null);
+    // Abort if user switched notes or locked while awaiting IndexedDB.
+    if (!current || current.id !== noteId || current.sensitive || isMarkedSensitive(current.meta)) {
+        hideDraftRecoveryBanner();
+        return;
+    }
+    if (!draft || typeof draft.contentHtml !== "string") {
+        hideDraftRecoveryBanner();
+        return;
+    }
+
+    const sanitizedDraft = sanitizeHtml(draft.contentHtml);
+    const sanitizedSaved = typeof currentSavedHtml === "string" ? sanitizeHtml(currentSavedHtml) : "";
+    if (sanitizedDraft === sanitizedSaved) {
+        await deleteEditDraft(noteId, state.activeAccountKey).catch(() => {});
+        hideDraftRecoveryBanner();
+        return;
+    }
+
+    const banner = document.getElementById("draft-recovery-banner");
+    const textEl = document.getElementById("draft-recovery-text");
+    if (!banner || !textEl) return;
+
+    pendingRecoveredDraft = { ...draft, contentHtml: sanitizedDraft };
+    let timeText = "";
+    if (typeof draft.savedAt === "number" && Number.isFinite(draft.savedAt)) {
+        try {
+            timeText = new Date(draft.savedAt).toLocaleTimeString();
+        } catch (_) {
+            timeText = "";
+        }
+    }
+    textEl.textContent = timeText
+        ? `Recovered unsaved draft saved at ${timeText}.`
+        : "Recovered unsaved draft from your previous session.";
+    banner.hidden = false;
+}
+
+function onRestoreDraft() {
+    if (
+        !pendingRecoveredDraft ||
+        !current ||
+        current.sensitive ||
+        isMarkedSensitive(current.meta) ||
+        pendingRecoveredDraft.noteId !== current.id
+    ) {
+        hideDraftRecoveryBanner();
+        return;
+    }
+    if (state.mode === "offline" && !canOfflineWrite()) {
+        showAlert(
+            "Connect & Sync Google (or enable offline editing in Settings) to edit and save this restored draft.",
+            "Offline mode"
+        );
+        return;
+    }
+
+    const restoredHtml = sanitizeHtml(pendingRecoveredDraft.contentHtml);
+    const editor = document.getElementById("editor");
+    if (!editor) return;
+
+    closeInNoteFind();
+    closeQuickCopyMode();
+    hideTocPopover();
+    hideDraftRecoveryBanner();
+
+    setEditMode(true);
+    editor.innerHTML = restoredHtml;
+    decorateEmbeds(editor);
+    syncChecklists(editor);
+    dirty = true;
+    markDirty();
+    refreshNoteToc();
+    editor.focus();
+    flashStatus("Draft restored — click Save to keep changes", 1800);
+}
+
+async function onDiscardDraft() {
+    const targetId =
+        (pendingRecoveredDraft && pendingRecoveredDraft.noteId) ||
+        (current && current.id) ||
+        null;
+    hideDraftRecoveryBanner();
+    lastDraftedKey = null;
+    if (targetId) {
+        await purgeNoteDraft(targetId);
+    }
+    await flashStatus("Draft discarded", 1200);
+}
+
+// --- Wave 6 (#25): In-Note Jump-to-Section Outline TOC -----------------------
+function supportsNativePopover(el) {
+    return Boolean(el && typeof el.showPopover === "function" && typeof el.hidePopover === "function");
+}
+
+function supportsCssAnchorPositioning() {
+    return Boolean(
+        typeof CSS !== "undefined" &&
+        typeof CSS.supports === "function" &&
+        CSS.supports("position-area: block-end")
+    );
+}
+
+function isTocPopoverOpen() {
+    const pop = document.getElementById("note-toc-popover");
+    if (!pop) return false;
+    try {
+        if (pop.matches(":popover-open")) return true;
+    } catch (_) {
+        /* ignore browsers without :popover-open */
+    }
+    return pop.classList.contains("is-open");
+}
+
+function detachTocOutsideClick() {
+    if (tocOutsideClickHandler) {
+        document.removeEventListener("pointerdown", tocOutsideClickHandler, true);
+        tocOutsideClickHandler = null;
+    }
+}
+
+function hideTocPopover({ returnFocus = false } = {}) {
+    detachTocOutsideClick();
+    const pop = document.getElementById("note-toc-popover");
+    const btn = document.getElementById("btn-note-toc");
+    if (pop) {
+        if (supportsNativePopover(pop)) {
+            try { pop.hidePopover(); } catch (_) {}
+        } else {
+            pop.hidden = true;
+        }
+        pop.classList.remove("is-open");
+        pop.style.top = "";
+        pop.style.left = "";
+        pop.style.maxHeight = "";
+    }
+    if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        if (returnFocus && !btn.hidden) {
+            btn.focus();
+        }
+    }
+}
+
+function refreshNoteToc() {
+    if (tocDebounceTimer !== null) {
+        clearTimeout(tocDebounceTimer);
+        tocDebounceTimer = null;
+    }
+    const editor = document.getElementById("editor");
+    const tocBtn = document.getElementById("btn-note-toc");
+    const isMedia = Boolean(current && isMediaType(current.meta));
+    const isOnlineOnlyOffline = Boolean(state.mode === "offline" && current && current.cached === false);
+
+    if (!editor || !current || isMedia || isOnlineOnlyOffline || quickCopyOpen) {
+        currentHeadings = [];
+        if (tocBtn) tocBtn.hidden = true;
+        hideTocPopover();
+        return;
+    }
+
+    currentHeadings = extractNoteHeadingsFromElement(editor);
+    const shouldShow = currentHeadings.length >= 2;
+    if (tocBtn) tocBtn.hidden = !shouldShow;
+    if (!shouldShow) hideTocPopover();
+}
+
+function scheduleTocRefresh() {
+    if (tocDebounceTimer !== null) clearTimeout(tocDebounceTimer);
+    tocDebounceTimer = setTimeout(() => {
+        tocDebounceTimer = null;
+        refreshNoteToc();
+    }, 250);
+}
+
+function positionTocPopoverFallback(pop, anchorBtn) {
+    if (!pop || !anchorBtn || supportsCssAnchorPositioning()) return;
+    const rect = anchorBtn.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 360;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 700;
+    const popRect = pop.getBoundingClientRect();
+    const pw = popRect.width || 240;
+    const ph = popRect.height || 220;
+
+    const left = Math.max(8, Math.min(rect.left, vw - pw - 8));
+    const spaceBelow = vh - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    let top;
+    let maxH;
+    if (spaceBelow < Math.min(ph, 180) && spaceAbove > spaceBelow) {
+        maxH = Math.max(120, Math.min(340, spaceAbove));
+        top = Math.max(8, rect.top - Math.min(ph, maxH) - 6);
+    } else {
+        maxH = Math.max(120, Math.min(340, spaceBelow));
+        top = Math.min(vh - 48, rect.bottom + 6);
+    }
+
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+    pop.style.maxHeight = `${Math.round(maxH)}px`;
+}
+
+function onToggleNoteToc() {
+    const pop = document.getElementById("note-toc-popover");
+    const btn = document.getElementById("btn-note-toc");
+    if (!pop || !btn) return;
+
+    if (isTocPopoverOpen()) {
+        hideTocPopover({ returnFocus: true });
+        return;
+    }
+
+    refreshNoteToc();
+    if (currentHeadings.length < 2) return;
+
+    pop.textContent = "";
+    for (const h of currentHeadings) {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.setAttribute("role", "menuitem");
+        const lvl = Math.min(4, Math.max(1, Number(h.level) || 1));
+        item.className = `note-toc-item level-${lvl}`;
+        item.textContent = h.label;
+        item.addEventListener("click", () => {
+            hideTocPopover();
+            jumpToHeading(h);
+        });
+        pop.appendChild(item);
+    }
+
+    pop.hidden = false;
+    if (supportsNativePopover(pop)) {
+        try {
+            pop.showPopover();
+        } catch (_) {
+            pop.classList.add("is-open");
+        }
+    } else {
+        pop.classList.add("is-open");
+        detachTocOutsideClick();
+        tocOutsideClickHandler = (ev) => {
+            if (!pop.contains(ev.target) && !btn.contains(ev.target)) {
+                hideTocPopover();
+            }
+        };
+        document.addEventListener("pointerdown", tocOutsideClickHandler, true);
+    }
+
+    btn.setAttribute("aria-expanded", "true");
+    positionTocPopoverFallback(pop, btn);
+
+    const firstItem = pop.querySelector(".note-toc-item");
+    if (firstItem) firstItem.focus();
+}
+
+function onTocPopoverKeydown(e) {
+    const pop = document.getElementById("note-toc-popover");
+    if (!pop || !isTocPopoverOpen()) return;
+    const items = Array.from(pop.querySelectorAll('.note-toc-item[role="menuitem"]'));
+    if (items.length === 0) return;
+
+    if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        hideTocPopover({ returnFocus: true });
+        return;
+    }
+    if (e.key === "Tab") {
+        hideTocPopover();
+        return;
+    }
+
+    const idx = items.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") {
+        e.preventDefault();
+        items[(idx + 1 + items.length) % items.length].focus();
+    } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        items[(idx - 1 + items.length) % items.length].focus();
+    } else if (e.key === "Home") {
+        e.preventDefault();
+        items[0].focus();
+    } else if (e.key === "End") {
+        e.preventDefault();
+        items[items.length - 1].focus();
+    }
+}
+
+function jumpToHeading(heading) {
+    const editor = document.getElementById("editor");
+    if (!editor || !heading) return;
+
+    let targetEl = heading.element && heading.element.isConnected ? heading.element : null;
+    if (!targetEl) {
+        const fresh = extractNoteHeadingsFromElement(editor);
+        const match = fresh[heading.index] || fresh.find((h) => h.label === heading.label);
+        targetEl = match && match.element && match.element.isConnected ? match.element : null;
+    }
+    if (!targetEl) return;
+
+    if (typeof targetEl.scrollIntoView === "function") {
+        targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    if (editMode) {
+        try {
+            const range = document.createRange();
+            const walker = document.createTreeWalker(targetEl, NodeFilter.SHOW_TEXT);
+            const firstText = walker.nextNode();
+            if (firstText) {
+                range.setStart(firstText, 0);
+            } else {
+                range.setStart(targetEl, 0);
+            }
+            range.collapse(true);
+            const sel = window.getSelection();
+            if (sel) {
+                sel.removeAllRanges();
+                sel.addRange(range);
+            }
+            editor.focus({ preventScroll: true });
+        } catch (_) {
+            editor.focus();
+        }
+    } else {
+        // Temporary non-mutating focus target in Read-Only mode (cleaned on blur and stripped by readEditorContent).
+        if (!targetEl.hasAttribute("tabindex")) {
+            targetEl.setAttribute("tabindex", "-1");
+            targetEl.setAttribute("data-toc-focus", "1");
+            targetEl.addEventListener(
+                "blur",
+                () => {
+                    if (targetEl.getAttribute("data-toc-focus") === "1") {
+                        targetEl.removeAttribute("tabindex");
+                        targetEl.removeAttribute("data-toc-focus");
+                    }
+                },
+                { once: true }
+            );
+        }
+        try {
+            targetEl.focus({ preventScroll: true });
+        } catch (_) {
+            targetEl.focus();
+        }
+    }
+}
+
+// --- Wave 6 (#26): Duplicate Note & Split Selection Into New Note ------------
+async function duplicateNote(note) {
+    if (!note) return;
+    const isMedia = isMediaType(note.meta);
+    const isOffline = state.mode === "offline";
+    if (isOffline) {
+        if (!canOfflineWrite()) {
+            await showAlert(
+                "Connect & Sync Google (or enable offline editing in Settings) to duplicate notes.",
+                "Offline mode"
+            );
+            return;
+        }
+        if (isMedia) {
+            await showAlert(
+                "Connect & Sync Google to duplicate uploaded media notes.",
+                "Offline mode"
+            );
+            return;
+        }
+        if (note.cached === false) {
+            await showAlert(
+                "Connect & Sync Google to duplicate this online-only note.",
+                "Offline mode"
+            );
+            return;
+        }
+    }
+
+    if (current && editMode && (await hasUnsavedChanges())) {
+        if (!(await confirmLeaveIfDirty())) return;
+    }
+
+    const copyName = buildDuplicateNoteName(note.name, entries.map((e) => e.name));
+    const isSens = Boolean(note.sensitive || isMarkedSensitive(note.meta));
+    let dupNotePassword = isSens ? (note.notePassword || null) : null;
+    if (isSens && !dupNotePassword) {
+        dupNotePassword = await askNewNotePassword(copyName);
+        if (dupNotePassword === null) return;
+    }
+
+    let rawContent = "";
+    try {
+        if (isMedia) {
+            const stored = await withStatus("Preparing duplicate...", async () => {
+                const cipher = await downloadText(note.id);
+                return decryptData(cipher, filePassword());
+            });
+            if (isSensitiveContent(stored)) {
+                if (!note.notePassword) {
+                    await showAlert("Unlock this sensitive note before duplicating it.", "Locked");
+                    return;
+                }
+                const decrypted = decryptData(unwrapSensitive(stored), note.notePassword);
+                rawContent = note.meta && note.meta.FileType ? decrypted : parseNote(decrypted).content;
+            } else {
+                rawContent = note.meta && note.meta.FileType ? stored : parseNote(stored).content;
+            }
+        } else if (current && current.id === note.id) {
+            rawContent = readEditorContent();
+        } else {
+            const stored = await withStatus("Preparing duplicate...", async () => {
+                const cipher = await downloadText(note.id);
+                return decryptData(cipher, filePassword());
+            });
+            if (isSensitiveContent(stored)) {
+                if (!dupNotePassword) return;
+                rawContent = decryptData(unwrapSensitive(stored), dupNotePassword);
+            } else {
+                rawContent = note.meta && note.meta.FileType ? stored : parseNote(stored).content;
+            }
+        }
+
+        const stamp = nowStamp();
+        const nextMeta = {
+            DateTimeCreated: stamp,
+            DateTimeModified: stamp,
+            CreationMethod: (note.meta && note.meta.CreationMethod) || (isMedia ? "upload" : "new"),
+            FileType: (note.meta && note.meta.FileType) || "richtext",
+            ...(isSens ? { Sensitive: "yes" } : {}),
+        };
+
+        if (isOffline) {
+            const tempId = `offline-${crypto.randomUUID()}`;
+            const queued = await withStatus("Duplicating offline...", async () => {
+                const opPayload = isSens
+                    ? {
+                        type: "create",
+                        targetId: tempId,
+                        tempId,
+                        name: copyName,
+                        sealedContent: sealContent(rawContent, { sensitive: true, notePassword: dupNotePassword }),
+                        isSensitive: true,
+                        appProperties: nextMeta,
+                        updatedAt: Date.now(),
+                    }
+                    : {
+                        type: "create",
+                        targetId: tempId,
+                        tempId,
+                        name: copyName,
+                        contentHtml: rawContent,
+                        isSensitive: false,
+                        appProperties: nextMeta,
+                        updatedAt: Date.now(),
+                    };
+                return enqueueOfflineOutboxOp(opPayload, filePassword(), state.activeAccountKey);
+            });
+            entries.push({
+                id: tempId,
+                name: copyName,
+                meta: nextMeta,
+                appProperties: nextMeta,
+                cached: true,
+                localKey: queued.entry.localKey,
+                size: queued.entry.size,
+                modifiedTime: queued.entry.modifiedTime,
+                md5Checksum: null,
+                pendingOfflineSync: true,
+            });
+            sortEntries();
+            current = {
+                id: tempId,
+                name: copyName,
+                meta: nextMeta,
+                sensitive: isSens,
+                notePassword: isSens ? dupNotePassword : null,
+                cached: true,
+                localKey: queued.entry.localKey,
+                approxBytes: queued.entry.size,
+                baseModifiedTime: null,
+                baseMd5Checksum: null,
+                baseContentHash: null,
+                pendingOfflineSync: true,
+            };
+            state.currentNoteId = current.id;
+            if (!isSens) {
+                notePlainTextCache.set(tempId, htmlToPlainText(rawContent));
+                if (state.ramNoteTexts) state.ramNoteTexts.set(tempId, rawContent);
+            }
+            state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(
+                () => state.pendingOutboxCount + 1
+            );
+            updateOfflineBar();
+            rebuildSelect(copyName);
+            shownSelection = copyName;
+            sensitiveHiddenAt = null;
+            displayNote(nextMeta, rawContent);
+            recordRecentNote(current.id);
+            savedContentHtml = rawContent;
+            await snapshotContentHash();
+            dirty = false;
+            disarmUnsavedGuards();
+            setEditMode(false);
+            updateButtons();
+            await flashStatus(`Duplicated as "${copyName}"`, 1400);
+            return;
+        }
+
+        let cipherBytes = 0;
+        const created = await withStatus("Duplicating...", async () => {
+            const payload = isSens
+                ? sealContent(rawContent, { sensitive: true, notePassword: dupNotePassword })
+                : rawContent;
+            const cipher = encryptData(payload, filePassword());
+            cipherBytes = utf8Encoder.encode(cipher).byteLength;
+            const res = await createTextFile(copyName, cipher, state.folders.entries, nextMeta);
+            await writeThroughUpsert(res.id, copyName, nextMeta, cipher);
+            return res;
+        });
+
+        entries.push({
+            id: created.id,
+            name: copyName,
+            meta: nextMeta,
+            modifiedTime: new Date().toISOString(),
+        });
+        sortEntries();
+        current = {
+            id: created.id,
+            name: copyName,
+            meta: nextMeta,
+            sensitive: isSens,
+            notePassword: isSens ? dupNotePassword : null,
+            cached: true,
+            localKey: null,
+            approxBytes: cipherBytes,
+        };
+        state.currentNoteId = current.id;
+        if (!isSens && !isMedia) {
+            notePlainTextCache.set(created.id, htmlToPlainText(rawContent));
+            if (state.ramNoteTexts) state.ramNoteTexts.set(created.id, rawContent);
+        }
+        rebuildSelect(copyName);
+        shownSelection = copyName;
+        sensitiveHiddenAt = null;
+        displayNote(nextMeta, rawContent);
+        recordRecentNote(current.id);
+        if (isMedia) {
+            savedContentHash = null;
+            savedContentHtml = null;
+        } else {
+            savedContentHtml = rawContent;
+            await snapshotContentHash();
+        }
+        dirty = false;
+        disarmUnsavedGuards();
+        setEditMode(false);
+        updateButtons();
+        await flashStatus(`Duplicated as "${copyName}"`, 1400);
+    } catch (err) {
+        console.error(err);
+        await showAlert("Could not duplicate the note.", "Error");
+    }
+}
+
+async function onSplitSelection() {
+    if (!editMode || !current || isMediaType(current.meta)) return;
+    if (state.mode === "offline" && !canOfflineWrite()) {
+        await showAlert(
+            "Connect & Sync Google (or enable offline editing in Settings) to split selection into a new note.",
+            "Offline mode"
+        );
+        return;
+    }
+
+    const editor = document.getElementById("editor");
+    const frag = extractSelectedHtmlFragment(editor, sanitizeHtml);
+    if (!frag) {
+        await showAlert("Select some text inside the note first to split into a new note.", "No selection");
+        return;
+    }
+
+    // Build a clean default name from the first non-empty line of the selection.
+    const existingLower = new Set(entries.map((e) => String(e.name || "").trim().toLowerCase()));
+    const firstLine = (frag.text || "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean) || "";
+    const rawCandidate = stripExtension(firstLine.replace(/[/\\:*?"<>|]/g, " ").replace(/\s+/g, " ").trim().slice(0, 40)).trim();
+    let defaultName = rawCandidate;
+    if (!defaultName) {
+        defaultName = buildDuplicateNoteName(current.name, entries.map((e) => e.name));
+    } else if (existingLower.has(defaultName.toLowerCase())) {
+        defaultName = buildDuplicateNoteName(defaultName, entries.map((e) => e.name));
+    }
+
+    const body = document.createElement("div");
+    body.id = "split-note-modal";
+    body.className = "split-note-modal";
+
+    const nameLabel = document.createElement("label");
+    nameLabel.className = "field-label";
+    nameLabel.setAttribute("for", "split-note-name");
+    nameLabel.textContent = "New note name";
+
+    const nameInput = document.createElement("input");
+    nameInput.id = "split-note-name";
+    nameInput.type = "text";
+    nameInput.className = "text-input";
+    nameInput.autocomplete = "off";
+    nameInput.value = defaultName;
+
+    const sensLabel = document.createElement("label");
+    sensLabel.className = "checkbox-label split-note-check";
+    const sensCheck = document.createElement("input");
+    sensCheck.id = "split-note-sensitive";
+    sensCheck.type = "checkbox";
+    const sensText = document.createElement("span");
+    sensText.textContent = "Save as Sensitive Note";
+    sensLabel.append(sensCheck, sensText);
+
+    const pwdBox = document.createElement("div");
+    pwdBox.id = "split-note-pwd-box";
+    pwdBox.className = "split-note-pwd-box";
+    pwdBox.hidden = true;
+
+    const pwdLabel = document.createElement("label");
+    pwdLabel.className = "field-label";
+    pwdLabel.setAttribute("for", "split-note-pwd");
+    pwdLabel.textContent = "Sensitive note password (min 8 chars)";
+    const pwdInput = document.createElement("input");
+    pwdInput.id = "split-note-pwd";
+    pwdInput.type = "password";
+    pwdInput.className = "text-input";
+    pwdInput.autocomplete = "new-password";
+
+    const pwdConfirmLabel = document.createElement("label");
+    pwdConfirmLabel.className = "field-label";
+    pwdConfirmLabel.setAttribute("for", "split-note-pwd-confirm");
+    pwdConfirmLabel.textContent = "Confirm password";
+    const pwdConfirmInput = document.createElement("input");
+    pwdConfirmInput.id = "split-note-pwd-confirm";
+    pwdConfirmInput.type = "password";
+    pwdConfirmInput.className = "text-input";
+    pwdConfirmInput.autocomplete = "new-password";
+
+    pwdBox.append(pwdLabel, pwdInput, pwdConfirmLabel, pwdConfirmInput);
+
+    const removeLabel = document.createElement("label");
+    removeLabel.className = "checkbox-label split-note-check";
+    const removeCheck = document.createElement("input");
+    removeCheck.id = "split-note-remove";
+    removeCheck.type = "checkbox";
+    removeCheck.checked = true;
+    const removeText = document.createElement("span");
+    removeText.textContent = "Remove selected text from current note";
+    removeLabel.append(removeCheck, removeText);
+
+    const errEl = document.createElement("div");
+    errEl.id = "split-note-error";
+    errEl.className = "inline-error";
+
+    sensCheck.addEventListener("change", () => {
+        pwdBox.hidden = !sensCheck.checked;
+        errEl.textContent = "";
+        if (sensCheck.checked) setTimeout(() => pwdInput.focus(), 0);
+    });
+
+    body.append(nameLabel, nameInput, sensLabel, pwdBox, removeLabel, errEl);
+
+    const submitSplit = () => {
+        errEl.textContent = "";
+        const cleanName = stripExtension(nameInput.value.trim()).trim();
+        if (!cleanName) {
+            errEl.textContent = "Please enter a name for the new note.";
+            nameInput.focus();
+            return undefined;
+        }
+        if (entries.some((e) => String(e.name || "").trim().toLowerCase() === cleanName.toLowerCase())) {
+            errEl.textContent = "A note with this name already exists.";
+            nameInput.focus();
+            return undefined;
+        }
+        const sensitive = sensCheck.checked;
+        let notePassword = null;
+        if (sensitive) {
+            const p1 = pwdInput.value;
+            const p2 = pwdConfirmInput.value;
+            const pwdErr = validateNotePassword(p1);
+            if (pwdErr) {
+                errEl.textContent = pwdErr;
+                pwdInput.focus();
+                return undefined;
+            }
+            if (p1 !== p2) {
+                errEl.textContent = "Passwords do not match.";
+                pwdConfirmInput.focus();
+                return undefined;
+            }
+            notePassword = p1;
+        }
+        return {
+            name: cleanName,
+            sensitive,
+            notePassword,
+            removeOriginal: removeCheck.checked,
+        };
+    };
+
+    const onEnterKey = (ev) => {
+        if (ev.key !== "Enter") return;
+        ev.preventDefault();
+        const card = body.closest(".modal-card");
+        const primaryBtn = card && card.querySelector(".modal-actions .btn-filled");
+        if (primaryBtn) primaryBtn.click();
+    };
+    nameInput.addEventListener("keydown", onEnterKey);
+    pwdConfirmInput.addEventListener("keydown", onEnterKey);
+    setTimeout(() => {
+        nameInput.focus();
+        nameInput.select();
+    }, 0);
+
+    const choice = await buildModal({
+        title: "Split Selection Into New Note",
+        body,
+        buttons: [
+            { label: "Cancel", value: null, variant: "btn-tonal", isCancel: true },
+            { label: "Create Note", variant: "btn-filled", primary: true, onClick: submitSplit },
+        ],
+    });
+    if (!choice) return;
+
+    try {
+        const stamp = nowStamp();
+        const meta = {
+            DateTimeCreated: stamp,
+            DateTimeModified: stamp,
+            CreationMethod: "new",
+            FileType: "richtext",
+            ...(choice.sensitive ? { Sensitive: "yes" } : {}),
+        };
+
+        if (state.mode === "offline") {
+            const tempId = `offline-${crypto.randomUUID()}`;
+            const queued = await withStatus("Creating split note offline...", async () => {
+                const opPayload = choice.sensitive
+                    ? {
+                        type: "create",
+                        targetId: tempId,
+                        tempId,
+                        name: choice.name,
+                        sealedContent: sealContent(frag.html, {
+                            sensitive: true,
+                            notePassword: choice.notePassword,
+                        }),
+                        isSensitive: true,
+                        appProperties: meta,
+                        updatedAt: Date.now(),
+                    }
+                    : {
+                        type: "create",
+                        targetId: tempId,
+                        tempId,
+                        name: choice.name,
+                        contentHtml: frag.html,
+                        isSensitive: false,
+                        appProperties: meta,
+                        updatedAt: Date.now(),
+                    };
+                return enqueueOfflineOutboxOp(opPayload, filePassword(), state.activeAccountKey);
+            });
+            entries.push({
+                id: tempId,
+                name: choice.name,
+                meta,
+                appProperties: meta,
+                cached: true,
+                localKey: queued.entry.localKey,
+                size: queued.entry.size,
+                modifiedTime: queued.entry.modifiedTime,
+                md5Checksum: null,
+                pendingOfflineSync: true,
+            });
+            if (!choice.sensitive) {
+                notePlainTextCache.set(tempId, htmlToPlainText(frag.html));
+                if (state.ramNoteTexts) state.ramNoteTexts.set(tempId, frag.html);
+            }
+            state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(
+                () => state.pendingOutboxCount + 1
+            );
+            updateOfflineBar();
+        } else {
+            const created = await withStatus("Creating split note...", async () => {
+                const payload = choice.sensitive
+                    ? sealContent(frag.html, { sensitive: true, notePassword: choice.notePassword })
+                    : frag.html;
+                const cipher = encryptData(payload, filePassword());
+                const res = await createTextFile(choice.name, cipher, state.folders.entries, meta);
+                await writeThroughUpsert(res.id, choice.name, meta, cipher);
+                return res;
+            });
+            entries.push({
+                id: created.id,
+                name: choice.name,
+                meta,
+                modifiedTime: new Date().toISOString(),
+            });
+            if (!choice.sensitive) {
+                notePlainTextCache.set(created.id, htmlToPlainText(frag.html));
+                if (state.ramNoteTexts) state.ramNoteTexts.set(created.id, frag.html);
+            }
+        }
+
+        sortEntries();
+        rebuildSelect(current ? current.name : shownSelection);
+
+        if (choice.removeOriginal && editor && frag.range) {
+            try {
+                editor.focus();
+                const sel = window.getSelection();
+                if (sel) {
+                    sel.removeAllRanges();
+                    sel.addRange(frag.range);
+                }
+                const deletedByCmd = document.execCommand && document.execCommand("delete", false);
+                if (!deletedByCmd && !frag.range.collapsed) {
+                    frag.range.deleteContents();
+                }
+            } catch (_) {
+                try { frag.range.deleteContents(); } catch (__) {}
+            }
+            markDirty();
+            refreshNoteToc();
+        }
+
+        await flashStatus(`Split into "${choice.name}"`, 1500);
+    } catch (err) {
+        console.error(err);
+        await showAlert("Could not create the split note.", "Error");
+    }
+}
+
+// --- Wave 6 (#22 & #27): Selective Pin Cache Sync, Sort Order & Bulk Actions -
+async function syncOfflineCacheForPinChanges(changedIds) {
+    if (
+        state.mode !== "online" ||
+        !state.trustedDevice ||
+        !isLocalVaultSupported() ||
+        resolveOfflineCacheScope(state.settingsJson) !== "pinned"
+    ) {
+        return;
+    }
+    const fp = filePassword();
+    if (!fp) return;
+    const acctKey = state.activeAccountKey;
+    const ids = Array.from(new Set((Array.isArray(changedIds) ? changedIds : []).filter(Boolean)));
+
+    for (const id of ids) {
+        const entry = entries.find((e) => e.id === id);
+        if (!entry) continue;
+        try {
+            if (isNoteInOfflineScope(id, state.settingsJson)) {
+                const cipher = await downloadText(id);
+                await writeThroughUpsert(entry.id, entry.name, entry.meta, cipher);
+            } else {
+                // Evict newly unpinned blob and mark as scope_excluded in the local manifest.
+                await cacheUpsertedNote({
+                    accountKey: acctKey,
+                    filePassword: fp,
+                    entry: {
+                        id: entry.id,
+                        name: entry.name,
+                        appProperties: entry.meta,
+                        modifiedTime: entry.modifiedTime || new Date().toISOString(),
+                        size: entry.size ?? 0,
+                    },
+                    cipher: "",
+                    settingsJson: state.settingsJson,
+                });
+            }
+        } catch (err) {
+            console.error("Failed to sync selective offline cache on pin change", err);
+        }
+    }
+}
+
+async function onChangeSortOrder(newOrder) {
+    const normalized =
+        typeof newOrder === "string" && VALID_NOTE_SORT_ORDERS.includes(newOrder.trim().toLowerCase())
+            ? newOrder.trim().toLowerCase()
+            : DEFAULT_NOTE_SORT_ORDER;
+    currentSortOrder = normalized;
+
+    const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
+    if (normalized === DEFAULT_NOTE_SORT_ORDER) {
+        delete nextSettings.note_sort_order;
+    } else {
+        nextSettings.note_sort_order = normalized;
+    }
+    state.settingsJson = nextSettings;
+
+    const sortSel = document.getElementById("sidebar-sort-select");
+    if (sortSel && sortSel.value !== normalized) sortSel.value = normalized;
+
+    sortEntries();
+    rebuildSelect(current ? current.name : shownSelection);
+
+    if (state.mode === "online") {
+        try {
+            await persistSettingsJson(nextSettings, { silent: true });
+        } catch (err) {
+            console.error("Failed to persist note sort order", err);
+        }
+    }
+}
+
+function setSidebarBulkMode(enabled) {
+    sidebarBulkMode = Boolean(enabled);
+    sidebarSelectedIds.clear();
+
+    const toggleBtn = document.getElementById("btn-sidebar-bulk");
+    if (toggleBtn) {
+        toggleBtn.setAttribute("aria-pressed", String(sidebarBulkMode));
+        toggleBtn.classList.toggle("is-active", sidebarBulkMode);
+        toggleBtn.textContent = sidebarBulkMode ? "Done" : "Select";
+    }
+
+    const bar = document.getElementById("sidebar-bulk-bar");
+    if (bar) {
+        bar.textContent = "";
+        if (!sidebarBulkMode) {
+            bar.hidden = true;
+        } else {
+            const countSpan = document.createElement("span");
+            countSpan.className = "bulk-count";
+            countSpan.textContent = "0 selected";
+
+            const btns = document.createElement("div");
+            btns.className = "bulk-action-btns";
+
+            const pinBtn = document.createElement("button");
+            pinBtn.id = "btn-bulk-pin";
+            pinBtn.type = "button";
+            pinBtn.className = "btn btn-secondary btn-xs";
+            pinBtn.textContent = "Pin";
+            pinBtn.addEventListener("click", () =>
+                executeBulkAction("pin", Array.from(sidebarSelectedIds))
+            );
+
+            const tagBtn = document.createElement("button");
+            tagBtn.id = "btn-bulk-tag";
+            tagBtn.type = "button";
+            tagBtn.className = "btn btn-secondary btn-xs";
+            tagBtn.textContent = "Tag";
+            tagBtn.addEventListener("click", () =>
+                executeBulkAction("tag", Array.from(sidebarSelectedIds))
+            );
+
+            const trashBtn = document.createElement("button");
+            trashBtn.id = "btn-bulk-trash";
+            trashBtn.type = "button";
+            trashBtn.className = "btn btn-danger btn-xs";
+            trashBtn.textContent = "Trash";
+            trashBtn.addEventListener("click", () =>
+                executeBulkAction("trash", Array.from(sidebarSelectedIds))
+            );
+
+            const cancelBtn = document.createElement("button");
+            cancelBtn.id = "btn-bulk-cancel";
+            cancelBtn.type = "button";
+            cancelBtn.className = "btn btn-tonal btn-xs";
+            cancelBtn.textContent = "Cancel";
+            cancelBtn.addEventListener("click", () => setSidebarBulkMode(false));
+
+            btns.append(pinBtn, tagBtn, trashBtn, cancelBtn);
+            bar.append(countSpan, btns);
+            bar.hidden = false;
+        }
+    }
+
+    renderSidebar();
+}
+
+function updateSidebarBulkBarUi() {
+    const bar = document.getElementById("sidebar-bulk-bar");
+    if (!bar || !sidebarBulkMode) return;
+    const count = sidebarSelectedIds.size;
+    const countEl = bar.querySelector(".bulk-count");
+    if (countEl) countEl.textContent = `${count} selected`;
+
+    const pinBtn = bar.querySelector("#btn-bulk-pin");
+    const tagBtn = bar.querySelector("#btn-bulk-tag");
+    const trashBtn = bar.querySelector("#btn-bulk-trash");
+
+    const pinned = getPinnedIds();
+    const allPinned = count > 0 && Array.from(sidebarSelectedIds).every((id) => pinned.has(id));
+    if (pinBtn) {
+        pinBtn.textContent = allPinned ? "Unpin" : "Pin";
+        pinBtn.disabled = count === 0 || sidebarBulkBusy;
+    }
+    if (tagBtn) tagBtn.disabled = count === 0 || sidebarBulkBusy;
+    if (trashBtn) trashBtn.disabled = count === 0 || sidebarBulkBusy;
+}
+
+async function executeBulkAction(action, selectedIds) {
+    const ids = Array.from(new Set((Array.isArray(selectedIds) ? selectedIds : []).filter(Boolean)));
+    if (ids.length === 0) return { ok: false };
+
+    if (state.mode === "offline") {
+        await showAlert("Connect & Sync to use bulk actions.", "Offline mode");
+        return { ok: false };
+    }
+    if (sidebarBulkBusy) return { ok: false };
+
+    sidebarBulkBusy = true;
+    updateSidebarBulkBarUi();
+    try {
+        if (action === "pin") {
+            const pinned = getPinnedIds();
+            const allPinned = ids.every((id) => pinned.has(id));
+            if (allPinned) {
+                for (const id of ids) pinned.delete(id);
+            } else {
+                for (const id of ids) pinned.add(id);
+            }
+            await persistSettingsJson({
+                ...(state.settingsJson || DEFAULT_SETTINGS),
+                pinned_ids: Array.from(pinned),
+            });
+            if (resolveOfflineCacheScope(state.settingsJson) === "pinned" && state.trustedDevice) {
+                await syncOfflineCacheForPinChanges(ids);
+            }
+            sortEntries();
+            rebuildSelect(current ? current.name : shownSelection);
+            await flashStatus(
+                allPinned
+                    ? `Unpinned ${ids.length} note${ids.length === 1 ? "" : "s"}`
+                    : `Pinned ${ids.length} note${ids.length === 1 ? "" : "s"}`,
+                1300
+            );
+            return { ok: true };
+        }
+
+        if (action === "tag") {
+            const rawTag = await showPrompt(
+                `Add tag to ${ids.length} selected note${ids.length === 1 ? "" : "s"} (max 24 chars):`,
+                { title: "Bulk Tag", okLabel: "Add Tag" }
+            );
+            if (rawTag === null) return { ok: false };
+            const tag = String(rawTag).trim();
+            if (!tag || tag.length > 24) {
+                await showAlert("Enter a valid tag between 1 and 24 characters.", "Invalid tag");
+                return { ok: false };
+            }
+
+            const tagsMap = getNoteTagsMap();
+            const nextTagsObj = {};
+            for (const [id, list] of tagsMap.entries()) nextTagsObj[id] = list.slice();
+            for (const id of ids) {
+                const existing = nextTagsObj[id] || [];
+                if (existing.some((t) => t.toLowerCase() === tag.toLowerCase())) continue;
+                if (existing.length >= 10) continue;
+                nextTagsObj[id] = [...existing, tag];
+            }
+            await persistSettingsJson({
+                ...(state.settingsJson || DEFAULT_SETTINGS),
+                note_tags: nextTagsObj,
+            });
+            renderSidebar();
+            await flashStatus(
+                `Tagged ${ids.length} note${ids.length === 1 ? "" : "s"} with "${tag}"`,
+                1300
+            );
+            return { ok: true };
+        }
+
+        if (action === "trash") {
+            const trashDays = resolveTrashDays(state.settingsJson);
+            const targetEntries = ids
+                .map((id) => entries.find((e) => e.id === id))
+                .filter(Boolean);
+            if (targetEntries.length === 0) return { ok: false };
+
+            const n = targetEntries.length;
+            const confirmMsg = trashDays > 0
+                ? `Move ${n} note${n === 1 ? "" : "s"} to Trash? You can restore them from Menu \u2192 Trash within ${trashDays} day${trashDays === 1 ? "" : "s"}.`
+                : `Permanently delete ${n} note${n === 1 ? "" : "s"}? This cannot be undone.`;
+            const confirmed = await showConfirm(confirmMsg, trashDays > 0 ? "Move to Trash" : "Confirm delete");
+            if (!confirmed) return { ok: false };
+
+            const succeeded = [];
+            let failedCount = 0;
+            await withStatus(trashDays > 0 ? "Moving to Trash..." : "Deleting...", async () => {
+                let trashFolderId = null;
+                if (trashDays > 0) {
+                    trashFolderId = state.trashFolderId || (state.trashFolderId = await ensureTrashFolder(state.folders.manager));
+                }
+                for (const entry of targetEntries) {
+                    try {
+                        if (trashDays > 0) {
+                            await moveFile(entry.id, trashFolderId, state.folders.entries);
+                        } else {
+                            await deleteFile(entry.id);
+                        }
+                        if (state.trustedDevice) {
+                            await cacheDeletedNote({
+                                accountKey: state.activeAccountKey,
+                                filePassword: filePassword(),
+                                id: entry.id,
+                            }).catch(() => {});
+                        }
+                        await purgeNoteDraft(entry.id);
+                        notePlainTextCache.delete(entry.id);
+                        if (state.ramNoteTexts) state.ramNoteTexts.delete(entry.id);
+                        succeeded.push(entry);
+                    } catch (err) {
+                        console.error(`Bulk trash/delete failed for ${entry.name}`, err);
+                        failedCount++;
+                    }
+                }
+            });
+
+            if (succeeded.length === 0) {
+                await showAlert(
+                    trashDays > 0 ? "Could not move the selected notes to Trash." : "Could not delete the selected notes.",
+                    "Error"
+                );
+                return { ok: false };
+            }
+
+            const removedSet = new Set(succeeded.map((e) => e.id));
+            entries = entries.filter((e) => !removedSet.has(e.id));
+            if (Array.isArray(state.recentNoteIds)) {
+                state.recentNoteIds = state.recentNoteIds.filter((id) => !removedSet.has(id));
+            }
+
+            const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
+            const nextPinned = Array.from(getPinnedIds()).filter((id) => !removedSet.has(id));
+            if (nextPinned.length > 0) nextSettings.pinned_ids = nextPinned;
+            else delete nextSettings.pinned_ids;
+
+            const nextTags = {};
+            for (const [id, list] of getNoteTagsMap().entries()) {
+                if (!removedSet.has(id)) nextTags[id] = list;
+            }
+            if (Object.keys(nextTags).length > 0) nextSettings.note_tags = nextTags;
+            else delete nextSettings.note_tags;
+
+            const prevExp = (state.settingsJson && state.settingsJson.note_expiries && typeof state.settingsJson.note_expiries === "object")
+                ? state.settingsJson.note_expiries
+                : null;
+            if (prevExp) {
+                const nextExp = {};
+                for (const [id, val] of Object.entries(prevExp)) {
+                    if (!removedSet.has(id)) nextExp[id] = val;
+                }
+                if (Object.keys(nextExp).length > 0) nextSettings.note_expiries = nextExp;
+                else delete nextSettings.note_expiries;
+            }
+
+            const prevSelected = Array.isArray(state.settingsJson && state.settingsJson.offline_selected_ids)
+                ? state.settingsJson.offline_selected_ids
+                : [];
+            if (prevSelected.length > 0) {
+                const pruned = prevSelected.filter((id) => !removedSet.has(id));
+                if (pruned.length > 0) nextSettings.offline_selected_ids = pruned;
+                else delete nextSettings.offline_selected_ids;
+            }
+
+            if (trashDays > 0) {
+                const prevTrash = (nextSettings.trashed_notes && typeof nextSettings.trashed_notes === "object" && !Array.isArray(nextSettings.trashed_notes))
+                    ? { ...nextSettings.trashed_notes }
+                    : {};
+                const deletedAt = new Date().toISOString();
+                for (const entry of succeeded) {
+                    prevTrash[entry.id] = {
+                        name: entry.name,
+                        deletedAt,
+                        sensitive: isMarkedSensitive(entry.meta),
+                    };
+                }
+                nextSettings.trashed_notes = prevTrash;
+            }
+
+            await persistSettingsJson(nextSettings).catch((err) => {
+                console.error("Failed to persist settings after bulk trash", err);
+            });
+
+            if (current && removedSet.has(current.id)) {
+                cancelDraftAutosave();
+                lastDraftedKey = null;
+                hideDraftRecoveryBanner();
+                current = null;
+                state.currentNoteId = null;
+                sensitiveHiddenAt = null;
+                savedContentHash = null;
+                savedContentHtml = null;
+                dirty = false;
+                disarmUnsavedGuards();
+                shownSelection = "";
+                showEditor("");
+                setEditMode(false);
+            }
+
+            if (sidebarBulkMode) setSidebarBulkMode(false);
+            sortEntries();
+            rebuildSelect(current ? current.name : "");
+            updateButtons();
+
+            if (failedCount > 0) {
+                await showAlert(
+                    `${trashDays > 0 ? "Moved" : "Deleted"} ${succeeded.length} note${succeeded.length === 1 ? "" : "s"}, but ${failedCount} failed.`,
+                    "Partially completed"
+                );
+            } else {
+                await flashStatus(
+                    trashDays > 0
+                        ? `Moved ${succeeded.length} note${succeeded.length === 1 ? "" : "s"} to Trash`
+                        : `Deleted ${succeeded.length} note${succeeded.length === 1 ? "" : "s"}`,
+                    1400
+                );
+            }
+            return { ok: true };
+        }
+
+        return { ok: false };
+    } catch (err) {
+        console.error(err);
+        await showAlert("Bulk action could not be completed.", "Error");
+        return { ok: false };
+    } finally {
+        sidebarBulkBusy = false;
+        updateSidebarBulkBarUi();
+    }
+}
+
 

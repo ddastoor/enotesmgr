@@ -559,7 +559,7 @@ console.log("4. Panic/Duress password verifier with real WASM & cross-purpose is
 // ============================================================================
 console.log("5. localVault.js IDB v3 -> v4 lossless upgrade & minimal mock safety");
 {
-    ok(V.DB_VERSION === 4, "DB_VERSION bumped to 4");
+    ok(V.DB_VERSION === 5, "DB_VERSION bumped to 5");
     ok(V.DEFAULT_MAX_FAILED_ATTEMPTS === 5, "localVault exports DEFAULT_MAX_FAILED_ATTEMPTS = 5");
     ok(V.MAX_FAILED_MASTER_ATTEMPTS === 5, "localVault exports MAX_FAILED_MASTER_ATTEMPTS = 5");
     ok(V.GLOBAL_LOCKOUT_SCOPE === "global_online", 'localVault exports GLOBAL_LOCKOUT_SCOPE = "global_online"');
@@ -671,7 +671,7 @@ console.log("5. localVault.js IDB v3 -> v4 lossless upgrade & minimal mock safet
         const outboxOps = await V.listOfflineOutboxOps(fp, "primary");
         const lockout = await V.getLockoutState("primary");
 
-        ok(mockV3.getVersion() === 4, "IDB version upgraded cleanly from 3 to 4");
+        ok(mockV3.getVersion() === 5, "IDB version upgraded cleanly from 3 to 5");
         ok(mockV3.stores.has("lockout_state"), "v3 -> v4 upgrade creates lockout_state object store");
         ok(
             meta?.accountEmail === "alice@example.com" &&

@@ -984,7 +984,7 @@ const isVaultEmpty = (d) =>
             staleCipher: v2StaleCipher,
         });
 
-        // Reload app offline -> real Chromium upgrades enotesmgr-vault from v2 to v4 losslessly!
+        // Reload app offline -> real Chromium upgrades enotesmgr-vault from v2 to v5 losslessly!
         drive.offline = true;
         drive.gisOffline = true;
         await page.reload();
@@ -1003,10 +1003,11 @@ const isVaultEmpty = (d) =>
             }
         });
         ok(
-            upgradeInfo.version === 4 &&
-            ["device_key", "device_meta", "lockout_state", "offline_outbox", "vault_entries", "vault_manifest", "vault_prefs", "webauthn_keys"]
+            upgradeInfo.version === 5 &&
+            upgradeInfo.stores.length === 9 &&
+            ["device_key", "device_meta", "edit_drafts", "lockout_state", "offline_outbox", "vault_entries", "vault_manifest", "vault_prefs", "webauthn_keys"]
                 .every((s) => upgradeInfo.stores.includes(s)),
-            `real Chromium upgraded IndexedDB v2 -> v4 losslessly with all 8 stores (v=${upgradeInfo.version})`
+            `real Chromium upgraded IndexedDB v2 -> v5 losslessly with all 9 stores (v=${upgradeInfo.version})`
         );
 
         // Unlock upgraded v2 vault offline & verify untagged v2 entry decrypts cleanly
@@ -1017,7 +1018,7 @@ const isVaultEmpty = (d) =>
         await status();
         ok(
             (await page.textContent("#editor")).includes("V2 preserved body 1234"),
-            "v2 -> v4 upgraded vault unlocks offline and decrypts untagged v2 entry cleanly"
+            "v2 -> v5 upgraded vault unlocks offline and decrypts untagged v2 entry cleanly"
         );
 
         // Guard IDBObjectStore.prototype.getAll on vault_entries so ANY regression throws immediately!

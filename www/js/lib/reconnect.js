@@ -1,0 +1,676 @@
+// Shared Offline-to-Online Reconnect helper for eNotesMgr (used by main.js and settings.js).
+//
+// Consolidates every fail-closed security check from offline mode before upgrading
+// an offline session to online Google Drive access:
+//   1. Session & background-lock timer suspension during Google OAuth
+//   2. Account-hinted OAuth token acquisition & strict case-insensitive email match
+//   3. Non-destructive Drive folder discovery (double-checked before treating as wiped)
+//   4. Remote config.json & settings.json verification:
+//      - file_password key rotation detection (via settings.json & remoteConfig)
+//      - device_epoch remote revocation check (isDeviceEpochRevoked)
+//      - master password re-verification on remote config.json change
+//      - live TOTP 2FA verification (up to 5 attempts) when enabled/changed remotely
+//   5. Optional pre-sync offline outbox flush hook (with conflict resolution)
+//   6. Full vault sync via syncVaultFromDrive with safe zero-secret error reporting
+
+import {
+    logout,
+    applyTheme,
+    applyNoteFontSize,
+    suspendSessionTimer,
+    resumeSessionTimer,
+} from "../app.js";
+import {
+    state,
+    filePassword,
+    CONFIG_FILE_NAME,
+    SETTINGS_FILE_NAME,
+    MAX_FAILED_TOTP_ATTEMPTS,
+} from "../state.js";
+import {
+    getUserInfo,
+    findChild,
+    findChildren,
+    listChildren,
+    listChildrenForSync,
+    downloadText,
+} from "../drive.js";
+import { DRIVE_ROOT_PARENT } from "./driveConfig.js";
+import { requestAccessTokenWithHint } from "./google.js";
+import { decryptData } from "../crypto/crypto.js";
+import {
+    showStatus,
+    withStatus,
+    showAlert,
+    showPasswordPrompt,
+    showTotpPrompt,
+} from "./dialogs.js";
+import {
+    getTrustedDeviceMeta,
+    forgetDevice,
+    syncVaultFromDrive,
+    formatSafeSyncError,
+    isDeviceEpochRevoked,
+    recordFailedTotpAttempt,
+    resetFailedTotpAttempts,
+    countOfflineOutboxOps,
+} from "./localVault.js";
+import { verifyTotp } from "./totp.js";
+
+const MANAGER_FOLDER = "eNotes Manager";
+const SUBFOLDERS = Object.freeze({
+    entries: "Entries",
+    config: "Config",
+    recovery: "Recovery",
+});
+const RECHECK_DELAY_MS = 1200;
+
+let reconnecting = false;
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Return true while an offline-to-online reconnect sequence is currently active.
+ * @returns {boolean}
+ */
+export function isReconnecting() {
+    return reconnecting;
+}
+
+/**
+ * Build a user-facing, zero-secret partial-sync warning message when some notes
+ * could not be downloaded during offline vault sync.
+ *
+ * @param {object|null|undefined} syncResult
+ * @returns {string}
+ */
+export function formatPartialSyncWarning(syncResult) {
+    const failed = syncResult && typeof syncResult.partialFailures === "number"
+        ? syncResult.partialFailures
+        : 0;
+    const syncedCount = syncResult && typeof syncResult.syncedCount === "number"
+        ? syncResult.syncedCount
+        : 0;
+    const total =
+        syncResult && syncResult.manifest && Array.isArray(syncResult.manifest.entries)
+            ? syncResult.manifest.entries.length
+            : syncedCount + failed;
+    const noteWord = failed === 1 ? "note" : "notes";
+    const reason =
+        (syncResult && typeof syncResult.lastFailureReason === "string" && syncResult.lastFailureReason) ||
+        "network connection interrupted";
+    return (
+        `Synced ${syncedCount}/${total} notes offline \u2014 ${failed} ${noteWord} could not be downloaded ` +
+        `right now (${reason}). Retry Sync Now in Settings to fetch the remaining ${noteWord}.`
+    );
+}
+
+async function findAllConfirmed(parentId, name, folderOnly = false) {
+    const found = await findChildren(parentId, name, folderOnly);
+    if (found.length) return found;
+    await pause(RECHECK_DELAY_MS);
+    return findChildren(parentId, name, folderOnly);
+}
+
+async function pickFullestFolder(folders) {
+    let best = folders[0];
+    let bestCount = -1;
+    for (const f of folders) {
+        const count = (await listChildren(f.id)).length;
+        if (count > bestCount) {
+            best = f;
+            bestCount = count;
+        }
+    }
+    return best;
+}
+
+async function pickManagerWithData(managers) {
+    let best = managers[0];
+    let bestScore = -1;
+    for (const m of managers) {
+        let score = 0;
+        const config = (await findChildren(m.id, SUBFOLDERS.config, true))[0];
+        if (config && (await findChildren(config.id, CONFIG_FILE_NAME)).length) score += 1e6;
+        const entries = (await findChildren(m.id, SUBFOLDERS.entries, true))[0];
+        if (entries) score += (await listChildren(entries.id)).length;
+        if (score > bestScore) {
+            best = m;
+            bestScore = score;
+        }
+    }
+    return best;
+}
+
+/**
+ * Non-destructively locate the existing "eNotes Manager" Drive folder hierarchy
+ * without creating any folders. Double-checks empty results after a short pause
+ * so momentary Drive hiccups are never mistaken for a remote vault wipe.
+ *
+ * Returns `{ manager, entries, config, recovery }` or `null` if the vault tree
+ * (or its required Config/Entries folders) does not exist on Google Drive.
+ *
+ * @returns {Promise<{ manager: string, entries: string, config: string, recovery: string|null } | null>}
+ */
+export async function findFolders() {
+    const managers = await findAllConfirmed(DRIVE_ROOT_PARENT, MANAGER_FOLDER, true);
+    if (!managers || managers.length === 0) return null;
+
+    const manager =
+        managers.length === 1 ? managers[0].id : (await pickManagerWithData(managers)).id;
+
+    const configFound = await findAllConfirmed(manager, SUBFOLDERS.config, true);
+    if (!configFound || configFound.length === 0) return null;
+    const config =
+        configFound.length === 1 ? configFound[0].id : (await pickFullestFolder(configFound)).id;
+
+    const entriesFound = await findAllConfirmed(manager, SUBFOLDERS.entries, true);
+    if (!entriesFound || entriesFound.length === 0) return null;
+    const entries =
+        entriesFound.length === 1 ? entriesFound[0].id : (await pickFullestFolder(entriesFound)).id;
+
+    const recoveryFound = await findChildren(manager, SUBFOLDERS.recovery, true);
+    let recovery = null;
+    if (recoveryFound && recoveryFound.length === 1) {
+        recovery = recoveryFound[0].id;
+    } else if (recoveryFound && recoveryFound.length > 1) {
+        recovery = (await pickFullestFolder(recoveryFound)).id;
+    }
+
+    return { manager, entries, config, recovery };
+}
+
+async function defaultVerifyRemoteTotp({ totp, accountKey, maxAttempts = MAX_FAILED_TOTP_ATTEMPTS }) {
+    const secret = totp && totp.secret;
+    const totpPeriod =
+        typeof totp?.period === "number" && totp.period > 0 ? totp.period : 30;
+    const totpDigits =
+        Number.isInteger(totp?.digits) && totp.digits >= 1 && totp.digits <= 10
+            ? totp.digits
+            : 6;
+    const totpAlgorithm =
+        typeof totp?.algorithm === "string" && totp.algorithm ? totp.algorithm : undefined;
+
+    let lockedOut = false;
+    let localAttempts = 0;
+
+    const ok = await showTotpPrompt({
+        title: "Two-Factor Authentication",
+        message: `Enter the ${totpDigits}-digit code from your authenticator app to connect and sync.`,
+        okLabel: "Verify",
+        onVerify: async (code) => {
+            const valid = await verifyTotp(secret, code, {
+                period: totpPeriod,
+                digits: totpDigits,
+                ...(totpAlgorithm ? { algorithm: totpAlgorithm } : {}),
+            });
+            if (valid) {
+                await resetFailedTotpAttempts(accountKey).catch(() => {});
+                return { ok: true };
+            }
+            localAttempts++;
+            const res = await recordFailedTotpAttempt(accountKey).catch(() => ({
+                attempts: localAttempts,
+                lockedOut: localAttempts >= maxAttempts,
+            }));
+            const effectiveAttempts = Math.max(localAttempts, Number(res?.attempts) || 0);
+            if (res?.lockedOut || effectiveAttempts >= maxAttempts) {
+                lockedOut = true;
+                return { abort: true };
+            }
+            const remaining = Math.max(0, maxAttempts - effectiveAttempts);
+            return {
+                error:
+                    remaining > 0
+                        ? `Invalid code. ${remaining} attempt(s) remaining.`
+                        : "Invalid code.",
+            };
+        },
+    });
+
+    return { ok: ok === true, lockedOut };
+}
+
+/**
+ * Upgrade an active offline session to online Google Drive mode while running
+ * the complete suite of fail-closed security verifications.
+ *
+ * @param {object} [options]
+ * @param {string} [options.accountKey]
+ * @param {string} [options.expectedEmail]
+ * @param {(ctx: { accountKey: string, filePassword: string, folders: object, settingsJson: object|null }) => Promise<any>} [options.onFlushOutbox]
+ * @param {(err: unknown) => void} [options.onOutboxError]
+ * @param {(progress: { done: number, total: number }) => void} [options.onProgress]
+ * @param {(ctx: { totp: object, driveSettings: object, accountKey: string, maxAttempts: number }) => Promise<boolean | { ok: boolean, lockedOut?: boolean }>} [options.verifyRemoteTotpFn]
+ * @param {() => Promise<{ manager: string, entries: string, config: string, recovery: string|null } | null>} [options.findFoldersFn]
+ * @param {boolean} [options.suppressPartialAlert=false]
+ * @param {(syncResult: object, message: string) => Promise<void>} [options.onPartialFailure]
+ * @param {boolean} [options.applyUi=true]
+ * @returns {Promise<
+ *   | { ok: true, syncResult: object, entries: Array<object>, flushResult: any, settingsJson: object|null, configCipher: string, settingsCipher: string|null }
+ *   | { ok: false, reason: string, loggedOut?: boolean }
+ * >}
+ */
+export async function reconnectOfflineSession(options = {}) {
+    if (state.mode !== "offline") {
+        return { ok: false, reason: "not_offline" };
+    }
+    if (reconnecting) {
+        return { ok: false, reason: "already_connecting" };
+    }
+
+    reconnecting = true;
+    const acctKey = options.accountKey || state.activeAccountKey;
+    const expectedEmail =
+        typeof options.expectedEmail === "string"
+            ? options.expectedEmail
+            : state.userEmail || "";
+    const findFoldersFn =
+        typeof options.findFoldersFn === "function" ? options.findFoldersFn : findFolders;
+    const verifyRemoteTotpFn =
+        typeof options.verifyRemoteTotpFn === "function"
+            ? options.verifyRemoteTotpFn
+            : defaultVerifyRemoteTotp;
+    const prevFolders = state.folders ? { ...state.folders } : {
+        manager: null,
+        entries: null,
+        config: null,
+        recovery: null,
+    };
+
+    try {
+        // 1. Obtain Google OAuth token while suspending inactivity & background-lock timers.
+        let token;
+        try {
+            suspendSessionTimer();
+            try {
+                token = await requestAccessTokenWithHint(expectedEmail);
+            } finally {
+                resumeSessionTimer();
+            }
+        } catch (err) {
+            console.error(err);
+            await showAlert(
+                "Google sign-in was cancelled or failed. Staying in offline mode.",
+                "Sign-in failed"
+            );
+            return { ok: false, reason: "oauth_failed" };
+        }
+        if (!token) {
+            await showAlert(
+                "Google sign-in was cancelled or failed. Staying in offline mode.",
+                "Sign-in failed"
+            );
+            return { ok: false, reason: "oauth_cancelled" };
+        }
+
+        // 2. Temporarily set accessToken to verify the signed-in Google account matches.
+        state.accessToken = token;
+        let userInfo;
+        try {
+            userInfo = await withStatus("Connecting to Google Drive...", () => getUserInfo());
+        } catch (err) {
+            console.error(err);
+            state.accessToken = null;
+            await showAlert(
+                "Could not reach Google Drive. Staying in offline mode.",
+                "Connection failed"
+            );
+            return { ok: false, reason: "connection_failed" };
+        }
+
+        const signedInEmail = (userInfo && userInfo.emailAddress) || "";
+        if (
+            !signedInEmail ||
+            !expectedEmail ||
+            signedInEmail.toLowerCase() !== expectedEmail.toLowerCase()
+        ) {
+            state.accessToken = null;
+            await showAlert(
+                `Signed-in Google account (${signedInEmail || "unknown"}) does not match the offline vault account (${expectedEmail}). Staying in offline mode.`,
+                "Account mismatch"
+            );
+            return { ok: false, reason: "account_mismatch" };
+        }
+        if (userInfo.displayName) {
+            state.fullName = userInfo.displayName;
+            if (typeof document !== "undefined") {
+                const fnEl = document.getElementById("fullname");
+                if (fnEl) fnEl.textContent = state.fullName;
+            }
+        }
+
+        // 3. Discover Drive folders non-destructively — if account was wiped remotely, wipe local cache and log out.
+        let folders;
+        try {
+            folders = await withStatus("Connecting to Google Drive...", () => findFoldersFn());
+        } catch (err) {
+            console.error(err);
+            state.accessToken = null;
+            await showAlert(
+                "Could not access your Google Drive folders. Staying in offline mode.",
+                "Connection failed"
+            );
+            return { ok: false, reason: "folders_failed" };
+        }
+
+        if (!folders || !folders.config || !folders.entries) {
+            state.accessToken = null;
+            await forgetDevice(acctKey).catch(() => {});
+            await showAlert(
+                "Your eNotesMgr vault was not found on Google Drive. This device's offline cache has been cleared \u2014 please sign in again.",
+                "Vault not found"
+            );
+            logout({ forceLogin: true });
+            return { ok: false, reason: "vault_not_found", loggedOut: true };
+        }
+
+        state.folders = {
+            manager: folders.manager ?? null,
+            entries: folders.entries,
+            config: folders.config,
+            recovery: folders.recovery ?? null,
+        };
+
+        // 4. Fetch Drive Config/config.json and Config/settings.json before granting online access.
+        let meta;
+        let configFiles;
+        let driveConfigCipher = null;
+        let driveSettingsCipher = null;
+        try {
+            meta = await getTrustedDeviceMeta(acctKey);
+            await withStatus("Verifying vault...", async () => {
+                configFiles = await findChildren(state.folders.config, CONFIG_FILE_NAME);
+                const settingsFile = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+                if (configFiles.length === 1) {
+                    driveConfigCipher = await downloadText(configFiles[0].id);
+                } else if (configFiles.length > 1) {
+                    const ciphers = await Promise.all(configFiles.map((f) => downloadText(f.id)));
+                    driveConfigCipher =
+                        (meta && meta.configCipher && ciphers.find((c) => c === meta.configCipher)) ||
+                        ciphers[0];
+                }
+                if (settingsFile) {
+                    driveSettingsCipher = await downloadText(settingsFile.id);
+                }
+            });
+        } catch (err) {
+            console.error(err);
+            state.accessToken = null;
+            state.folders = prevFolders;
+            await showAlert(
+                "Could not verify your Google Drive vault. Staying in offline mode.",
+                "Verification failed"
+            );
+            return { ok: false, reason: "verification_failed" };
+        }
+
+        if (!configFiles || configFiles.length === 0 || !driveConfigCipher) {
+            state.accessToken = null;
+            await forgetDevice(acctKey).catch(() => {});
+            await showAlert(
+                "Your eNotesMgr configuration file was not found on Google Drive. This device's offline cache has been cleared \u2014 please sign in again.",
+                "Vault not found"
+            );
+            logout({ forceLogin: true });
+            return { ok: false, reason: "config_not_found", loggedOut: true };
+        }
+
+        const currentFp = filePassword();
+
+        // 5a. Fail-closed on Drive settings.json decryption: if it exists and fails to
+        // decrypt with the current file_password, the vault key was rotated remotely.
+        let driveSettings = null;
+        if (driveSettingsCipher !== null) {
+            try {
+                driveSettings = JSON.parse(decryptData(driveSettingsCipher, currentFp));
+            } catch (_) {
+                state.accessToken = null;
+                await forgetDevice(acctKey).catch(() => {});
+                await showAlert(
+                    "Your vault encryption key changed on Google Drive. Please sign in again.",
+                    "Encryption key changed"
+                );
+                logout({ forceLogin: true });
+                return { ok: false, reason: "key_rotated", loggedOut: true };
+            }
+        }
+
+        // 5b. Remote device-epoch revocation check (both via isDeviceEpochRevoked & local meta).
+        const epochRevoked = await isDeviceEpochRevoked(driveSettings, acctKey).catch(() => false);
+        const driveEpoch =
+            typeof driveSettings?.device_epoch === "number" ? driveSettings.device_epoch : 0;
+        const localEpoch =
+            meta && typeof meta.deviceEpoch === "number" ? meta.deviceEpoch : 0;
+        if (epochRevoked || driveEpoch > localEpoch) {
+            state.accessToken = null;
+            await forgetDevice(acctKey).catch(() => {});
+            await showAlert(
+                "This device was revoked from another session. Offline data on this device has been cleared.",
+                "Device revoked"
+            );
+            logout({ forceLogin: true });
+            return { ok: false, reason: "device_revoked", loggedOut: true };
+        }
+
+        // 5c. If Drive's config.json changed remotely (or local configCipher is absent),
+        // require the current master password and verify file_password did not rotate.
+        if (!meta || !meta.configCipher || driveConfigCipher !== meta.configCipher) {
+            let verified = false;
+            let promptError = "";
+            while (!verified) {
+                const enteredMaster = await showPasswordPrompt(
+                    "Your master password or vault configuration changed on Google Drive. Enter your current master password to connect and sync:",
+                    {
+                        title: "Verify Master Password",
+                        okLabel: "Verify",
+                        error: promptError,
+                    }
+                );
+                if (enteredMaster === null) {
+                    state.accessToken = null;
+                    state.folders = prevFolders;
+                    return { ok: false, reason: "master_password_cancelled" };
+                }
+                let remoteConfig = null;
+                try {
+                    remoteConfig = await withStatus("Verifying...", async () =>
+                        JSON.parse(decryptData(driveConfigCipher, enteredMaster))
+                    );
+                } catch (_) {
+                    remoteConfig = null;
+                }
+                if (
+                    !remoteConfig ||
+                    typeof remoteConfig.file_password !== "string" ||
+                    !remoteConfig.file_password
+                ) {
+                    promptError = "Incorrect master password. Please try again.";
+                    continue;
+                }
+                if (remoteConfig.file_password !== currentFp) {
+                    state.accessToken = null;
+                    await forgetDevice(acctKey).catch(() => {});
+                    await showAlert(
+                        "Your vault encryption key changed on Google Drive. Please sign in again.",
+                        "Encryption key changed"
+                    );
+                    logout({ forceLogin: true });
+                    return { ok: false, reason: "key_rotated", loggedOut: true };
+                }
+                verified = true;
+            }
+        }
+
+        // 5d. If 2FA is enabled on Drive and either wasn't verified in this session or its
+        // secret changed remotely, require a live TOTP code before going online.
+        const driveTotpEnabled = Boolean(
+            driveSettings && driveSettings.totp && driveSettings.totp.enabled
+        );
+        const driveTotpSecret = driveSettings && driveSettings.totp && driveSettings.totp.secret;
+        const localTotpSecret =
+            state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.secret;
+        if (driveTotpEnabled && (!state.totpVerified || driveTotpSecret !== localTotpSecret)) {
+            if (!driveTotpSecret) {
+                state.accessToken = null;
+                state.folders = prevFolders;
+                await showAlert(
+                    "Two-factor authentication configuration on Google Drive is invalid. Staying in offline mode.",
+                    "Two-Factor Authentication"
+                );
+                return { ok: false, reason: "totp_invalid_config" };
+            }
+
+            const rawRes = await verifyRemoteTotpFn({
+                totp: driveSettings.totp,
+                driveSettings,
+                accountKey: acctKey,
+                maxAttempts: MAX_FAILED_TOTP_ATTEMPTS,
+            });
+            const totpOk =
+                typeof rawRes === "boolean" ? rawRes : Boolean(rawRes && rawRes.ok === true);
+            const totpLockedOut = Boolean(rawRes && typeof rawRes === "object" && rawRes.lockedOut);
+
+            if (!totpOk) {
+                state.accessToken = null;
+                state.folders = prevFolders;
+                if (totpLockedOut) {
+                    await showAlert(
+                        "Too many invalid authenticator codes. Please sign in again later.",
+                        "Two-Factor Authentication"
+                    );
+                    logout({ forceLogin: true });
+                    return { ok: false, reason: "totp_locked_out", loggedOut: true };
+                }
+                return { ok: false, reason: "totp_cancelled" };
+            }
+            state.totpVerified = true;
+        }
+
+        // 6. Optional pre-sync offline outbox flush hook (runs BEFORE pulling fresh state from Drive).
+        const effectiveSettings = driveSettings || state.settingsJson;
+        let flushResult = null;
+        if (typeof options.onFlushOutbox === "function") {
+            try {
+                flushResult = await options.onFlushOutbox({
+                    accountKey: acctKey,
+                    filePassword: currentFp,
+                    folders: state.folders,
+                    settingsJson: effectiveSettings,
+                });
+            } catch (flushErr) {
+                console.error("Offline outbox flush failed", flushErr);
+                state.accessToken = null;
+                state.folders = prevFolders;
+                state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(
+                    () => state.pendingOutboxCount
+                );
+                if (typeof options.onOutboxError === "function") {
+                    try {
+                        options.onOutboxError(flushErr);
+                    } catch (_) {}
+                }
+                const safeReason = formatSafeSyncError(flushErr);
+                await showAlert(
+                    `Could not upload your pending offline edits (${safeReason}). Staying in offline mode.`,
+                    "Sync failed"
+                );
+                return { ok: false, reason: "outbox_flush_failed" };
+            }
+        }
+
+        // 7. Sync vault from Drive with progress and zero-secret error handling.
+        let remoteEntries = null;
+        let syncResult = null;
+        try {
+            await withStatus("Syncing with Google Drive...", async () => {
+                try {
+                    remoteEntries = await listChildrenForSync(state.folders.entries);
+                } catch (listErr) {
+                    if (listErr && typeof listErr === "object" && !listErr.syncStep) {
+                        listErr.syncStep = "listEntries";
+                    }
+                    throw listErr;
+                }
+                syncResult = await syncVaultFromDrive({
+                    accountKey: acctKey,
+                    filePassword: currentFp,
+                    configCipher: driveConfigCipher,
+                    settingsCipher: driveSettingsCipher,
+                    settingsJson: effectiveSettings,
+                    accountEmail: expectedEmail || state.userEmail,
+                    username: state.username,
+                    fullName: state.fullName,
+                    entriesList: remoteEntries,
+                    downloadFn: (id) => downloadText(id),
+                    onProgress: (progress) => {
+                        if (typeof options.onProgress === "function") {
+                            options.onProgress(progress);
+                        } else if (progress && progress.total > 0) {
+                            showStatus(`Syncing offline vault (${progress.done}/${progress.total})...`);
+                        }
+                    },
+                    totpEnabled: Boolean(
+                        effectiveSettings && effectiveSettings.totp && effectiveSettings.totp.enabled
+                    ),
+                });
+            });
+        } catch (err) {
+            console.error(err);
+            state.accessToken = null;
+            state.folders = prevFolders;
+            const safeReason = formatSafeSyncError(err);
+            await showAlert(
+                `Could not sync with Google Drive (${safeReason}). Staying in offline mode.`,
+                "Sync failed"
+            );
+            return { ok: false, reason: "sync_failed" };
+        }
+
+        // 8. Commit online session state, apply updated theme/font, and report any partial sync failures.
+        state.mode = "online";
+        state.accessToken = token;
+        state.folders = {
+            manager: folders.manager ?? null,
+            entries: folders.entries,
+            config: folders.config,
+            recovery: folders.recovery ?? null,
+        };
+        state.trustedDevice = true;
+        state.activeAccountKey = acctKey;
+        state.settingsJson = effectiveSettings;
+        state.configCipher = driveConfigCipher;
+        state.settingsCipher = driveSettingsCipher;
+        state.offlineOutboxEnabled = Boolean(
+            effectiveSettings && effectiveSettings.offline_edit_outbox
+        );
+        state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
+        state.lastSyncAt = Date.now();
+
+        if (options.applyUi !== false && typeof document !== "undefined") {
+            applyTheme();
+            applyNoteFontSize();
+        }
+
+        if (syncResult && syncResult.partialFailures > 0) {
+            const warningMsg = formatPartialSyncWarning(syncResult);
+            if (typeof options.onPartialFailure === "function") {
+                await options.onPartialFailure(syncResult, warningMsg);
+            } else if (options.suppressPartialAlert !== true) {
+                await showAlert(warningMsg, "Offline sync partially complete");
+            }
+        }
+
+        return {
+            ok: true,
+            syncResult,
+            entries: remoteEntries || [],
+            flushResult,
+            settingsJson: effectiveSettings,
+            configCipher: driveConfigCipher,
+            settingsCipher: driveSettingsCipher,
+        };
+    } finally {
+        reconnecting = false;
+    }
+}
