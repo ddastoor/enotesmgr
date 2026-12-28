@@ -9,7 +9,7 @@
 // phase2-utils, phase3-wave1, phase3-wave2, phase3-wave3, phase3-wave4, phase3-wave5-lockout, app-core, features, framing, password-rules, recovery-lockout,
 // data-safety, cli-roundtrip, sensitive-notes, cli-matrix, media-parity, new-user, transfer, rotate, lifecycle,
 // google-signin, fonts, settings, readonly-edit, offline-trusted, totp-browser, phase2-security,
-// phase2-productivity, phase3-wave1-browser, phase3-wave2-browser, phase3-wave3-browser, phase3-wave4-browser, phase3-wave5-lockout-browser. The browser suites run against the app in
+// phase2-productivity, phase3-wave1-browser, phase3-wave2-browser, phase3-wave3-browser, phase3-wave4-browser, phase3-wave5-lockout-browser, real-world-stress. The browser suites run against the app in
 // ./www served by ./serve.py on a free local port, with Google sign-in stubbed and Google Drive faked in
 // memory - no real Google account is ever used.
 //
@@ -82,6 +82,7 @@ const BROWSER_SUITES = [
     { name: "phase3-wave3-browser", file: "phase3-wave3.test.cjs", desc: "Phase 3 Wave 3 UI: multi-account/multi-vault switcher, WebAuthn PRF passkey unlock & hardware 2FA, encrypted offline edit outbox with conflict diff resolution, full encrypted backup/restore & local CSV import" },
     { name: "phase3-wave4-browser", file: "phase3-wave4.test.cjs", desc: "Phase 3 Wave 4 UI: Web Share Target (SW POST -> #share, RAM-only single-read), Home Screen Shortcuts (#action=pwgen/new/search), #q=domain deep-link scrub & search, Settings Bookmarklet generator" },
     { name: "phase3-wave5-lockout-browser", file: "phase3-wave5-lockout.test.cjs", desc: "Phase 3 Wave 5 UI: persistent cooldowns, configurable 3/5/10 thresholds, account-wide Config/lockout.json Privacy-Safe Lockout Screen, Recovery Code & Local Override Key/.key recovery, new-device Override gate, Intrusion Alert Banner, Panic/Duress silent wipe" },
+    { name: "real-world-stress", desc: "Real-world stress, fault-injection, Wave 1-5 negative paths & narrow-mobile (360x700) UI sweep in real Chromium IDB" },
 ];
 
 // --- what to run --------------------------------------------------------------
@@ -122,7 +123,7 @@ const EXPECTED_SECONDS = {
     "cli-rotate [resume]": 43, "cli-rotate [settings-and-rest]": 27,
     "lifecycle [uploads-media-sensitive]": 112, "lifecycle [rich-sensitive]": 106, "lifecycle [uploads-media]": 85, "lifecycle [mixed]": 80,
     "lifecycle [uploads-files-sensitive]": 79, "lifecycle [rich]": 73, "lifecycle [uploads-files]": 65,
-    "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "phase2-security": 95, "phase2-productivity": 95, "phase3-wave3-browser": 95, "phase3-wave1-browser": 85, "phase3-wave2-browser": 85, "phase3-wave5-lockout-browser": 80, "rotate [uploads-files]": 79,
+    "real-world-stress": 120, "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "phase2-security": 95, "phase2-productivity": 95, "phase3-wave3-browser": 95, "phase3-wave1-browser": 85, "phase3-wave2-browser": 85, "phase3-wave5-lockout-browser": 80, "rotate [uploads-files]": 79,
     "cli-options [mixed:offline]": 79, "readonly-edit": 70, "cli-transfer [import-errors]": 69, "totp-browser": 65,
     "cli-options [sensitive:offline]": 64, "cli-options [mixed:sensitive]": 58, "sensitive-notes": 57,
     "cli-matrix": 55, "phase3-wave4-browser": 55, "cli-options [sensitive:sensitive]": 54, "transfer": 51, "cli-transfer [import]": 50,

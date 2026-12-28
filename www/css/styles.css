@@ -4329,5 +4329,18 @@ svg.privacy-curtain-icon {
     justify-content: center;
 }
 
-
-
+/* Narrow-mobile modal safeguard: prevent min-width vw rules from overflowing .modal-card padding on 360px viewports */
+@media (max-width: 600px) {
+    #vault-switcher-modal,
+    .vault-switcher-modal,
+    #outbox-conflict-modal,
+    .outbox-conflict-modal,
+    #csv-import-modal,
+    .csv-import-modal,
+    #share-target-modal,
+    .share-target-modal {
+        min-width: 0;
+        width: 100%;
+        max-width: 100%;
+    }
+}

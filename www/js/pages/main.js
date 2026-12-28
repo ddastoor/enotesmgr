@@ -2027,93 +2027,83 @@ async function onDelete() {
     }
 
     try {
-        if (trashDays > 0) {
-            await withStatus("Moving to Trash...", async () => {
+        await withStatus(trashDays > 0 ? "Moving to Trash..." : "Deleting...", async () => {
+            if (trashDays > 0) {
                 const trashId = state.trashFolderId || (state.trashFolderId = await ensureTrashFolder(state.folders.manager));
                 await moveFile(deletedId, trashId, state.folders.entries);
-                if (state.mode === "online" && state.trustedDevice) {
-                    state.lastSyncAt = Date.now();
-                    await cacheDeletedNote({
-                        accountKey: state.activeAccountKey,
-                        filePassword: filePassword(),
-                        id: deletedId,
-                    }).catch(() => {});
-                }
-            });
-        } else {
-            await withStatus("Deleting...", async () => {
+            } else {
                 await deleteFile(deletedId);
-                if (state.mode === "online" && state.trustedDevice) {
-                    state.lastSyncAt = Date.now();
-                    await cacheDeletedNote({
-                        accountKey: state.activeAccountKey,
-                        filePassword: filePassword(),
-                        id: deletedId,
-                    }).catch(() => {});
+            }
+            if (state.mode === "online" && state.trustedDevice) {
+                state.lastSyncAt = Date.now();
+                await cacheDeletedNote({
+                    accountKey: state.activeAccountKey,
+                    filePassword: filePassword(),
+                    id: deletedId,
+                }).catch(() => {});
+            }
+
+            notePlainTextCache.delete(deletedId);
+            if (state.ramNoteTexts) state.ramNoteTexts.delete(deletedId);
+            entries = entries.filter((x) => x.id !== deletedId);
+            if (Array.isArray(state.recentNoteIds)) {
+                state.recentNoteIds = state.recentNoteIds.filter((id) => id !== deletedId);
+            }
+
+            const pinnedIds = getPinnedIds();
+            const tagsById = getNoteTagsMap();
+            const expiriesObj = (state.settingsJson && state.settingsJson.note_expiries && typeof state.settingsJson.note_expiries === "object")
+                ? state.settingsJson.note_expiries
+                : null;
+            const hadExpiry = Boolean(expiriesObj && Object.prototype.hasOwnProperty.call(expiriesObj, deletedId));
+
+            if (trashDays > 0 || pinnedIds.has(deletedId) || tagsById.has(deletedId) || hadExpiry) {
+                const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
+                if (pinnedIds.has(deletedId)) {
+                    nextSettings.pinned_ids = Array.from(pinnedIds).filter((id) => id !== deletedId);
                 }
-            });
-        }
-
-        notePlainTextCache.delete(deletedId);
-        if (state.ramNoteTexts) state.ramNoteTexts.delete(deletedId);
-        entries = entries.filter((x) => x.id !== deletedId);
-        if (Array.isArray(state.recentNoteIds)) {
-            state.recentNoteIds = state.recentNoteIds.filter((id) => id !== deletedId);
-        }
-
-        const pinnedIds = getPinnedIds();
-        const tagsById = getNoteTagsMap();
-        const expiriesObj = (state.settingsJson && state.settingsJson.note_expiries && typeof state.settingsJson.note_expiries === "object")
-            ? state.settingsJson.note_expiries
-            : null;
-        const hadExpiry = Boolean(expiriesObj && Object.prototype.hasOwnProperty.call(expiriesObj, deletedId));
-
-        if (trashDays > 0 || pinnedIds.has(deletedId) || tagsById.has(deletedId) || hadExpiry) {
-            const nextSettings = { ...(state.settingsJson || DEFAULT_SETTINGS) };
-            if (pinnedIds.has(deletedId)) {
-                nextSettings.pinned_ids = Array.from(pinnedIds).filter((id) => id !== deletedId);
-            }
-            if (tagsById.has(deletedId)) {
-                const nextTags = {};
-                for (const [id, list] of tagsById.entries()) {
-                    if (id !== deletedId) nextTags[id] = list;
+                if (tagsById.has(deletedId)) {
+                    const nextTags = {};
+                    for (const [id, list] of tagsById.entries()) {
+                        if (id !== deletedId) nextTags[id] = list;
+                    }
+                    nextSettings.note_tags = nextTags;
                 }
-                nextSettings.note_tags = nextTags;
+                if (hadExpiry) {
+                    const nextExp = { ...expiriesObj };
+                    delete nextExp[deletedId];
+                    nextSettings.note_expiries = nextExp;
+                }
+                if (trashDays > 0) {
+                    const prevTrash = (nextSettings.trashed_notes && typeof nextSettings.trashed_notes === "object" && !Array.isArray(nextSettings.trashed_notes))
+                        ? nextSettings.trashed_notes
+                        : {};
+                    nextSettings.trashed_notes = {
+                        ...prevTrash,
+                        [deletedId]: {
+                            name: deletedName,
+                            deletedAt: new Date().toISOString(),
+                            sensitive: deletedSensitive,
+                        },
+                    };
+                }
+                await persistSettingsJson(nextSettings).catch((err) => {
+                    console.error("Failed to update settings after delete", err);
+                });
             }
-            if (hadExpiry) {
-                const nextExp = { ...expiriesObj };
-                delete nextExp[deletedId];
-                nextSettings.note_expiries = nextExp;
-            }
-            if (trashDays > 0) {
-                const prevTrash = (nextSettings.trashed_notes && typeof nextSettings.trashed_notes === "object" && !Array.isArray(nextSettings.trashed_notes))
-                    ? nextSettings.trashed_notes
-                    : {};
-                nextSettings.trashed_notes = {
-                    ...prevTrash,
-                    [deletedId]: {
-                        name: deletedName,
-                        deletedAt: new Date().toISOString(),
-                        sensitive: deletedSensitive,
-                    },
-                };
-            }
-            await persistSettingsJson(nextSettings).catch((err) => {
-                console.error("Failed to update settings after delete", err);
-            });
-        }
 
-        current = null;
-        state.currentNoteId = null;
-        sensitiveHiddenAt = null;
-        savedContentHash = null;
-        savedContentHtml = null;
-        dirty = false;
-        disarmUnsavedGuards();
-        sortEntries();
-        rebuildSelect("");
-        showEditor("");
-        setEditMode(false);
+            current = null;
+            state.currentNoteId = null;
+            sensitiveHiddenAt = null;
+            savedContentHash = null;
+            savedContentHtml = null;
+            dirty = false;
+            disarmUnsavedGuards();
+            sortEntries();
+            rebuildSelect("");
+            showEditor("");
+            setEditMode(false);
+        });
         if (trashDays > 0) {
             await flashStatus("Moved to Trash", 800);
         }

@@ -56,8 +56,9 @@ const utf8Decoder = new TextDecoder();
 let lastOutboxSeq = 0;
 
 const NON_ASCII_RE = /[^\x00-\x7f]/;
-const OPEN_DB_BLOCKED_RETRY_MS = 500;
 const OPEN_DB_BLOCKED_TIMEOUT_MS = 1500;
+const OPEN_DB_STALL_TIMEOUT_MS = 2500;
+const OPEN_DB_ALREADY_BLOCKED_WAIT_MS = 100;
 
 const SAFE_SYNC_STEPS = new Set([
     "openDb",
@@ -156,7 +157,7 @@ export function formatSafeSyncError(err) {
             : null;
 
     if (name === "QuotaExceededError" || /quota/i.test(msg)) {
-        return `device storage quota exceeded${stepSuffix}`;
+        return `device storage is full — QuotaExceededError (quota exceeded${stepSuffix})`;
     }
 
     if (status !== null) {
@@ -179,7 +180,7 @@ export function formatSafeSyncError(err) {
     }
 
     if (name === "BlockedError") {
-        return `local storage upgrade blocked by another open tab${stepSuffix}`;
+        return `local storage upgrade blocked — Close other open tabs (BlockedError${stepSuffix})`;
     }
     if (name === "VersionError") {
         return `local storage version mismatch${stepSuffix}`;
@@ -335,32 +336,86 @@ function createBlockedError() {
     return err;
 }
 
-function openDbAttempt(allowRetryOnBlocked = true) {
+// Tracks a pending IndexedDB upgrade open request that already hit onblocked so
+// follow-up openDb() calls in the same tab do not pile up behind it in Chromium's
+// open queue (where subsequent requests never fire onblocked and would hang forever).
+let pendingBlockedState = null; // { idb, promise, timedOut }
+
+function openDbFresh() {
+    const idb = globalThis.indexedDB;
     if (!isLocalVaultSupported()) {
         return Promise.reject(new Error("IndexedDB is not supported in this environment"));
     }
     return new Promise((resolve, reject) => {
         let settled = false;
         let blockedTimer = null;
-        const finish = (fn, val) => {
-            if (settled) return;
-            settled = true;
+        let stallTimer = null;
+        let upgradeStarted = false;
+        let trackedBlocked = null;
+        let resolveBlockedDone = null;
+
+        const clearTimers = () => {
             if (blockedTimer) {
                 clearTimeout(blockedTimer);
                 blockedTimer = null;
             }
+            if (stallTimer) {
+                clearTimeout(stallTimer);
+                stallTimer = null;
+            }
+        };
+
+        const clearPendingBlocked = () => {
+            if (trackedBlocked && pendingBlockedState === trackedBlocked) {
+                pendingBlockedState = null;
+            }
+            if (resolveBlockedDone) {
+                const fn = resolveBlockedDone;
+                resolveBlockedDone = null;
+                fn();
+            }
+        };
+
+        const finish = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            clearTimers();
             fn(val);
         };
 
         let req;
         try {
-            req = globalThis.indexedDB.open(DB_NAME, DB_VERSION);
+            req = idb.open(DB_NAME, DB_VERSION);
         } catch (err) {
             finish(reject, err);
             return;
         }
 
+        const markBlockedAndReject = () => {
+            if (!trackedBlocked) {
+                let doneFn;
+                const donePromise = new Promise((r) => { doneFn = r; });
+                resolveBlockedDone = doneFn;
+                trackedBlocked = { idb, promise: donePromise, timedOut: true };
+                pendingBlockedState = trackedBlocked;
+            } else {
+                trackedBlocked.timedOut = true;
+            }
+            finish(reject, createBlockedError());
+        };
+
+        // Fallback deadline catches requests queued behind a previously blocked open
+        // in Chromium (which never receive their own onblocked event). Cancelled as soon
+        // as onupgradeneeded/onsuccess/onerror fires so legitimate upgrades never time out.
+        stallTimer = setTimeout(() => {
+            stallTimer = null;
+            if (settled || upgradeStarted) return;
+            markBlockedAndReject();
+        }, OPEN_DB_STALL_TIMEOUT_MS);
+
         req.onupgradeneeded = () => {
+            upgradeStarted = true;
+            clearTimers();
             const db = req.result;
             if (!db.objectStoreNames.contains(STORE_META)) {
                 db.createObjectStore(STORE_META);
@@ -392,21 +447,24 @@ function openDbAttempt(allowRetryOnBlocked = true) {
         };
         req.onblocked = () => {
             if (settled || blockedTimer) return;
-            const delay = allowRetryOnBlocked ? OPEN_DB_BLOCKED_RETRY_MS : OPEN_DB_BLOCKED_TIMEOUT_MS;
+            if (stallTimer) {
+                clearTimeout(stallTimer);
+                stallTimer = null;
+            }
             blockedTimer = setTimeout(() => {
                 blockedTimer = null;
-                if (settled) return;
-                if (allowRetryOnBlocked) {
-                    finish(resolve, openDbAttempt(false));
-                } else {
-                    finish(reject, createBlockedError());
-                }
-            }, delay);
+                if (settled || upgradeStarted) return;
+                markBlockedAndReject();
+            }, OPEN_DB_BLOCKED_TIMEOUT_MS);
         };
         req.onsuccess = () => {
             const db = req.result;
+            clearTimers();
             if (settled) {
+                // Late completion after a blocking tab finally closed: release immediately
+                // so the upgraded database is ready for the next openDb() call.
                 try { db.close(); } catch (_) {}
+                clearPendingBlocked();
                 return;
             }
             try {
@@ -414,16 +472,46 @@ function openDbAttempt(allowRetryOnBlocked = true) {
                     try { db.close(); } catch (_) {}
                 };
             } catch (_) {}
+            clearPendingBlocked();
             finish(resolve, db);
         };
         req.onerror = () => {
+            clearTimers();
+            clearPendingBlocked();
             finish(reject, req.error || new Error("Failed to open local vault database"));
         };
     });
 }
 
-function openDb() {
-    return openDbAttempt(true);
+async function openDb() {
+    if (!isLocalVaultSupported()) {
+        throw new Error("IndexedDB is not supported in this environment");
+    }
+    const idb = globalThis.indexedDB;
+    if (pendingBlockedState && pendingBlockedState.idb !== idb) {
+        pendingBlockedState = null;
+    }
+    const activeBlocked = pendingBlockedState;
+    if (activeBlocked) {
+        const waitMs = activeBlocked.timedOut
+            ? OPEN_DB_ALREADY_BLOCKED_WAIT_MS
+            : OPEN_DB_BLOCKED_TIMEOUT_MS;
+        let timerId = null;
+        const unblocked = await Promise.race([
+            activeBlocked.promise.then(() => true),
+            new Promise((resolve) => {
+                timerId = setTimeout(() => {
+                    timerId = null;
+                    resolve(false);
+                }, waitMs);
+            }),
+        ]);
+        if (timerId) clearTimeout(timerId);
+        if (!unblocked) {
+            throw createBlockedError();
+        }
+    }
+    return openDbFresh();
 }
 
 function reqToPromise(req) {
@@ -454,7 +542,14 @@ async function runTx(storeNames, mode, fn) {
     return withDb(async (db) => {
         const tx = db.transaction(storeNames, mode);
         const done = txDone(tx);
-        const result = await fn(tx);
+        let result;
+        try {
+            result = await fn(tx);
+        } catch (err) {
+            // Suppress secondary tx abort rejection when fn(tx) already threw (e.g. QuotaExceededError).
+            done.catch(() => {});
+            throw err;
+        }
         await done;
         return result;
     });
@@ -907,7 +1002,7 @@ export async function getTrustedDeviceMeta(accountKey) {
         if (!raw) return null;
         const configCipher = await unwrapLocalBlob(db, raw.configCipher, acctKey);
         const settingsCipher = await unwrapLocalBlob(db, raw.settingsCipher, acctKey);
-        const duressCipher = await unwrapLocalBlob(db, raw.duressCipher, acctKey);
+        const duressCipher = await unwrapLocalBlob(db, raw.duressCipher, acctKey).catch(() => null);
         return {
             ...raw,
             accountKey: acctKey,
@@ -2025,8 +2120,20 @@ export async function syncVaultFromDrive({
 
         try {
             await withDb(async (db) => {
+                // Verify preservedDuressCipher can still be unwrapped BEFORE wrapLocalBlob
+                // potentially regenerates a corrupted/missing device_key; never carry forward
+                // an undecryptable wrapped blob under a brand-new wrapping key.
+                let safeDuressCipher = metaRecord.duressCipher;
+                if (safeDuressCipher != null && typeof safeDuressCipher !== "string") {
+                    safeDuressCipher = await unwrapLocalBlob(db, safeDuressCipher, acctKey).catch(() => null);
+                }
+                const sanitizedMetaRecord =
+                    safeDuressCipher === metaRecord.duressCipher
+                        ? metaRecord
+                        : { ...metaRecord, duressCipher: safeDuressCipher };
+
                 const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher, acctKey);
-                const storedMeta = await wrapMetaBlobs(db, metaRecord, acctKey);
+                const storedMeta = await wrapMetaBlobs(db, sanitizedMetaRecord, acctKey);
                 const tx = db.transaction([STORE_META, STORE_MANIFEST, STORE_ENTRIES], "readwrite");
                 const done = txDone(tx);
                 const entriesStore = tx.objectStore(STORE_ENTRIES);
