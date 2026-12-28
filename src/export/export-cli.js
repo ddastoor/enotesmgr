@@ -778,14 +778,24 @@ const transferDirTaken = (dir) => new Error(`A folder '${dir}' already exists he
 
 // Write one transfer file per note into `dir` (note-0001.enotes ...): the note exactly as stored, locked with
 // `master`. A note that can't be read is reported (SKIPPED) and left out. Used by -m export and -m rotate.
+// When includeOldId is true (-m rotate), each record also preserves its original Drive file ID (`oldId`) so
+// Drive-ID-keyed settings.json metadata can be remapped 1-to-1 after restore (even across duplicate note names
+// and crash/resume).
 // -> { done, sensitive, failed: [names], recs: [{ file, rec }] }
-async function exportNotes(dir, existing, token, filePassword, master) {
+async function exportNotes(dir, existing, token, filePassword, master, { includeOldId = false } = {}) {
     let done = 0, sensitive = 0;
     const failed = [], recs = [];
     for (const [i, e] of existing.entries()) {
         try {
             const content = decryptData(await downloadText(e.id, token), filePassword);
-            const rec = { format: TRANSFER_FORMAT, version: 1, name: e.name, appProperties: e.appProperties || null, content };
+            const rec = {
+                format: TRANSFER_FORMAT,
+                version: 1,
+                name: e.name,
+                appProperties: e.appProperties || null,
+                content,
+                ...(includeOldId && e.id ? { oldId: e.id } : {}),
+            };
             const file = join(dir, `note-${String(i + 1).padStart(4, "0")}${TRANSFER_EXT}`);
             writeFileSync(file, `${TRANSFER_HEADER}\n${encryptVerified(JSON.stringify(rec), master)}\n`, { mode: FILE_MODE });
             done++;
@@ -906,7 +916,7 @@ async function runImportFromTransfer() {
 // exactNames (-m rotate: the same account's own notes coming back): every note keeps its exact name - also
 // two notes that had the same name - and each note already there counts for one transfer note only. A
 // name is changed (" (1)") only if a note that is NOT one of the transfer notes has it.
-// -> { toAdd, already, done, failed: [names], nothing (all already there), declined (answered no) }
+// -> { toAdd, already, done, failed: [names], nothing (all already there), declined (answered no), idMap }
 async function addTransferNotes({ recs, token, account, entriesFolder, existing, filePassword, ask, exactNames = false }) {
     const plain = new Map(); // existing note id -> its content
     const contentOf = async (e) => {
@@ -920,30 +930,36 @@ async function addTransferNotes({ recs, token, account, entriesFolder, existing,
     const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const toAdd = [];
     const matched = new Set(); // (exactNames) existing notes already counted for a transfer note
+    const idMap = new Map(); // oldId -> newDriveId (populated for both already-present and newly created notes)
     let already = 0;
     for (const rec of recs) {
         const ext = extname(rec.name), stem = rec.name.slice(0, rec.name.length - ext.length);
         const copy = new RegExp(`^${esc(stem)} \\(\\d+\\)${esc(ext)}$`);
-        let found = false;
+        let matchedId = null;
         for (const e of existing.filter((x) => (x.name === rec.name || copy.test(x.name)) && !matched.has(x.id))) {
             if (sameProps(e.appProperties, rec.appProperties) && (await contentOf(e)) === rec.content) {
-                found = true;
+                matchedId = e.id;
                 if (exactNames) matched.add(e.id);
                 break;
             }
         }
-        if (found) already++; else toAdd.push(rec);
+        if (matchedId) {
+            already++;
+            if (rec.oldId) idMap.set(rec.oldId, matchedId);
+        } else {
+            toAdd.push(rec);
+        }
     }
     console.log(`${toAdd.length} note(s) to add` + (already ? `, ${already} already there (identical - skipped)` : "") + ".");
     if (!toAdd.length) {
         console.log("Nothing to import: every note is already there.");
-        return { toAdd, already, done: 0, failed: [], nothing: true };
+        return { toAdd, already, done: 0, failed: [], nothing: true, idMap };
     }
     if (ask) {
         const answer = (await promptVisible(`Add these ${toAdd.length} note(s) to ${account}? (y/N): `)).toLowerCase();
         if (answer !== "y" && answer !== "yes") {
             console.log("Nothing imported.");
-            return { toAdd, already, done: 0, failed: [], declined: true };
+            return { toAdd, already, done: 0, failed: [], declined: true, idMap };
         }
     }
     // exactNames: only the names of notes that are not transfer notes count as taken.
@@ -954,16 +970,17 @@ async function addTransferNotes({ recs, token, account, entriesFolder, existing,
         const name = freeNoteName(rec.name, taken);
         try {
             const cipher = encryptVerified(rec.content, filePassword); // never store what wouldn't decrypt
-            await driveCreate(name, cipher, entriesFolder.id, rec.appProperties, token);
+            const created = await driveCreate(name, cipher, entriesFolder.id, rec.appProperties, token);
             if (!exactNames) taken.add(name);
             done++;
+            if (rec.oldId && created && created.id) idMap.set(rec.oldId, created.id);
             console.log(`  imported '${name}'` + (name !== rec.name ? ` (the name '${rec.name}' was taken)` : ""));
         } catch (err) {
             failed.push(rec.name);
             console.warn(`  FAILED '${rec.name}': ${err.message}`);
         }
     }
-    return { toAdd, already, done, failed };
+    return { toAdd, already, done, failed, idMap };
 }
 
 // --- rotating the file password: -m rotate -----------------------------------
@@ -1178,7 +1195,97 @@ async function readAccountOverride(acc, token) {
     return null;
 }
 
-const sameRec = (a, b) => a.name === b.name && a.content === b.content && sameProps(a.appProperties, b.appProperties) && !a.appProperties === !b.appProperties;
+// Compute the target device_epoch for a rotation (+1 over the account's pre-rotation epoch).
+function nextDeviceEpoch(settings) {
+    const raw = settings && settings.device_epoch !== undefined && settings.device_epoch !== null
+        ? Number(settings.device_epoch)
+        : 0;
+    return (Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0) + 1;
+}
+
+// Transform decrypted settings.json right before re-encrypting & uploading after -m rotate:
+//   - Remap Drive-ID-keyed metadata (pinned_ids, note_tags, note_expiries via entriesIdMap;
+//     trashed_notes via trashIdMap) from old Drive file IDs to the newly created Drive file IDs.
+//   - Bump device_epoch idempotently to targetDeviceEpoch so offline trusted devices invalidate
+//     stale pre-rotation caches upon reconnection.
+//   - Preserve all other settings fields verbatim.
+function buildRotatedSettings(settings, { entriesIdMap, trashIdMap, targetDeviceEpoch, remapEntries = true, remapTrash = true }) {
+    if (!settings || typeof settings !== "object") return null;
+    const out = { ...settings };
+
+    if (remapEntries && Object.prototype.hasOwnProperty.call(settings, "pinned_ids")) {
+        if (Array.isArray(settings.pinned_ids)) {
+            const seen = new Set();
+            const mapped = [];
+            for (const oldId of settings.pinned_ids) {
+                if (typeof oldId !== "string") continue;
+                const newId = entriesIdMap.get(oldId);
+                if (newId && !seen.has(newId)) {
+                    seen.add(newId);
+                    mapped.push(newId);
+                }
+            }
+            if (mapped.length > 0) out.pinned_ids = mapped;
+            else delete out.pinned_ids;
+        } else {
+            delete out.pinned_ids;
+        }
+    }
+
+    if (remapEntries && Object.prototype.hasOwnProperty.call(settings, "note_tags")) {
+        if (settings.note_tags && typeof settings.note_tags === "object" && !Array.isArray(settings.note_tags)) {
+            const nextTags = {};
+            for (const [oldId, tags] of Object.entries(settings.note_tags)) {
+                const newId = entriesIdMap.get(oldId);
+                if (newId) nextTags[newId] = Array.isArray(tags) ? [...tags] : tags;
+            }
+            if (Object.keys(nextTags).length > 0) out.note_tags = nextTags;
+            else delete out.note_tags;
+        } else {
+            delete out.note_tags;
+        }
+    }
+
+    if (remapEntries && Object.prototype.hasOwnProperty.call(settings, "note_expiries")) {
+        if (settings.note_expiries && typeof settings.note_expiries === "object" && !Array.isArray(settings.note_expiries)) {
+            const nextExp = {};
+            for (const [oldId, val] of Object.entries(settings.note_expiries)) {
+                const newId = entriesIdMap.get(oldId);
+                if (newId) nextExp[newId] = JSON.parse(JSON.stringify(val));
+            }
+            if (Object.keys(nextExp).length > 0) out.note_expiries = nextExp;
+            else delete out.note_expiries;
+        } else {
+            delete out.note_expiries;
+        }
+    }
+
+    if (remapTrash && Object.prototype.hasOwnProperty.call(settings, "trashed_notes")) {
+        if (settings.trashed_notes && typeof settings.trashed_notes === "object" && !Array.isArray(settings.trashed_notes)) {
+            const nextTrashed = {};
+            for (const [oldId, entry] of Object.entries(settings.trashed_notes)) {
+                const newId = trashIdMap.get(oldId);
+                if (newId && entry && typeof entry === "object") {
+                    nextTrashed[newId] = JSON.parse(JSON.stringify(entry));
+                }
+            }
+            if (Object.keys(nextTrashed).length > 0) out.trashed_notes = nextTrashed;
+            else delete out.trashed_notes;
+        } else {
+            delete out.trashed_notes;
+        }
+    }
+
+    out.device_epoch = targetDeviceEpoch;
+    return out;
+}
+
+const sameRec = (a, b) =>
+    a.name === b.name &&
+    a.content === b.content &&
+    sameProps(a.appProperties, b.appProperties) &&
+    !a.appProperties === !b.appProperties &&
+    (a.oldId || null) === (b.oldId || null);
 const sameOverride = (a, b) => Boolean(a && b) && a.content === b.content && sameProps(a.appProperties, b.appProperties) && !a.appProperties === !b.appProperties;
 
 // Read everything back from the rotation folder with the master password and compare it with what was saved.
@@ -1324,7 +1431,9 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
     console.log(`\nPutting your ${recs.length} note(s) back into ${state.account}, under the new file password...`);
     const added = await addTransferNotes({ recs, token, account: acc.account, entriesFolder: acc.entriesFolder, existing: acc.existing, filePassword, ask: false, exactNames: true });
     if (added.failed.length) return stopAfterWipe(dir, `${added.failed.length} note(s) could not be put back: ${added.failed.join(", ")}`);
+    const entriesIdMap = added.idMap;
     let targetTrashFolder = acc.trashFolder || null;
+    let trashIdMap = new Map();
     if (trashRecs.length) {
         if (!targetTrashFolder) {
             try {
@@ -1345,9 +1454,26 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
             exactNames: true,
         });
         if (addedTrash.failed.length) return stopAfterWipe(dir, `${addedTrash.failed.length} trashed note(s) could not be put back: ${addedTrash.failed.join(", ")}`);
+        trashIdMap = addedTrash.idMap;
     }
+    let rotatedSettings = null;
     if (settings) {
-        const cipher = encryptVerified(JSON.stringify(settings), filePassword);
+        let targetDeviceEpoch = state.targetDeviceEpoch;
+        if (typeof targetDeviceEpoch !== "number" || !Number.isFinite(targetDeviceEpoch) || targetDeviceEpoch < 1) {
+            targetDeviceEpoch = nextDeviceEpoch(settings);
+            state.targetDeviceEpoch = targetDeviceEpoch;
+            writeRotationState(dir, state);
+        }
+        const remapEntries = recs.length === 0 || recs.some((r) => Boolean(r.oldId));
+        const remapTrash = trashRecs.length === 0 || trashRecs.some((r) => Boolean(r.oldId));
+        rotatedSettings = buildRotatedSettings(settings, {
+            entriesIdMap,
+            trashIdMap,
+            targetDeviceEpoch,
+            remapEntries,
+            remapTrash,
+        });
+        const cipher = encryptVerified(JSON.stringify(rotatedSettings), filePassword);
         const found = await findAllConfirmed("settings.json", acc.configFolder.id, token, false);
         try {
             if (found.length) for (const f of found) await driveUpdate(f.id, cipher, updateAppMeta("settings"), token);
@@ -1355,7 +1481,7 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         } catch (err) {
             return stopAfterWipe(dir, `the settings could not be saved: ${err.message}`);
         }
-        console.log("  settings put back (theme, session timeout)");
+        console.log(`  settings put back (theme, session timeout, note metadata remapped, device_epoch=${rotatedSettings.device_epoch})`);
     }
     if (overrideData) {
         const found = await findChildren(OVERRIDE_DRIVE_NAME, acc.configFolder.id, token, false);
@@ -1408,12 +1534,12 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         }
         if (exactTrash !== trashRecs.length) return stopAfterWipe(dir, `only ${exactTrash} of ${trashRecs.length} trashed note(s) are back in Trash exactly`);
     }
-    if (settings) {
+    if (rotatedSettings) {
         let back = null;
         for (const f of await findAllConfirmed("settings.json", acc.configFolder.id, token, false)) {
             try { back = JSON.parse(decryptData(await downloadText(f.id, token), filePassword)); break; } catch { /* next */ }
         }
-        if (JSON.stringify(back) !== JSON.stringify(settings)) return stopAfterWipe(dir, "the settings are not back exactly");
+        if (JSON.stringify(back) !== JSON.stringify(rotatedSettings)) return stopAfterWipe(dir, "the settings are not back exactly");
     }
     if (overrideData) {
         let backOverride = null;
@@ -1431,7 +1557,7 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         "\n  - its file password is NEW: the old one opens nothing there any more" +
         `\n  - all ${recs.length} note(s) are back, exactly as they were` +
         (trashRecs.length ? `\n  - all ${trashRecs.length} trashed note(s) are back in Trash under the new file password` : "") +
-        (settings ? "\n  - your settings are back" : "\n  - settings: the app's defaults (none were carried over)") +
+        (rotatedSettings ? `\n  - your settings are back (note metadata remapped, device_epoch=${rotatedSettings.device_epoch})` : "\n  - settings: the app's defaults (none were carried over)") +
         (overrideData ? "\n  - your Override Key config (Config/override.json) is back verbatim" : "") +
         "\n  - your recovery codes are the NEW ones the app gave you; the old codes no longer work" +
         `\nThe backup and the saved notes are in '${join(process.cwd(), dir)}', locked with the master password of before the rotation:` +
@@ -1482,6 +1608,7 @@ async function runRotate() {
 
     const dir = rotationDirName();
     try { mkdirSync(dir, { mode: DIR_MODE }); } catch (err) { throw err.code === "EEXIST" ? rotationDirTaken(dir) : err; }
+    const targetDeviceEpoch = settings ? nextDeviceEpoch(settings) : null;
     const state = {
         format: ROTATION_FORMAT,
         version: 1,
@@ -1491,6 +1618,7 @@ async function runRotate() {
         notes: acc.existing.length,
         ...(acc.trashed.length ? { trashed: acc.trashed.length } : {}),
         settings: !!settings,
+        ...(targetDeviceEpoch !== null ? { targetDeviceEpoch } : {}),
         ...(overrideData ? { override: true } : {}),
     };
     writeRotationState(dir, state);
@@ -1507,12 +1635,12 @@ async function runRotate() {
 
         console.log(`2. Saving every note${acc.trashed.length ? " (including trashed)" : ""}${settings ? " and your settings" : ""}, locked with your master password...`);
         mkdirSync(join(dir, "transfer"), { mode: DIR_MODE });
-        const ex = await exportNotes(join(dir, "transfer"), acc.existing, token, oldFilePassword, master);
+        const ex = await exportNotes(join(dir, "transfer"), acc.existing, token, oldFilePassword, master, { includeOldId: true });
         if (ex.failed.length) throw new Error(`${ex.failed.length} note(s) could not be read (${ex.failed.join(", ")}), so they could not be saved`);
         let exTrash = { done: 0, sensitive: 0, failed: [], recs: [] };
         if (acc.trashed.length) {
             mkdirSync(join(dir, "trash"), { mode: DIR_MODE });
-            exTrash = await exportNotes(join(dir, "trash"), acc.trashed, token, oldFilePassword, master);
+            exTrash = await exportNotes(join(dir, "trash"), acc.trashed, token, oldFilePassword, master, { includeOldId: true });
             if (exTrash.failed.length) throw new Error(`${exTrash.failed.length} trashed note(s) could not be read (${exTrash.failed.join(", ")}), so they could not be saved`);
         }
         if (settings) writeSettingsFile(join(dir, SETTINGS_FILE), settings, master);

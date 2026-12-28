@@ -807,9 +807,10 @@ console.log("CLI -m rotate preserves TOTP config in settings.json");
 
         const decryptedSettingsRaw = rotatedSettingsFile ? tryDec(rotatedSettingsFile.content, NEW_FP) : null;
         const rotatedSettings = decryptedSettingsRaw ? JSON.parse(decryptedSettingsRaw) : null;
+        const expectedRotatedSettings = { ...origSettings, device_epoch: (Number(origSettings.device_epoch) || 0) + 1 };
         ok(
-            rotatedSettings !== null && JSON.stringify(rotatedSettings) === JSON.stringify(origSettings),
-            "rotated settings.json decrypts under new file_password and preserves settings verbatim"
+            rotatedSettings !== null && JSON.stringify(rotatedSettings) === JSON.stringify(expectedRotatedSettings),
+            "rotated settings.json decrypts under new file_password, preserves settings verbatim, and bumps device_epoch +1"
         );
         ok(
             rotatedSettings?.totp && JSON.stringify(rotatedSettings.totp) === JSON.stringify(origTotp),

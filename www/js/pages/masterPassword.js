@@ -64,6 +64,7 @@ import {
     loadWebAuthnKeyRecord,
     deleteWebAuthnKeyRecord,
     countOfflineOutboxOps,
+    clearOfflineOutbox,
     GLOBAL_LOCKOUT_SCOPE,
     getLockoutState,
     saveLockoutState,
@@ -1691,6 +1692,27 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
 
     // Handle optional trusted-device offline cache sync or removal (isolated per account).
     if (isLocalVaultSupported()) {
+        // Belt-and-suspenders key-rotation cleanup: if !revokedRemotely (e.g. older CLI
+        // rotated file_password without bumping device_epoch) and this account's cached
+        // local manifest cannot decrypt under the newly unlocked filePassword, purge any
+        // stale WebAuthn passkey record and undecryptable offline outbox ops immediately —
+        // even if the user leaves "Trust this device" unchecked on this login.
+        if (!revokedRemotely && existingAcctKey && trustedForThis) {
+            let localKeyRotated = false;
+            try {
+                const cachedManifest = await readDecryptedManifest(cfg.file_password, existingAcctKey);
+                if (!cachedManifest && existingMeta && existingMeta.settingsCipher) {
+                    decryptData(existingMeta.settingsCipher, cfg.file_password);
+                }
+            } catch (_) {
+                localKeyRotated = true;
+            }
+            if (localKeyRotated) {
+                await deleteWebAuthnKeyRecord(existingAcctKey).catch(() => {});
+                await clearOfflineOutbox(existingAcctKey).catch(() => {});
+            }
+        }
+
         const trustState = typeof getTrustState === "function"
             ? getTrustState()
             : { wasTrusted: false, userToggled: false, initDone: true };

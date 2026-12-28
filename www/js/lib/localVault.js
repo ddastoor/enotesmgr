@@ -1125,6 +1125,7 @@ export async function saveTrustedConfigAndSettings({
     accountEmail,
     username,
     fullName,
+    filePassword,
     configCipher,
     settingsCipher,
     settingsJson,
@@ -1146,6 +1147,25 @@ export async function saveTrustedConfigAndSettings({
             : await getActiveAccountKey();
     const existing = await getTrustedDeviceMeta(acctKey).catch(() => null);
     const sameAccount = Boolean(existing && sameEmail(existing.accountEmail, accountEmail));
+
+    // Only purge stale passkey/outbox when configCipher changed AND the cached manifest
+    // can no longer decrypt under the new filePassword (proving file_password rotated,
+    // not a normal Master Password change where file_password stays unchanged).
+    let keyRotated = false;
+    if (
+        sameAccount &&
+        existing &&
+        existing.configCipher &&
+        typeof configCipher === "string" &&
+        configCipher !== existing.configCipher &&
+        typeof filePassword === "string" &&
+        filePassword.length > 0
+    ) {
+        const probe = await probeStoredManifest(filePassword, acctKey);
+        if (probe.exists && probe.decryptFailed) {
+            keyRotated = true;
+        }
+    }
 
     let fallbackDuress = null;
     let fallbackOverrideAuth = false;
@@ -1247,7 +1267,11 @@ export async function saveTrustedConfigAndSettings({
             await deletePrefRecord(db, PREF_DURESS_PREFIX + acctKey);
         }
     });
-    return { ...record, accountKey: acctKey };
+    if (keyRotated) {
+        await deleteWebAuthnKeyRecord(acctKey);
+        await clearOfflineOutbox(acctKey);
+    }
+    return { ...record, accountKey: acctKey, keyRotated };
 }
 
 function normalizeManifest(manifest) {
@@ -1257,6 +1281,40 @@ function normalizeManifest(manifest) {
         totpEnabled: Boolean(manifest.totpEnabled),
         entries: Array.isArray(manifest.entries) ? manifest.entries : [],
     };
+}
+
+async function probeStoredManifest(filePassword, accountKey) {
+    if (!isLocalVaultSupported()) {
+        return { exists: false, manifest: null, decryptFailed: false };
+    }
+    const { exists, cipherStr, unwrapFailed } = await withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const tx = db.transaction(STORE_MANIFEST, "readonly");
+        const done = txDone(tx);
+        const rec = await reqToPromise(tx.objectStore(STORE_MANIFEST).get(acctKey));
+        await done;
+        if (!rec || rec.cipher == null) {
+            return { exists: false, cipherStr: null, unwrapFailed: false };
+        }
+        try {
+            const unwrapped = await unwrapLocalBlob(db, rec.cipher, acctKey);
+            return { exists: true, cipherStr: unwrapped, unwrapFailed: false };
+        } catch (_) {
+            return { exists: true, cipherStr: null, unwrapFailed: true };
+        }
+    });
+    if (!exists) {
+        return { exists: false, manifest: null, decryptFailed: false };
+    }
+    if (unwrapFailed || typeof cipherStr !== "string") {
+        return { exists: true, manifest: null, decryptFailed: true };
+    }
+    try {
+        const plain = decryptData(cipherStr, filePassword);
+        return { exists: true, manifest: normalizeManifest(JSON.parse(plain)), decryptFailed: false };
+    } catch (_) {
+        return { exists: true, manifest: null, decryptFailed: true };
+    }
 }
 
 export async function readDecryptedManifest(filePassword, accountKey) {
@@ -1392,12 +1450,23 @@ export async function syncVaultFromDrive({
     });
 
     let prevManifest = null;
+    let keyRotated = false;
     if (!switchedAccount) {
-        try {
-            prevManifest = await readDecryptedManifest(filePassword, acctKey);
-        } catch (_) {
-            prevManifest = null;
+        const probe = await probeStoredManifest(filePassword, acctKey);
+        if (probe.exists) {
+            if (probe.decryptFailed) {
+                keyRotated = true;
+            } else {
+                prevManifest = probe.manifest;
+            }
         }
+    }
+    if (keyRotated) {
+        // file_password rotated (e.g. CLI -m rotate even without a device_epoch bump):
+        // purge stale passkey records (which still wrap the old file_password) and
+        // undecryptable offline outbox ops for this account only.
+        await deleteWebAuthnKeyRecord(acctKey);
+        await clearOfflineOutbox(acctKey);
     }
 
     const prevById = new Map();
@@ -1598,7 +1667,7 @@ export async function syncVaultFromDrive({
         await resetLockoutCounterPreservingEvents(db, acctKey, now);
     });
 
-    return { manifest, syncedCount, skippedLargeCount, removedCount, accountKey: acctKey };
+    return { manifest, syncedCount, skippedLargeCount, removedCount, accountKey: acctKey, keyRotated };
 }
 
 export async function cacheUpsertedNote({

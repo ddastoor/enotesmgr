@@ -202,7 +202,8 @@ function checkRotated(label, r, driveFile, cwd, { vault: v = A, notes = v.notes,
         `${label}: each note's Drive record is what the app makes (a text/plain file in Entries)`);
     const sj = after.find((f) => f.id === "n6");
     if (settings) {
-        ok(JSON.stringify(JSON.parse(tryDec(sj.content, NEW_FP) || "null")) === JSON.stringify(settings), `${label}: settings.json holds the old settings exactly, under the new file password`);
+        const expectedSettings = { ...settings, device_epoch: (Number(settings.device_epoch) || 0) + 1 };
+        ok(JSON.stringify(JSON.parse(tryDec(sj.content, NEW_FP) || "null")) === JSON.stringify(expectedSettings), `${label}: settings.json holds the old settings (with device_epoch bumped +1), under the new file password`);
         ok(sj.appProperties.DateTimeCreated === SETUP_SETTINGS_META.DateTimeCreated && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(sj.appProperties.DateTimeModified) &&
             sj.appProperties.CreationMethod === "app" && sj.appProperties.FileType === "settings",
             `${label}: settings.json's metadata as the app writes it on a save (created kept, modified now, app / settings)`);

@@ -172,7 +172,7 @@ function cli(cwd, args, input, driveFile) {
     const printsDrive = NOTES.map((n) => { const f = fileByName(n.name); return `${n.name} | ${JSON.stringify(f.appProperties)} | ${sha(tryDec(f.content, newFp) || "")}`; }).sort();
     ok(JSON.stringify(printsDrive) === JSON.stringify(printsA.map((x) => x.split(" | ").slice(0, 3).join(" | ")).sort()),
         `SHA-256 of every note's stored content (with its name and metadata): the same before and after - ${NOTES.length} notes`);
-    ok(JSON.stringify(JSON.parse(tryDec(fileByName("settings.json").content, newFp))) === JSON.stringify({ session_timeout_seconds: 900, app_theme: "Dark" }), "settings.json: A's settings, under the new file password");
+    ok(JSON.stringify(JSON.parse(tryDec(fileByName("settings.json").content, newFp))) === JSON.stringify({ session_timeout_seconds: 900, app_theme: "Dark", device_epoch: 1 }), "settings.json: A's settings (with device_epoch bumped +1), under the new file password");
 
     console.log("5. In the app, everything is as it was");
     await login(page); await unlockInput(page, MASTER); await onMain(page);

@@ -1639,5 +1639,217 @@ console.log("\n6. csvImport.js — RFC 4180 parsing, dialect detection, disambig
     );
 }
 
+// ============================================================================
+// 7. file_password Key Rotation Auto-Purge (WebAuthn passkeys & offline outbox)
+// ============================================================================
+console.log("\n7. file_password key rotation auto-purge on syncVaultFromDrive & saveTrustedConfigAndSettings");
+{
+    const mock = createMockIndexedDB();
+    globalThis.indexedDB = mock.idb;
+    try {
+        const fpA1 = "alice-fp-v1-secret";
+        const fpA2 = "alice-fp-v2-rotated";
+        const fpA3 = "alice-fp-v3-rotated";
+        const cfgA1 = C.encryptVerified(JSON.stringify({ file_password: fpA1 }), "AliceMaster1!");
+        const setA1 = C.encryptVerified(JSON.stringify({ offline_edit_outbox: true, device_epoch: 1 }), fpA1);
+        const a1NoteV1 = C.encryptVerified("<div>Alice note under v1 key</div>", fpA1);
+
+        const fpB = "bob-fp-isolated-secret";
+        const cfgB = C.encryptVerified(JSON.stringify({ file_password: fpB }), "BobMaster2!");
+        const setB = C.encryptVerified(JSON.stringify({ offline_edit_outbox: true, device_epoch: 1 }), fpB);
+        const b1Note = C.encryptVerified("<div>Bob isolated note</div>", fpB);
+
+        const acctA = await V.resolveAccountKeyForEmail("alice@rotate.test");
+        const initSyncA = await V.syncVaultFromDrive({
+            accountKey: acctA,
+            filePassword: fpA1,
+            configCipher: cfgA1,
+            settingsCipher: setA1,
+            settingsJson: { offline_edit_outbox: true, device_epoch: 1 },
+            accountEmail: "alice@rotate.test",
+            username: "alice",
+            fullName: "Alice Rotate",
+            entriesList: [
+                { id: "a-note-1", name: "secrets", modifiedTime: "2026-04-01T00:00:00Z", md5Checksum: "m-a1" },
+            ],
+            downloadFn: async () => a1NoteV1,
+        });
+        ok(initSyncA.keyRotated === false, "initial syncVaultFromDrive without prior manifest reports keyRotated: false");
+
+        const acctB = await V.resolveAccountKeyForEmail("bob@rotate.test");
+        const initSyncB = await V.syncVaultFromDrive({
+            accountKey: acctB,
+            filePassword: fpB,
+            configCipher: cfgB,
+            settingsCipher: setB,
+            settingsJson: { offline_edit_outbox: true, device_epoch: 1 },
+            accountEmail: "bob@rotate.test",
+            username: "bob",
+            fullName: "Bob Isolated",
+            entriesList: [
+                { id: "b-note-1", name: "bob-secrets", modifiedTime: "2026-04-01T00:00:00Z", md5Checksum: "m-b1" },
+            ],
+            downloadFn: async () => b1Note,
+        });
+        ok(initSyncB.keyRotated === false, "initial syncVaultFromDrive for second account reports keyRotated: false");
+
+        const waRecA1 = {
+            credentialIdB64: "YWxpY2UtdjE=",
+            mode: "unlock",
+            wrappedPayload: { v: 1, iv: "aXYx", ct: "Y3Qx" },
+        };
+        const waRecB = {
+            credentialIdB64: "Ym9iLWlzb2xhdGVk",
+            mode: "unlock",
+            wrappedPayload: { v: 1, iv: "aXZi", ct: "Y3Ri" },
+        };
+        await V.saveWebAuthnKeyRecord(waRecA1, acctA);
+        await V.saveWebAuthnKeyRecord(waRecB, acctB);
+
+        await V.enqueueOfflineOutboxOp(
+            { type: "create", targetId: "tmp-a-1", name: "Alice Draft", contentHtml: "<p>Draft A1</p>" },
+            fpA1,
+            acctA
+        );
+        await V.enqueueOfflineOutboxOp(
+            { type: "create", targetId: "tmp-b-1", name: "Bob Draft", contentHtml: "<p>Draft B</p>" },
+            fpB,
+            acctB
+        );
+
+        // Normal sync with SAME filePassword must preserve WebAuthn key & offline outbox (keyRotated: false)
+        let normalSyncDownloads = 0;
+        const normalSyncA = await V.syncVaultFromDrive({
+            accountKey: acctA,
+            filePassword: fpA1,
+            configCipher: cfgA1,
+            settingsCipher: setA1,
+            settingsJson: { offline_edit_outbox: true, device_epoch: 1 },
+            accountEmail: "alice@rotate.test",
+            username: "alice",
+            fullName: "Alice Rotate",
+            entriesList: [
+                { id: "a-note-1", name: "secrets", modifiedTime: "2026-04-01T00:00:00Z", md5Checksum: "m-a1" },
+            ],
+            downloadFn: async () => {
+                normalSyncDownloads++;
+                return a1NoteV1;
+            },
+        });
+        ok(
+            normalSyncA.keyRotated === false &&
+                normalSyncDownloads === 0 &&
+                (await V.hasWebAuthnKeyRecord(acctA)) === true &&
+                deepEq(await V.loadWebAuthnKeyRecord(acctA), waRecA1) &&
+                (await V.countOfflineOutboxOps(acctA)) === 1 &&
+                (await V.listOfflineOutboxOps(fpA1, acctA))[0].op.name === "Alice Draft",
+            "normal syncVaultFromDrive with same filePassword preserves WebAuthn key and offline outbox (keyRotated: false)"
+        );
+
+        // Normal Master Password change via saveTrustedConfigAndSettings (new configCipher, SAME filePassword)
+        // must NOT wipe WebAuthn key or offline outbox
+        const cfgANewMaster = C.encryptVerified(JSON.stringify({ file_password: fpA1 }), "AliceMasterChanged2!");
+        const saveNormalRes = await V.saveTrustedConfigAndSettings({
+            accountKey: acctA,
+            accountEmail: "alice@rotate.test",
+            filePassword: fpA1,
+            configCipher: cfgANewMaster,
+            settingsCipher: setA1,
+        });
+        ok(
+            saveNormalRes.keyRotated === false &&
+                (await V.hasWebAuthnKeyRecord(acctA)) === true &&
+                (await V.countOfflineOutboxOps(acctA)) === 1,
+            "saveTrustedConfigAndSettings with changed Master Password but same filePassword preserves WebAuthn and outbox"
+        );
+
+        // Record old localKey for a-note-1 before rotation so we verify old ciphertext is purged
+        const prevManA = await V.readDecryptedManifest(fpA1, acctA);
+        const oldLocalKeyA = prevManA.entries.find((e) => e.id === "a-note-1").localKey;
+
+        // Rotated file_password sync WITHOUT device_epoch bump (mimicking older CLI -m rotate)
+        const cfgA2 = C.encryptVerified(JSON.stringify({ file_password: fpA2 }), "AliceMasterChanged2!");
+        const setA2 = C.encryptVerified(JSON.stringify({ offline_edit_outbox: true, device_epoch: 1 }), fpA2);
+        const a1NoteV2 = C.encryptVerified("<div>Alice note re-encrypted under v2 key</div>", fpA2);
+        let rotDownloads = 0;
+        const rotSyncA = await V.syncVaultFromDrive({
+            accountKey: acctA,
+            filePassword: fpA2,
+            configCipher: cfgA2,
+            settingsCipher: setA2,
+            settingsJson: { offline_edit_outbox: true, device_epoch: 1 },
+            accountEmail: "alice@rotate.test",
+            username: "alice",
+            fullName: "Alice Rotate",
+            entriesList: [
+                // Keep identical modifiedTime & md5Checksum to prove rotated sync refuses stale cache reuse
+                { id: "a-note-1", name: "secrets", modifiedTime: "2026-04-01T00:00:00Z", md5Checksum: "m-a1" },
+            ],
+            downloadFn: async () => {
+                rotDownloads++;
+                return a1NoteV2;
+            },
+        });
+        const newManA = await V.readDecryptedManifest(fpA2, acctA);
+        const newEntryA = newManA.entries.find((e) => e.id === "a-note-1");
+        const decryptedNewNoteA = C.decryptData(await V.readCachedEntryCipher(newEntryA.localKey, acctA), fpA2);
+        ok(
+            rotSyncA.keyRotated === true &&
+                rotDownloads === 1 &&
+                (await V.hasWebAuthnKeyRecord(acctA)) === false &&
+                (await V.loadWebAuthnKeyRecord(acctA)) === null &&
+                (await V.countOfflineOutboxOps(acctA)) === 0 &&
+                !mock.stores.get("vault_entries").data.has(oldLocalKeyA) &&
+                decryptedNewNoteA === "<div>Alice note re-encrypted under v2 key</div>",
+            "syncVaultFromDrive with rotated filePassword purges stale WebAuthn key, offline outbox, and old entries and returns keyRotated: true"
+        );
+
+        // Multi-account isolation: Bob's WebAuthn key, outbox, manifest & entries MUST remain 100% untouched
+        const manB = await V.readDecryptedManifest(fpB, acctB);
+        const bobNotePlain = C.decryptData(await V.readCachedEntryCipher(manB.entries[0].localKey, acctB), fpB);
+        const bobOutbox = await V.listOfflineOutboxOps(fpB, acctB);
+        ok(
+            (await V.hasWebAuthnKeyRecord(acctB)) === true &&
+                deepEq(await V.loadWebAuthnKeyRecord(acctB), waRecB) &&
+                (await V.countOfflineOutboxOps(acctB)) === 1 &&
+                bobOutbox.length === 1 &&
+                bobOutbox[0].op.name === "Bob Draft" &&
+                bobNotePlain === "<div>Bob isolated note</div>",
+            "key-rotation auto-purge for Account A leaves Account B WebAuthn key, outbox, and cached vault 100% untouched"
+        );
+
+        // saveTrustedConfigAndSettings with rotated filePassword (old manifest undecryptable) also purges
+        // Account A's stale WebAuthn key & outbox while keeping Account B untouched
+        await V.saveWebAuthnKeyRecord(
+            { credentialIdB64: "YWxpY2UtdjI=", mode: "unlock", wrappedPayload: { v: 1, iv: "aXYy", ct: "Y3Qy" } },
+            acctA
+        );
+        await V.enqueueOfflineOutboxOp(
+            { type: "create", targetId: "tmp-a-2", name: "Alice Draft V2", contentHtml: "<p>Draft A2</p>" },
+            fpA2,
+            acctA
+        );
+        const cfgA3 = C.encryptVerified(JSON.stringify({ file_password: fpA3 }), "AliceMasterChanged2!");
+        const setA3 = C.encryptVerified(JSON.stringify({ offline_edit_outbox: true, device_epoch: 1 }), fpA3);
+        const saveRotRes = await V.saveTrustedConfigAndSettings({
+            accountKey: acctA,
+            accountEmail: "alice@rotate.test",
+            filePassword: fpA3,
+            configCipher: cfgA3,
+            settingsCipher: setA3,
+        });
+        ok(
+            saveRotRes.keyRotated === true &&
+                (await V.hasWebAuthnKeyRecord(acctA)) === false &&
+                (await V.countOfflineOutboxOps(acctA)) === 0 &&
+                (await V.hasWebAuthnKeyRecord(acctB)) === true &&
+                (await V.countOfflineOutboxOps(acctB)) === 1,
+            "saveTrustedConfigAndSettings with rotated filePassword purges only Account A WebAuthn key and outbox"
+        );
+    } finally {
+        delete globalThis.indexedDB;
+    }
+}
+
 console.log(`\nSummary: ${passed} passed, ${failures} failed`);
 if (failures > 0) process.exit(1);

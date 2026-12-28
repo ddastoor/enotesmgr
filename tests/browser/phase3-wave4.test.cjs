@@ -6,7 +6,7 @@
 //    #action=new, and #action=search
 // 4. Settings Browser Companion & 1-Click Bookmarklet Generator (#12): dynamic href + Copy Bookmarklet
 // 5. Web Share Target (#1): real SW POST ./share-target (multipart/form-data with title/text/url/PNG),
-//    303 redirect to ./#share=<id>, zero Cache Storage persistence (enotesmgr-shell-v9),
+//    303 redirect to ./#share=<id>, zero Cache Storage persistence (enotesmgr-shell-v*),
 //    zero auth bypass, XSS-safe #share-target-modal, Create New Encrypted Note + Append to Existing Note,
 //    ciphertext audit on Drive, and single-read 404 purge
 // 6. Zero CSP violations & zero pageerrors
@@ -352,7 +352,7 @@ const PNG = M.MEDIA["picture.png"];
                 `SW share redirect provides opaque random UUID share ID (${shareId})`
             );
 
-            // Audit Cache Storage: enotesmgr-shell-v9 must exist and have ZERO share-target/share-payload/query entries.
+            // Audit Cache Storage: enotesmgr-shell-v<N> must exist and have ZERO share-target/share-payload/query entries.
             const cacheAudit = await page.evaluate(async () => {
                 const names = await caches.keys();
                 const badUrls = [];
@@ -369,8 +369,8 @@ const PNG = M.MEDIA["picture.png"];
                 return { names, badUrls };
             });
             ok(
-                cacheAudit.names.includes("enotesmgr-shell-v9"),
-                `Cache Storage uses enotesmgr-shell-v9 (caches: ${cacheAudit.names.join(", ")})`
+                cacheAudit.names.some((name) => /^enotesmgr-shell-v\d+$/.test(name)),
+                `Cache Storage uses enotesmgr-shell-v<N> (caches: ${cacheAudit.names.join(", ")})`
             );
             ok(
                 cacheAudit.badUrls.length === 0,
