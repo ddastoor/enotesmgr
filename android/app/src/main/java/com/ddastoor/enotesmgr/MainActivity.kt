@@ -76,6 +76,7 @@ import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
 import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.export.NoteExport
 import com.ddastoor.enotesmgr.core.media.MediaCaptureHelper
+import com.ddastoor.enotesmgr.core.share.ShareIntentParser
 import com.ddastoor.enotesmgr.security.BiometricAuthHelper
 import com.ddastoor.enotesmgr.security.BiometricResult
 import com.ddastoor.enotesmgr.ui.auth.AuthDialogsHost
@@ -179,6 +180,9 @@ class MainActivity : FragmentActivity() {
             }
         }
         viewModel.initialize()
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -604,6 +608,45 @@ class MainActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         container.screenProtectionMonitor.attachActivity(this)
+        viewModel.checkPendingAutofillSavePrompt()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(incoming: Intent?) {
+        if (incoming == null) return
+        val action = incoming.action
+
+        // 1. Static launcher App Shortcuts (Quick Search, Quick Scratchpad, New Note, Lock Vault)
+        val shortcut = ShareIntentParser.parseShortcutAction(action)
+        if (shortcut != null) {
+            viewModel.handleLauncherShortcut(shortcut)
+            incoming.action = Intent.ACTION_MAIN
+            return
+        }
+
+        // 2. AutofillService onSaveRequest confirmation prompt (credentials stay in AutofillSessionBridge RAM)
+        if (action == ShareIntentParser.ACTION_AUTOFILL_SAVE_PROMPT) {
+            viewModel.checkPendingAutofillSavePrompt()
+            incoming.action = Intent.ACTION_MAIN
+            return
+        }
+
+        // 3. Incoming Android Share Target (ACTION_SEND / ACTION_SEND_MULTIPLE)
+        if (action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE) {
+            val intentCopy = Intent(incoming)
+            incoming.action = Intent.ACTION_MAIN
+            lifecycleScope.launch {
+                val parsed = withContext(Dispatchers.IO) {
+                    ShareIntentParser.parseShareIntent(this@MainActivity, intentCopy)
+                }
+                viewModel.handleIncomingShareResult(parsed)
+            }
+        }
     }
 
     override fun onStop() {

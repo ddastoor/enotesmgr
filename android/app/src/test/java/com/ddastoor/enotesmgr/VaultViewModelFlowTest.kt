@@ -703,6 +703,7 @@ class VaultViewModelFlowTest {
             setField(c, "networkMonitor", networkMonitor)
             setField(c, "integrityChecker", IntegrityChecker)
             setField(c, "screenProtectionMonitor", screenProtectionMonitor)
+            setField(c, "autofillSessionBridge", com.ddastoor.enotesmgr.autofill.AutofillSessionBridge())
             setField(c, "sessionSecurity", sessionSecurity)
             container = c
 

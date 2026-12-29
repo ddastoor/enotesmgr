@@ -3,6 +3,8 @@ package com.ddastoor.enotesmgr.ui.settings
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
+import android.view.autofill.AutofillManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -75,6 +77,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -99,6 +102,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ddastoor.enotesmgr.core.crypto.PasswordRules
 import com.ddastoor.enotesmgr.core.lockout.LockoutManager
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
@@ -206,6 +212,7 @@ private class SettingsLocalPrefsDraft(
 ) {
     var requireMasterWithBiometrics by mutableStateOf(prefs.requireMasterWithBiometrics)
     var blockOnRootTamper by mutableStateOf(prefs.blockOnRootTamper)
+    var autofillSavePromptEnabled by mutableStateOf(prefs.autofillSavePromptEnabled)
 }
 
 private class SettingsModalState {
@@ -302,6 +309,7 @@ fun SettingsScreen(
                 maxFailedAttempts = draft.maxFailedAttempts,
                 requireOverrideOnNewDevice = draft.requireOverrideOnNewDevice,
                 offlineEditOutbox = draft.offlineEditOutbox,
+                autofillSavePromptEnabled = localDraft.autofillSavePromptEnabled,
             )
         }
     }
@@ -986,6 +994,16 @@ fun SettingsScreen(
                     },
                 )
             }
+
+            // ---- 5a. Native Android Autofill (Inline Chips + 2FA Auto-Copy) -
+            AndroidAutofillSettingsCard(
+                savePromptEnabled = localDraft.autofillSavePromptEnabled,
+                isBusy = isBusy,
+                onToggleSavePrompt = { checked ->
+                    localDraft.autofillSavePromptEnabled = checked
+                    viewModel.setAutofillSavePromptEnabled(checked)
+                },
+            )
 
             // ---- 5b. Backup, CSV Import & Login Migration -------------------
             SettingsSectionCard(
@@ -2323,6 +2341,117 @@ private fun WipeAllDataDialog(
 }
 
 // ---- Reusable Settings Section & Form Components ----------------------------
+
+@Composable
+private fun AndroidAutofillSettingsCard(
+    savePromptEnabled: Boolean,
+    isBusy: Boolean,
+    onToggleSavePrompt: (Boolean) -> Unit,
+) {
+    val context = LocalContext.current
+    val extended = LocalENotesExtendedColors.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun queryAutofillEnabled(): Boolean = runCatching {
+        val manager = context.getSystemService(AutofillManager::class.java)
+        manager?.hasEnabledAutofillServices() == true
+    }.getOrDefault(false)
+
+    var isAutofillActive by remember { mutableStateOf(queryAutofillEnabled()) }
+    var launchFallbackError by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isAutofillActive = queryAutofillEnabled()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    SettingsSectionCard(
+        title = "Android Autofill",
+        icon = Icons.Rounded.Key,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (isAutofillActive) "Autofill Service: Active" else "Autofill Service: Not Enabled",
+                style = MaterialTheme.typography.titleSmall,
+            )
+            StatusBadge(
+                text = if (isAutofillActive) "Active" else "Not Enabled",
+                containerColor = if (isAutofillActive) {
+                    extended.success.copy(alpha = 0.16f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                contentColor = if (isAutofillActive) {
+                    extended.success
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        }
+
+        Text(
+            text = "Autofill logins in apps & verified browsers with Android 11+ inline keyboard chips, " +
+                "anti-phishing domain matching, and automatic live 2FA code copy (30s hidden clipboard). " +
+                "Locked Sensitive Notes are strictly excluded from Autofill.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        FilledTonalButton(
+            onClick = {
+                launchFallbackError = null
+                val requestIntent = Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                }
+                try {
+                    context.startActivity(requestIntent)
+                } catch (_: ActivityNotFoundException) {
+                    launchFallbackError = "Open Android Settings > Passwords, passkeys & autofill to enable eNotesMgr."
+                } catch (_: Exception) {
+                    launchFallbackError = "Could not open Android Autofill settings on this device."
+                }
+            },
+            enabled = !isBusy,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Key,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(if (isAutofillActive) "Manage eNotesMgr Autofill" else "Enable eNotesMgr Autofill")
+        }
+
+        launchFallbackError?.let { err ->
+            Text(
+                text = err,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        SettingsSwitchRow(
+            title = "Prompt to Save / Update Logins via Autofill",
+            subtitle = "Offer to save newly entered app or browser logins to eNotesMgr after explicit confirmation.",
+            checked = savePromptEnabled,
+            enabled = !isBusy,
+            onCheckedChange = onToggleSavePrompt,
+        )
+    }
+}
 
 @Composable
 private fun SettingsSectionCard(

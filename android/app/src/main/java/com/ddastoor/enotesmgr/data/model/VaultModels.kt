@@ -1116,4 +1116,5 @@ data class CachedVaultStats(
 data class LocalSecurityPrefs(
     val requireMasterWithBiometrics: Boolean = false,
     val blockOnRootTamper: Boolean = false,
+    val autofillSavePromptEnabled: Boolean = true,
 )

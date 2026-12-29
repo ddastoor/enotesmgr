@@ -1,6 +1,7 @@
 package com.ddastoor.enotesmgr
 
 import android.content.Context
+import com.ddastoor.enotesmgr.autofill.AutofillSessionBridge
 import com.ddastoor.enotesmgr.core.crypto.SodiumCryptoEngine
 import com.ddastoor.enotesmgr.data.auth.GoogleDriveAuthManager
 import com.ddastoor.enotesmgr.data.drive.DriveApiClient
@@ -24,7 +25,7 @@ import java.io.File
  * Application-scoped dependency container holding long-lived singletons for crypto,
  * Keystore hardware wrapping, Google Drive API/Auth, encrypted offline Room storage,
  * clipboard auto-wipe, network monitoring, integrity inspection, screen-capture protection,
- * and session security.
+ * volatile autofill session bridging, and session security.
  */
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
@@ -60,6 +61,8 @@ class AppContainer(context: Context) {
     val integrityChecker: IntegrityChecker = IntegrityChecker
 
     val screenProtectionMonitor: ScreenProtectionMonitor = ScreenProtectionMonitor(appContext)
+
+    val autofillSessionBridge: AutofillSessionBridge = AutofillSessionBridge()
 
     @Volatile
     private var onLockVaultCallback: (() -> Unit)? = null

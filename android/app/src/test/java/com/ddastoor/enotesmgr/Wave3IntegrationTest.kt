@@ -553,6 +553,7 @@ class Wave3IntegrationTest {
             setField(container, "networkMonitor", networkMonitor)
             setField(container, "integrityChecker", IntegrityChecker)
             setField(container, "screenProtectionMonitor", screenProtectionMonitor)
+            setField(container, "autofillSessionBridge", com.ddastoor.enotesmgr.autofill.AutofillSessionBridge())
             setField(container, "sessionSecurity", sessionSecurity)
 
             vm = VaultViewModel(container)

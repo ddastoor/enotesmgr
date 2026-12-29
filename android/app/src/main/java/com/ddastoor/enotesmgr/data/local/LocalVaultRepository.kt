@@ -2450,9 +2450,12 @@ class LocalVaultRepository(
 
     suspend fun getLocalSecurityPrefs(): LocalSecurityPrefs {
         val entity = store.getLocalPrefs()
+        val savePromptPref = store.getPref(PREF_AUTOFILL_SAVE_PROMPT)?.prefValue
+        val savePromptEnabled = savePromptPref?.trim()?.equals("false", ignoreCase = true) != true
         return LocalSecurityPrefs(
             requireMasterWithBiometrics = entity?.requireMasterWithBiometrics ?: false,
             blockOnRootTamper = entity?.blockOnRootTamper ?: false,
+            autofillSavePromptEnabled = savePromptEnabled,
         )
     }
 
@@ -2466,6 +2469,17 @@ class LocalVaultRepository(
                 prefValue = existing?.prefValue,
             ),
         )
+        store.savePref(
+            LocalPrefsEntity(
+                id = PREF_AUTOFILL_SAVE_PROMPT,
+                prefValue = if (prefs.autofillSavePromptEnabled) "true" else "false",
+            ),
+        )
+    }
+
+    suspend fun isAutofillSavePromptEnabled(): Boolean {
+        val raw = store.getPref(PREF_AUTOFILL_SAVE_PROMPT)?.prefValue
+        return raw?.trim()?.equals("false", ignoreCase = true) != true
     }
 
     // ---- Private Helpers ----------------------------------------------------
@@ -2646,6 +2660,7 @@ class LocalVaultRepository(
         internal const val PREF_OVERRIDE_AUTH_PREFIX: String = "override_auth:"
         internal const val PREF_DURESS_CIPHER_PREFIX: String = "duress_cipher:"
         internal const val PREF_LOCKOUT_RECORD_PREFIX: String = "lockout_record:"
+        internal const val PREF_AUTOFILL_SAVE_PROMPT: String = "autofill_save_prompt_enabled"
 
         private const val MS_PER_DAY: Long = 24L * 60L * 60L * 1000L
         private const val BYTES_PER_MB: Long = 1024L * 1024L

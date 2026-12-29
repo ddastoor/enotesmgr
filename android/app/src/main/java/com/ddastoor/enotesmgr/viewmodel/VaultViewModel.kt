@@ -8,6 +8,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.ddastoor.enotesmgr.AppContainer
+import com.ddastoor.enotesmgr.autofill.AutofillCandidateMatcher
+import com.ddastoor.enotesmgr.autofill.AutofillVaultEntry
 import com.ddastoor.enotesmgr.core.audit.AuditNoteInput
 import com.ddastoor.enotesmgr.core.audit.BreachAudit
 import com.ddastoor.enotesmgr.core.audit.DuplicateAudit
@@ -52,6 +54,9 @@ import com.ddastoor.enotesmgr.core.richtext.NoteBlock
 import com.ddastoor.enotesmgr.core.richtext.QuickCopyLine
 import com.ddastoor.enotesmgr.core.richtext.StyledSegment
 import com.ddastoor.enotesmgr.core.richtext.newBlockId
+import com.ddastoor.enotesmgr.core.share.IncomingSharePayload
+import com.ddastoor.enotesmgr.core.share.LauncherShortcutAction
+import com.ddastoor.enotesmgr.core.share.ShareParseResult
 import com.ddastoor.enotesmgr.core.smart.InvalidLuhnCard
 import com.ddastoor.enotesmgr.core.smart.LoginCombo
 import com.ddastoor.enotesmgr.core.smart.LoginRelaySequence
@@ -137,6 +142,7 @@ import javax.crypto.Cipher
  *   RAM-only full-text search, and local export / sensitive file decryption
  * - Graduated device integrity shields (unconditional tampering hard-block + configurable Root/USB/Overlay
  *   hard-block) and temporary 5-minute screenshot allowance with live countdown & capture override
+ * - Native Android Autofill session bridging, incoming Share Target staging, and Launcher App Shortcuts
  * - Settings (lossless read-merge-write across all 28+ keys + unknown future keys), TOTP 2FA,
  *   Master Password change, Revoke All Trusted Devices, Recovery code rotation, and Danger Zone wipe.
  */
@@ -154,6 +160,7 @@ class VaultViewModel(
     private val networkMonitor = container.networkMonitor
     private val integrityChecker = container.integrityChecker
     private val screenProtection = container.screenProtectionMonitor
+    private val autofillBridge = container.autofillSessionBridge
     private val sessionSecurity = container.sessionSecurity
 
     internal var graduatedIntegrityEvaluator: (hardBlockRootAndUsb: Boolean) -> GraduatedThreatAssessment =
@@ -180,6 +187,11 @@ class VaultViewModel(
     private var cachedOverrideVerifier: String? = null
     private var cachedLockoutRecord: LockoutRecord = LockoutManager.createEmptyLockoutRecord()
     private var lockoutFileExistedOnDrive: Boolean = false
+
+    // Wave 4 volatile RAM-only queues (NEVER persisted to disk or Bundle)
+    private var queuedShortcutAction: LauncherShortcutAction? = null
+    private var queuedIncomingShare: IncomingSharePayload? = null
+    private var autofillHydrateJob: Job? = null
 
     private var vaultFolders: VaultFolders? = null
     private var cachedBiometricIvB64: String? = null
@@ -971,6 +983,8 @@ class VaultViewModel(
                             mandatoryRecoveryReminder = MandatoryRecoveryReminder(remainingCount = 0),
                         )
                     }
+                    hydrateAutofillBridgeFromLocalCache()
+                    flushPendingPostUnlockActions()
                 }
             } catch (e: Exception) {
                 val msg = if (e.message == "ENCRYPT_VERIFY_FAILED") {
@@ -1358,6 +1372,8 @@ class VaultViewModel(
             )
         }
         refreshDeviceConsoleState()
+        hydrateAutofillBridgeFromLocalCache()
+        flushPendingPostUnlockActions()
 
         checkMandatoryRecoveryReminder(folders.recovery)
         viewModelScope.launch { autoPurgeExpiredTrash() }
@@ -1710,6 +1726,8 @@ class VaultViewModel(
             }
             refreshDeviceConsoleState()
         }
+        hydrateAutofillBridgeFromLocalCache()
+        flushPendingPostUnlockActions()
 
         if (networkMonitor.isOnline.value) {
             connectAndSyncOnline(appContext, silentOnly = true)
@@ -2555,6 +2573,7 @@ class VaultViewModel(
                 LocalVaultRepository.isDeviceEpochRevoked(meta, driveSettings) ||
                 runCatching { localVault.isDeviceRevoked(driveSettings, activeAccountKey).revoked }.getOrDefault(false)
             if (revokedRemotely) {
+                autofillBridge.clearAll()
                 runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
                 cachedBiometricIvB64 = null
                 _uiState.update {
@@ -3264,6 +3283,11 @@ class VaultViewModel(
 
         val fileType = meta["FileType"]?.lowercase().orEmpty()
         val isMedia = isMediaMeta(meta, content)
+        upsertNoteInAutofillBridge(
+            entry = entry,
+            decryptedHtml = if (isMedia) null else content,
+            isSensitive = isSensitive || meta["Sensitive"] == "yes",
+        )
 
         if (isMedia) {
             savedContentHtml = null
@@ -3991,6 +4015,11 @@ class VaultViewModel(
 
             savedContentHtml = serializedHtml
             savedContentHash = currentHash
+            upsertNoteInAutofillBridge(
+                entry = updatedEntry,
+                decryptedHtml = serializedHtml,
+                isSensitive = open.isSensitive,
+            )
             val smart = buildRichTextSmartSnapshot(open.blocks, serializedHtml)
 
             _uiState.update { cur ->
@@ -4166,6 +4195,7 @@ class VaultViewModel(
                     }
                     runCatching { localVault.cacheDeletedNote(fp, deletedId, activeAccountKey) }
                     runCatching { localVault.deleteEditDraft(deletedId, activeAccountKey) }
+                    autofillBridge.removeEntry(deletedId)
                     val pendingNow = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
                     clearOpenNoteState()
                     _uiState.update { cur ->
@@ -4198,6 +4228,7 @@ class VaultViewModel(
                     runCatching { localVault.cacheDeletedNote(fp, deletedId, activeAccountKey) }
                 }
                 runCatching { localVault.deleteEditDraft(deletedId, activeAccountKey) }
+                autofillBridge.removeEntry(deletedId)
                 clearOpenNoteState()
                 _uiState.update { cur ->
                     cur.copy(
@@ -5033,6 +5064,7 @@ class VaultViewModel(
         maxFailedAttempts: Int? = null,
         requireOverrideOnNewDevice: Boolean? = null,
         offlineEditOutbox: Boolean? = null,
+        autofillSavePromptEnabled: Boolean? = null,
     ) {
         onUserActivity()
         if (
@@ -5051,6 +5083,8 @@ class VaultViewModel(
             val newLocalPrefs = LocalSecurityPrefs(
                 requireMasterWithBiometrics = requireMasterWithBiometrics,
                 blockOnRootTamper = blockOnRootTamper,
+                autofillSavePromptEnabled = autofillSavePromptEnabled
+                    ?: _uiState.value.localSecurityPrefs.autofillSavePromptEnabled,
             )
             runCatching { localVault.saveLocalSecurityPrefs(newLocalPrefs) }
             val assessment = evaluateDeviceIntegrity(blockOnRootTamper)
@@ -5751,6 +5785,8 @@ class VaultViewModel(
         lockoutCooldownJob = null
         batchLoginJob?.cancel()
         batchLoginJob = null
+        autofillHydrateJob?.cancel()
+        autofillHydrateJob = null
         cancelSecretRevealTimers()
         clearEditorHistory()
         clearPendingUnlockContexts()
@@ -5758,8 +5794,14 @@ class VaultViewModel(
         wipeCharArray(pendingBackupFilePassword)
         pendingBackupFilePassword = null
 
-        // Immediately invalidate volatile Emergency Escape Hatch session on lock/logout.
+        // Immediately invalidate volatile Emergency Escape Hatch & Autofill RAM sessions on lock/logout.
         escapeHatchSession.invalidate()
+        autofillBridge.clearSession(clearPendingSave = forceLogin)
+        if (forceLogin) {
+            queuedIncomingShare?.wipeSensitiveBytes()
+            queuedIncomingShare = null
+            queuedShortcutAction = null
+        }
 
         // Zeroize all RAM-held secrets immediately.
         setFilePassword(null)
@@ -8318,14 +8360,16 @@ class VaultViewModel(
                 return@launch
             }
             activeAccountKey = localVault.setActiveAccountKey(targetKey)
-            // Scrub ALL in-RAM keys, plaintext, and Escape Hatch session before switching vaults.
+            // Scrub ALL in-RAM keys, plaintext, autofill bridge, and Escape Hatch session before switching vaults.
+            autofillBridge.clearAll()
             logout(forceLogin = false, notice = "Switched to ${targetMeta.accountEmail}. Unlock to open vault.")
         }
     }
 
     fun addAnotherAccount() {
         onUserActivity()
-        // Scrub ALL in-RAM keys, plaintext, and Escape Hatch session and prompt Google Sign-In.
+        // Scrub ALL in-RAM keys, plaintext, autofill bridge, and Escape Hatch session and prompt Google Sign-In.
+        autofillBridge.clearAll()
         logout(
             forceLogin = true,
             notice = "Sign in with Google to open or trust another account.",
@@ -9442,6 +9486,7 @@ class VaultViewModel(
         if (!matched) return false
 
         // Panic / Duress matched: silently shred ALL local device state while leaving Google Drive untouched!
+        autofillBridge.clearAll()
         val result = LockoutManager.executeDuressSilentWipe(
             wipeLocalVault = {
                 localVault.forgetAllDevices(clearLockout = true)
@@ -11162,6 +11207,887 @@ class VaultViewModel(
             !meta.biometricIv.isNullOrBlank() &&
             runCatching { keystore.hasBiometricKey() }.getOrDefault(false)
 
+    // ---- Wave 4: Native Autofill Bridge, Share Target (#1) & App Shortcuts (#11) ----
+
+    fun setAutofillSavePromptEnabled(enabled: Boolean) {
+        onUserActivity()
+        viewModelScope.launch {
+            val currentPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+            val updated = currentPrefs.copy(autofillSavePromptEnabled = enabled)
+            runCatching { localVault.saveLocalSecurityPrefs(updated) }
+            _uiState.update {
+                it.copy(
+                    localSecurityPrefs = updated,
+                    toastMessage = if (enabled) {
+                        "Autofill Save / Update Login prompt enabled."
+                    } else {
+                        "Autofill Save / Update Login prompt disabled."
+                    },
+                )
+            }
+        }
+    }
+
+    /**
+     * Handle a static launcher App Shortcut (`QUICK_SEARCH`, `QUICK_SCRATCHPAD`, `NEW_NOTE`,
+     * or `LOCK_VAULT`).
+     * - `LOCK_VAULT` locks & wipes RAM secrets immediately regardless of screen state.
+     * - Unlock-gated shortcuts run immediately when unlocked, or queue strictly in volatile RAM
+     *   until the user finishes unlocking!
+     */
+    fun handleLauncherShortcut(action: LauncherShortcutAction) {
+        if (action == LauncherShortcutAction.LOCK_VAULT) {
+            queuedShortcutAction = null
+            queuedIncomingShare?.wipeSensitiveBytes()
+            queuedIncomingShare = null
+            autofillBridge.clearSession(clearPendingSave = false)
+            _uiState.update {
+                it.copy(
+                    pendingSharePrompt = null,
+                    pendingAutofillSavePrompt = null,
+                    pendingMainActionEvent = null,
+                )
+            }
+            if (isVaultUnlocked()) {
+                lockNow()
+            } else {
+                clipboard.clearOnLock()
+                screenProtection.revokeTemporaryScreenshots()
+            }
+            return
+        }
+
+        if (isVaultUnlocked()) {
+            executeUnlockedShortcut(action)
+        } else {
+            queuedShortcutAction = action
+        }
+    }
+
+    fun consumeMainActionEvent() {
+        _uiState.update { it.copy(pendingMainActionEvent = null) }
+    }
+
+    /**
+     * Stage a validated incoming Android Share Target payload (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`)
+     * strictly in volatile RAM. Surfaces immediately if unlocked, or waits cleanly until unlock!
+     */
+    fun handleIncomingShareResult(result: ShareParseResult) {
+        when (result) {
+            ShareParseResult.Ignored -> Unit
+            is ShareParseResult.Error -> {
+                _uiState.update { it.copy(toastMessage = result.message) }
+            }
+            is ShareParseResult.Success -> {
+                queuedIncomingShare?.wipeSensitiveBytes()
+                queuedIncomingShare = result.payload
+                if (isVaultUnlocked()) {
+                    presentQueuedSharePrompt()
+                } else {
+                    _uiState.update { it.copy(toastMessage = "Unlock eNotesMgr to save shared content.") }
+                }
+            }
+        }
+    }
+
+    fun dismissIncomingShare() {
+        queuedIncomingShare?.wipeSensitiveBytes()
+        queuedIncomingShare = null
+        _uiState.update { it.copy(pendingSharePrompt = null) }
+    }
+
+    fun saveIncomingShareAsNewNote(rawTitle: String) {
+        onUserActivity()
+        val payload = queuedIncomingShare ?: return
+        val state = _uiState.value
+        val isOffline = state.mode == VaultMode.OFFLINE
+        if (isOffline && !state.canEditOffline) {
+            _uiState.update { it.copy(toastMessage = "Saving shared content offline requires a trusted device.") }
+            return
+        }
+        val fp = filePasswordChars ?: return
+        val folders = vaultFolders
+        if (!isOffline && folders == null) return
+
+        val cleanedTitle = stripExtension(rawTitle.trim()).ifEmpty {
+            buildSharePromptState(payload).suggestedTitle
+        }
+        val uniqueTitle = deduplicateNoteTitle(cleanedTitle, state.entries.map { it.name })
+
+        queuedIncomingShare = null
+        _uiState.update { it.copy(pendingSharePrompt = null) }
+
+        if (payload is IncomingSharePayload.PdfDocument) {
+            if (isOffline) {
+                payload.wipe()
+                _uiState.update {
+                    it.copy(toastMessage = "Uploading PDF notes requires an online connection.")
+                }
+                return
+            }
+            val finalFileName = if (uniqueTitle.endsWith(".pdf", ignoreCase = true)) uniqueTitle else "$uniqueTitle.pdf"
+            val pdfBytesCopy = payload.bytes.copyOf()
+            payload.wipe()
+            uploadFile(fileName = finalFileName, bytes = pdfBytesCopy, sensitive = false)
+            return
+        }
+
+        val htmlBody = buildHtmlFromSharePayload(payload)
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Saving shared note...") }
+            try {
+                val createdEntry = createRichTextNoteInternal(
+                    title = uniqueTitle,
+                    htmlBody = htmlBody,
+                    filePassword = fp,
+                    isOffline = isOffline,
+                    folders = folders,
+                )
+                applyLoadedNoteToState(
+                    entry = createdEntry,
+                    decryptedContent = htmlBody,
+                    isSensitive = false,
+                    notePassword = null,
+                    approxBytes = createdEntry.size,
+                    openInEditMode = false,
+                )
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        toastMessage = "Saved shared content to \"${createdEntry.name}\"",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not save shared content."),
+                    )
+                }
+            }
+        }
+    }
+
+    fun appendIncomingShareToNote(noteId: String) {
+        onUserActivity()
+        val payload = queuedIncomingShare ?: return
+        val state = _uiState.value
+        val target = state.entries.firstOrNull { it.id == noteId } ?: return
+        if (target.appProperties["Sensitive"] == "yes") {
+            _uiState.update {
+                it.copy(toastMessage = "Cannot append shared content to a locked Sensitive Note.")
+            }
+            return
+        }
+        val isOffline = state.mode == VaultMode.OFFLINE
+        if (isOffline && !state.canEditOffline) {
+            _uiState.update { it.copy(toastMessage = "Editing notes offline requires a trusted device.") }
+            return
+        }
+        val fp = filePasswordChars ?: return
+
+        queuedIncomingShare = null
+        _uiState.update { it.copy(pendingSharePrompt = null) }
+
+        if (payload is IncomingSharePayload.PdfDocument) {
+            if (isOffline) {
+                payload.wipe()
+                _uiState.update { it.copy(toastMessage = "Attaching PDFs requires an online connection.") }
+                return
+            }
+            val bytesCopy = payload.bytes.copyOf()
+            val fileName = payload.fileName
+            payload.wipe()
+            uploadFile(fileName = fileName, bytes = bytesCopy, sensitive = false)
+            return
+        }
+
+        val snippetHtml = buildHtmlFromSharePayload(payload)
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Appending to ${target.name}...") }
+            try {
+                val updatedHtml = appendHtmlToExistingNoteInternal(
+                    target = target,
+                    appendHtml = snippetHtml,
+                    filePassword = fp,
+                    isOffline = isOffline,
+                )
+                if (updatedHtml == null) {
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            toastMessage = "Cannot append to a Sensitive or uncached note.",
+                        )
+                    }
+                    return@launch
+                }
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        toastMessage = "Appended shared content to \"${target.name}\"",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not append to \"${target.name}\"."),
+                    )
+                }
+            }
+        }
+    }
+
+    fun appendIncomingShareToScratchpad() {
+        val payload = queuedIncomingShare as? IncomingSharePayload.PlainText ?: return
+        queuedIncomingShare = null
+        _uiState.update { it.copy(pendingSharePrompt = null) }
+        val text = if (!payload.subject.isNullOrBlank()) {
+            "${payload.subject}: ${payload.text}"
+        } else {
+            payload.text
+        }
+        appendToScratchpad(text)
+    }
+
+    /**
+     * Inspect `AutofillSessionBridge` for a staged `onSaveRequest` login capture and surface the
+     * user confirmation dialog (strictly zero plaintext password in `VaultUiState`!).
+     */
+    fun checkPendingAutofillSavePrompt() {
+        if (!isVaultUnlocked()) return
+        val candidate = autofillBridge.peekPendingSave() ?: return
+        val matching = AutofillCandidateMatcher.findExistingNoteForSave(
+            candidate = candidate,
+            entries = autofillBridge.snapshotEntries(),
+        )
+        _uiState.update {
+            it.copy(
+                pendingAutofillSavePrompt = AutofillSavePromptState(
+                    websiteDisplay = candidate.websiteDisplay,
+                    username = candidate.username,
+                    suggestedTitle = candidate.suggestedTitle,
+                    passwordLength = candidate.password.length,
+                    matchingNoteId = matching?.entryId,
+                    matchingNoteName = matching?.entryName,
+                ),
+            )
+        }
+    }
+
+    fun dismissAutofillSavePrompt() {
+        autofillBridge.consumePendingSave()
+        _uiState.update { it.copy(pendingAutofillSavePrompt = null) }
+    }
+
+    fun confirmAutofillSaveAsNewNote(rawTitle: String) {
+        onUserActivity()
+        val candidate = autofillBridge.consumePendingSave() ?: run {
+            _uiState.update { it.copy(pendingAutofillSavePrompt = null) }
+            return
+        }
+        val state = _uiState.value
+        val isOffline = state.mode == VaultMode.OFFLINE
+        if (isOffline && !state.canEditOffline) {
+            _uiState.update {
+                it.copy(
+                    pendingAutofillSavePrompt = null,
+                    toastMessage = "Saving logins offline requires a trusted device.",
+                )
+            }
+            return
+        }
+        val fp = filePasswordChars ?: return
+        val folders = vaultFolders
+        if (!isOffline && folders == null) return
+
+        val baseTitle = stripExtension(rawTitle.trim()).ifEmpty { candidate.suggestedTitle }
+        val uniqueTitle = deduplicateNoteTitle(baseTitle, state.entries.map { it.name })
+        val loginHtml = AutofillCandidateMatcher.formatLoginNoteHtml(candidate, uniqueTitle)
+
+        _uiState.update { it.copy(pendingAutofillSavePrompt = null, busyMessage = "Saving login...") }
+        viewModelScope.launch {
+            try {
+                val created = createRichTextNoteInternal(
+                    title = uniqueTitle,
+                    htmlBody = loginHtml,
+                    filePassword = fp,
+                    isOffline = isOffline,
+                    folders = folders,
+                )
+                applyLoadedNoteToState(
+                    entry = created,
+                    decryptedContent = loginHtml,
+                    isSensitive = false,
+                    notePassword = null,
+                    approxBytes = created.size,
+                    openInEditMode = false,
+                )
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        toastMessage = "Saved login to \"${created.name}\"",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not save login note."),
+                    )
+                }
+            }
+        }
+    }
+
+    fun confirmAutofillUpdateExistingNote(noteId: String) {
+        onUserActivity()
+        val candidate = autofillBridge.consumePendingSave() ?: run {
+            _uiState.update { it.copy(pendingAutofillSavePrompt = null) }
+            return
+        }
+        val state = _uiState.value
+        val target = state.entries.firstOrNull { it.id == noteId } ?: run {
+            _uiState.update { it.copy(pendingAutofillSavePrompt = null) }
+            return
+        }
+        if (target.appProperties["Sensitive"] == "yes") {
+            _uiState.update {
+                it.copy(
+                    pendingAutofillSavePrompt = null,
+                    toastMessage = "Cannot update a locked Sensitive Note via Autofill.",
+                )
+            }
+            return
+        }
+        val isOffline = state.mode == VaultMode.OFFLINE
+        if (isOffline && !state.canEditOffline) {
+            _uiState.update {
+                it.copy(
+                    pendingAutofillSavePrompt = null,
+                    toastMessage = "Updating logins offline requires a trusted device.",
+                )
+            }
+            return
+        }
+        val fp = filePasswordChars ?: return
+
+        _uiState.update { it.copy(pendingAutofillSavePrompt = null, busyMessage = "Updating ${target.name}...") }
+        viewModelScope.launch {
+            try {
+                val currentCipher = readEntryCipherForMutation(target, isOffline)
+                if (currentCipher == null) {
+                    _uiState.update {
+                        it.copy(busyMessage = null, toastMessage = "Could not load \"${target.name}\" to update.")
+                    }
+                    return@launch
+                }
+                val decrypted = withContext(Dispatchers.Default) { crypto.decryptData(currentCipher, fp) }
+                if (SensitiveNote.isSensitiveContent(decrypted)) {
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            toastMessage = "Cannot update a Sensitive Note via Autofill.",
+                        )
+                    }
+                    return@launch
+                }
+                val (_, existingHtml) = HtmlCodec.parseLegacyNote(decrypted)
+                val rotation = SmartNoteParser.rotatePasswordInHtml(
+                    html = existingHtml,
+                    newPassword = candidate.password,
+                    dateStr = LocalDate.now().toString(),
+                )
+                val nextHtml = if (rotation.updated) {
+                    rotation.html
+                } else {
+                    val blockHtml = AutofillCandidateMatcher.formatLoginNoteHtml(candidate, target.name)
+                    if (existingHtml.isBlank()) blockHtml else "$existingHtml<hr>$blockHtml"
+                }
+
+                val updatedEntry = persistUpdatedRichTextNoteInternal(
+                    target = target,
+                    nextHtml = nextHtml,
+                    filePassword = fp,
+                    isOffline = isOffline,
+                )
+                if (_uiState.value.openNote?.id == updatedEntry.id && !_uiState.value.openNote!!.isDirty) {
+                    applyLoadedNoteToState(
+                        entry = updatedEntry,
+                        decryptedContent = nextHtml,
+                        isSensitive = false,
+                        notePassword = null,
+                        approxBytes = updatedEntry.size,
+                        openInEditMode = false,
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        toastMessage = "Updated login in \"${updatedEntry.name}\"",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not update \"${target.name}\"."),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun isVaultUnlocked(): Boolean {
+        val screen = _uiState.value.screen
+        return filePasswordChars != null && (
+            screen == VaultScreen.MAIN ||
+                screen == VaultScreen.SETTINGS ||
+                screen == VaultScreen.RECOVERY_CODES
+            )
+    }
+
+    private fun flushPendingPostUnlockActions() {
+        val shortcut = queuedShortcutAction
+        queuedShortcutAction = null
+        if (shortcut != null) {
+            executeUnlockedShortcut(shortcut)
+        }
+        if (queuedIncomingShare != null) {
+            presentQueuedSharePrompt()
+        }
+        if (autofillBridge.peekPendingSave() != null) {
+            checkPendingAutofillSavePrompt()
+        }
+    }
+
+    private fun executeUnlockedShortcut(action: LauncherShortcutAction) {
+        when (action) {
+            LauncherShortcutAction.LOCK_VAULT -> lockNow()
+            LauncherShortcutAction.QUICK_SEARCH -> {
+                _uiState.update {
+                    it.copy(
+                        screen = VaultScreen.MAIN,
+                        pendingMainActionEvent = MainUiActionEvent.OPEN_QUICK_SEARCH,
+                    )
+                }
+            }
+            LauncherShortcutAction.QUICK_SCRATCHPAD -> {
+                _uiState.update { it.copy(screen = VaultScreen.MAIN) }
+                openScratchpad()
+            }
+            LauncherShortcutAction.NEW_NOTE -> {
+                _uiState.update {
+                    it.copy(
+                        screen = VaultScreen.MAIN,
+                        pendingMainActionEvent = MainUiActionEvent.OPEN_NEW_NOTE,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun presentQueuedSharePrompt() {
+        val payload = queuedIncomingShare ?: return
+        _uiState.update {
+            it.copy(
+                screen = VaultScreen.MAIN,
+                pendingSharePrompt = buildSharePromptState(payload),
+            )
+        }
+    }
+
+    private fun buildSharePromptState(payload: IncomingSharePayload): IncomingSharePromptState =
+        when (payload) {
+            is IncomingSharePayload.PlainText -> {
+                val firstLine = payload.text.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim()
+                val title = payload.subject?.takeIf { it.isNotBlank() }
+                    ?: firstLine.take(40).ifBlank { "Shared Note" }
+                val preview = payload.text.replace('\n', ' ').trim().take(180)
+                IncomingSharePromptState(
+                    kindLabel = "Plain Text",
+                    suggestedTitle = title,
+                    previewText = preview,
+                    itemCount = 1,
+                    isPlainText = true,
+                    isPdf = false,
+                )
+            }
+            is IncomingSharePayload.Images -> {
+                val count = payload.items.size
+                val title = payload.subject?.takeIf { it.isNotBlank() }
+                    ?: payload.items.firstOrNull()?.fileName?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
+                    ?: "Shared Photos"
+                val strippedNote = if (payload.items.any { it.exifStripped }) " · EXIF stripped" else ""
+                IncomingSharePromptState(
+                    kindLabel = if (count == 1) "1 Image$strippedNote" else "$count Images$strippedNote",
+                    suggestedTitle = title,
+                    previewText = payload.items.joinToString(", ") { it.fileName }.take(160),
+                    itemCount = count,
+                    isPlainText = false,
+                    isPdf = false,
+                )
+            }
+            is IncomingSharePayload.PdfDocument -> {
+                val kb = (payload.bytes.size / 1024).coerceAtLeast(1)
+                IncomingSharePromptState(
+                    kindLabel = "PDF Document ($kb KB)",
+                    suggestedTitle = payload.subject?.takeIf { it.isNotBlank() }
+                        ?: payload.fileName.removeSuffix(".pdf").ifBlank { "Shared PDF" },
+                    previewText = payload.fileName,
+                    itemCount = 1,
+                    isPlainText = false,
+                    isPdf = true,
+                )
+            }
+        }
+
+    private fun buildHtmlFromSharePayload(payload: IncomingSharePayload): String = when (payload) {
+        is IncomingSharePayload.PlainText -> {
+            val lines = buildList {
+                if (!payload.subject.isNullOrBlank()) {
+                    add(payload.subject)
+                }
+                addAll(payload.text.split('\n'))
+            }
+            val blocks = lines.map { line ->
+                NoteBlock.ParagraphBlock(
+                    id = newBlockId(),
+                    segments = listOf(StyledSegment(text = line)),
+                )
+            }
+            HtmlCodec.serializeBlocksToHtml(blocks)
+        }
+        is IncomingSharePayload.Images -> {
+            val parts = ArrayList<String>()
+            if (!payload.subject.isNullOrBlank()) {
+                val headerBlock = listOf(
+                    NoteBlock.ParagraphBlock(
+                        id = newBlockId(),
+                        segments = listOf(StyledSegment(text = payload.subject, bold = true)),
+                    ),
+                )
+                parts.add(HtmlCodec.serializeBlocksToHtml(headerBlock))
+            }
+            for (img in payload.items) {
+                val snippet = MediaCaptureHelper.buildImageEmbedHtml(img.dataUrl, alt = img.fileName)
+                if (snippet.isNotEmpty()) {
+                    parts.add("<div>$snippet</div>")
+                }
+            }
+            parts.joinToString("")
+        }
+        is IncomingSharePayload.PdfDocument -> ""
+    }
+
+    private fun deduplicateNoteTitle(baseTitle: String, existingNames: List<String>): String {
+        val clean = baseTitle.trim().ifEmpty { "Note" }
+        if (existingNames.none { it.equals(clean, ignoreCase = true) }) return clean
+        return SmartNoteParser.buildDuplicateNoteName(clean, existingNames)
+    }
+
+    private suspend fun createRichTextNoteInternal(
+        title: String,
+        htmlBody: String,
+        filePassword: CharArray,
+        isOffline: Boolean,
+        folders: VaultFolders?,
+    ): DriveFileEntry {
+        val meta = NoteExport.newNoteMeta(sensitive = false)
+        val outerCipher = withContext(Dispatchers.Default) {
+            crypto.encryptData(htmlBody, filePassword)
+        }
+        val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+        val entry: DriveFileEntry
+        var pendingOutboxCountNow = _uiState.value.pendingOutboxCount
+
+        if (isOffline) {
+            val tempId = "offline-${UUID.randomUUID()}"
+            val now = clock()
+            val baseEntry = DriveFileEntry(
+                id = tempId,
+                name = title,
+                appProperties = meta,
+                modifiedTime = Instant.ofEpochMilli(now).toString(),
+                size = cipherBytes,
+                cached = true,
+                pendingOfflineSync = true,
+            )
+            entry = localVault.cacheUpsertedNote(
+                filePassword = filePassword,
+                entry = baseEntry,
+                cipher = outerCipher,
+                settingsJson = _uiState.value.settings,
+                accountKey = activeAccountKey,
+            ) ?: baseEntry
+            localVault.enqueueOfflineOutboxOp(
+                op = OfflineOutboxOp(
+                    opId = UUID.randomUUID().toString(),
+                    accountKey = activeAccountKey,
+                    opType = OfflineOutboxOp.OP_CREATE,
+                    noteId = tempId,
+                    noteName = title,
+                    cipher = outerCipher,
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+                filePassword = filePassword,
+                accountKey = activeAccountKey,
+            )
+            pendingOutboxCountNow = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }
+                .getOrDefault(pendingOutboxCountNow + 1)
+        } else {
+            val created = driveApi.createTextFile(
+                name = title,
+                content = outerCipher,
+                parentId = folders!!.entries,
+                appProperties = meta,
+            )
+            val baseEntry = created.copy(
+                name = title,
+                appProperties = meta,
+                size = cipherBytes,
+                cached = true,
+            )
+            entry = writeThroughUpsert(baseEntry, outerCipher)
+        }
+
+        _uiState.update { cur ->
+            cur.copy(
+                entries = cur.entries + entry,
+                pendingOutboxCount = pendingOutboxCountNow,
+            )
+        }
+        upsertNoteInAutofillBridge(entry = entry, decryptedHtml = htmlBody, isSensitive = false)
+        return entry
+    }
+
+    private suspend fun readEntryCipherForMutation(
+        target: DriveFileEntry,
+        isOffline: Boolean,
+    ): String? {
+        if (isOffline) {
+            val localKey = target.localKey?.takeIf { it.isNotBlank() } ?: return null
+            return runCatching { localVault.readCachedEntryCipher(localKey, activeAccountKey) }.getOrNull()
+        }
+        return runCatching { driveApi.downloadText(target.id) }.getOrNull()
+    }
+
+    private suspend fun appendHtmlToExistingNoteInternal(
+        target: DriveFileEntry,
+        appendHtml: String,
+        filePassword: CharArray,
+        isOffline: Boolean,
+    ): String? {
+        val currentCipher = readEntryCipherForMutation(target, isOffline) ?: return null
+        val decrypted = withContext(Dispatchers.Default) { crypto.decryptData(currentCipher, filePassword) }
+        if (SensitiveNote.isSensitiveContent(decrypted)) return null
+        val (_, existingBody) = HtmlCodec.parseLegacyNote(decrypted)
+        if (NoteExport.inferNoteType(existingBody) != "richtext") return null
+        val combinedHtml = if (existingBody.isBlank()) appendHtml else "$existingBody$appendHtml"
+        val updatedEntry = persistUpdatedRichTextNoteInternal(
+            target = target,
+            nextHtml = combinedHtml,
+            filePassword = filePassword,
+            isOffline = isOffline,
+        )
+        if (_uiState.value.openNote?.id == updatedEntry.id && !_uiState.value.openNote!!.isDirty) {
+            applyLoadedNoteToState(
+                entry = updatedEntry,
+                decryptedContent = combinedHtml,
+                isSensitive = false,
+                notePassword = null,
+                approxBytes = updatedEntry.size,
+                openInEditMode = _uiState.value.openNote?.editMode == true,
+            )
+        }
+        return combinedHtml
+    }
+
+    private suspend fun persistUpdatedRichTextNoteInternal(
+        target: DriveFileEntry,
+        nextHtml: String,
+        filePassword: CharArray,
+        isOffline: Boolean,
+    ): DriveFileEntry {
+        val outerCipher = withContext(Dispatchers.Default) { crypto.encryptData(nextHtml, filePassword) }
+        val updatedMeta = NoteExport.updateNoteMeta(target.appProperties)
+        val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+        var pendingOutboxCountNow = _uiState.value.pendingOutboxCount
+
+        val updatedEntry: DriveFileEntry = if (isOffline) {
+            val now = clock()
+            val baseEntry = target.copy(
+                appProperties = updatedMeta,
+                modifiedTime = Instant.ofEpochMilli(now).toString(),
+                size = cipherBytes,
+                cached = true,
+                pendingOfflineSync = true,
+            )
+            val cached = localVault.cacheUpsertedNote(
+                filePassword = filePassword,
+                entry = baseEntry,
+                cipher = outerCipher,
+                settingsJson = _uiState.value.settings,
+                accountKey = activeAccountKey,
+            ) ?: baseEntry
+            localVault.enqueueOfflineOutboxOp(
+                op = OfflineOutboxOp(
+                    opId = UUID.randomUUID().toString(),
+                    accountKey = activeAccountKey,
+                    opType = OfflineOutboxOp.OP_UPDATE,
+                    noteId = target.id,
+                    noteName = target.name,
+                    cipher = outerCipher,
+                    baseModifiedTime = target.modifiedTime,
+                    baseMd5 = target.md5Checksum,
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+                filePassword = filePassword,
+                accountKey = activeAccountKey,
+            )
+            pendingOutboxCountNow = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }
+                .getOrDefault(pendingOutboxCountNow + 1)
+            cached
+        } else {
+            driveApi.updateTextFile(
+                fileId = target.id,
+                content = outerCipher,
+                appProperties = updatedMeta,
+            )
+            val baseEntry = target.copy(
+                appProperties = updatedMeta,
+                size = cipherBytes,
+                cached = true,
+            )
+            writeThroughUpsert(baseEntry, outerCipher)
+        }
+
+        _uiState.update { cur ->
+            cur.copy(
+                entries = cur.entries.map { if (it.id == updatedEntry.id) updatedEntry else it },
+                pendingOutboxCount = pendingOutboxCountNow,
+            )
+        }
+        upsertNoteInAutofillBridge(entry = updatedEntry, decryptedHtml = nextHtml, isSensitive = false)
+        return updatedEntry
+    }
+
+    /**
+     * Hydrate volatile `AutofillSessionBridge` strictly from local encrypted cache blobs (ZERO extra
+     * Drive network requests!), strictly excluding Sensitive Notes, trashed notes, and media/PDFs.
+     */
+    private fun hydrateAutofillBridgeFromLocalCache() {
+        val fpCopy = filePasswordChars?.copyOf() ?: return
+        val accountNow = activeAccountKey
+        val entriesSnapshot = _uiState.value.entries
+        val trashedIds = _uiState.value.settings.trashedNotes.keys
+
+        autofillHydrateJob?.cancel()
+        autofillHydrateJob = viewModelScope.launch {
+            try {
+                val eligible = withContext(Dispatchers.IO) {
+                    buildList {
+                        for (entry in entriesSnapshot) {
+                            if (entry.id in trashedIds) continue
+                            if (entry.appProperties["Sensitive"] == "yes") continue
+                            val ft = entry.appProperties["FileType"]?.lowercase().orEmpty()
+                            if (ft.isNotEmpty() && ft != "richtext") continue
+                            val localKey = entry.localKey?.takeIf { it.isNotBlank() } ?: continue
+                            if (!entry.cached) continue
+
+                            val cipher = runCatching {
+                                localVault.readCachedEntryCipher(localKey, accountNow)
+                            }.getOrNull() ?: continue
+
+                            val plain = runCatching {
+                                crypto.decryptData(cipher, fpCopy)
+                            }.getOrNull() ?: continue
+
+                            if (SensitiveNote.isSensitiveContent(plain)) continue
+                            val (_, body) = HtmlCodec.parseLegacyNote(plain)
+                            if (NoteExport.inferNoteType(body) != "richtext") continue
+
+                            add(
+                                AutofillVaultEntry(
+                                    entryId = entry.id,
+                                    entryName = entry.name,
+                                    plaintextContent = body,
+                                    isSensitive = false,
+                                    isTrashed = false,
+                                    isBinary = false,
+                                    fileType = "richtext",
+                                ),
+                            )
+                        }
+                    }
+                }
+                if (filePasswordChars != null && activeAccountKey == accountNow) {
+                    autofillBridge.updateUnlockedSession(
+                        accountKey = accountNow,
+                        entries = eligible,
+                    )
+                    if (autofillBridge.peekPendingSave() != null) {
+                        checkPendingAutofillSavePrompt()
+                    }
+                }
+            } finally {
+                Arrays.fill(fpCopy, '\u0000')
+            }
+        }
+    }
+
+    private fun upsertNoteInAutofillBridge(
+        entry: DriveFileEntry,
+        decryptedHtml: String?,
+        isSensitive: Boolean,
+    ) {
+        if (filePasswordChars == null) return
+        if (isSensitive || entry.appProperties["Sensitive"] == "yes" || decryptedHtml.isNullOrBlank()) {
+            autofillBridge.removeEntry(entry.id)
+            return
+        }
+        if (SensitiveNote.isSensitiveContent(decryptedHtml)) {
+            autofillBridge.removeEntry(entry.id)
+            return
+        }
+        val ft = entry.appProperties["FileType"]?.lowercase().orEmpty()
+        if ((ft.isNotEmpty() && ft != "richtext") || NoteExport.inferNoteType(decryptedHtml) != "richtext") {
+            autofillBridge.removeEntry(entry.id)
+            return
+        }
+        if (!autofillBridge.isUnlocked) {
+            autofillBridge.updateUnlockedSession(
+                accountKey = activeAccountKey,
+                entries = listOf(
+                    AutofillVaultEntry(
+                        entryId = entry.id,
+                        entryName = entry.name,
+                        plaintextContent = decryptedHtml,
+                        isSensitive = false,
+                        isTrashed = false,
+                        isBinary = false,
+                        fileType = "richtext",
+                    ),
+                ),
+            )
+        } else {
+            autofillBridge.upsertEntry(
+                AutofillVaultEntry(
+                    entryId = entry.id,
+                    entryName = entry.name,
+                    plaintextContent = decryptedHtml,
+                    isSensitive = false,
+                    isTrashed = false,
+                    isBinary = false,
+                    fileType = "richtext",
+                ),
+            )
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         ramSearchJob?.cancel()
@@ -11172,9 +12098,14 @@ class VaultViewModel(
         backlinksJob?.cancel()
         lockoutCooldownJob?.cancel()
         batchLoginJob?.cancel()
+        autofillHydrateJob?.cancel()
         cancelSecretRevealTimers()
         clearPendingUnlockContexts()
         activeLoginMapper = null
+        queuedShortcutAction = null
+        queuedIncomingShare?.wipeSensitiveBytes()
+        queuedIncomingShare = null
+        autofillBridge.clearSession(clearPendingSave = false)
         wipeCharArray(pendingBackupFilePassword)
         pendingBackupFilePassword = null
         escapeHatchSession.invalidate()

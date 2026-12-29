@@ -444,6 +444,40 @@ data class TrustedDevicesConsoleState(
     val escapeHatchError: String? = null,
 )
 
+// ---- Wave 4 UI State Models (Strictly zero secrets / zero passwords) --------
+
+enum class MainUiActionEvent {
+    OPEN_QUICK_SEARCH,
+    OPEN_NEW_NOTE,
+}
+
+/**
+ * Volatile display summary for an incoming Android Share Target payload (#1).
+ * Raw binary bytes stay strictly inside `VaultViewModel` volatile RAM and are zeroed on close/lock.
+ */
+data class IncomingSharePromptState(
+    val kindLabel: String,
+    val suggestedTitle: String,
+    val previewText: String,
+    val itemCount: Int = 1,
+    val isPlainText: Boolean = false,
+    val isPdf: Boolean = false,
+)
+
+/**
+ * Volatile display summary for a pending `AutofillService.onSaveRequest` login capture (`F1`).
+ * Security invariant: NEVER holds the plaintext password — the password remains strictly inside
+ * `AutofillSessionBridge` volatile RAM until confirmed or discarded.
+ */
+data class AutofillSavePromptState(
+    val websiteDisplay: String,
+    val username: String,
+    val suggestedTitle: String,
+    val passwordLength: Int,
+    val matchingNoteId: String? = null,
+    val matchingNoteName: String? = null,
+)
+
 /**
  * Immutable UI state for the entire eNotesMgr application.
  * Security invariant: NEVER holds `file_password`, Master Passwords, note passwords,
@@ -523,6 +557,9 @@ data class VaultUiState(
     val csvImportState: CsvImportDialogState = CsvImportDialogState(),
     val loginConverterState: InteractiveLoginConverterState = InteractiveLoginConverterState(),
     val batchLoginState: BatchLoginConverterState = BatchLoginConverterState(),
+    val pendingSharePrompt: IncomingSharePromptState? = null,
+    val pendingAutofillSavePrompt: AutofillSavePromptState? = null,
+    val pendingMainActionEvent: MainUiActionEvent? = null,
 
     // Sync & hygiene telemetry
     val isSyncing: Boolean = false,

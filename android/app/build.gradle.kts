@@ -101,6 +101,7 @@ dependencies {
 
     implementation("androidx.navigation:navigation-compose:2.8.9")
     implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.autofill:autofill:1.1.0")
     implementation("com.google.android.gms:play-services-auth:21.3.0")
 
     implementation("com.goterl:lazysodium-android:5.2.0") {

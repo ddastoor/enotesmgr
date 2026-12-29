@@ -1,0 +1,1106 @@
+package com.ddastoor.enotesmgr.autofill
+
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.view.WindowManager
+import android.view.autofill.AutofillId
+import android.view.autofill.AutofillManager
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
+import com.ddastoor.enotesmgr.AppContainer
+import com.ddastoor.enotesmgr.ENotesMgrApp
+import com.ddastoor.enotesmgr.MainActivity
+import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
+import com.ddastoor.enotesmgr.core.crypto.decryptData
+import com.ddastoor.enotesmgr.core.export.NoteExport
+import com.ddastoor.enotesmgr.core.lockout.LockoutManager
+import com.ddastoor.enotesmgr.core.lockout.LockoutRecord
+import com.ddastoor.enotesmgr.core.richtext.HtmlCodec
+import com.ddastoor.enotesmgr.core.totp.TotpEngine
+import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
+import com.ddastoor.enotesmgr.data.model.ConfigJson
+import com.ddastoor.enotesmgr.data.model.SettingsJson
+import com.ddastoor.enotesmgr.data.model.TotpConfig
+import com.ddastoor.enotesmgr.data.model.TrustedDeviceMeta
+import com.ddastoor.enotesmgr.data.model.VaultJson
+import com.ddastoor.enotesmgr.security.BiometricAuthHelper
+import com.ddastoor.enotesmgr.security.BiometricResult
+import com.ddastoor.enotesmgr.security.IntegrityChecker
+import com.ddastoor.enotesmgr.ui.components.IncognitoKeyboardHost
+import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
+import com.ddastoor.enotesmgr.ui.theme.ENotesMgrTheme
+import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.StandardCharsets
+import java.util.Arrays
+import java.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import javax.crypto.Cipher
+
+private enum class AutofillAuthStage {
+    LOADING,
+    TAMPER_BLOCKED,
+    NO_TRUSTED_VAULT,
+    UNLOCK,
+    TOTP_VERIFY,
+    PICKER,
+}
+
+@Stable
+private class AutofillAuthHolder {
+    var stage by mutableStateOf(AutofillAuthStage.LOADING)
+    var targetLabel by mutableStateOf("")
+    var accountEmail by mutableStateOf("")
+    var isDarkTheme by mutableStateOf(false)
+    var biometricAvailable by mutableStateOf(false)
+    var requireMasterWithBiometrics by mutableStateOf(false)
+    var masterPassword by mutableStateOf("")
+    var masterVisible by mutableStateOf(false)
+    var totpCode by mutableStateOf("")
+    var searchQuery by mutableStateOf("")
+    var showAllVaultLogins by mutableStateOf(false)
+    var isBusy by mutableStateOf(false)
+    var errorMessage by mutableStateOf<String?>(null)
+    var matchedCandidates by mutableStateOf<List<AutofillMatchCandidate>>(emptyList())
+    var allLogins by mutableStateOf<List<AutofillMatchCandidate>>(emptyList())
+}
+
+/**
+ * Hardened translucent authentication & credential-picker Activity launched by [ENotesMgrAutofillService].
+ *
+ * Security invariants:
+ * - `FLAG_SECURE`, `excludeFromRecents`, `noHistory`, `setHideOverlayWindows(true)`, tapjacking filter.
+ * - Unconditional tamper hard-block (Frida/Xposed/Debugger) + honors `blockOnRootTamper`.
+ * - Enforces [LockoutManager] progressive cooldowns, threshold auto-wipe, and Panic/Duress silent wipe.
+ * - Enforces vault TOTP 2FA if enabled before exposing credentials.
+ * - Strictly excludes Sensitive Notes (`Sensitive == yes` or `SensitiveNote.isSensitiveContent`).
+ * - Zeroes decrypted key char arrays immediately and copies live 2FA codes via `SecureClipboardManager` (30s).
+ */
+class AutofillAuthActivity : FragmentActivity() {
+
+    private val container: AppContainer
+        get() = (application as ENotesMgrApp).container
+
+    private val holder = AutofillAuthHolder()
+
+    private var mode: String = MODE_UNLOCK_AND_FILL
+    private var parsedRequest: ParsedAutofillRequest = ParsedAutofillRequest(isSupported = false)
+    private var usernameId: AutofillId? = null
+    private var passwordId: AutofillId? = null
+    private var otpId: AutofillId? = null
+    private var activeAccountKey: String = LocalVaultRepository.PRIMARY_ACCOUNT_KEY
+    private var trustedMeta: TrustedDeviceMeta? = null
+    private var lockoutRecord: LockoutRecord = LockoutManager.createEmptyLockoutRecord()
+    private var pendingTotpConfig: TotpConfig? = null
+    private var pendingFilePasswordChars: CharArray? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // OS-level screen privacy, anti-tapjacking, and self-autofill exclusion hardening
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            window.setHideOverlayWindows(true)
+        }
+        window.decorView.rootView.filterTouchesWhenObscured = true
+        window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+
+        parseLaunchExtras()
+        if (!parsedRequest.isSupported) {
+            finishCancelled()
+            return
+        }
+
+        // Fast-path: already unlocked + tapped a 2FA candidate -> copy live TOTP & fill immediately!
+        if (mode == MODE_FILL_AND_COPY_TOTP && container.autofillSessionBridge.isUnlocked) {
+            if (tryInstantFillWithTotp()) {
+                return
+            }
+        }
+
+        setContent {
+            ENotesMgrTheme(darkTheme = holder.isDarkTheme) {
+                IncognitoKeyboardHost {
+                    AutofillAuthOverlay(
+                        holder = holder,
+                        onDismiss = { finishCancelled() },
+                        onOpenMainApp = {
+                            runCatching {
+                                startActivity(
+                                    Intent(this@AutofillAuthActivity, MainActivity::class.java).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                                    },
+                                )
+                            }
+                            finishCancelled()
+                        },
+                        onBiometricUnlock = { launchBiometricPrompt() },
+                        onMasterUnlock = { submitMasterPasswordUnlock() },
+                        onVerifyTotp = { submitTotpVerification() },
+                        onSelectCandidate = { candidate -> deliverCandidateResult(candidate) },
+                    )
+                }
+            }
+        }
+
+        bootstrapSession()
+    }
+
+    override fun onDestroy() {
+        clearPendingFilePassword()
+        super.onDestroy()
+    }
+
+    private fun parseLaunchExtras() {
+        mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_UNLOCK_AND_FILL
+        val pkg = intent.getStringExtra(EXTRA_TARGET_PACKAGE).orEmpty()
+        val isBrowser = intent.getBooleanExtra(EXTRA_IS_VERIFIED_BROWSER, false)
+        val webScheme = intent.getStringExtra(EXTRA_WEB_SCHEME)
+        val webDomain = intent.getStringExtra(EXTRA_WEB_DOMAIN)
+        val webOrigin = intent.getStringExtra(EXTRA_WEB_ORIGIN)
+        val formTypeName = intent.getStringExtra(EXTRA_FORM_TYPE).orEmpty()
+        val formType = runCatching { AutofillFormType.valueOf(formTypeName) }
+            .getOrDefault(AutofillFormType.NONE)
+
+        usernameId = getAutofillIdExtra(EXTRA_USERNAME_ID)
+        passwordId = getAutofillIdExtra(EXTRA_PASSWORD_ID)
+        otpId = getAutofillIdExtra(EXTRA_OTP_ID)
+
+        val valid = pkg.isNotBlank() &&
+            !pkg.equals(AutofillStructureParser.OWN_PACKAGE_NAME, ignoreCase = true) &&
+            formType != AutofillFormType.NONE &&
+            (usernameId != null || passwordId != null || otpId != null)
+
+        parsedRequest = ParsedAutofillRequest(
+            isSupported = valid,
+            packageName = pkg,
+            isVerifiedBrowser = isBrowser,
+            webScheme = webScheme,
+            webDomain = webDomain,
+            webOrigin = webOrigin,
+            targetIdentifier = webOrigin ?: "androidapp://$pkg",
+            formType = formType,
+        )
+        holder.targetLabel = when {
+            isBrowser && !webDomain.isNullOrBlank() -> webDomain
+            else -> AutofillCandidateMatcher.domainsForPackage(pkg).firstOrNull() ?: pkg
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getAutofillIdExtra(key: String): AutofillId? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(key, AutofillId::class.java)
+        } else {
+            intent.getParcelableExtra(key)
+        }
+
+    private fun tryInstantFillWithTotp(): Boolean {
+        val tamper = IntegrityChecker.assessGraduated(this, hardBlockRootAndUsb = false)
+        if (tamper.hardBlockFindings.isNotEmpty()) return false
+
+        val entryId = intent.getStringExtra(EXTRA_CANDIDATE_ENTRY_ID).orEmpty()
+        val idx = intent.getIntExtra(EXTRA_CANDIDATE_INDEX, -1)
+        val candidates = container.autofillSessionBridge.matchForRequest(parsedRequest)
+        val matched = candidates.getOrNull(idx)?.takeIf { it.entryId == entryId }
+            ?: candidates.firstOrNull { it.entryId == entryId }
+            ?: return false
+
+        deliverCandidateResult(matched)
+        return true
+    }
+
+    private fun bootstrapSession() {
+        lifecycleScope.launch {
+            val localPrefs = withContext(Dispatchers.IO) {
+                runCatching { container.localVaultRepository.getLocalSecurityPrefs() }
+                    .getOrDefault(com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs())
+            }
+            val assessment = IntegrityChecker.assessGraduated(
+                context = this@AutofillAuthActivity,
+                hardBlockRootAndUsb = localPrefs.blockOnRootTamper,
+            )
+            if (assessment.isHardBlocked) {
+                holder.errorMessage = assessment.summary ?: "eNotesMgr Autofill is blocked on this device for security."
+                holder.stage = AutofillAuthStage.TAMPER_BLOCKED
+                return@launch
+            }
+
+            if (container.autofillSessionBridge.isUnlocked) {
+                populatePickerFromBridge(autoFillSingleExact = false)
+                return@launch
+            }
+
+            val loaded = withContext(Dispatchers.IO) {
+                val acct = runCatching { container.localVaultRepository.getActiveAccountKey() }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: LocalVaultRepository.PRIMARY_ACCOUNT_KEY
+                val primaryMeta = runCatching { container.localVaultRepository.getTrustedDeviceMeta(acct) }
+                    .getOrNull()
+                    ?.takeIf { it.configCipher.isNotBlank() && !LocalVaultRepository.isTrustedVaultExpired(it) }
+                if (primaryMeta != null) {
+                    acct to primaryMeta
+                } else {
+                    val accounts = runCatching { container.localVaultRepository.listTrustedAccounts() }.getOrDefault(emptyList())
+                    val firstValid = accounts.firstNotNullOfOrNull { summary ->
+                        val m = runCatching { container.localVaultRepository.getTrustedDeviceMeta(summary.accountKey) }
+                            .getOrNull()
+                            ?.takeIf { it.configCipher.isNotBlank() && !LocalVaultRepository.isTrustedVaultExpired(it) }
+                        if (m != null) summary.accountKey to m else null
+                    }
+                    firstValid
+                }
+            }
+
+            if (loaded == null) {
+                holder.stage = AutofillAuthStage.NO_TRUSTED_VAULT
+                return@launch
+            }
+
+            activeAccountKey = loaded.first
+            trustedMeta = loaded.second
+            holder.accountEmail = loaded.second.accountEmail
+
+            lockoutRecord = withContext(Dispatchers.IO) {
+                loadLocalLockoutRecord(activeAccountKey)
+            }
+            val nowMs = System.currentTimeMillis()
+            if (lockoutRecord.locked) {
+                val copy = LockoutManager.buildPrivacySafeMessage(lockoutRecord, isOnline = false, nowMs = nowMs)
+                holder.errorMessage = copy.body
+            } else {
+                val remaining = LockoutManager.getRemainingCooldownMs(lockoutRecord, nowMs)
+                if (remaining > 0L) {
+                    holder.errorMessage = "Please wait ${(remaining + 999L) / 1000L}s before trying again."
+                }
+            }
+
+            val canBio = !lockoutRecord.locked &&
+                BiometricAuthHelper.isStrongBiometricAvailable(this@AutofillAuthActivity) &&
+                !loaded.second.biometricWrappedFilePassword.isNullOrBlank() &&
+                !loaded.second.biometricIv.isNullOrBlank() &&
+                runCatching { container.keystoreManager.hasBiometricKey() }.getOrDefault(false)
+
+            holder.biometricAvailable = canBio
+            holder.requireMasterWithBiometrics = localPrefs.requireMasterWithBiometrics
+            holder.stage = AutofillAuthStage.UNLOCK
+
+            if (canBio && !localPrefs.requireMasterWithBiometrics && LockoutManager.getRemainingCooldownMs(lockoutRecord, nowMs) <= 0L) {
+                launchBiometricPrompt()
+            }
+        }
+    }
+
+    private fun launchBiometricPrompt() {
+        val meta = trustedMeta ?: return
+        if (lockoutRecord.locked) {
+            holder.errorMessage = LockoutManager.buildPrivacySafeMessage(lockoutRecord, isOnline = false).body
+            return
+        }
+        val ivB64 = meta.biometricIv ?: return
+        val wrappedB64 = meta.biometricWrappedFilePassword ?: return
+        val cipher: Cipher = runCatching {
+            val iv = Base64.getDecoder().decode(ivB64)
+            container.keystoreManager.prepareBiometricDecryptCipher(iv)
+        }.getOrElse {
+            holder.biometricAvailable = false
+            holder.errorMessage = "Biometric key invalidated. Unlock with your Master Password."
+            return
+        }
+
+        lifecycleScope.launch {
+            val result = BiometricAuthHelper.authenticate(
+                activity = this@AutofillAuthActivity,
+                title = "Unlock eNotesMgr Autofill",
+                subtitle = "Verify identity for ${holder.targetLabel}",
+                negativeText = "Use Master Password",
+                cipher = cipher,
+            )
+            when (result) {
+                is BiometricResult.Success -> {
+                    holder.isBusy = true
+                    holder.errorMessage = null
+                    val decryptedChars = withContext(Dispatchers.Default) {
+                        runCatching {
+                            val wrappedBytes = Base64.getDecoder().decode(wrappedB64)
+                            val rawBytes = container.keystoreManager.decryptWithCipher(result.cipher, wrappedBytes)
+                            try {
+                                utf8BytesToCharArray(rawBytes)
+                            } finally {
+                                Arrays.fill(rawBytes, 0.toByte())
+                            }
+                        }.getOrNull()
+                    }
+                    if (decryptedChars == null) {
+                        holder.isBusy = false
+                        holder.errorMessage = "Could not unwrap biometric key. Use your Master Password."
+                    } else {
+                        completeVaultDecryptAfterAuth(decryptedChars, meta)
+                    }
+                }
+
+                BiometricResult.Cancelled -> Unit
+                BiometricResult.KeyInvalidated -> {
+                    holder.biometricAvailable = false
+                    holder.errorMessage = "Biometric key invalidated. Unlock with your Master Password."
+                }
+                is BiometricResult.Error -> {
+                    holder.errorMessage = result.message
+                }
+            }
+        }
+    }
+
+    private fun submitMasterPasswordUnlock() {
+        val meta = trustedMeta ?: return
+        val input = holder.masterPassword
+        if (input.isEmpty() || holder.isBusy) return
+
+        val nowMs = System.currentTimeMillis()
+        if (lockoutRecord.locked) {
+            holder.errorMessage = LockoutManager.buildPrivacySafeMessage(lockoutRecord, isOnline = false, nowMs = nowMs).body
+            return
+        }
+        val cooldownMs = LockoutManager.getRemainingCooldownMs(lockoutRecord, nowMs)
+        if (cooldownMs > 0L) {
+            holder.errorMessage = "Please wait ${(cooldownMs + 999L) / 1000L}s before trying again."
+            return
+        }
+
+        holder.isBusy = true
+        holder.errorMessage = null
+        val candidateChars = input.toCharArray()
+        holder.masterPassword = ""
+
+        lifecycleScope.launch {
+            try {
+                // 1. Check Panic / Duress Password FIRST -> silent local wipe without disclosure.
+                val duressCipher = withContext(Dispatchers.IO) {
+                    runCatching { container.localVaultRepository.getDuressCipher(activeAccountKey) }.getOrNull()
+                }
+                if (!duressCipher.isNullOrBlank()) {
+                    val isDuress = withContext(Dispatchers.Default) {
+                        LockoutManager.verifyDuressPassword(
+                            duressCipher = duressCipher,
+                            candidate = candidateChars,
+                            crypto = container.cryptoEngine,
+                        )
+                    }
+                    if (isDuress) {
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                container.localVaultRepository.forgetDevice(
+                                    accountKey = activeAccountKey,
+                                    preserveOverrideAuth = false,
+                                )
+                            }
+                        }
+                        container.autofillSessionBridge.clearAll()
+                        container.clipboardManager.clearNow()
+                        trustedMeta = null
+                        holder.isBusy = false
+                        holder.errorMessage = "Incorrect Master Password."
+                        return@launch
+                    }
+                }
+
+                // 2. Decrypt offline config.json to extract vault file_password.
+                val filePassword = withContext(Dispatchers.Default) {
+                    runCatching {
+                        val plain = container.cryptoEngine.decryptData(meta.configCipher, candidateChars)
+                        val cfg = VaultJson.decodeFromString(ConfigJson.serializer(), plain)
+                        cfg.file_password.takeIf { it.isNotBlank() }?.toCharArray()
+                    }.getOrNull()
+                }
+
+                if (filePassword == null) {
+                    handleFailedMasterAttempt(meta)
+                    return@launch
+                }
+
+                completeVaultDecryptAfterAuth(filePassword, meta)
+            } finally {
+                Arrays.fill(candidateChars, '\u0000')
+            }
+        }
+    }
+
+    private suspend fun handleFailedMasterAttempt(meta: TrustedDeviceMeta) {
+        val threshold = LockoutManager.resolveMaxFailedAttempts(meta.maxFailedAttempts)
+        val outcome = LockoutManager.applyFailedAttempt(
+            record = lockoutRecord,
+            source = "autofill",
+            threshold = threshold,
+            nowMs = System.currentTimeMillis(),
+            deviceHint = "Android Autofill",
+        )
+        lockoutRecord = outcome.record
+        withContext(Dispatchers.IO) {
+            persistLocalLockoutRecord(outcome.record, activeAccountKey)
+            if (outcome.shouldWipeLocalVault) {
+                runCatching {
+                    container.localVaultRepository.forgetDevice(
+                        accountKey = activeAccountKey,
+                        preserveOverrideAuth = false,
+                    )
+                }
+                container.autofillSessionBridge.clearAll()
+            }
+        }
+        val copy = LockoutManager.buildPrivacySafeMessage(outcome.record, isOnline = false)
+        holder.isBusy = false
+        holder.errorMessage = copy.cooldownBanner?.let { "${copy.body} $it" } ?: copy.body
+    }
+
+    private suspend fun completeVaultDecryptAfterAuth(
+        filePassword: CharArray,
+        meta: TrustedDeviceMeta,
+    ) {
+        try {
+            val settings = withContext(Dispatchers.Default) {
+                val cipher = meta.settingsCipher
+                if (cipher.isNullOrBlank()) {
+                    SettingsJson()
+                } else {
+                    runCatching {
+                        SettingsJson.fromJson(container.cryptoEngine.decryptData(cipher, filePassword))
+                    }.getOrDefault(SettingsJson())
+                }
+            }
+            holder.isDarkTheme = settings.app_theme.equals("Dark", ignoreCase = true)
+
+            // Reset active lockout counters while preserving intrusion audit timestamps.
+            val cleared = LockoutManager.clearLockoutPreservingEvents(lockoutRecord)
+            lockoutRecord = cleared
+            withContext(Dispatchers.IO) {
+                persistLocalLockoutRecord(cleared, activeAccountKey)
+            }
+
+            // Enforce vault TOTP 2FA if configured (never bypass 2FA through Autofill!).
+            val totpCfg = settings.totp
+            if (totpCfg?.enabled == true && totpCfg.secret.isNotBlank()) {
+                clearPendingFilePassword()
+                pendingFilePasswordChars = filePassword.copyOf()
+                Arrays.fill(filePassword, '\u0000')
+                pendingTotpConfig = totpCfg
+                holder.isBusy = false
+                holder.totpCode = ""
+                holder.errorMessage = null
+                holder.stage = AutofillAuthStage.TOTP_VERIFY
+                return
+            }
+
+            hydrateBridgeAndProceed(filePassword)
+        } catch (_: Exception) {
+            Arrays.fill(filePassword, '\u0000')
+            holder.isBusy = false
+            holder.errorMessage = "Could not decrypt cached vault entries."
+        }
+    }
+
+    private fun submitTotpVerification() {
+        val totpCfg = pendingTotpConfig ?: return
+        val fp = pendingFilePasswordChars ?: return
+        val normalized = holder.totpCode.replace(Regex("[\\s-]+"), "")
+        if (normalized.length < 6) {
+            holder.errorMessage = "Enter your 6-digit authenticator code."
+            return
+        }
+        val valid = runCatching {
+            TotpEngine.verifyTotp(
+                secret = totpCfg.secret,
+                code = normalized,
+                digits = totpCfg.digits,
+                period = totpCfg.period,
+            )
+        }.getOrDefault(false)
+
+        if (!valid) {
+            holder.errorMessage = "Invalid authenticator code."
+            return
+        }
+
+        holder.isBusy = true
+        holder.errorMessage = null
+        val fpCopy = fp.copyOf()
+        clearPendingFilePassword()
+        pendingTotpConfig = null
+
+        lifecycleScope.launch {
+            hydrateBridgeAndProceed(fpCopy)
+        }
+    }
+
+    private suspend fun hydrateBridgeAndProceed(filePassword: CharArray) {
+        try {
+            val decryptedEntries = withContext(Dispatchers.IO) {
+                val manifest = runCatching {
+                    container.localVaultRepository.readDecryptedManifest(filePassword, activeAccountKey)
+                }.getOrNull() ?: return@withContext emptyList<AutofillVaultEntry>()
+
+                buildList {
+                    for (entry in manifest.entries) {
+                        if (entry.appProperties["Sensitive"] == "yes") continue
+                        val fileType = entry.appProperties["FileType"]?.lowercase().orEmpty()
+                        if (fileType.isNotEmpty() && fileType != "richtext") continue
+                        val localKey = entry.localKey?.takeIf { it.isNotBlank() } ?: continue
+                        if (!entry.cached) continue
+
+                        val cipher = runCatching {
+                            container.localVaultRepository.readCachedEntryCipher(localKey, activeAccountKey)
+                        }.getOrNull() ?: continue
+
+                        val plain = runCatching {
+                            container.cryptoEngine.decryptData(cipher, filePassword)
+                        }.getOrNull() ?: continue
+
+                        // Double-check inner payload strictly excludes Sensitive Notes & binary data URIs!
+                        if (SensitiveNote.isSensitiveContent(plain)) continue
+                        val (_, body) = HtmlCodec.parseLegacyNote(plain)
+                        if (NoteExport.inferNoteType(body) != "richtext") continue
+
+                        add(
+                            AutofillVaultEntry(
+                                entryId = entry.id,
+                                entryName = entry.name,
+                                plaintextContent = body,
+                                isSensitive = false,
+                                isTrashed = false,
+                                isBinary = false,
+                                fileType = "richtext",
+                            ),
+                        )
+                    }
+                }
+            }
+
+            container.autofillSessionBridge.updateUnlockedSession(
+                accountKey = activeAccountKey,
+                entries = decryptedEntries,
+            )
+            populatePickerFromBridge(autoFillSingleExact = mode != MODE_PICK_ANY)
+        } finally {
+            Arrays.fill(filePassword, '\u0000')
+            holder.isBusy = false
+        }
+    }
+
+    private fun populatePickerFromBridge(autoFillSingleExact: Boolean) {
+        val entries = container.autofillSessionBridge.snapshotEntries()
+        val matched = AutofillCandidateMatcher.matchCandidates(parsedRequest, entries)
+        if (autoFillSingleExact && matched.size == 1 && !matched[0].requiresOriginVerification) {
+            deliverCandidateResult(matched[0])
+            return
+        }
+        holder.matchedCandidates = matched
+        holder.allLogins = AutofillCandidateMatcher.extractAllEligibleLogins(
+            entries = entries,
+            formType = parsedRequest.formType,
+        )
+        holder.showAllVaultLogins = matched.isEmpty() || mode == MODE_PICK_ANY
+        holder.stage = AutofillAuthStage.PICKER
+    }
+
+    private fun deliverCandidateResult(candidate: AutofillMatchCandidate) {
+        val liveOtp = AutofillCandidateMatcher.computeLiveTotp(candidate)
+        if (!liveOtp.isNullOrBlank()) {
+            // Auto-copy live 2FA code with Android 13+ EXTRA_IS_SENSITIVE & 30s auto-clear!
+            container.clipboardManager.copySecret(
+                text = liveOtp,
+                label = "2FA code (${candidate.displayTitle})",
+                seconds = 30,
+            )
+        }
+
+        val dataset = ENotesMgrAutofillService.buildDirectFillDataset(
+            context = this,
+            candidate = candidate,
+            usernameId = usernameId,
+            passwordId = passwordId,
+            otpId = otpId,
+            liveOtpCode = liveOtp,
+        )
+        if (dataset == null) {
+            finishCancelled()
+            return
+        }
+
+        val reply = Intent().apply {
+            putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset)
+        }
+        setResult(RESULT_OK, reply)
+        finish()
+    }
+
+    private fun finishCancelled() {
+        setResult(RESULT_CANCELED)
+        finish()
+    }
+
+    private fun clearPendingFilePassword() {
+        pendingFilePasswordChars?.let { Arrays.fill(it, '\u0000') }
+        pendingFilePasswordChars = null
+    }
+
+    private suspend fun loadLocalLockoutRecord(accountKey: String): LockoutRecord {
+        val raw = runCatching { container.localVaultRepository.getLockoutRecordJson(accountKey) }.getOrNull()
+        val parsed = LockoutManager.parseDriveLockout(raw)
+        if (parsed != null) return parsed
+        val localState = runCatching { container.localVaultRepository.getLockoutState(accountKey) }.getOrNull()
+        return if (localState != null) {
+            LockoutManager.fromLocalStateRecord(
+                local = localState,
+                defaultSource = "autofill",
+                deviceHint = "Android Autofill",
+            )
+        } else {
+            LockoutManager.createEmptyLockoutRecord()
+        }
+    }
+
+    private suspend fun persistLocalLockoutRecord(record: LockoutRecord, accountKey: String) {
+        val norm = LockoutManager.normalizeLockoutRecord(record)
+        val localState = LockoutManager.toLocalStateRecord(norm, accountKey)
+        val json = LockoutManager.serializeDriveLockout(norm)
+        runCatching { container.localVaultRepository.saveLockoutState(localState) }
+        runCatching { container.localVaultRepository.saveLockoutRecordJson(json, accountKey) }
+    }
+
+    private fun utf8BytesToCharArray(bytes: ByteArray): CharArray {
+        val charBuf = StandardCharsets.UTF_8.decode(ByteBuffer.wrap(bytes))
+        val chars = CharArray(charBuf.remaining())
+        charBuf.get(chars)
+        if (charBuf.hasArray()) {
+            Arrays.fill(charBuf.array(), '\u0000')
+        }
+        return chars
+    }
+
+    companion object {
+        const val EXTRA_MODE: String = "autofill_mode"
+        const val EXTRA_TARGET_PACKAGE: String = "autofill_target_package"
+        const val EXTRA_IS_VERIFIED_BROWSER: String = "autofill_is_browser"
+        const val EXTRA_WEB_SCHEME: String = "autofill_web_scheme"
+        const val EXTRA_WEB_DOMAIN: String = "autofill_web_domain"
+        const val EXTRA_WEB_ORIGIN: String = "autofill_web_origin"
+        const val EXTRA_FORM_TYPE: String = "autofill_form_type"
+        const val EXTRA_USERNAME_ID: String = "autofill_username_id"
+        const val EXTRA_PASSWORD_ID: String = "autofill_password_id"
+        const val EXTRA_OTP_ID: String = "autofill_otp_id"
+        const val EXTRA_CANDIDATE_ENTRY_ID: String = "autofill_candidate_entry_id"
+        const val EXTRA_CANDIDATE_INDEX: String = "autofill_candidate_index"
+
+        const val MODE_UNLOCK_AND_FILL: String = "unlock_and_fill"
+        const val MODE_FILL_AND_COPY_TOTP: String = "fill_and_copy_totp"
+        const val MODE_PICK_ANY: String = "pick_any"
+    }
+}
+
+@Composable
+private fun AutofillAuthOverlay(
+    holder: AutofillAuthHolder,
+    onDismiss: () -> Unit,
+    onOpenMainApp: () -> Unit,
+    onBiometricUnlock: () -> Unit,
+    onMasterUnlock: () -> Unit,
+    onVerifyTotp: () -> Unit,
+    onSelectCandidate: (AutofillMatchCandidate) -> Unit,
+) {
+    val extended = LocalENotesExtendedColors.current
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.45f))
+            .imePadding()
+            .padding(20.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 8.dp,
+            shadowElevation = 12.dp,
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Key,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(24.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "eNotesMgr Autofill",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (holder.targetLabel.isNotBlank()) {
+                            Text(
+                                text = holder.targetLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                when (holder.stage) {
+                    AutofillAuthStage.LOADING -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                            Text("Preparing autofill...", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+
+                    AutofillAuthStage.TAMPER_BLOCKED -> {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                text = holder.errorMessage ?: "Autofill blocked due to device security tampering.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            Button(onClick = onDismiss) { Text("Close") }
+                        }
+                    }
+
+                    AutofillAuthStage.NO_TRUSTED_VAULT -> {
+                        Text(
+                            text = "Open eNotesMgr and enable \"Trust this device\" to unlock your encrypted vault for offline Android Autofill.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            TextButton(onClick = onDismiss) { Text("Cancel") }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Button(onClick = onOpenMainApp) { Text("Open eNotesMgr") }
+                        }
+                    }
+
+                    AutofillAuthStage.UNLOCK -> {
+                        if (holder.accountEmail.isNotBlank()) {
+                            Text(
+                                text = holder.accountEmail,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        SecureOutlinedTextField(
+                            value = holder.masterPassword,
+                            onValueChange = {
+                                holder.masterPassword = it
+                                holder.errorMessage = null
+                            },
+                            label = { Text("Master Password") },
+                            isPassword = true,
+                            passwordVisible = holder.masterVisible,
+                            onTogglePasswordVisibility = { holder.masterVisible = !holder.masterVisible },
+                            singleLine = true,
+                            imeAction = ImeAction.Done,
+                            keyboardActions = KeyboardActions(onDone = { onMasterUnlock() }),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        holder.errorMessage?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (holder.biometricAvailable && !holder.requireMasterWithBiometrics) {
+                                FilledTonalButton(
+                                    onClick = onBiometricUnlock,
+                                    enabled = !holder.isBusy,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Fingerprint,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Biometrics")
+                                }
+                            }
+                            Button(
+                                onClick = onMasterUnlock,
+                                enabled = !holder.isBusy && holder.masterPassword.isNotEmpty(),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (holder.isBusy) "Unlocking..." else "Unlock")
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            TextButton(onClick = onDismiss) { Text("Cancel") }
+                        }
+                    }
+
+                    AutofillAuthStage.TOTP_VERIFY -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "Enter your 6-digit authenticator code to continue.",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                        OutlinedTextField(
+                            value = holder.totpCode,
+                            onValueChange = {
+                                holder.totpCode = it.filter { ch -> ch.isDigit() }.take(8)
+                                holder.errorMessage = null
+                            },
+                            label = { Text("6-digit TOTP code") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(onDone = { onVerifyTotp() }),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        holder.errorMessage?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            TextButton(onClick = onDismiss) { Text("Cancel") }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Button(
+                                onClick = onVerifyTotp,
+                                enabled = !holder.isBusy && holder.totpCode.length >= 6,
+                            ) {
+                                Text("Verify")
+                            }
+                        }
+                    }
+
+                    AutofillAuthStage.PICKER -> {
+                        AutofillCandidatePickerBody(
+                            holder = holder,
+                            warningTint = extended.sensitive,
+                            onSelectCandidate = onSelectCandidate,
+                            onDismiss = onDismiss,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutofillCandidatePickerBody(
+    holder: AutofillAuthHolder,
+    warningTint: Color,
+    onSelectCandidate: (AutofillMatchCandidate) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val displayed = if (holder.showAllVaultLogins) {
+        val q = holder.searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            holder.allLogins
+        } else {
+            holder.allLogins.filter { c ->
+                c.displayTitle.lowercase().contains(q) ||
+                    c.username.lowercase().contains(q) ||
+                    c.matchedDomain.lowercase().contains(q)
+            }
+        }
+    } else {
+        holder.matchedCandidates
+    }
+
+    if (holder.showAllVaultLogins) {
+        OutlinedTextField(
+            value = holder.searchQuery,
+            onValueChange = { holder.searchQuery = it },
+            placeholder = { Text("Filter non-sensitive logins...") },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+
+    if (displayed.isEmpty()) {
+        Text(
+            text = "No matching non-sensitive logins found. Locked Sensitive Notes are excluded from Autofill.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    } else {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 280.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            items(displayed, key = { "${it.entryId}_${it.username}_${it.displayTitle}" }) { item ->
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectCandidate(item) },
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = item.displayTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = item.displaySubtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (item.requiresOriginVerification) {
+                                warningTint
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (holder.matchedCandidates.isNotEmpty()) {
+            OutlinedButton(
+                onClick = { holder.showAllVaultLogins = !holder.showAllVaultLogins },
+            ) {
+                Text(if (holder.showAllVaultLogins) "Show Matches" else "Search All")
+            }
+        } else {
+            Spacer(modifier = Modifier.width(1.dp))
+        }
+        TextButton(onClick = onDismiss) { Text("Cancel") }
+    }
+}

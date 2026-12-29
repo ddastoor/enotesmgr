@@ -1,4 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">eNotesMgr</string>
+    <string name="autofill_service_label">eNotesMgr Autofill</string>
+    <string name="shortcut_quick_search_short">Quick Search</string>
+    <string name="shortcut_quick_search_long">Quick Search Notes</string>
+    <string name="shortcut_quick_scratchpad_short">Scratchpad</string>
+    <string name="shortcut_quick_scratchpad_long">Quick Scratchpad</string>
+    <string name="shortcut_new_note_short">New Note</string>
+    <string name="shortcut_new_note_long">Create New Note</string>
+    <string name="shortcut_lock_vault_short">Lock Vault</string>
+    <string name="shortcut_lock_vault_long">Lock eNotesMgr Vault</string>
 </resources>

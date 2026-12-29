@@ -246,11 +246,13 @@ import com.ddastoor.enotesmgr.ui.search.SearchDialog
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
 import com.ddastoor.enotesmgr.ui.tools.AccountSwitcherDialog
+import com.ddastoor.enotesmgr.ui.tools.AutofillSaveConfirmationDialog
 import com.ddastoor.enotesmgr.ui.tools.BatchLoginConverterDialog
 import com.ddastoor.enotesmgr.ui.tools.CsvImportDialog
 import com.ddastoor.enotesmgr.ui.tools.DeadDropDialog
 import com.ddastoor.enotesmgr.ui.tools.EncryptedBackupRestoreDialog
 import com.ddastoor.enotesmgr.ui.tools.ExpiryRadarDialog
+import com.ddastoor.enotesmgr.ui.tools.IncomingShareTargetDialog
 import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
 import com.ddastoor.enotesmgr.ui.tools.OfflineConflictResolverDialog
 import com.ddastoor.enotesmgr.ui.tools.PasswordGeneratorDialog
@@ -262,6 +264,7 @@ import com.ddastoor.enotesmgr.ui.viewer.IdCardViewerDialog
 import com.ddastoor.enotesmgr.ui.viewer.PdfViewerContent
 import com.ddastoor.enotesmgr.ui.viewer.PdfViewerSheet
 import com.ddastoor.enotesmgr.viewmodel.BacklinksState
+import com.ddastoor.enotesmgr.viewmodel.MainUiActionEvent
 import com.ddastoor.enotesmgr.viewmodel.NoteViewMode
 import com.ddastoor.enotesmgr.viewmodel.OpenNoteState
 import com.ddastoor.enotesmgr.viewmodel.RevisionsDialogState
@@ -387,6 +390,24 @@ fun MainScreen(
         if (uiState.busyMessage == null && (openNote == null || !openNote.isDirty)) {
             modals.pendingPostSaveAction = null
             pending()
+        }
+    }
+
+    // Consume post-unlock launcher App Shortcut UI events (Quick Search / New Note)
+    LaunchedEffect(uiState.pendingMainActionEvent) {
+        when (uiState.pendingMainActionEvent) {
+            MainUiActionEvent.OPEN_QUICK_SEARCH -> {
+                viewModel.consumeMainActionEvent()
+                modals.showSearchDialog = true
+            }
+            MainUiActionEvent.OPEN_NEW_NOTE -> {
+                viewModel.consumeMainActionEvent()
+                if (uiState.canEditInCurrentMode) {
+                    modals.newNoteSensitive = false
+                    modals.showNewNoteDialog = true
+                }
+            }
+            null -> Unit
         }
     }
 
@@ -1986,6 +2007,31 @@ private fun MainScreenModals(
             onTogglePreserveOriginal = { preserve -> viewModel.setLoginMapperPreserveOriginal(preserve) },
             onApply = { viewModel.applyInteractiveLoginConversion() },
             onDismiss = { viewModel.closeInteractiveLoginConverter() },
+        )
+    }
+
+    // Wave 4 Share Target (#1) & Autofill Save Confirmation (`F1`) dialogs
+    uiState.pendingSharePrompt?.let { sharePrompt ->
+        IncomingShareTargetDialog(
+            state = sharePrompt,
+            entries = uiState.entries,
+            isOnline = isOnlineMode,
+            canEditInCurrentMode = uiState.canEditInCurrentMode,
+            onSaveAsNewNote = { title -> viewModel.saveIncomingShareAsNewNote(title) },
+            onAppendToNote = { noteId -> viewModel.appendIncomingShareToNote(noteId) },
+            onAppendToScratchpad = { viewModel.appendIncomingShareToScratchpad() },
+            onDismiss = { viewModel.dismissIncomingShare() },
+        )
+    }
+
+    uiState.pendingAutofillSavePrompt?.let { savePrompt ->
+        AutofillSaveConfirmationDialog(
+            state = savePrompt,
+            entries = uiState.entries,
+            canEditInCurrentMode = uiState.canEditInCurrentMode,
+            onSaveAsNewNote = { title -> viewModel.confirmAutofillSaveAsNewNote(title) },
+            onUpdateExistingNote = { noteId -> viewModel.confirmAutofillUpdateExistingNote(noteId) },
+            onDismiss = { viewModel.dismissAutofillSavePrompt() },
         )
     }
 }
