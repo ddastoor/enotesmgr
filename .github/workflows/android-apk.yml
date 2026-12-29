@@ -2,10 +2,16 @@ name: Android APK Build & Verify
 
 on:
   push:
+    branches:
+      - main
+      - feature/phase3-potentials
     paths:
       - 'android/**'
       - '.github/workflows/android-apk.yml'
   pull_request:
+    branches:
+      - main
+      - feature/phase3-potentials
     paths:
       - 'android/**'
       - '.github/workflows/android-apk.yml'
@@ -36,29 +42,198 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests
-        working-directory: android
-        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Configure release signing keystore
+        id: signing
+        env:
+          ENOTESMGR_KEYSTORE_B64: ${{ secrets.ENOTESMGR_KEYSTORE_B64 }}
+          ENOTESMGR_KEYSTORE_PASSWORD: ${{ secrets.ENOTESMGR_KEYSTORE_PASSWORD }}
+          ENOTESMGR_KEY_ALIAS: ${{ secrets.ENOTESMGR_KEY_ALIAS }}
+          ENOTESMGR_KEY_PASSWORD: ${{ secrets.ENOTESMGR_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
 
-      - name: Run Android Lint
-        working-directory: android
-        run: ./gradlew lintDebug --stacktrace
+          present=0
+          missing=()
+          for var in ENOTESMGR_KEYSTORE_B64 ENOTESMGR_KEYSTORE_PASSWORD ENOTESMGR_KEY_ALIAS ENOTESMGR_KEY_PASSWORD; do
+            if [ -n "${!var:-}" ]; then
+              present=$((present + 1))
+            else
+              missing+=("$var")
+            fi
+          done
 
-      - name: Assemble Debug & Release APKs
-        working-directory: android
-        run: ./gradlew assembleDebug assembleRelease --stacktrace
+          if [ "$present" -eq 4 ]; then
+            KEYSTORE="$RUNNER_TEMP/enotesmgr-release.keystore"
+            printf '%s' "$ENOTESMGR_KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE"
+            chmod 600 "$KEYSTORE"
 
-      - name: Upload app-debug.apk
+            keytool -list \
+              -keystore "$KEYSTORE" \
+              -alias "$ENOTESMGR_KEY_ALIAS" \
+              -storepass:env ENOTESMGR_KEYSTORE_PASSWORD >/dev/null
+
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=$KEYSTORE" >> "$GITHUB_OUTPUT"
+            echo "Release signing configured and keystore alias verified."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            if [ "$present" -gt 0 ]; then
+              missing_list="$(IFS=', '; echo "${missing[*]}")"
+              echo "::warning::Partial release signing secrets configured ($present/4). Missing: ${missing_list}. Building unsigned release APK instead."
+            else
+              echo "Release signing secrets not configured; building Debug APK and unsigned R8 Release APK."
+            fi
+
+            {
+              echo "## eNotesMgr Android Release Signing Setup (Optional One-Time)"
+              echo ""
+              if [ "$present" -gt 0 ]; then
+                echo "> **Warning:** Partial signing secrets detected (\`${present}/4\`). Missing: \`${missing[*]}\`. Unsigned release APK built."
+                echo ""
+              else
+                echo "Release signing secrets are not yet configured, so this run produced \`eNotesMgr-debug-apk\` and \`eNotesMgr-release-unsigned-apk\`."
+                echo ""
+              fi
+              echo "Follow these 3 one-time steps to enable automated signed Release APKs:"
+              echo ""
+              echo "1. **Generate a permanent PKCS12 keystore offline** (keep outside the repo & back up securely):"
+              echo '   ```bash'
+              echo '   keytool -genkeypair -v -keystore ~/secrets/enotesmgr-release.keystore -storetype PKCS12 -keyalg RSA -keysize 4096 -validity 10000 -alias enotesmgr-release'
+              echo '   base64 -w 0 ~/secrets/enotesmgr-release.keystore   # macOS: base64 -i ~/secrets/enotesmgr-release.keystore | tr -d '\''\n'\'''
+              echo '   ```'
+              echo "2. **Add 4 GitHub Repository Secrets** (**Settings -> Secrets and variables -> Actions**):"
+              echo "   - \`ENOTESMGR_KEYSTORE_B64\` (base64 keystore string from Step 1)"
+              echo "   - \`ENOTESMGR_KEYSTORE_PASSWORD\` (keystore store password)"
+              echo "   - \`ENOTESMGR_KEY_ALIAS\` (e.g. \`enotesmgr-release\`)"
+              echo "   - \`ENOTESMGR_KEY_PASSWORD\` (key password; same as store password for PKCS12)"
+              echo "3. **Re-run this workflow & register the Release SHA-1 in GCP Project \`404699677771\`:**"
+              echo "   - Copy the Release APK \`SHA-1\` printed below by \`apksigner\` and create an Android OAuth Client ID for \`com.ddastoor.enotesmgr\` in GCP Project \`404699677771\` (the same project as the web vault so Android shares \`appDataFolder\`)."
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Test, Lint & Assemble APKs (Signed Release)
+        if: steps.signing.outputs.signed == 'true'
+        working-directory: android
+        env:
+          ENOTESMGR_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ENOTESMGR_KEYSTORE_PASSWORD: ${{ secrets.ENOTESMGR_KEYSTORE_PASSWORD }}
+          ENOTESMGR_KEY_ALIAS: ${{ secrets.ENOTESMGR_KEY_ALIAS }}
+          ENOTESMGR_KEY_PASSWORD: ${{ secrets.ENOTESMGR_KEY_PASSWORD }}
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --stacktrace
+
+      - name: Test, Lint & Assemble APKs (Unsigned Release)
+        if: steps.signing.outputs.signed != 'true'
+        working-directory: android
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --stacktrace
+
+      - name: Verify APK signatures & print SHA-1 / SHA-256 fingerprints
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER="$(ls -d "$SDK_ROOT"/build-tools/*/apksigner | sort -V | tail -n1)"
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under Android SDK build-tools ($SDK_ROOT)"
+            exit 1
+          fi
+
+          format_fp() {
+            printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//'
+          }
+
+          verify_and_report() {
+            local label="$1"
+            local apk="$2"
+            local require_v2_v3="$3"
+
+            echo "=== Verifying ${label}: ${apk} ==="
+            local output
+            output="$("$APKSIGNER" verify --verbose --print-certs "$apk")"
+            printf '%s\n' "$output"
+
+            if [ "$require_v2_v3" = "true" ]; then
+              grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true" <<< "$output"
+              grep -Fq "Verified using v3 scheme (APK Signature Scheme v3): true" <<< "$output"
+            fi
+
+            local sha1_raw sha256_raw sha1_fmt sha256_fmt
+            sha1_raw="$(awk -F': ' '/Signer #1 certificate SHA-1 digest:/ {print $2; exit}' <<< "$output" | tr -d '[:space:]')"
+            sha256_raw="$(awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {print $2; exit}' <<< "$output" | tr -d '[:space:]')"
+
+            if [ -z "$sha1_raw" ] || [ -z "$sha256_raw" ]; then
+              echo "::error::Failed to extract SHA-1/SHA-256 digest from apksigner output for ${apk}"
+              exit 1
+            fi
+
+            sha1_fmt="$(format_fp "$sha1_raw")"
+            sha256_fmt="$(format_fp "$sha256_raw")"
+
+            echo "${label} SHA-1:   ${sha1_fmt}"
+            echo "${label} SHA-256: ${sha256_fmt}"
+
+            {
+              echo "### ${label}"
+              echo "- **Package:** \`com.ddastoor.enotesmgr\`"
+              echo "- **GCP Project:** \`404699677771\`"
+              echo "- **SHA-1 (GCP OAuth Client ID):** \`${sha1_fmt}\`"
+              echo "- **SHA-256:** \`${sha256_fmt}\`"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          {
+            echo "## APK Signing Verification & OAuth Fingerprints"
+            echo ""
+            echo "Register the \`SHA-1\` fingerprint below as an Android OAuth Client ID for \`com.ddastoor.enotesmgr\` in **GCP Project \`404699677771\`**."
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          verify_and_report "Debug APK (app-debug.apk)" "android/app/build/outputs/apk/debug/app-debug.apk" "false"
+
+          if [ "$SIGNED" = "true" ]; then
+            verify_and_report "Signed Release APK (app-release.apk)" "android/app/build/outputs/apk/release/app-release.apk" "true"
+          else
+            UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+            test -f "$UNSIGNED_APK"
+            echo "Unsigned R8 Release APK verified present: ${UNSIGNED_APK}"
+            {
+              echo "### Unsigned Release APK (\`app-release-unsigned.apk\`)"
+              echo "- Built with R8 minification & resource shrinking (unsigned — add the 4 release keystore secrets to enable v2+v3 signing)."
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload eNotesMgr-debug-apk
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug-apk
+          name: eNotesMgr-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
-      - name: Upload app-release-unsigned.apk
+      - name: Upload eNotesMgr-release-signed-apk
+        if: steps.signing.outputs.signed == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: app-release-unsigned-apk
+          name: eNotesMgr-release-signed-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      - name: Upload eNotesMgr-release-r8-mapping
+        if: steps.signing.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eNotesMgr-release-r8-mapping
+          path: android/app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: ignore
+
+      - name: Upload eNotesMgr-release-unsigned-apk
+        if: steps.signing.outputs.signed != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eNotesMgr-release-unsigned-apk
           path: android/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
 
@@ -72,3 +247,7 @@ jobs:
             android/app/build/test-results/testDebugUnitTest/
             android/app/build/reports/lint-results-debug.*
           if-no-files-found: ignore
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/enotesmgr-release.keystore"

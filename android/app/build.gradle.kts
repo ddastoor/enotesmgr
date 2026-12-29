@@ -18,13 +18,38 @@ android {
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+        }
     }
 
-    val releaseKeystorePath = System.getenv("ENOTESMGR_KEYSTORE_PATH")
+    val releaseKeystorePath = System.getenv("ENOTESMGR_KEYSTORE_PATH")?.trim().orEmpty()
     val releaseKeystorePassword = System.getenv("ENOTESMGR_KEYSTORE_PASSWORD")
-    val releaseKeyAlias = System.getenv("ENOTESMGR_KEY_ALIAS")
+    val releaseKeyAlias = System.getenv("ENOTESMGR_KEY_ALIAS")?.trim()
     val releaseKeyPassword = System.getenv("ENOTESMGR_KEY_PASSWORD")
-    val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
+
+    if (releaseKeystorePath.isNotEmpty()) {
+        val keystoreFile = file(releaseKeystorePath)
+        if (!keystoreFile.isFile) {
+            throw org.gradle.api.GradleException(
+                "Release signing requested via ENOTESMGR_KEYSTORE_PATH, but file does not exist: $releaseKeystorePath"
+            )
+        }
+        val missingSigningVars = buildList {
+            if (releaseKeystorePassword.isNullOrBlank()) add("ENOTESMGR_KEYSTORE_PASSWORD")
+            if (releaseKeyAlias.isNullOrBlank()) add("ENOTESMGR_KEY_ALIAS")
+            if (releaseKeyPassword.isNullOrBlank()) add("ENOTESMGR_KEY_PASSWORD")
+        }
+        if (missingSigningVars.isNotEmpty()) {
+            throw org.gradle.api.GradleException(
+                "Release signing requested via ENOTESMGR_KEYSTORE_PATH, but required environment variables are missing: ${missingSigningVars.joinToString(", ")}"
+            )
+        }
+    }
+
+    val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+        file(releaseKeystorePath).isFile &&
         !releaseKeystorePassword.isNullOrBlank() &&
         !releaseKeyAlias.isNullOrBlank() &&
         !releaseKeyPassword.isNullOrBlank()
@@ -32,10 +57,12 @@ android {
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseKeystorePath!!)
+                storeFile = file(releaseKeystorePath)
                 storePassword = releaseKeystorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }

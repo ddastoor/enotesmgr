@@ -1,13 +1,18 @@
 # Hardened R8 / ProGuard rules for eNotesMgr Android
 
-# JNA (required by Lazysodium JNI bridge)
+# Preserve metadata required by kotlinx.serialization, Room, JNA, and reflection
+-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
+
+# JNA & native JNI methods (required by Lazysodium JNI bridge)
 -dontwarn java.awt.**
 -dontwarn javax.swing.**
+-dontwarn com.sun.jna.**
 -keep class com.sun.jna.** { *; }
 -keep class * implements com.sun.jna.** { *; }
--keepclassmembers class * extends com.sun.jna.Structure {
-    public <fields>;
-    public <init>(...);
+-keep class * extends com.sun.jna.Structure { *; }
+-keep class * extends com.sun.jna.Union { *; }
+-keepclassmembers class * {
+    native <methods>;
 }
 
 # Lazysodium (libsodium bindings)
@@ -15,8 +20,7 @@
 -keep interface com.goterl.lazysodium.** { *; }
 -dontwarn com.goterl.lazysodium.**
 
-# kotlinx.serialization
--keepattributes *Annotation*, InnerClasses
+# kotlinx.serialization (all app packages: data.model, core.deaddrop, core.backup, core.lockout, autofill, etc.)
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;
@@ -24,28 +28,47 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep,includedescriptorclasses class com.ddastoor.enotesmgr.data.model.**$$serializer { *; }
--keepclassmembers class com.ddastoor.enotesmgr.data.model.** {
+-keep,includedescriptorclasses class com.ddastoor.enotesmgr.**$$serializer { *; }
+-keepclassmembers class com.ddastoor.enotesmgr.** {
     *** Companion;
 }
--keepclasseswithmembers class com.ddastoor.enotesmgr.data.model.** {
+-keepclasseswithmembers class com.ddastoor.enotesmgr.** {
     kotlinx.serialization.KSerializer serializer(...);
+}
+-keep class * implements kotlinx.serialization.KSerializer {
+    public static ** INSTANCE;
+    *;
 }
 -keep class kotlinx.serialization.** { *; }
 
-# Room database & generated implementations
+# Room v2 database, entities, DAOs & migrations
 -keep class androidx.room.** { *; }
 -keep class * extends androidx.room.RoomDatabase { *; }
--keep class * extends androidx.room.RoomDatabase_Impl { *; }
+-keep @androidx.room.Entity class * { *; }
+-keep @androidx.room.Dao class * { *; }
+-keep class com.ddastoor.enotesmgr.data.local.*Dao* { *; }
+-keep class * extends androidx.room.migration.Migration { *; }
 -dontwarn androidx.room.paging.**
+-dontwarn androidx.lifecycle.LiveData
 
-# OkHttp & Okio
+# OkHttp, Okio & optional compile-only annotations
 -dontwarn okhttp3.**
 -dontwarn okio.**
 -dontwarn javax.annotation.**
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+-dontwarn org.codehaus.mojo.animal_sniffer.*
+-dontwarn de.robv.android.xposed.**
+
+# FileProvider (secure internal file sharing & export)
+-keep class androidx.core.content.FileProvider { *; }
+
+# Wave 4 Native AutofillService & Inline Keyboard Suggestions
+-keep class * extends android.service.autofill.AutofillService { *; }
+-keep class com.ddastoor.enotesmgr.autofill.** { *; }
+-keep class androidx.autofill.** { *; }
+-dontwarn androidx.autofill.**
 
 # Google Play Services Auth
 -keep class com.google.android.gms.auth.** { *; }
