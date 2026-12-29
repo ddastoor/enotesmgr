@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhonelinkErase
+import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
@@ -100,12 +101,16 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.ddastoor.enotesmgr.core.crypto.PasswordRules
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
+import com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs
+import com.ddastoor.enotesmgr.data.model.SettingsJson
 import com.ddastoor.enotesmgr.security.SessionSecurityController
 import com.ddastoor.enotesmgr.security.ThreatAction
 import com.ddastoor.enotesmgr.ui.components.QrCodeCard
 import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
+import com.ddastoor.enotesmgr.ui.tools.PrintEmergencySheetDialog
+import com.ddastoor.enotesmgr.ui.tools.SelectiveOfflinePickerDialog
 import com.ddastoor.enotesmgr.viewmodel.TotpEnrollmentState
 import com.ddastoor.enotesmgr.viewmodel.VaultUiState
 import com.ddastoor.enotesmgr.viewmodel.VaultViewModel
@@ -135,6 +140,13 @@ private val OFFLINE_MAX_MB_OPTIONS = listOf(
     DropdownOption(0, "No limit"),
 )
 
+private val TRASH_DAYS_OPTIONS = listOf(
+    DropdownOption(0, "Off (delete immediately)"),
+    DropdownOption(7, "7 days"),
+    DropdownOption(30, "30 days (default)"),
+    DropdownOption(90, "90 days"),
+)
+
 private val SENSITIVE_RELOCK_OPTIONS = listOf(
     DropdownOption(0, "Off"),
     DropdownOption(15, "15 seconds"),
@@ -149,6 +161,46 @@ private val BACKGROUND_LOCK_OPTIONS = listOf(
     DropdownOption<Int?>(60, "60 seconds"),
 )
 
+private class SettingsDraftState(
+    settings: SettingsJson,
+    isDarkTheme: Boolean,
+) {
+    var timeoutInput by mutableStateOf(settings.session_timeout_seconds.toString())
+    var timeoutValidationError by mutableStateOf<String?>(null)
+    var theme by mutableStateOf(if (isDarkTheme) "Dark" else "Light")
+    var fontSize by mutableStateOf(NoteFontScale.fromSetting(settings.note_font_size).settingValue)
+    var offlineTtlDays by mutableIntStateOf(LocalVaultRepository.resolveTtlDays(settings))
+    var offlineMaxFileMb by mutableIntStateOf(LocalVaultRepository.resolveMaxOfflineFileMb(settings))
+    var offlineCacheScope by mutableStateOf(LocalVaultRepository.resolveOfflineCacheScope(settings))
+    var offlineSelectedIds by mutableStateOf(settings.offlineSelectedIds)
+    var stripGalleryExif by mutableStateOf(settings.stripGalleryExif)
+    var trashDays by mutableIntStateOf(settings.trashDays)
+    var shoulderSurfingDefault by mutableStateOf(settings.shoulderSurfingDefault)
+    var sensitiveRelockSeconds by mutableIntStateOf(
+        settings.sensitive_relock_seconds ?: SessionSecurityController.DEFAULT_SENSITIVE_RELOCK_SECONDS,
+    )
+    var backgroundLockSeconds by mutableStateOf(settings.background_lock_seconds)
+}
+
+private class SettingsLocalPrefsDraft(
+    prefs: LocalSecurityPrefs,
+) {
+    var requireMasterWithBiometrics by mutableStateOf(prefs.requireMasterWithBiometrics)
+    var blockOnRootTamper by mutableStateOf(prefs.blockOnRootTamper)
+}
+
+private class SettingsModalState {
+    var showForgetConfirm by mutableStateOf(false)
+    var showDisableTotpDialog by mutableStateOf(false)
+    var showChangePasswordDialog by mutableStateOf(false)
+    var showRevokeDevicesDialog by mutableStateOf(false)
+    var revokeBaselineEpoch by mutableStateOf<Int?>(null)
+    var showPostRevokeDialog by mutableStateOf(false)
+    var showWipeDataDialog by mutableStateOf(false)
+    var showSelectiveOfflineDialog by mutableStateOf(false)
+    var showPrintEmergencyDialog by mutableStateOf(false)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -157,6 +209,7 @@ fun SettingsScreen(
     biometricAvailable: Boolean,
     onEnableBiometric: () -> Unit,
     onBack: () -> Unit,
+    onConnectSync: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val extended = LocalENotesExtendedColors.current
@@ -164,91 +217,58 @@ fun SettingsScreen(
     val isOffline = uiState.isOffline
 
     // Draft fields synchronized whenever remote settings or local prefs refresh.
-    var timeoutInput by remember(uiState.settings) {
-        mutableStateOf(uiState.settings.session_timeout_seconds.toString())
-    }
-    var timeoutValidationError by remember(uiState.settings) { mutableStateOf<String?>(null) }
-    var theme by remember(uiState.settings) {
-        mutableStateOf(if (uiState.isDarkTheme) "Dark" else "Light")
-    }
-    var fontSize by remember(uiState.settings) {
-        mutableStateOf(NoteFontScale.fromSetting(uiState.settings.note_font_size).settingValue)
-    }
-    var offlineTtlDays by remember(uiState.settings) {
-        mutableIntStateOf(LocalVaultRepository.resolveTtlDays(uiState.settings))
-    }
-    var offlineMaxFileMb by remember(uiState.settings) {
-        mutableIntStateOf(LocalVaultRepository.resolveMaxOfflineFileMb(uiState.settings))
-    }
-    var sensitiveRelockSeconds by remember(uiState.settings) {
-        mutableIntStateOf(
-            uiState.settings.sensitive_relock_seconds
-                ?: SessionSecurityController.DEFAULT_SENSITIVE_RELOCK_SECONDS,
-        )
-    }
-    var backgroundLockSeconds by remember(uiState.settings) {
-        mutableStateOf(uiState.settings.background_lock_seconds)
-    }
+    val draft = remember(uiState.settings) { SettingsDraftState(uiState.settings, uiState.isDarkTheme) }
     val blurOnWindowBlur = uiState.settings.blur_on_window_blur ?: false
-
-    var requireMasterWithBiometrics by remember(uiState.localSecurityPrefs) {
-        mutableStateOf(uiState.localSecurityPrefs.requireMasterWithBiometrics)
-    }
-    var blockOnRootTamper by remember(uiState.localSecurityPrefs) {
-        mutableStateOf(uiState.localSecurityPrefs.blockOnRootTamper)
-    }
-
-    // Modal visibility states
-    var showForgetConfirm by remember { mutableStateOf(false) }
-    var showDisableTotpDialog by remember { mutableStateOf(false) }
-    var showChangePasswordDialog by remember { mutableStateOf(false) }
-    var showRevokeDevicesDialog by remember { mutableStateOf(false) }
-    var revokeBaselineEpoch by remember { mutableStateOf<Int?>(null) }
-    var showPostRevokeDialog by remember { mutableStateOf(false) }
-    var showWipeDataDialog by remember { mutableStateOf(false) }
+    val localDraft = remember(uiState.localSecurityPrefs) { SettingsLocalPrefsDraft(uiState.localSecurityPrefs) }
+    val modals = remember { SettingsModalState() }
 
     // Automatically close Disable TOTP dialog when TOTP flips off.
     LaunchedEffect(uiState.isTotpEnabled) {
-        if (!uiState.isTotpEnabled && showDisableTotpDialog) {
-            showDisableTotpDialog = false
+        if (!uiState.isTotpEnabled && modals.showDisableTotpDialog) {
+            modals.showDisableTotpDialog = false
         }
     }
 
     // Detect successful device_epoch increment -> present post-revoke security follow-up modal.
-    LaunchedEffect(uiState.settings.device_epoch, revokeBaselineEpoch) {
-        val baseline = revokeBaselineEpoch
+    LaunchedEffect(uiState.settings.device_epoch, modals.revokeBaselineEpoch) {
+        val baseline = modals.revokeBaselineEpoch
         val currentEpoch = uiState.settings.device_epoch ?: 0
         if (baseline != null && currentEpoch > baseline) {
-            revokeBaselineEpoch = null
-            showRevokeDevicesDialog = false
+            modals.revokeBaselineEpoch = null
+            modals.showRevokeDevicesDialog = false
             viewModel.dismissAlert()
-            showPostRevokeDialog = true
+            modals.showPostRevokeDialog = true
         }
     }
 
     val saveAllSettings: () -> Unit = {
-        val parsed = timeoutInput.trim().toIntOrNull()
+        val parsed = draft.timeoutInput.trim().toIntOrNull()
         if (
             parsed == null ||
             parsed < SessionSecurityController.MIN_SESSION_TIMEOUT_SECONDS ||
             parsed > SessionSecurityController.MAX_SESSION_TIMEOUT_SECONDS
         ) {
-            timeoutValidationError =
+            draft.timeoutValidationError =
                 "Enter a value between ${SessionSecurityController.MIN_SESSION_TIMEOUT_SECONDS} " +
                     "and ${SessionSecurityController.MAX_SESSION_TIMEOUT_SECONDS} seconds."
         } else {
-            timeoutValidationError = null
+            draft.timeoutValidationError = null
             viewModel.saveSettings(
                 timeoutSeconds = parsed,
-                theme = theme,
-                fontSize = fontSize,
-                offlineTtlDays = offlineTtlDays,
-                offlineMaxFileMb = offlineMaxFileMb,
-                sensitiveRelockSeconds = sensitiveRelockSeconds,
-                backgroundLockSeconds = backgroundLockSeconds,
+                theme = draft.theme,
+                fontSize = draft.fontSize,
+                offlineTtlDays = draft.offlineTtlDays,
+                offlineMaxFileMb = draft.offlineMaxFileMb,
+                sensitiveRelockSeconds = draft.sensitiveRelockSeconds,
+                backgroundLockSeconds = draft.backgroundLockSeconds,
                 blurOnWindowBlur = blurOnWindowBlur,
-                requireMasterWithBiometrics = requireMasterWithBiometrics,
-                blockOnRootTamper = blockOnRootTamper,
+                requireMasterWithBiometrics = localDraft.requireMasterWithBiometrics,
+                blockOnRootTamper = localDraft.blockOnRootTamper,
+                offlineCacheScope = draft.offlineCacheScope,
+                offlineSelectedIds = draft.offlineSelectedIds,
+                stripGalleryExif = draft.stripGalleryExif,
+                trashDays = draft.trashDays,
+                shoulderSurfingDefault = draft.shoulderSurfingDefault,
             )
         }
     }
@@ -307,21 +327,22 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .imePadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .imePadding(),
         ) {
+            // Sticky Offline Reconnect Bar (#21) pinned above scroll area
             if (isOffline) {
                 Surface(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                     shape = RoundedCornerShape(16.dp),
                     color = extended.sensitiveContainer,
                     contentColor = extended.onSensitiveContainer,
                     border = BorderStroke(1.dp, extended.sensitive.copy(alpha = 0.45f)),
+                    tonalElevation = 2.dp,
                 ) {
                     Row(
-                        modifier = Modifier.padding(14.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -331,19 +352,37 @@ fun SettingsScreen(
                             tint = extended.sensitive,
                         )
                         Text(
-                            text = "Offline mode — Connect & Sync with Google to change synced vault settings. Device-local toggles still apply immediately.",
+                            text = "Offline mode — reconnect to change synced vault settings.",
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f),
                         )
+                        FilledTonalButton(
+                            onClick = {
+                                onConnectSync?.invoke()
+                                    ?: viewModel.connectAndSyncOnline(context, silentOnly = false)
+                            },
+                            enabled = !isBusy,
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("Reconnect")
+                        }
                     }
                 }
             }
 
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
             if (
                 !uiState.inlineError.isNullOrBlank() &&
-                !showDisableTotpDialog &&
-                !showChangePasswordDialog &&
-                !showRevokeDevicesDialog &&
+                !modals.showDisableTotpDialog &&
+                !modals.showChangePasswordDialog &&
+                !modals.showRevokeDevicesDialog &&
                 uiState.totpEnrollment == null
             ) {
                 SettingsErrorBanner(message = uiState.inlineError)
@@ -355,21 +394,21 @@ fun SettingsScreen(
                 icon = Icons.Rounded.Security,
             ) {
                 OutlinedTextField(
-                    value = timeoutInput,
+                    value = draft.timeoutInput,
                     onValueChange = { raw ->
-                        timeoutInput = raw.filter { it in '0'..'9' }.take(4)
-                        timeoutValidationError = null
+                        draft.timeoutInput = raw.filter { it in '0'..'9' }.take(4)
+                        draft.timeoutValidationError = null
                     },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !isOffline && !isBusy,
                     label = { Text("Session Timeout (seconds)") },
                     supportingText = {
                         Text(
-                            timeoutValidationError
+                            draft.timeoutValidationError
                                 ?: "Auto-lock vault after inactivity (60–3600 seconds, default 300).",
                         )
                     },
-                    isError = timeoutValidationError != null,
+                    isError = draft.timeoutValidationError != null,
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     keyboardOptions = KeyboardOptions(
@@ -387,8 +426,8 @@ fun SettingsScreen(
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         themes.forEachIndexed { index, option ->
                             SegmentedButton(
-                                selected = theme.equals(option, ignoreCase = true),
-                                onClick = { theme = option },
+                                selected = draft.theme.equals(option, ignoreCase = true),
+                                onClick = { draft.theme = option },
                                 enabled = !isOffline && !isBusy,
                                 shape = SegmentedButtonDefaults.itemShape(index, themes.size),
                                 label = { Text(option) },
@@ -406,8 +445,8 @@ fun SettingsScreen(
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         sizes.forEachIndexed { index, option ->
                             SegmentedButton(
-                                selected = fontSize.equals(option, ignoreCase = true),
-                                onClick = { fontSize = option },
+                                selected = draft.fontSize.equals(option, ignoreCase = true),
+                                onClick = { draft.fontSize = option },
                                 enabled = !isOffline && !isBusy,
                                 shape = SegmentedButtonDefaults.itemShape(index, sizes.size),
                                 label = { Text(option) },
@@ -415,6 +454,33 @@ fun SettingsScreen(
                         }
                     }
                 }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                SettingsDropdownField(
+                    label = "Encrypted Trash Retention",
+                    supportingText = "Soft-deleted notes move to Drive Trash/ and auto-purge after this window.",
+                    options = TRASH_DAYS_OPTIONS,
+                    selectedValue = draft.trashDays,
+                    enabled = !isOffline && !isBusy,
+                    onSelect = { draft.trashDays = it },
+                )
+
+                SettingsSwitchRow(
+                    title = "Strip EXIF Metadata on Gallery Imports",
+                    subtitle = "Automatically strip GPS, camera model, and timestamps when attaching photos.",
+                    checked = draft.stripGalleryExif,
+                    enabled = !isOffline && !isBusy,
+                    onCheckedChange = { draft.stripGalleryExif = it },
+                )
+
+                SettingsSwitchRow(
+                    title = "Shoulder-Surfing Mode by Default",
+                    subtitle = "Redact secret values until tapped whenever you unlock the vault in public.",
+                    checked = draft.shoulderSurfingDefault,
+                    enabled = !isOffline && !isBusy,
+                    onCheckedChange = { draft.shoulderSurfingDefault = it },
+                )
             }
 
             // ---- 2. Biometric Protection (Android Hardware) -----------------
@@ -508,11 +574,11 @@ fun SettingsScreen(
                 SettingsSwitchRow(
                     title = "Also require Master Password with Biometrics",
                     subtitle = "Require both Master Password and Class-3 biometrics on unlock (2-factor local unlock).",
-                    checked = requireMasterWithBiometrics,
+                    checked = localDraft.requireMasterWithBiometrics,
                     enabled = !isBusy,
                     onCheckedChange = { checked ->
-                        requireMasterWithBiometrics = checked
-                        persistLocalPrefsIfOffline(checked, blockOnRootTamper)
+                        localDraft.requireMasterWithBiometrics = checked
+                        persistLocalPrefsIfOffline(checked, localDraft.blockOnRootTamper)
                     },
                 )
             }
@@ -590,19 +656,51 @@ fun SettingsScreen(
                     label = "Auto-Expiry TTL",
                     supportingText = "Automatically wipe the local offline cache if unused without Google sign-in.",
                     options = OFFLINE_TTL_OPTIONS,
-                    selectedValue = offlineTtlDays,
+                    selectedValue = draft.offlineTtlDays,
                     enabled = !isOffline && !isBusy,
-                    onSelect = { offlineTtlDays = it },
+                    onSelect = { draft.offlineTtlDays = it },
                 )
 
                 SettingsDropdownField(
                     label = "Offline File Size Limit",
                     supportingText = "Maximum encrypted note size cached locally for offline read-only access.",
                     options = OFFLINE_MAX_MB_OPTIONS,
-                    selectedValue = offlineMaxFileMb,
+                    selectedValue = draft.offlineMaxFileMb,
                     enabled = !isOffline && !isBusy,
-                    onSelect = { offlineMaxFileMb = it },
+                    onSelect = { draft.offlineMaxFileMb = it },
                 )
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Selective Offline Caching",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    val scopes = listOf(
+                        "all" to "All Notes",
+                        "pinned" to "Pinned",
+                        "selected" to "Selected",
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        scopes.forEachIndexed { index, (scopeValue, scopeLabel) ->
+                            SegmentedButton(
+                                selected = draft.offlineCacheScope == scopeValue,
+                                onClick = { draft.offlineCacheScope = scopeValue },
+                                enabled = !isOffline && !isBusy,
+                                shape = SegmentedButtonDefaults.itemShape(index, scopes.size),
+                                label = { Text(scopeLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            )
+                        }
+                    }
+                    if (draft.offlineCacheScope == "selected") {
+                        OutlinedButton(
+                            onClick = { modals.showSelectiveOfflineDialog = true },
+                            enabled = !isOffline && !isBusy,
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("Choose Offline Notes (${draft.offlineSelectedIds.size} selected)")
+                        }
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -633,7 +731,7 @@ fun SettingsScreen(
 
                     if (uiState.trustedDevice || uiState.hasTrustedDeviceMeta) {
                         OutlinedButton(
-                            onClick = { showForgetConfirm = true },
+                            onClick = { modals.showForgetConfirm = true },
                             enabled = !isBusy,
                             colors = ButtonDefaults.outlinedButtonColors(
                                 contentColor = MaterialTheme.colorScheme.error,
@@ -702,7 +800,7 @@ fun SettingsScreen(
                     OutlinedButton(
                         onClick = {
                             viewModel.clearInlineError()
-                            showDisableTotpDialog = true
+                            modals.showDisableTotpDialog = true
                         },
                         enabled = !isOffline && !isBusy,
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -724,18 +822,18 @@ fun SettingsScreen(
                     label = "Sensitive-Note Auto-Re-Lock",
                     supportingText = "Automatically re-lock open sensitive notes after backgrounding or inactivity.",
                     options = SENSITIVE_RELOCK_OPTIONS,
-                    selectedValue = sensitiveRelockSeconds,
+                    selectedValue = draft.sensitiveRelockSeconds,
                     enabled = !isOffline && !isBusy,
-                    onSelect = { sensitiveRelockSeconds = it },
+                    onSelect = { draft.sensitiveRelockSeconds = it },
                 )
 
                 SettingsDropdownField(
                     label = "Lock-on-Background",
                     supportingText = "Automatically lock the entire vault when switching away from eNotesMgr.",
                     options = BACKGROUND_LOCK_OPTIONS,
-                    selectedValue = backgroundLockSeconds,
+                    selectedValue = draft.backgroundLockSeconds,
                     enabled = !isOffline && !isBusy,
-                    onSelect = { backgroundLockSeconds = it },
+                    onSelect = { draft.backgroundLockSeconds = it },
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -795,10 +893,10 @@ fun SettingsScreen(
                 SettingsSwitchRow(
                     title = "Hard-Block Unlock on Root / USB Debugging / Suspicious Overlays",
                     subtitle = "Active tampering (debugger, ptrace, Frida, Xposed) is ALWAYS hard-blocked. Enable this to also refuse unlock on rooted/Magisk/test-keys devices, ADB USB debugging, or third-party screen-reading accessibility services.",
-                    checked = blockOnRootTamper,
+                    checked = localDraft.blockOnRootTamper,
                     enabled = !isBusy,
                     onCheckedChange = { checked ->
-                        blockOnRootTamper = checked
+                        localDraft.blockOnRootTamper = checked
                         viewModel.setHardBlockRootAndUsb(checked)
                     },
                 )
@@ -818,7 +916,7 @@ fun SettingsScreen(
                 FilledTonalButton(
                     onClick = {
                         viewModel.clearInlineError()
-                        showChangePasswordDialog = true
+                        modals.showChangePasswordDialog = true
                     },
                     enabled = !isOffline && !isBusy,
                     modifier = Modifier.fillMaxWidth(),
@@ -836,7 +934,7 @@ fun SettingsScreen(
                 OutlinedButton(
                     onClick = {
                         viewModel.clearInlineError()
-                        showRevokeDevicesDialog = true
+                        modals.showRevokeDevicesDialog = true
                     },
                     enabled = !isOffline && !isBusy,
                     modifier = Modifier.fillMaxWidth(),
@@ -890,7 +988,7 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.onErrorContainer,
                         )
                         Button(
-                            onClick = { showWipeDataDialog = true },
+                            onClick = { modals.showWipeDataDialog = true },
                             enabled = !isOffline && !isBusy,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MaterialTheme.colorScheme.error,
@@ -1020,17 +1118,76 @@ fun SettingsScreen(
                     },
                     valueColor = MaterialTheme.colorScheme.onSurface,
                 )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                OutlinedButton(
+                    onClick = { modals.showPrintEmergencyDialog = true },
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Print,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Print Emergency Recovery Sheet")
+                }
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+            }
         }
     }
 
-    // ---- Modal Flows --------------------------------------------------------
+    SettingsScreenModals(
+        uiState = uiState,
+        viewModel = viewModel,
+        draft = draft,
+        modals = modals,
+        isBusy = isBusy,
+    )
+}
 
-    if (showForgetConfirm) {
+@Composable
+private fun SettingsScreenModals(
+    uiState: VaultUiState,
+    viewModel: VaultViewModel,
+    draft: SettingsDraftState,
+    modals: SettingsModalState,
+    isBusy: Boolean,
+) {
+    if (modals.showSelectiveOfflineDialog) {
+        SelectiveOfflinePickerDialog(
+            entries = uiState.entries,
+            initialSelectedIds = draft.offlineSelectedIds,
+            onSave = { updatedIds ->
+                draft.offlineSelectedIds = updatedIds
+                viewModel.setOfflineSelectedIds(updatedIds)
+            },
+            onDismiss = { modals.showSelectiveOfflineDialog = false },
+        )
+    }
+
+    if (modals.showPrintEmergencyDialog) {
+        PrintEmergencySheetDialog(
+            accountEmail = uiState.userEmail,
+            recoveryCodes = emptyList(),
+            onPrint = { hint, _ ->
+                viewModel.requestPrintEmergencyRecoverySheet(
+                    masterHint = hint,
+                    recoveryCodes = emptyList(),
+                )
+            },
+            onDismiss = { modals.showPrintEmergencyDialog = false },
+        )
+    }
+
+    if (modals.showForgetConfirm) {
         AlertDialog(
-            onDismissRequest = { showForgetConfirm = false },
+            onDismissRequest = { modals.showForgetConfirm = false },
             icon = {
                 Icon(
                     imageVector = Icons.Rounded.DeleteForever,
@@ -1048,7 +1205,7 @@ fun SettingsScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        showForgetConfirm = false
+                        modals.showForgetConfirm = false
                         viewModel.forgetThisDevice()
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -1060,7 +1217,7 @@ fun SettingsScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showForgetConfirm = false }) {
+                TextButton(onClick = { modals.showForgetConfirm = false }) {
                     Text("Cancel")
                 }
             },
@@ -1085,7 +1242,7 @@ fun SettingsScreen(
         )
     }
 
-    if (showDisableTotpDialog) {
+    if (modals.showDisableTotpDialog) {
         DisableTotpDialog(
             isBusy = isBusy,
             errorMessage = uiState.inlineError,
@@ -1094,12 +1251,12 @@ fun SettingsScreen(
             },
             onDismiss = {
                 viewModel.clearInlineError()
-                showDisableTotpDialog = false
+                modals.showDisableTotpDialog = false
             },
         )
     }
 
-    if (showChangePasswordDialog) {
+    if (modals.showChangePasswordDialog) {
         ChangeMasterPasswordDialog(
             isBusy = isBusy,
             serverError = uiState.inlineError,
@@ -1109,47 +1266,47 @@ fun SettingsScreen(
             },
             onDismiss = {
                 viewModel.clearInlineError()
-                showChangePasswordDialog = false
+                modals.showChangePasswordDialog = false
             },
         )
     }
 
-    if (showRevokeDevicesDialog) {
+    if (modals.showRevokeDevicesDialog) {
         RevokeTrustedDevicesDialog(
             isBusy = isBusy,
             isCurrentDeviceTrusted = uiState.trustedDevice,
             errorMessage = uiState.inlineError,
             onRevoke = { masterPwd, keepCurrent ->
-                revokeBaselineEpoch = uiState.settings.device_epoch ?: 0
+                modals.revokeBaselineEpoch = uiState.settings.device_epoch ?: 0
                 viewModel.revokeAllTrustedDevices(masterPwd, keepCurrent)
             },
             onDismiss = {
-                revokeBaselineEpoch = null
+                modals.revokeBaselineEpoch = null
                 viewModel.clearInlineError()
-                showRevokeDevicesDialog = false
+                modals.showRevokeDevicesDialog = false
             },
         )
     }
 
-    if (showPostRevokeDialog) {
+    if (modals.showPostRevokeDialog) {
         PostRevokeSecurityDialog(
             onChangePasswordNow = {
-                showPostRevokeDialog = false
+                modals.showPostRevokeDialog = false
                 viewModel.clearInlineError()
-                showChangePasswordDialog = true
+                modals.showChangePasswordDialog = true
             },
-            onDismiss = { showPostRevokeDialog = false },
+            onDismiss = { modals.showPostRevokeDialog = false },
         )
     }
 
-    if (showWipeDataDialog) {
+    if (modals.showWipeDataDialog) {
         WipeAllDataDialog(
             isBusy = isBusy,
             onWipe = { masterPwd ->
-                showWipeDataDialog = false
+                modals.showWipeDataDialog = false
                 viewModel.wipeAllAppData(masterPwd)
             },
-            onDismiss = { showWipeDataDialog = false },
+            onDismiss = { modals.showWipeDataDialog = false },
         )
     }
 }

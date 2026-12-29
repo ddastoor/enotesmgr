@@ -7,16 +7,50 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.ddastoor.enotesmgr.AppContainer
+import com.ddastoor.enotesmgr.core.audit.AuditNoteInput
+import com.ddastoor.enotesmgr.core.audit.BreachAudit
+import com.ddastoor.enotesmgr.core.audit.DuplicateAudit
+import com.ddastoor.enotesmgr.core.audit.DuplicateCluster
+import com.ddastoor.enotesmgr.core.audit.DuplicateNoteInput
+import com.ddastoor.enotesmgr.core.audit.HibpRangeFetcher
+import com.ddastoor.enotesmgr.core.audit.OkHttpHibpRangeFetcher
+import com.ddastoor.enotesmgr.core.audit.SafeMergePreview
 import com.ddastoor.enotesmgr.core.crypto.PasswordRules
 import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
 import com.ddastoor.enotesmgr.core.crypto.decryptData
 import com.ddastoor.enotesmgr.core.crypto.encryptVerified
+import com.ddastoor.enotesmgr.core.deaddrop.DeadDropBuilder
+import com.ddastoor.enotesmgr.core.diff.LineDiff
+import com.ddastoor.enotesmgr.core.expiry.ExpiryRadar
 import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.export.NoteExport
+import com.ddastoor.enotesmgr.core.media.CapturedImageResult
+import com.ddastoor.enotesmgr.core.media.MediaCaptureHelper
+import com.ddastoor.enotesmgr.core.media.VoiceMemoResult
+import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
+import com.ddastoor.enotesmgr.core.pdf.InRamPdfHelper
+import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
+import com.ddastoor.enotesmgr.core.richtext.EmbeddedMediaItem
 import com.ddastoor.enotesmgr.core.richtext.HtmlCodec
 import com.ddastoor.enotesmgr.core.richtext.NoteBlock
+import com.ddastoor.enotesmgr.core.richtext.QuickCopyLine
 import com.ddastoor.enotesmgr.core.richtext.StyledSegment
 import com.ddastoor.enotesmgr.core.richtext.newBlockId
+import com.ddastoor.enotesmgr.core.smart.InvalidLuhnCard
+import com.ddastoor.enotesmgr.core.smart.LoginCombo
+import com.ddastoor.enotesmgr.core.smart.LoginRelaySequence
+import com.ddastoor.enotesmgr.core.smart.NoteBodyRef
+import com.ddastoor.enotesmgr.core.smart.NoteHeading
+import com.ddastoor.enotesmgr.core.smart.NoteSortMode
+import com.ddastoor.enotesmgr.core.smart.NoteTitleRef
+import com.ddastoor.enotesmgr.core.smart.PasswordCandidateInfo
+import com.ddastoor.enotesmgr.core.smart.QuickCopyField
+import com.ddastoor.enotesmgr.core.smart.RelayRole
+import com.ddastoor.enotesmgr.core.smart.SmartFieldType
+import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
+import com.ddastoor.enotesmgr.core.smart.WifiBlock
+import com.ddastoor.enotesmgr.core.templates.NoteTemplates
+import com.ddastoor.enotesmgr.core.templates.TemplateValidationResult
 import com.ddastoor.enotesmgr.core.totp.QrGenerator
 import com.ddastoor.enotesmgr.core.totp.TotpEngine
 import com.ddastoor.enotesmgr.data.auth.AuthResult
@@ -26,10 +60,13 @@ import com.ddastoor.enotesmgr.data.model.CONFIG_FILE_NAME
 import com.ddastoor.enotesmgr.data.model.ConfigJson
 import com.ddastoor.enotesmgr.data.model.DriveFileEntry
 import com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs
+import com.ddastoor.enotesmgr.data.model.NoteExpiryEntry
+import com.ddastoor.enotesmgr.data.model.NoteExpiryMeta
 import com.ddastoor.enotesmgr.data.model.ONE_RECOVERY_LEFT_MARKER
 import com.ddastoor.enotesmgr.data.model.SETTINGS_FILE_NAME
 import com.ddastoor.enotesmgr.data.model.SettingsJson
 import com.ddastoor.enotesmgr.data.model.TotpConfig
+import com.ddastoor.enotesmgr.data.model.TrashedNoteMeta
 import com.ddastoor.enotesmgr.data.model.TrustedDeviceMeta
 import com.ddastoor.enotesmgr.data.model.VaultFolders
 import com.ddastoor.enotesmgr.data.model.VaultJson
@@ -54,6 +91,11 @@ import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.StandardCharsets
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Arrays
 import java.util.Base64
 import java.util.UUID
@@ -66,8 +108,13 @@ import javax.crypto.Cipher
  * - Automatic silent reconnect & incremental offline vault sync with remote revocation (`device_epoch`
  *   and per-device `trusted_devices.*.revokedAt`) and key-rotation / remote TOTP verification
  * - Read-Only / Edit mode rich-text workspace, SHA-256 dirty detection, Undo/Redo, Quick-Copy,
- *   In-Note Find, temporary secret reveals (10s auto-re-hide), templates, media embeds, pins & tags,
- *   Drive version history, RAM-only full-text search, and local export / sensitive file decryption
+ *   2-Step Login Relay, `#123` Character Grid, live in-note 2FA, `[[Wiki Links]]` & Backlinks,
+ *   In-Note Find, temporary secret reveals (10s auto-re-hide), templates + custom templates,
+ *   media embeds, Camera Scanner / Voice Memo / Native PDF / ID Card Viewers, pins & tags,
+ *   Sort & Bulk Actions, 30-day Encrypted Trash, Encrypted Draft Recovery, Quick Scratchpad,
+ *   Shoulder-Surfing Mode, Expiry Radar + `.ics`, Security & Breach Audit + Duplicate Safe Merge,
+ *   Dead Drop `.html`, Printable Emergency Recovery Sheet, Drive version history with colored diff,
+ *   RAM-only full-text search, and local export / sensitive file decryption
  * - Graduated device integrity shields (unconditional tampering hard-block + configurable Root/USB/Overlay
  *   hard-block) and temporary 5-minute screenshot allowance with live countdown & capture override
  * - Settings (lossless read-merge-write across all 28+ keys + unknown future keys), TOTP 2FA,
@@ -92,6 +139,10 @@ class VaultViewModel(
     internal var graduatedIntegrityEvaluator: (hardBlockRootAndUsb: Boolean) -> GraduatedThreatAssessment =
         { hardBlock -> integrityChecker.assessGraduated(appContext, hardBlock) }
 
+    internal var hibpFetcher: HibpRangeFetcher = OkHttpHibpRangeFetcher()
+    internal var characterGridTimeoutSeconds: Int = DEFAULT_CHAR_GRID_TIMEOUT_SECONDS
+    internal var draftDebounceMs: Long = DEFAULT_DRAFT_DEBOUNCE_MS
+
     private val _uiState = MutableStateFlow(VaultUiState())
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
 
@@ -105,7 +156,7 @@ class VaultViewModel(
     private var pendingAuthForReconnect: Boolean = false
     private var initialized: Boolean = false
 
-    // ---- Editor snapshot & Undo/Redo stacks ----------------------------------
+    // ---- Editor snapshot, Undo/Redo stacks & Wave 2 background jobs ----------
 
     private var savedContentHtml: String? = null
     private var savedContentHash: String? = null
@@ -113,6 +164,26 @@ class VaultViewModel(
     private val redoStack = ArrayDeque<List<NoteBlock>>()
     private val secretRevealJobs = HashMap<String, Job>()
     private var ramSearchJob: Job? = null
+    private var characterGridJob: Job? = null
+    private var draftSaveJob: Job? = null
+    private var auditScanJob: Job? = null
+    private var expiryScanJob: Job? = null
+    private var backlinksJob: Job? = null
+
+    private data class RichTextSmartSnapshot(
+        val quickCopyLines: List<QuickCopyLine>,
+        val quickCopyFields: List<QuickCopyField>,
+        val loginCombo: LoginCombo?,
+        val loginRelay: LoginRelaySequence,
+        val inlineTags: List<String>,
+        val wikiLinks: List<String>,
+        val headings: List<NoteHeading>,
+        val wifiBlock: WifiBlock?,
+        val invalidLuhnCards: List<InvalidLuhnCard>,
+        val embeddedPdfs: List<EmbeddedPdfItem>,
+        val pairedIdImages: List<PairedIdImage>,
+        val rotatablePasswords: List<PasswordCandidateInfo>,
+    )
 
     // ---- Pending multi-step interactive flows (secrets kept out of UiState) --
 
@@ -187,18 +258,34 @@ class VaultViewModel(
 
         viewModelScope.launch {
             sessionSecurity.isPrivacyCurtainVisible.collect { visible ->
-                _uiState.update { it.copy(isPrivacyCurtainVisible = visible) }
+                if (visible) {
+                    closeCharacterGrid()
+                    cancelSecretRevealTimers()
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        isPrivacyCurtainVisible = visible,
+                        characterGrid = if (visible) null else cur.characterGrid,
+                        openNote = if (visible) {
+                            cur.openNote?.copy(revealedSecretKeys = emptySet())
+                        } else {
+                            cur.openNote
+                        },
+                    )
+                }
             }
         }
 
         viewModelScope.launch {
             screenProtection.state.collect { protectionState ->
                 if (protectionState.isScreenCaptured) {
+                    closeCharacterGrid()
                     cancelSecretRevealTimers()
                 }
                 _uiState.update { cur ->
                     cur.copy(
                         screenProtection = protectionState,
+                        characterGrid = if (protectionState.isScreenCaptured) null else cur.characterGrid,
                         openNote = if (protectionState.isScreenCaptured) {
                             cur.openNote?.copy(revealedSecretKeys = emptySet())
                         } else {
@@ -240,6 +327,7 @@ class VaultViewModel(
 
         viewModelScope.launch {
             _uiState.update { it.copy(isInitializing = true, inlineError = null) }
+            withContext(Dispatchers.IO) { sweepEphemeralFiles() }
 
             val localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
                 .getOrDefault(LocalSecurityPrefs())
@@ -992,6 +1080,8 @@ class VaultViewModel(
                 screen = VaultScreen.MAIN,
                 mode = VaultMode.ONLINE,
                 settings = settings,
+                sortMode = sortOrderToMode(settings.noteSortOrder),
+                shoulderSurfingMode = settings.shoulderSurfingDefault,
                 totpVerified = totpVerified,
                 trustedDevice = trustedNow,
                 hasTrustedDeviceMeta = updatedMeta != null && updatedMeta.configCipher.isNotBlank(),
@@ -1007,6 +1097,7 @@ class VaultViewModel(
         }
 
         checkMandatoryRecoveryReminder(folders.recovery)
+        viewModelScope.launch { autoPurgeExpiredTrash() }
     }
 
     fun confirmReplaceTrustedAccount(replace: Boolean) {
@@ -1289,6 +1380,8 @@ class VaultViewModel(
                 fullName = meta.fullName,
                 lastSyncAt = meta.lastSyncAt,
                 settings = settings,
+                sortMode = sortOrderToMode(settings.noteSortOrder),
+                shoulderSurfingMode = settings.shoulderSurfingDefault,
                 totpVerified = totpVerified,
                 biometricEnrolled = bioEnrolled,
                 entries = manifest.entries,
@@ -2734,6 +2827,11 @@ class VaultViewModel(
         openInEditMode: Boolean,
     ) {
         cancelSecretRevealTimers()
+        closeCharacterGrid()
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        backlinksJob?.cancel()
+        backlinksJob = null
         clearEditorHistory()
         setCurrentNotePassword(notePassword)
         sessionSecurity.setSensitiveNoteOpen(isSensitive)
@@ -2760,16 +2858,18 @@ class VaultViewModel(
             savedContentHtml = null
             savedContentHash = null
             val viewMode = when {
-                fileType == "image" || content.trimStart().startsWith("data:image/") -> NoteViewMode.IMAGE
-                fileType == "audio" || content.trimStart().startsWith("data:audio/") -> NoteViewMode.AUDIO
+                fileType == "image" || content.trimStart().startsWith("data:image/", ignoreCase = true) -> NoteViewMode.IMAGE
+                fileType == "audio" || content.trimStart().startsWith("data:audio/", ignoreCase = true) -> NoteViewMode.AUDIO
+                fileType == "pdf" || fileType == "application/pdf" || InRamPdfHelper.isPdfDataUri(content) -> NoteViewMode.PDF
                 else -> NoteViewMode.UNDISPLAYABLE
             }
             val mime = NoteExport.dataUrlToBytes(content)?.first
-                ?: if (fileType.contains("/")) fileType else null
+                ?: if (fileType.contains("/")) fileType else if (viewMode == NoteViewMode.PDF) "application/pdf" else null
 
             recordRecentNote(entry.id)
             _uiState.update {
                 it.copy(
+                    backlinksState = BacklinksState(noteId = entry.id),
                     openNote = OpenNoteState(
                         id = entry.id,
                         name = entry.name,
@@ -2796,11 +2896,14 @@ class VaultViewModel(
             }
             val canonicalHtml = HtmlCodec.serializeBlocksToHtml(parsedBlocks)
             savedContentHtml = canonicalHtml
-            savedContentHash = crypto.sha256Hex(canonicalHtml)
+            val baseHash = crypto.sha256Hex(canonicalHtml)
+            savedContentHash = baseHash
+            val smart = buildRichTextSmartSnapshot(blocks, canonicalHtml)
 
             recordRecentNote(entry.id)
             _uiState.update {
                 it.copy(
+                    backlinksState = BacklinksState(noteId = entry.id),
                     openNote = OpenNoteState(
                         id = entry.id,
                         name = entry.name,
@@ -2816,10 +2919,64 @@ class VaultViewModel(
                         canUndo = false,
                         canRedo = false,
                         quickCopyMode = false,
-                        quickCopyLines = emptyList(),
+                        quickCopyLines = smart.quickCopyLines,
+                        quickCopyFields = smart.quickCopyFields,
+                        loginCombo = smart.loginCombo,
+                        loginRelay = smart.loginRelay,
+                        activeRelayStepIndex = 0,
+                        inlineTags = smart.inlineTags,
+                        wikiLinks = smart.wikiLinks,
+                        headings = smart.headings,
+                        wifiBlock = smart.wifiBlock,
+                        invalidLuhnCards = smart.invalidLuhnCards,
+                        embeddedPdfs = smart.embeddedPdfs,
+                        pairedIdImages = smart.pairedIdImages,
+                        rotatablePasswords = smart.rotatablePasswords,
+                        recoverableDraft = null,
                         focusedBlockId = blocks.firstOrNull()?.id,
                     ),
                 )
+            }
+
+            // Crash-recovery draft check — strictly ONLY for non-sensitive notes!
+            if (!isSensitive && !openInEditMode) {
+                val fpSnapshot = filePasswordChars?.copyOf()
+                if (fpSnapshot != null) {
+                    val noteId = entry.id
+                    viewModelScope.launch {
+                        try {
+                            val draft = withContext(Dispatchers.IO) {
+                                runCatching { localVault.loadEditDraft(noteId, fpSnapshot) }.getOrNull()
+                            }
+                            if (draft != null && draft.contentHtml.isNotBlank()) {
+                                val draftCanon = HtmlCodec.serializeBlocksToHtml(HtmlCodec.parseHtmlToBlocks(draft.contentHtml))
+                                val draftHash = crypto.sha256Hex(draftCanon)
+                                if (draftHash != baseHash) {
+                                    _uiState.update { cur ->
+                                        val curOpen = cur.openNote
+                                        if (curOpen != null && curOpen.id == noteId && !curOpen.isSensitive && !curOpen.isDirty) {
+                                            cur.copy(
+                                                openNote = curOpen.copy(
+                                                    recoverableDraft = RecoverableDraftState(
+                                                        noteId = noteId,
+                                                        savedAtMs = draft.savedAt,
+                                                        contentHtml = draft.contentHtml,
+                                                    ),
+                                                ),
+                                            )
+                                        } else {
+                                            cur
+                                        }
+                                    }
+                                } else {
+                                    runCatching { localVault.deleteEditDraft(noteId) }
+                                }
+                            }
+                        } finally {
+                            Arrays.fill(fpSnapshot, '\u0000')
+                        }
+                    }
+                }
             }
         }
     }
@@ -2876,13 +3033,13 @@ class VaultViewModel(
                     parentId = folders.entries,
                     appProperties = meta,
                 )
-                val entry = created.copy(
+                val baseEntry = created.copy(
                     name = cleanedName,
                     appProperties = meta,
                     size = cipherBytes,
                     cached = true,
                 )
-                writeThroughUpsert(entry, outerCipher)
+                val entry = writeThroughUpsert(baseEntry, outerCipher)
 
                 _uiState.update { state ->
                     state.copy(
@@ -2966,13 +3123,13 @@ class VaultViewModel(
                     parentId = folders.entries,
                     appProperties = meta,
                 )
-                val entry = created.copy(
+                val baseEntry = created.copy(
                     name = trimmedName,
                     appProperties = meta,
                     size = cipherBytes,
                     cached = true,
                 )
-                writeThroughUpsert(entry, outerCipher)
+                val entry = writeThroughUpsert(baseEntry, outerCipher)
 
                 _uiState.update { state ->
                     state.copy(
@@ -3096,6 +3253,8 @@ class VaultViewModel(
     }
 
     private fun exitEditModeClean() {
+        draftSaveJob?.cancel()
+        draftSaveJob = null
         clearEditorHistory()
         _uiState.update { state ->
             val open = state.openNote ?: return@update state
@@ -3111,9 +3270,16 @@ class VaultViewModel(
     }
 
     private fun revertUnsavedChangesInMemory() {
+        draftSaveJob?.cancel()
+        draftSaveJob = null
         clearEditorHistory()
         val snapshotHtml = savedContentHtml ?: ""
         val revertedBlocks = HtmlCodec.parseHtmlToBlocks(snapshotHtml)
+        val smart = buildRichTextSmartSnapshot(revertedBlocks, snapshotHtml)
+        val openId = _uiState.value.openNote?.id
+        if (!openId.isNullOrBlank()) {
+            viewModelScope.launch { runCatching { localVault.deleteEditDraft(openId) } }
+        }
         _uiState.update { state ->
             val open = state.openNote ?: return@update state
             val updatedMatches = if (open.findOpen && open.findQuery.isNotEmpty()) {
@@ -3127,6 +3293,20 @@ class VaultViewModel(
                     isDirty = false,
                     canUndo = false,
                     canRedo = false,
+                    quickCopyLines = smart.quickCopyLines,
+                    quickCopyFields = smart.quickCopyFields,
+                    loginCombo = smart.loginCombo,
+                    loginRelay = smart.loginRelay,
+                    activeRelayStepIndex = 0,
+                    inlineTags = smart.inlineTags,
+                    wikiLinks = smart.wikiLinks,
+                    headings = smart.headings,
+                    wifiBlock = smart.wifiBlock,
+                    invalidLuhnCards = smart.invalidLuhnCards,
+                    embeddedPdfs = smart.embeddedPdfs,
+                    pairedIdImages = smart.pairedIdImages,
+                    rotatablePasswords = smart.rotatablePasswords,
+                    recoverableDraft = null,
                     findMatches = updatedMatches,
                     activeFindIndex = 0,
                 ),
@@ -3173,9 +3353,17 @@ class VaultViewModel(
         val serialized = HtmlCodec.serializeBlocksToHtml(newBlocks)
         val newHash = crypto.sha256Hex(serialized)
         val dirty = savedContentHash == null || newHash != savedContentHash
+        val smart = buildRichTextSmartSnapshot(newBlocks, serialized)
+
+        var draftTargetId: String? = null
+        var draftTargetName = ""
+        var draftTargetSensitive = true
 
         _uiState.update { state ->
             val open = state.openNote ?: return@update state
+            draftTargetId = open.id
+            draftTargetName = open.name
+            draftTargetSensitive = open.isSensitive
             val findMatches = if (open.findOpen && open.findQuery.isNotEmpty()) {
                 HtmlCodec.findMatches(newBlocks, open.findQuery)
             } else {
@@ -3188,10 +3376,41 @@ class VaultViewModel(
                     isDirty = dirty,
                     canUndo = undoStack.isNotEmpty(),
                     canRedo = redoStack.isNotEmpty(),
+                    quickCopyLines = smart.quickCopyLines,
+                    quickCopyFields = smart.quickCopyFields,
+                    loginCombo = smart.loginCombo,
+                    loginRelay = smart.loginRelay,
+                    inlineTags = smart.inlineTags,
+                    wikiLinks = smart.wikiLinks,
+                    headings = smart.headings,
+                    wifiBlock = smart.wifiBlock,
+                    invalidLuhnCards = smart.invalidLuhnCards,
+                    embeddedPdfs = smart.embeddedPdfs,
+                    pairedIdImages = smart.pairedIdImages,
+                    rotatablePasswords = smart.rotatablePasswords,
+                    recoverableDraft = null,
                     findMatches = findMatches,
                     activeFindIndex = safeFindIdx,
                 ),
             )
+        }
+
+        val targetId = draftTargetId
+        if (!targetId.isNullOrBlank()) {
+            if (!draftTargetSensitive && dirty) {
+                scheduleEditDraftSave(
+                    noteId = targetId,
+                    noteName = draftTargetName,
+                    contentHtml = serialized,
+                    baseHash = savedContentHash,
+                )
+            } else {
+                draftSaveJob?.cancel()
+                draftSaveJob = null
+                if (!dirty) {
+                    viewModelScope.launch { runCatching { localVault.deleteEditDraft(targetId) } }
+                }
+            }
         }
     }
 
@@ -3213,9 +3432,12 @@ class VaultViewModel(
         val serializedHtml = HtmlCodec.serializeBlocksToHtml(open.blocks)
         val currentHash = crypto.sha256Hex(serializedHtml)
         if (savedContentHash != null && currentHash == savedContentHash) {
+            draftSaveJob?.cancel()
+            draftSaveJob = null
+            runCatching { localVault.deleteEditDraft(open.id) }
             _uiState.update {
                 it.copy(
-                    openNote = open.copy(isDirty = false),
+                    openNote = open.copy(isDirty = false, recoverableDraft = null),
                     toastMessage = "Nothing to save..",
                 )
             }
@@ -3246,15 +3468,20 @@ class VaultViewModel(
             )
 
             val existingEntry = state.entries.firstOrNull { it.id == open.id }
-            val updatedEntry = (existingEntry ?: DriveFileEntry(id = open.id, name = open.name)).copy(
+            val baseUpdatedEntry = (existingEntry ?: DriveFileEntry(id = open.id, name = open.name)).copy(
                 appProperties = updatedMeta,
                 size = cipherBytes,
                 cached = true,
             )
-            writeThroughUpsert(updatedEntry, outerCipher)
+            val updatedEntry = writeThroughUpsert(baseUpdatedEntry, outerCipher)
+
+            draftSaveJob?.cancel()
+            draftSaveJob = null
+            runCatching { localVault.deleteEditDraft(open.id) }
 
             savedContentHtml = serializedHtml
             savedContentHash = currentHash
+            val smart = buildRichTextSmartSnapshot(open.blocks, serializedHtml)
 
             _uiState.update { cur ->
                 val updatedEntries = cur.entries.map { if (it.id == open.id) updatedEntry else it }
@@ -3263,8 +3490,23 @@ class VaultViewModel(
                     entries = updatedEntries,
                     openNote = cur.openNote?.copy(
                         meta = updatedMeta,
+                        cached = updatedEntry.cached,
+                        localKey = updatedEntry.localKey,
                         approxBytes = cipherBytes,
                         isDirty = false,
+                        recoverableDraft = null,
+                        quickCopyLines = smart.quickCopyLines,
+                        quickCopyFields = smart.quickCopyFields,
+                        loginCombo = smart.loginCombo,
+                        loginRelay = smart.loginRelay,
+                        inlineTags = smart.inlineTags,
+                        wikiLinks = smart.wikiLinks,
+                        headings = smart.headings,
+                        wifiBlock = smart.wifiBlock,
+                        invalidLuhnCards = smart.invalidLuhnCards,
+                        embeddedPdfs = smart.embeddedPdfs,
+                        pairedIdImages = smart.pairedIdImages,
+                        rotatablePasswords = smart.rotatablePasswords,
                         // Stays in Edit mode after Save (exact web parity).
                     ),
                     toastMessage = "Saved",
@@ -3328,22 +3570,38 @@ class VaultViewModel(
         }
     }
 
-    fun deleteCurrentNote() {
+    fun deleteCurrentNote(permanent: Boolean = false) {
         onUserActivity()
         val state = _uiState.value
         val open = state.openNote ?: return
         if (state.mode == VaultMode.OFFLINE) return
         if (!open.isMediaNote && !open.editMode) return
+        val folders = vaultFolders ?: return
 
         viewModelScope.launch {
             val deletedId = open.id
-            _uiState.update { it.copy(busyMessage = "Deleting...") }
+            val deletedName = open.name
+            val wasSensitive = open.isSensitive
+            val useTrash = !permanent && state.settings.trashDays > 0
+            _uiState.update {
+                it.copy(busyMessage = if (useTrash) "Moving to Trash..." else "Deleting...")
+            }
             try {
-                driveApi.deleteFile(deletedId)
+                if (useTrash) {
+                    val trashFolderId = driveApi.ensureTrashFolder(folders.manager)
+                    driveApi.moveFile(
+                        fileId = deletedId,
+                        addParentId = trashFolderId,
+                        removeParentId = folders.entries,
+                    )
+                } else {
+                    driveApi.deleteFile(deletedId)
+                }
                 val fp = filePasswordChars
                 if (_uiState.value.trustedDevice && fp != null) {
                     runCatching { localVault.cacheDeletedNote(fp, deletedId) }
                 }
+                runCatching { localVault.deleteEditDraft(deletedId) }
                 clearOpenNoteState()
                 _uiState.update { cur ->
                     cur.copy(
@@ -3351,22 +3609,54 @@ class VaultViewModel(
                         lastSyncAt = if (cur.trustedDevice) System.currentTimeMillis() else cur.lastSyncAt,
                         entries = cur.entries.filterNot { it.id == deletedId },
                         recentNoteIds = cur.recentNoteIds.filterNot { it == deletedId },
-                        toastMessage = "Note deleted",
+                        toastMessage = if (useTrash) {
+                            "Moved to Trash (${cur.settings.trashDays} days)"
+                        } else {
+                            "Note deleted"
+                        },
                     )
                 }
 
-                // Clean up stale pin or tags referencing the deleted note ID.
                 val curSettings = _uiState.value.settings
-                val hadPin = curSettings.pinned_ids?.contains(deletedId) == true
-                val hadTags = curSettings.note_tags?.containsKey(deletedId) == true
-                if (hadPin || hadTags) {
+                val needsSettingsUpdate = useTrash ||
+                    curSettings.pinned_ids?.contains(deletedId) == true ||
+                    curSettings.note_tags?.containsKey(deletedId) == true ||
+                    deletedId in curSettings.offlineSelectedIds ||
+                    curSettings.scratchpadNoteId == deletedId ||
+                    (!useTrash && curSettings.noteExpiries.containsKey(deletedId))
+                if (needsSettingsUpdate) {
                     runCatching {
                         persistMergedSettingsToDriveAndCache { remote ->
                             val nextPins = remote.pinned_ids?.filterNot { it == deletedId }
                                 ?.takeIf { it.isNotEmpty() }
                             val nextTags = remote.note_tags?.filterKeys { it != deletedId }
                                 ?.takeIf { it.isNotEmpty() }
-                            remote.copy(pinned_ids = nextPins, note_tags = nextTags)
+                            val nextSelected = remote.offlineSelectedIds.filterNot { it == deletedId }
+                            val nextScratchpad = remote.scratchpadNoteId?.takeUnless { it == deletedId }
+                            val nextTrashed = if (useTrash) {
+                                remote.trashedNotes + (
+                                    deletedId to TrashedNoteMeta(
+                                        name = deletedName,
+                                        deletedAt = Instant.now().toString(),
+                                        sensitive = wasSensitive,
+                                    )
+                                    )
+                            } else {
+                                remote.trashedNotes - deletedId
+                            }
+                            val nextExpiries = if (useTrash) {
+                                remote.noteExpiries
+                            } else {
+                                remote.noteExpiries - deletedId
+                            }
+                            remote.copy(
+                                pinned_ids = nextPins,
+                                note_tags = nextTags,
+                                offlineSelectedIds = nextSelected,
+                                scratchpadNoteId = nextScratchpad,
+                                trashedNotes = nextTrashed,
+                                noteExpiries = nextExpiries,
+                            )
                         }
                     }
                 }
@@ -3505,11 +3795,19 @@ class VaultViewModel(
             val open = state.openNote ?: return@update state
             if (open.viewMode != NoteViewMode.RICH_TEXT || open.editMode) return@update state
             val nextEnabled = !open.quickCopyMode
-            val lines = if (nextEnabled) HtmlCodec.extractQuickCopyLines(open.blocks) else emptyList()
+            val smart = if (nextEnabled) {
+                buildRichTextSmartSnapshot(open.blocks, HtmlCodec.serializeBlocksToHtml(open.blocks))
+            } else {
+                null
+            }
             state.copy(
                 openNote = open.copy(
                     quickCopyMode = nextEnabled,
-                    quickCopyLines = lines,
+                    quickCopyLines = smart?.quickCopyLines ?: open.quickCopyLines,
+                    quickCopyFields = smart?.quickCopyFields ?: open.quickCopyFields,
+                    loginCombo = smart?.loginCombo ?: open.loginCombo,
+                    loginRelay = smart?.loginRelay ?: open.loginRelay,
+                    activeRelayStepIndex = 0,
                 ),
             )
         }
@@ -3779,6 +4077,14 @@ class VaultViewModel(
                 val (_, body) = HtmlCodec.parseLegacyNote(decrypted)
                 val isRichText = NoteExport.inferNoteType(body) == "richtext"
                 val blocks = if (isRichText) HtmlCodec.parseHtmlToBlocks(body) else emptyList()
+                val diffResult = if (isRichText && open.viewMode == NoteViewMode.RICH_TEXT) {
+                    val currentHtml = HtmlCodec.serializeBlocksToHtml(open.blocks)
+                    withContext(Dispatchers.Default) {
+                        LineDiff.computeHtmlDiff(oldHtml = body, newHtml = currentHtml)
+                    }
+                } else {
+                    null
+                }
 
                 _uiState.update { cur ->
                     cur.copy(
@@ -3789,6 +4095,7 @@ class VaultViewModel(
                                 html = body,
                                 blocks = blocks,
                                 isRichText = isRichText,
+                                diffAgainstCurrent = diffResult,
                             ),
                         ),
                     )
@@ -3816,6 +4123,7 @@ class VaultViewModel(
         val serialized = HtmlCodec.serializeBlocksToHtml(restoredBlocks)
         val newHash = crypto.sha256Hex(serialized)
         val isDirty = savedContentHash == null || newHash != savedContentHash
+        val smart = buildRichTextSmartSnapshot(restoredBlocks, serialized)
 
         _uiState.update { state ->
             val cur = state.openNote ?: return@update state
@@ -3828,9 +4136,25 @@ class VaultViewModel(
                     isDirty = isDirty,
                     canUndo = undoStack.isNotEmpty(),
                     canRedo = redoStack.isNotEmpty(),
+                    quickCopyLines = smart.quickCopyLines,
+                    quickCopyFields = smart.quickCopyFields,
+                    loginCombo = smart.loginCombo,
+                    loginRelay = smart.loginRelay,
+                    inlineTags = smart.inlineTags,
+                    wikiLinks = smart.wikiLinks,
+                    headings = smart.headings,
+                    wifiBlock = smart.wifiBlock,
+                    invalidLuhnCards = smart.invalidLuhnCards,
+                    embeddedPdfs = smart.embeddedPdfs,
+                    pairedIdImages = smart.pairedIdImages,
+                    rotatablePasswords = smart.rotatablePasswords,
+                    recoverableDraft = null,
                 ),
                 toastMessage = "Revision loaded into editor — tap Save to commit",
             )
+        }
+        if (!open.isSensitive && isDirty) {
+            scheduleEditDraftSave(open.id, open.name, serialized, savedContentHash)
         }
     }
 
@@ -4012,6 +4336,7 @@ class VaultViewModel(
             NoteViewMode.RICH_TEXT -> HtmlCodec.serializeBlocksToHtml(open.blocks)
             NoteViewMode.IMAGE,
             NoteViewMode.AUDIO,
+            NoteViewMode.PDF,
             NoteViewMode.UNDISPLAYABLE,
             -> open.mediaDataUrl ?: return null
             NoteViewMode.EMPTY,
@@ -4104,6 +4429,11 @@ class VaultViewModel(
         blurOnWindowBlur: Boolean,
         requireMasterWithBiometrics: Boolean,
         blockOnRootTamper: Boolean,
+        offlineCacheScope: String? = null,
+        offlineSelectedIds: List<String>? = null,
+        stripGalleryExif: Boolean? = null,
+        trashDays: Int? = null,
+        shoulderSurfingDefault: Boolean? = null,
     ) {
         onUserActivity()
         if (
@@ -4209,12 +4539,19 @@ class VaultViewModel(
                         sensitive_relock_seconds = nextRelock,
                         background_lock_seconds = nextBgLock,
                         blur_on_window_blur = nextBlur,
+                        offlineCacheScope = offlineCacheScope?.let { SettingsJson.normalizeOfflineCacheScope(it) }
+                            ?: remote.offlineCacheScope,
+                        offlineSelectedIds = offlineSelectedIds ?: remote.offlineSelectedIds,
+                        stripGalleryExif = stripGalleryExif ?: remote.stripGalleryExif,
+                        trashDays = trashDays?.coerceIn(0, 365) ?: remote.trashDays,
+                        shoulderSurfingDefault = shoulderSurfingDefault ?: remote.shoulderSurfingDefault,
                     )
                 }
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
                         screen = VaultScreen.MAIN,
+                        shoulderSurfingMode = shoulderSurfingDefault ?: it.shoulderSurfingMode,
                         toastMessage = "Settings saved",
                     )
                 }
@@ -4766,6 +5103,16 @@ class VaultViewModel(
     ) {
         ramSearchJob?.cancel()
         ramSearchJob = null
+        characterGridJob?.cancel()
+        characterGridJob = null
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        auditScanJob?.cancel()
+        auditScanJob = null
+        expiryScanJob?.cancel()
+        expiryScanJob = null
+        backlinksJob?.cancel()
+        backlinksJob = null
         cancelSecretRevealTimers()
         clearEditorHistory()
         clearPendingUnlockContexts()
@@ -4789,6 +5136,8 @@ class VaultViewModel(
         val currentCurtainVisible = sessionSecurity.isPrivacyCurtainVisible.value
 
         viewModelScope.launch {
+            withContext(Dispatchers.IO) { sweepEphemeralFiles() }
+            runCatching { localVault.clearEditDrafts() }
             val meta = if (!forceLogin && overrideScreen == null) {
                 runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
                     ?.takeIf { it.configCipher.isNotBlank() && !LocalVaultRepository.isTrustedVaultExpired(it) }
@@ -4858,6 +5207,7 @@ class VaultViewModel(
         val open = _uiState.value.openNote ?: return
         if (!open.isSensitive) return
 
+        closeCharacterGrid()
         cancelSecretRevealTimers()
         clearEditorHistory()
         setCurrentNotePassword(null)
@@ -4869,6 +5219,7 @@ class VaultViewModel(
             it.copy(
                 openNote = null,
                 revisionsState = null,
+                characterGrid = null,
                 toastMessage = "Sensitive note re-locked due to inactivity.",
             )
         }
@@ -5058,6 +5409,1952 @@ class VaultViewModel(
 
     fun clearInlineError() {
         _uiState.update { it.copy(inlineError = null) }
+    }
+
+    // ---- Wave 2: Smart UX, Relay, Character Grid, Shoulder-Surfing ----------
+
+    fun copyLoginRelayStep(stepIndex: Int): Boolean {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return false
+        val steps = open.loginRelay.steps
+        if (stepIndex !in steps.indices) return false
+        val step = steps[stepIndex]
+        val secretText = when (step.role) {
+            RelayRole.TOTP -> step.totpSpec?.let { runCatching { SmartNoteParser.computeTotpCode(it) }.getOrNull() }
+                ?: step.value
+            else -> step.value
+        }
+        if (secretText.isBlank()) return false
+
+        val label = when (step.role) {
+            RelayRole.USERNAME -> "Username"
+            RelayRole.PASSWORD -> "Password"
+            RelayRole.TOTP -> "2FA code"
+        }
+        val copied = clipboard.copySecret(text = secretText, label = label, seconds = 30)
+        if (copied) {
+            val nextIdx = (stepIndex + 1).coerceAtMost(steps.size)
+            val nextStep = steps.getOrNull(nextIdx)
+            val nextPrompt = if (nextStep != null) {
+                val nextRoleName = when (nextStep.role) {
+                    RelayRole.USERNAME -> "Username"
+                    RelayRole.PASSWORD -> "Password"
+                    RelayRole.TOTP -> "2FA code"
+                }
+                "$label copied — next: Copy $nextRoleName"
+            } else {
+                "$label copied (login relay complete)"
+            }
+            _uiState.update { cur ->
+                cur.copy(
+                    openNote = cur.openNote?.copy(activeRelayStepIndex = nextIdx),
+                    toastMessage = nextPrompt,
+                )
+            }
+        }
+        return copied
+    }
+
+    fun copyQuickCopySlot(slot1Based: Int): Boolean {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return false
+        val idx = slot1Based - 1
+        val field = open.quickCopyFields.getOrNull(idx) ?: return false
+        val valueToCopy = if (field.totpSpec != null) {
+            runCatching { SmartNoteParser.computeTotpCode(field.totpSpec) }.getOrDefault(field.value)
+        } else {
+            field.value
+        }
+        if (valueToCopy.isBlank()) return false
+        val label = field.label.ifBlank { "Slot $slot1Based" }
+        val copied = clipboard.copySecret(text = valueToCopy, label = label, seconds = 30)
+        if (copied) {
+            _uiState.update { it.copy(toastMessage = "$label copied") }
+        }
+        return copied
+    }
+
+    fun copyPrimarySecret(): Boolean {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return false
+        val preferred = open.quickCopyFields.firstOrNull {
+            !it.isPreviousPassword && it.fieldType == SmartFieldType.PASSWORD
+        } ?: open.quickCopyFields.firstOrNull {
+            it.fieldType in setOf(
+                SmartFieldType.MASKED_SECRET,
+                SmartFieldType.API_KEY,
+                SmartFieldType.TOTP,
+                SmartFieldType.CARD_NUMBER,
+            )
+        } ?: open.quickCopyFields.firstOrNull()
+            ?: return false
+
+        val valueToCopy = if (preferred.totpSpec != null) {
+            runCatching { SmartNoteParser.computeTotpCode(preferred.totpSpec) }.getOrDefault(preferred.value)
+        } else {
+            preferred.value
+        }
+        if (valueToCopy.isBlank()) return false
+        val label = preferred.label.ifBlank { "Secret" }
+        val copied = clipboard.copySecret(text = valueToCopy, label = label, seconds = 30)
+        if (copied) {
+            _uiState.update { it.copy(toastMessage = "$label copied") }
+        }
+        return copied
+    }
+
+    fun openCharacterGrid(label: String, secret: String) {
+        onUserActivity()
+        val captureState = screenProtection.state.value
+        if (sessionSecurity.isPrivacyCurtainVisible.value || captureState.isScreenCaptured) {
+            closeCharacterGrid()
+            _uiState.update {
+                it.copy(
+                    toastMessage = "Character grid blocked: ${captureState.captureReason ?: "Privacy protection active"}.",
+                )
+            }
+            return
+        }
+        val cells = SmartNoteParser.buildCharacterGrid(secret)
+        if (cells.isEmpty()) return
+
+        characterGridJob?.cancel()
+        val totalSeconds = characterGridTimeoutSeconds.coerceIn(1, 60)
+        _uiState.update {
+            it.copy(
+                characterGrid = CharacterGridState(
+                    label = label.ifBlank { "Secret" },
+                    cells = cells,
+                    remainingSeconds = totalSeconds,
+                ),
+            )
+        }
+        characterGridJob = viewModelScope.launch {
+            var remaining = totalSeconds
+            while (remaining > 0) {
+                delay(1_000L)
+                remaining--
+                if (remaining <= 0) {
+                    _uiState.update { it.copy(characterGrid = null) }
+                    characterGridJob = null
+                    return@launch
+                }
+                _uiState.update { cur ->
+                    val grid = cur.characterGrid ?: return@update cur
+                    cur.copy(characterGrid = grid.copy(remainingSeconds = remaining))
+                }
+            }
+        }
+    }
+
+    fun closeCharacterGrid() {
+        characterGridJob?.cancel()
+        characterGridJob = null
+        _uiState.update { if (it.characterGrid != null) it.copy(characterGrid = null) else it }
+    }
+
+    fun toggleShoulderSurfingMode() {
+        setShoulderSurfingMode(!_uiState.value.shoulderSurfingMode)
+    }
+
+    fun setShoulderSurfingMode(enabled: Boolean) {
+        onUserActivity()
+        if (enabled) {
+            cancelSecretRevealTimers()
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                shoulderSurfingMode = enabled,
+                openNote = if (enabled) cur.openNote?.copy(revealedSecretKeys = emptySet()) else cur.openNote,
+                toastMessage = if (enabled) {
+                    "Shoulder-Surfing Mode ON — values redacted until tapped"
+                } else {
+                    "Shoulder-Surfing Mode OFF"
+                },
+            )
+        }
+    }
+
+    // ---- Wave 2: Crash-Recovery Encrypted Edit Drafts (#23) -----------------
+
+    fun recoverPendingDraft() {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return
+        val draft = open.recoverableDraft ?: return
+        if (open.isSensitive) {
+            discardPendingDraft()
+            return
+        }
+        if (_uiState.value.mode == VaultMode.OFFLINE) {
+            _uiState.update { it.copy(toastMessage = "Connect online to edit and save recovered drafts.") }
+            return
+        }
+        val restoredBlocks = HtmlCodec.parseHtmlToBlocks(draft.contentHtml)
+        pushUndoSnapshot(open.blocks)
+        val serialized = HtmlCodec.serializeBlocksToHtml(restoredBlocks)
+        val newHash = crypto.sha256Hex(serialized)
+        val dirty = savedContentHash == null || newHash != savedContentHash
+        val smart = buildRichTextSmartSnapshot(restoredBlocks, serialized)
+
+        _uiState.update { cur ->
+            val curOpen = cur.openNote ?: return@update cur
+            cur.copy(
+                openNote = curOpen.copy(
+                    editMode = true,
+                    quickCopyMode = false,
+                    blocks = restoredBlocks,
+                    isDirty = dirty,
+                    canUndo = undoStack.isNotEmpty(),
+                    canRedo = redoStack.isNotEmpty(),
+                    quickCopyLines = smart.quickCopyLines,
+                    quickCopyFields = smart.quickCopyFields,
+                    loginCombo = smart.loginCombo,
+                    loginRelay = smart.loginRelay,
+                    inlineTags = smart.inlineTags,
+                    wikiLinks = smart.wikiLinks,
+                    headings = smart.headings,
+                    wifiBlock = smart.wifiBlock,
+                    invalidLuhnCards = smart.invalidLuhnCards,
+                    embeddedPdfs = smart.embeddedPdfs,
+                    pairedIdImages = smart.pairedIdImages,
+                    rotatablePasswords = smart.rotatablePasswords,
+                    recoverableDraft = null,
+                ),
+                toastMessage = "Recovered unsaved draft — tap Save to commit",
+            )
+        }
+    }
+
+    fun discardPendingDraft() {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        val noteId = open.id
+        _uiState.update { cur ->
+            cur.copy(openNote = cur.openNote?.copy(recoverableDraft = null))
+        }
+        viewModelScope.launch {
+            runCatching { localVault.deleteEditDraft(noteId) }
+        }
+    }
+
+    // ---- Wave 2: Wiki-Links & Backlinks (#18) -------------------------------
+
+    fun jumpToWikiLink(targetName: String) {
+        onUserActivity()
+        val state = _uiState.value
+        val refs = state.entries.map { NoteTitleRef(id = it.id, name = it.name) }
+        val resolved = SmartNoteParser.resolveWikiTarget(targetName, refs)
+        if (resolved == null) {
+            _uiState.update { it.copy(toastMessage = "Note \"$targetName\" not found") }
+            return
+        }
+        val entry = state.entries.firstOrNull { it.id == resolved.id } ?: return
+        selectNote(entry)
+    }
+
+    fun loadBacklinksForCurrentNote() {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return
+        val targetId = open.id
+        val targetName = open.name
+        backlinksJob?.cancel()
+        _uiState.update {
+            it.copy(backlinksState = BacklinksState(noteId = targetId, isLoading = true))
+        }
+        backlinksJob = viewModelScope.launch {
+            val scanned = decryptAllNormalNotesForScan(skipNoteId = targetId)
+            val bodyRefs = scanned.notes.map { n ->
+                NoteBodyRef(id = n.entry.id, name = n.entry.name, text = n.plainText)
+            }
+            val found = withContext(Dispatchers.Default) {
+                SmartNoteParser.findBacklinks(targetName, bodyRefs)
+            }
+            _uiState.update { cur ->
+                if (cur.openNote?.id == targetId) {
+                    cur.copy(
+                        backlinksState = BacklinksState(
+                            noteId = targetId,
+                            isLoading = false,
+                            items = found,
+                        ),
+                    )
+                } else {
+                    cur
+                }
+            }
+        }
+    }
+
+    // ---- Wave 2: Duplicate Note, Split Selection & Split Section (#26) ------
+
+    fun duplicateCurrentNote() {
+        onUserActivity()
+        val state = _uiState.value
+        val open = state.openNote ?: return
+        if (state.mode == VaultMode.OFFLINE) {
+            _uiState.update { it.copy(toastMessage = "Duplicating a note requires an online connection.") }
+            return
+        }
+        val folders = vaultFolders ?: return
+        val fp = filePasswordChars ?: return
+
+        val copyName = SmartNoteParser.buildDuplicateNoteName(
+            baseName = open.name,
+            existingNames = state.entries.map { it.name },
+        )
+        val rawBody = when (open.viewMode) {
+            NoteViewMode.RICH_TEXT -> HtmlCodec.serializeBlocksToHtml(open.blocks)
+            NoteViewMode.IMAGE,
+            NoteViewMode.AUDIO,
+            NoteViewMode.PDF,
+            NoteViewMode.UNDISPLAYABLE,
+            -> open.mediaDataUrl ?: return
+            else -> return
+        }
+        val notePwdSnapshot = if (open.isSensitive) currentNotePasswordChars?.copyOf() else null
+        if (open.isSensitive && notePwdSnapshot == null) {
+            _uiState.update { it.copy(toastMessage = "Unlock this sensitive note first to duplicate it.") }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Duplicating note...") }
+            try {
+                val sealed = if (open.isSensitive && notePwdSnapshot != null) {
+                    withContext(Dispatchers.Default) {
+                        SensitiveNote.wrapSensitive(crypto.encryptVerified(rawBody, notePwdSnapshot))
+                    }
+                } else {
+                    rawBody
+                }
+                val outerCipher = withContext(Dispatchers.Default) {
+                    crypto.encryptData(sealed, fp)
+                }
+                val meta = if (open.viewMode == NoteViewMode.RICH_TEXT) {
+                    NoteExport.newNoteMeta(sensitive = open.isSensitive)
+                } else {
+                    NoteExport.uploadNoteMeta(
+                        fileType = open.meta["FileType"] ?: open.mediaMimeType ?: "file",
+                        sensitive = open.isSensitive,
+                    )
+                }
+                val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                val created = driveApi.createTextFile(
+                    name = copyName,
+                    content = outerCipher,
+                    parentId = folders.entries,
+                    appProperties = meta,
+                )
+                val baseEntry = created.copy(
+                    name = copyName,
+                    appProperties = meta,
+                    size = cipherBytes,
+                    cached = true,
+                )
+                val entry = writeThroughUpsert(baseEntry, outerCipher)
+
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        entries = cur.entries + entry,
+                        toastMessage = "Duplicated as \"$copyName\"",
+                    )
+                }
+                applyLoadedNoteToState(
+                    entry = entry,
+                    decryptedContent = rawBody,
+                    isSensitive = open.isSensitive,
+                    notePassword = notePwdSnapshot?.copyOf(),
+                    approxBytes = cipherBytes,
+                    openInEditMode = open.viewMode == NoteViewMode.RICH_TEXT,
+                )
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not duplicate this note."),
+                    )
+                }
+            } finally {
+                wipeCharArray(notePwdSnapshot)
+            }
+        }
+    }
+
+    fun splitSelectionIntoNewNote(
+        sourceText: String,
+        selectionStart: Int,
+        selectionEnd: Int,
+        embeds: List<EmbeddedMediaItem> = emptyList(),
+        customTitle: String? = null,
+    ) {
+        onUserActivity()
+        val state = _uiState.value
+        val open = state.openNote ?: return
+        if (state.mode == VaultMode.OFFLINE || open.viewMode != NoteViewMode.RICH_TEXT) return
+        val splitResult = SmartNoteParser.splitNoteSelection(
+            sourceText = sourceText,
+            selectionStart = selectionStart,
+            selectionEnd = selectionEnd,
+            sourceTitle = open.name,
+            existingNames = state.entries.map { it.name },
+            embeds = embeds,
+        )
+        if (splitResult == null) {
+            _uiState.update { it.copy(toastMessage = "Select text first to split into a new note.") }
+            return
+        }
+        val finalTitle = customTitle?.trim()?.takeIf { it.isNotEmpty() } ?: splitResult.suggestedTitle
+        commitSplitNoteResult(
+            splitTitle = finalTitle,
+            extractedHtml = splitResult.extractedHtml,
+            remainingSourceHtml = splitResult.sourceHtml,
+        )
+    }
+
+    fun splitSectionIntoNewNote(headingIndex: Int, customTitle: String? = null) {
+        onUserActivity()
+        val state = _uiState.value
+        val open = state.openNote ?: return
+        if (state.mode == VaultMode.OFFLINE || open.viewMode != NoteViewMode.RICH_TEXT) return
+        val currentHtml = HtmlCodec.serializeBlocksToHtml(open.blocks)
+        val splitResult = SmartNoteParser.splitNoteBySection(
+            sourceHtml = currentHtml,
+            headingIndex = headingIndex,
+            sourceTitle = open.name,
+            existingNames = state.entries.map { it.name },
+        )
+        if (splitResult == null) {
+            _uiState.update { it.copy(toastMessage = "Could not split that section.") }
+            return
+        }
+        val finalTitle = customTitle?.trim()?.takeIf { it.isNotEmpty() } ?: splitResult.suggestedTitle
+        commitSplitNoteResult(
+            splitTitle = finalTitle,
+            extractedHtml = splitResult.extractedHtml,
+            remainingSourceHtml = splitResult.sourceHtml,
+        )
+    }
+
+    private fun commitSplitNoteResult(
+        splitTitle: String,
+        extractedHtml: String,
+        remainingSourceHtml: String,
+    ) {
+        val state = _uiState.value
+        val open = state.openNote ?: return
+        val folders = vaultFolders ?: return
+        val fp = filePasswordChars ?: return
+
+        val cleanedTitle = stripExtension(splitTitle.trim())
+        if (cleanedTitle.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "Please enter a valid title for the split note.") }
+            return
+        }
+        if (state.entries.any { it.name.equals(cleanedTitle, ignoreCase = true) }) {
+            _uiState.update {
+                it.copy(alertDialog = AlertDialogState("Error", "A note named \"$cleanedTitle\" already exists."))
+            }
+            return
+        }
+        val notePwdSnapshot = if (open.isSensitive) currentNotePasswordChars?.copyOf() else null
+        if (open.isSensitive && notePwdSnapshot == null) {
+            _uiState.update { it.copy(toastMessage = "Sensitive note password unavailable.") }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Creating split note...") }
+            try {
+                val sealed = if (open.isSensitive && notePwdSnapshot != null) {
+                    withContext(Dispatchers.Default) {
+                        SensitiveNote.wrapSensitive(crypto.encryptVerified(extractedHtml, notePwdSnapshot))
+                    }
+                } else {
+                    extractedHtml
+                }
+                val outerCipher = withContext(Dispatchers.Default) {
+                    crypto.encryptData(sealed, fp)
+                }
+                val meta = NoteExport.newNoteMeta(sensitive = open.isSensitive)
+                val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                val created = driveApi.createTextFile(
+                    name = cleanedTitle,
+                    content = outerCipher,
+                    parentId = folders.entries,
+                    appProperties = meta,
+                )
+                val baseNewEntry = created.copy(
+                    name = cleanedTitle,
+                    appProperties = meta,
+                    size = cipherBytes,
+                    cached = true,
+                )
+                val newEntry = writeThroughUpsert(baseNewEntry, outerCipher)
+
+                val remainingBlocks = HtmlCodec.parseHtmlToBlocks(remainingSourceHtml)
+                if (!open.editMode) {
+                    _uiState.update { cur ->
+                        cur.copy(openNote = cur.openNote?.copy(editMode = true, quickCopyMode = false))
+                    }
+                }
+                pushUndoSnapshot(open.blocks)
+                applyBlocksMutation(remainingBlocks)
+
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        entries = cur.entries + newEntry,
+                        toastMessage = "Split into \"$cleanedTitle\" — save current note to finalize trim",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not split note."),
+                    )
+                }
+            } finally {
+                wipeCharArray(notePwdSnapshot)
+            }
+        }
+    }
+
+    // ---- Wave 2: Rotate Password (#30 + v17 multi-login target) -------------
+
+    fun rotatePasswordInCurrentNote(
+        newPassword: String,
+        targetOccurrence: Int? = null,
+        autoSave: Boolean = true,
+    ) {
+        onUserActivity()
+        val state = _uiState.value
+        val open = state.openNote ?: return
+        if (open.viewMode != NoteViewMode.RICH_TEXT) return
+        if (state.mode == VaultMode.OFFLINE) {
+            _uiState.update { it.copy(toastMessage = "Rotating passwords requires an online connection.") }
+            return
+        }
+        val currentHtml = HtmlCodec.serializeBlocksToHtml(open.blocks)
+        val rotation = SmartNoteParser.rotatePasswordInHtml(
+            html = currentHtml,
+            newPassword = newPassword,
+            targetOccurrence = targetOccurrence,
+        )
+        if (!rotation.updated) {
+            val msg = when (rotation.reason) {
+                "empty_new_password" -> "New password cannot be empty."
+                "no_password_line" -> "No password field was detected in this note."
+                else -> "Could not rotate password in this note."
+            }
+            _uiState.update { it.copy(toastMessage = msg) }
+            return
+        }
+
+        val updatedBlocks = HtmlCodec.parseHtmlToBlocks(rotation.html)
+        val wasInEditMode = open.editMode
+        if (!wasInEditMode) {
+            _uiState.update { cur ->
+                cur.copy(openNote = cur.openNote?.copy(editMode = true, quickCopyMode = false))
+            }
+        }
+        pushUndoSnapshot(open.blocks)
+        applyBlocksMutation(updatedBlocks)
+        clipboard.copySecret(text = newPassword, label = "New password", seconds = 30)
+
+        if (autoSave) {
+            viewModelScope.launch {
+                val saved = saveCurrentNoteInternal()
+                if (saved && !wasInEditMode) {
+                    exitEditModeClean()
+                }
+                if (saved) {
+                    val archiveHint = if (rotation.archivedOld) " (previous archived)" else ""
+                    _uiState.update {
+                        it.copy(toastMessage = "Password rotated & copied$archiveHint")
+                    }
+                }
+            }
+        } else {
+            _uiState.update { it.copy(toastMessage = "Password updated & copied — tap Save to commit") }
+        }
+    }
+
+    // ---- Wave 2: Sort & Bulk Actions (#27) ----------------------------------
+
+    fun setSortMode(mode: NoteSortMode, persistOnline: Boolean = true) {
+        onUserActivity()
+        _uiState.update { it.copy(sortMode = mode) }
+        val webOrder = modeToWebSortOrder(mode)
+        if (persistOnline && webOrder != null && _uiState.value.mode == VaultMode.ONLINE &&
+            _uiState.value.settings.noteSortOrder != webOrder
+        ) {
+            viewModelScope.launch {
+                runCatching {
+                    persistMergedSettingsToDriveAndCache { remote ->
+                        remote.copy(noteSortOrder = webOrder)
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleBulkMode() {
+        onUserActivity()
+        _uiState.update { cur ->
+            val nextEnabled = !cur.bulkMode.enabled
+            cur.copy(
+                bulkMode = BulkModeState(
+                    enabled = nextEnabled,
+                    selectedIds = emptySet(),
+                ),
+            )
+        }
+    }
+
+    fun exitBulkMode() {
+        _uiState.update { it.copy(bulkMode = BulkModeState()) }
+    }
+
+    fun toggleBulkSelection(noteId: String) {
+        onUserActivity()
+        _uiState.update { cur ->
+            val selected = cur.bulkMode.selectedIds
+            val next = if (noteId in selected) selected - noteId else selected + noteId
+            cur.copy(bulkMode = cur.bulkMode.copy(enabled = true, selectedIds = next))
+        }
+    }
+
+    fun selectAllBulk() {
+        onUserActivity()
+        _uiState.update { cur ->
+            val ids = cur.filteredEntries.map { it.id }.toSet()
+            cur.copy(bulkMode = cur.bulkMode.copy(enabled = true, selectedIds = ids))
+        }
+    }
+
+    fun clearBulkSelection() {
+        _uiState.update { cur -> cur.copy(bulkMode = cur.bulkMode.copy(selectedIds = emptySet())) }
+    }
+
+    fun bulkPinSelected(pin: Boolean) {
+        onUserActivity()
+        val state = _uiState.value
+        if (state.mode == VaultMode.OFFLINE) return
+        val selected = state.bulkMode.selectedIds
+        if (selected.isEmpty()) return
+
+        viewModelScope.launch {
+            try {
+                persistMergedSettingsToDriveAndCache { remote ->
+                    val current = remote.pinned_ids.orEmpty()
+                    val updated = if (pin) {
+                        (current + selected).distinct()
+                    } else {
+                        current.filterNot { it in selected }
+                    }
+                    remote.copy(pinned_ids = updated.takeIf { it.isNotEmpty() })
+                }
+                _uiState.update {
+                    it.copy(
+                        bulkMode = BulkModeState(),
+                        toastMessage = if (pin) "Pinned ${selected.size} notes" else "Unpinned ${selected.size} notes",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(toastMessage = "Could not update pins.") }
+            }
+        }
+    }
+
+    fun bulkAddTagToSelected(tag: String) {
+        onUserActivity()
+        val state = _uiState.value
+        if (state.mode == VaultMode.OFFLINE) return
+        val selected = state.bulkMode.selectedIds
+        val cleaned = tag.trim()
+        if (selected.isEmpty() || cleaned.isEmpty()) return
+
+        viewModelScope.launch {
+            try {
+                persistMergedSettingsToDriveAndCache { remote ->
+                    val nextMap = remote.note_tags.orEmpty().toMutableMap()
+                    for (id in selected) {
+                        val existing = nextMap[id].orEmpty()
+                        if (existing.none { it.equals(cleaned, ignoreCase = true) }) {
+                            nextMap[id] = existing + cleaned
+                        }
+                    }
+                    remote.copy(note_tags = nextMap.takeIf { it.isNotEmpty() })
+                }
+                _uiState.update {
+                    it.copy(
+                        bulkMode = BulkModeState(),
+                        toastMessage = "Tagged ${selected.size} notes with #$cleaned",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(toastMessage = "Could not apply tag.") }
+            }
+        }
+    }
+
+    fun bulkMoveSelectedToTrash() {
+        onUserActivity()
+        val state = _uiState.value
+        if (state.mode == VaultMode.OFFLINE) return
+        val selected = state.bulkMode.selectedIds
+        val folders = vaultFolders ?: return
+        if (selected.isEmpty()) return
+
+        viewModelScope.launch {
+            val useTrash = state.settings.trashDays > 0
+            _uiState.update {
+                it.copy(busyMessage = if (useTrash) "Moving ${selected.size} notes to Trash..." else "Deleting ${selected.size} notes...")
+            }
+            try {
+                val trashFolderId = if (useTrash) driveApi.ensureTrashFolder(folders.manager) else null
+                val movedIds = HashSet<String>()
+                val movedMeta = LinkedHashMap<String, TrashedNoteMeta>()
+                val fp = filePasswordChars
+                val entriesById = state.entries.associateBy { it.id }
+
+                for (id in selected) {
+                    val entry = entriesById[id] ?: continue
+                    val ok = runCatching {
+                        if (useTrash && trashFolderId != null) {
+                            driveApi.moveFile(
+                                fileId = id,
+                                addParentId = trashFolderId,
+                                removeParentId = folders.entries,
+                            )
+                        } else {
+                            driveApi.deleteFile(id)
+                        }
+                    }.isSuccess
+                    if (ok) {
+                        movedIds.add(id)
+                        if (useTrash) {
+                            movedMeta[id] = TrashedNoteMeta(
+                                name = entry.name,
+                                deletedAt = Instant.now().toString(),
+                                sensitive = entry.appProperties["Sensitive"] == "yes",
+                            )
+                        }
+                        if (_uiState.value.trustedDevice && fp != null) {
+                            runCatching { localVault.cacheDeletedNote(fp, id) }
+                        }
+                        runCatching { localVault.deleteEditDraft(id) }
+                    }
+                }
+
+                if (_uiState.value.openNote?.id in movedIds) {
+                    clearOpenNoteState()
+                }
+                if (movedIds.isNotEmpty()) {
+                    runCatching {
+                        persistMergedSettingsToDriveAndCache { remote ->
+                            remote.copy(
+                                pinned_ids = remote.pinned_ids?.filterNot { it in movedIds }?.takeIf { it.isNotEmpty() },
+                                note_tags = remote.note_tags?.filterKeys { it !in movedIds }?.takeIf { it.isNotEmpty() },
+                                offlineSelectedIds = remote.offlineSelectedIds.filterNot { it in movedIds },
+                                scratchpadNoteId = remote.scratchpadNoteId?.takeUnless { it in movedIds },
+                                trashedNotes = if (useTrash) {
+                                    remote.trashedNotes + movedMeta
+                                } else {
+                                    remote.trashedNotes - movedIds
+                                },
+                                noteExpiries = if (useTrash) remote.noteExpiries else remote.noteExpiries - movedIds,
+                            )
+                        }
+                    }
+                }
+
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        bulkMode = BulkModeState(),
+                        entries = cur.entries.filterNot { it.id in movedIds },
+                        recentNoteIds = cur.recentNoteIds.filterNot { it in movedIds },
+                        toastMessage = if (useTrash) {
+                            "Moved ${movedIds.size} notes to Trash"
+                        } else {
+                            "Deleted ${movedIds.size} notes"
+                        },
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not finish bulk delete."),
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- Wave 2: 30-Day Encrypted Trash (#17) -------------------------------
+
+    fun openTrashDialog() {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) {
+            _uiState.update { it.copy(toastMessage = "Trash management requires an online connection.") }
+            return
+        }
+        _uiState.update {
+            it.copy(trashState = TrashDialogState(isOpen = true, isLoading = true))
+        }
+        refreshTrashList()
+    }
+
+    fun closeTrashDialog() {
+        _uiState.update { it.copy(trashState = TrashDialogState(isOpen = false)) }
+    }
+
+    fun refreshTrashList() {
+        val folders = vaultFolders ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(trashState = it.trashState.copy(isLoading = true, error = null)) }
+            try {
+                val trashFolderId = driveApi.findTrashFolder(folders.manager)
+                val driveTrashFiles = if (trashFolderId != null) {
+                    driveApi.listTrash(trashFolderId)
+                } else {
+                    emptyList()
+                }
+                val settings = _uiState.value.settings
+                val retentionDays = settings.trashDays.coerceAtLeast(1)
+                val now = Instant.now()
+                val items = driveTrashFiles.map { file ->
+                    val meta = settings.trashedNotes[file.id]
+                    val deletedAtStr = meta?.deletedAt?.takeIf { it.isNotBlank() }
+                        ?: file.modifiedTime
+                        ?: now.toString()
+                    val ageDays = runCatching {
+                        ChronoUnit.DAYS.between(Instant.parse(deletedAtStr), now).toInt().coerceAtLeast(0)
+                    }.getOrDefault(0)
+                    TrashedVaultItem(
+                        id = file.id,
+                        name = meta?.name?.takeIf { it.isNotBlank() } ?: file.name,
+                        deletedAt = deletedAtStr,
+                        sensitive = meta?.sensitive ?: (file.appProperties["Sensitive"] == "yes"),
+                        daysRemaining = (retentionDays - ageDays).coerceAtLeast(0),
+                    )
+                }.sortedByDescending { it.deletedAt }
+
+                _uiState.update {
+                    it.copy(
+                        trashState = it.trashState.copy(
+                            isLoading = false,
+                            items = items,
+                            error = null,
+                        ),
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        trashState = it.trashState.copy(
+                            isLoading = false,
+                            error = "Could not load Trash folder.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun restoreTrashedNote(noteId: String) {
+        onUserActivity()
+        val folders = vaultFolders ?: return
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(trashState = it.trashState.copy(isLoading = true, error = null)) }
+            try {
+                val trashFolderId = driveApi.findTrashFolder(folders.manager)
+                    ?: throw IllegalStateException("Trash folder not found.")
+                val trashItem = _uiState.value.trashState.items.firstOrNull { it.id == noteId }
+                val existingNames = _uiState.value.entries.map { it.name }
+                val targetName = trashItem?.name ?: "Restored Note"
+                val collision = existingNames.any { it.equals(targetName, ignoreCase = true) }
+
+                driveApi.moveFile(
+                    fileId = noteId,
+                    addParentId = folders.entries,
+                    removeParentId = trashFolderId,
+                )
+                if (collision) {
+                    val safeName = SmartNoteParser.buildDuplicateNoteName(targetName, existingNames)
+                    runCatching { driveApi.renameFile(noteId, safeName) }
+                }
+                persistMergedSettingsToDriveAndCache { remote ->
+                    remote.copy(trashedNotes = remote.trashedNotes - noteId)
+                }
+                val refreshedEntries = driveApi.listChildrenForSync(folders.entries)
+                _uiState.update { cur ->
+                    cur.copy(
+                        entries = refreshedEntries,
+                        trashState = cur.trashState.copy(
+                            isLoading = false,
+                            items = cur.trashState.items.filterNot { it.id == noteId },
+                        ),
+                        toastMessage = "Restored \"${trashItem?.name ?: "note"}\"",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        trashState = it.trashState.copy(
+                            isLoading = false,
+                            error = "Could not restore note from Trash.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun permanentlyDeleteTrashedNote(noteId: String) {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(trashState = it.trashState.copy(isLoading = true, error = null)) }
+            try {
+                try {
+                    driveApi.deleteFile(noteId)
+                } catch (e: Exception) {
+                    if (e !is DriveApiException || e.statusCode != 404) throw e
+                }
+                persistMergedSettingsToDriveAndCache { remote ->
+                    remote.copy(
+                        trashedNotes = remote.trashedNotes - noteId,
+                        noteExpiries = remote.noteExpiries - noteId,
+                    )
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        trashState = cur.trashState.copy(
+                            isLoading = false,
+                            items = cur.trashState.items.filterNot { it.id == noteId },
+                        ),
+                        toastMessage = "Permanently deleted",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        trashState = it.trashState.copy(
+                            isLoading = false,
+                            error = "Could not permanently delete note.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun emptyTrash() {
+        onUserActivity()
+        val folders = vaultFolders ?: return
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(trashState = it.trashState.copy(isLoading = true, error = null)) }
+            try {
+                val trashFolderId = driveApi.findTrashFolder(folders.manager)
+                val files = if (trashFolderId != null) driveApi.listTrash(trashFolderId) else emptyList()
+                val purgedIds = HashSet<String>()
+                for (f in files) {
+                    runCatching { driveApi.deleteFile(f.id) }
+                    purgedIds.add(f.id)
+                }
+                persistMergedSettingsToDriveAndCache { remote ->
+                    remote.copy(
+                        trashedNotes = emptyMap(),
+                        noteExpiries = remote.noteExpiries - purgedIds,
+                    )
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        trashState = cur.trashState.copy(
+                            isLoading = false,
+                            items = emptyList(),
+                        ),
+                        toastMessage = "Trash emptied",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        trashState = it.trashState.copy(
+                            isLoading = false,
+                            error = "Could not empty Trash.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun autoPurgeExpiredTrash(now: Instant = Instant.now()): Int {
+        val state = _uiState.value
+        if (state.mode == VaultMode.OFFLINE) return 0
+        val trashed = state.settings.trashedNotes
+        val retentionDays = state.settings.trashDays
+        if (trashed.isEmpty() || retentionDays <= 0) return 0
+
+        val expiredIds = trashed.entries.mapNotNull { (noteId, meta) ->
+            val deletedAt = runCatching { Instant.parse(meta.deletedAt) }.getOrNull() ?: return@mapNotNull null
+            val ageDays = ChronoUnit.DAYS.between(deletedAt, now)
+            if (ageDays >= retentionDays.toLong()) noteId else null
+        }
+        if (expiredIds.isEmpty()) return 0
+
+        val purged = HashSet<String>()
+        for (id in expiredIds) {
+            val ok = try {
+                driveApi.deleteFile(id)
+                true
+            } catch (e: Exception) {
+                e is DriveApiException && e.statusCode == 404
+            }
+            if (ok) purged.add(id)
+        }
+        if (purged.isNotEmpty()) {
+            runCatching {
+                persistMergedSettingsToDriveAndCache { remote ->
+                    remote.copy(
+                        trashedNotes = remote.trashedNotes - purged,
+                        noteExpiries = remote.noteExpiries - purged,
+                    )
+                }
+            }
+        }
+        return purged.size
+    }
+
+    // ---- Wave 2: Expiry Radar & Zero-Secret .ics (#4) -----------------------
+
+    fun openExpiryRadar() {
+        onUserActivity()
+        expiryScanJob?.cancel()
+        expiryScanJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(expiryRadarState = ExpiryRadarDialogState(isOpen = true, isLoading = true))
+            }
+            try {
+                val scanned = decryptAllNormalNotesForScan()
+                val textMap = scanned.notes.associate { it.entry.id to it.plainText }
+                val report = withContext(Dispatchers.Default) {
+                    ExpiryRadar.collectVaultExpiries(
+                        entries = _uiState.value.entries,
+                        settings = _uiState.value.settings,
+                        decryptedTexts = textMap,
+                    )
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        expiryRadarState = cur.expiryRadarState.copy(
+                            isLoading = false,
+                            report = report,
+                            error = null,
+                        ),
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        expiryRadarState = cur.expiryRadarState.copy(
+                            isLoading = false,
+                            error = "Could not scan notes for expiries.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeExpiryRadar() {
+        expiryScanJob?.cancel()
+        expiryScanJob = null
+        _uiState.update { it.copy(expiryRadarState = ExpiryRadarDialogState(isOpen = false)) }
+    }
+
+    fun setNoteExpiry(noteId: String, dateInput: String, label: String = "Expiry") {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        val iso = ExpiryRadar.normalizeDateToken(dateInput)
+        if (iso == null) {
+            _uiState.update { it.copy(toastMessage = "Enter a valid expiry date (YYYY-MM-DD).") }
+            return
+        }
+        val cleanLabel = label.trim().ifEmpty { "Expiry" }
+        viewModelScope.launch {
+            try {
+                persistMergedSettingsToDriveAndCache { remote ->
+                    val existing = remote.noteExpiries[noteId]?.allEntries().orEmpty()
+                    val filtered = existing.filterNot {
+                        it.date == iso && it.label.equals(cleanLabel, ignoreCase = true)
+                    }
+                    val updatedList = filtered + NoteExpiryEntry(date = iso, label = cleanLabel)
+                    val first = updatedList.first()
+                    val updatedMeta = NoteExpiryMeta(
+                        date = first.date,
+                        label = first.label,
+                        entries = updatedList,
+                    )
+                    remote.copy(noteExpiries = remote.noteExpiries + (noteId to updatedMeta))
+                }
+                _uiState.update { it.copy(toastMessage = "Saved expiry $iso") }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(toastMessage = "Could not save expiry date.") }
+            }
+        }
+    }
+
+    fun removeNoteExpiry(noteId: String, isoDate: String) {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        viewModelScope.launch {
+            try {
+                persistMergedSettingsToDriveAndCache { remote ->
+                    val remaining = remote.noteExpiries[noteId]?.allEntries().orEmpty()
+                        .filterNot { it.date == isoDate }
+                    val nextMap = if (remaining.isEmpty()) {
+                        remote.noteExpiries - noteId
+                    } else {
+                        val first = remaining.first()
+                        remote.noteExpiries + (
+                            noteId to NoteExpiryMeta(
+                                date = first.date,
+                                label = first.label,
+                                entries = remaining,
+                            )
+                            )
+                    }
+                    remote.copy(noteExpiries = nextMap)
+                }
+                _uiState.update { it.copy(toastMessage = "Removed expiry $isoDate") }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(toastMessage = "Could not remove expiry date.") }
+            }
+        }
+    }
+
+    fun exportExpiryIcs(title: String, isoDate: String, alarmDaysBefore: Int = 7): String? {
+        onUserActivity()
+        return try {
+            val ics = ExpiryRadar.buildSafeCalendarIcs(
+                title = title,
+                isoDate = isoDate,
+                alarmDaysBefore = alarmDaysBefore,
+            )
+            _uiState.update {
+                it.copy(
+                    pendingShareFileEvent = PendingShareFileEvent(
+                        fileName = "enotesmgr-expiry-$isoDate.ics",
+                        mimeType = "text/calendar",
+                        content = ics,
+                        subject = title,
+                    ),
+                )
+            }
+            ics
+        } catch (_: Exception) {
+            _uiState.update { it.copy(toastMessage = "Invalid expiry date for calendar export.") }
+            null
+        }
+    }
+
+    // ---- Wave 2: Security Audit, HIBP Breach Check & Duplicate Merge (#13/#33)
+
+    fun openSecurityAudit() {
+        onUserActivity()
+        auditScanJob?.cancel()
+        auditScanJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    securityAuditState = SecurityAuditDialogState(
+                        isOpen = true,
+                        isScanningLocal = true,
+                    ),
+                )
+            }
+            try {
+                val scanned = decryptAllNormalNotesForScan()
+                val auditInputs = scanned.notes.map { n ->
+                    AuditNoteInput(id = n.entry.id, name = n.entry.name, text = n.plainText)
+                }
+                val dupInputs = scanned.notes.map { n ->
+                    DuplicateNoteInput(
+                        id = n.entry.id,
+                        name = n.entry.name,
+                        html = n.bodyHtml,
+                        isSensitive = false,
+                        isUnlocked = true,
+                        isBinary = false,
+                    )
+                } + _uiState.value.entries
+                    .filter { it.appProperties["Sensitive"] == "yes" }
+                    .map { e ->
+                        DuplicateNoteInput(
+                            id = e.id,
+                            name = e.name,
+                            html = "",
+                            isSensitive = true,
+                            isUnlocked = false,
+                            isBinary = false,
+                        )
+                    }
+
+                val (localReport, dupReport) = withContext(Dispatchers.Default) {
+                    BreachAudit.runLocalPasswordAudit(auditInputs) to
+                        DuplicateAudit.findDuplicateLoginClusters(dupInputs)
+                }
+
+                _uiState.update { cur ->
+                    cur.copy(
+                        securityAuditState = cur.securityAuditState.copy(
+                            isScanningLocal = false,
+                            localReport = localReport,
+                            duplicateReport = dupReport,
+                            skippedSensitiveCount = scanned.skippedSensitive,
+                            error = null,
+                        ),
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        securityAuditState = cur.securityAuditState.copy(
+                            isScanningLocal = false,
+                            error = "Could not complete security scan.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeSecurityAudit() {
+        auditScanJob?.cancel()
+        auditScanJob = null
+        _uiState.update { it.copy(securityAuditState = SecurityAuditDialogState(isOpen = false)) }
+    }
+
+    fun runHibpBreachCheck() {
+        onUserActivity()
+        val localReport = _uiState.value.securityAuditState.localReport ?: return
+        if (localReport.candidates.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "No passwords detected to check.") }
+            return
+        }
+        auditScanJob?.cancel()
+        auditScanJob = viewModelScope.launch {
+            _uiState.update { cur ->
+                cur.copy(
+                    securityAuditState = cur.securityAuditState.copy(
+                        isCheckingHibp = true,
+                        hibpProgress = null,
+                        error = null,
+                    ),
+                )
+            }
+            try {
+                val report = withContext(Dispatchers.IO) {
+                    BreachAudit.runHibpBreachCheck(
+                        candidates = localReport.candidates,
+                        fetcher = hibpFetcher,
+                        onProgress = { progress ->
+                            _uiState.update { cur ->
+                                cur.copy(
+                                    securityAuditState = cur.securityAuditState.copy(
+                                        hibpProgress = progress,
+                                    ),
+                                )
+                            }
+                        },
+                    )
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        securityAuditState = cur.securityAuditState.copy(
+                            isCheckingHibp = false,
+                            hibpReport = report,
+                            hibpProgress = null,
+                        ),
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        securityAuditState = cur.securityAuditState.copy(
+                            isCheckingHibp = false,
+                            hibpProgress = null,
+                            error = "Could not reach Have I Been Pwned API. Check your internet connection.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun previewDuplicateMerge(cluster: DuplicateCluster, primaryId: String? = null) {
+        onUserActivity()
+        val preview = DuplicateAudit.buildSafeMergePreview(cluster.items, primaryId)
+        _uiState.update { cur ->
+            cur.copy(securityAuditState = cur.securityAuditState.copy(mergePreview = preview))
+        }
+    }
+
+    fun clearDuplicateMergePreview() {
+        _uiState.update { cur ->
+            cur.copy(securityAuditState = cur.securityAuditState.copy(mergePreview = null))
+        }
+    }
+
+    fun applyDuplicateSafeMerge(
+        preview: SafeMergePreview,
+        moveSecondariesToTrash: Boolean = true,
+    ) {
+        onUserActivity()
+        val state = _uiState.value
+        if (state.mode == VaultMode.OFFLINE) {
+            _uiState.update { it.copy(toastMessage = "Applying a merge requires an online connection.") }
+            return
+        }
+        val folders = vaultFolders ?: return
+        val fp = filePasswordChars ?: return
+        val primaryId = preview.sourceIds.firstOrNull() ?: return
+        val secondaryIds = preview.sourceIds.drop(1)
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Applying safe merge...") }
+            try {
+                val primaryEntry = state.entries.firstOrNull { it.id == primaryId }
+                    ?: throw IllegalStateException("Primary note not found")
+                val outerCipher = withContext(Dispatchers.Default) {
+                    crypto.encryptData(preview.mergedHtml, fp)
+                }
+                val updatedMeta = NoteExport.updateNoteMeta(primaryEntry.appProperties)
+                val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                driveApi.updateTextFile(
+                    fileId = primaryId,
+                    content = outerCipher,
+                    appProperties = updatedMeta,
+                )
+                val baseUpdatedPrimary = primaryEntry.copy(
+                    appProperties = updatedMeta,
+                    size = cipherBytes,
+                    cached = true,
+                )
+                val updatedPrimary = writeThroughUpsert(baseUpdatedPrimary, outerCipher)
+
+                val trashedMeta = LinkedHashMap<String, TrashedNoteMeta>()
+                val removedSecondaries = HashSet<String>()
+                if (moveSecondariesToTrash && secondaryIds.isNotEmpty()) {
+                    val useTrash = state.settings.trashDays > 0
+                    val trashFolderId = if (useTrash) driveApi.ensureTrashFolder(folders.manager) else null
+                    val entriesById = state.entries.associateBy { it.id }
+                    for (secId in secondaryIds) {
+                        val secEntry = entriesById[secId] ?: continue
+                        runCatching {
+                            if (useTrash && trashFolderId != null) {
+                                driveApi.moveFile(secId, trashFolderId, folders.entries)
+                                trashedMeta[secId] = TrashedNoteMeta(
+                                    name = secEntry.name,
+                                    deletedAt = Instant.now().toString(),
+                                    sensitive = secEntry.appProperties["Sensitive"] == "yes",
+                                )
+                            } else {
+                                driveApi.deleteFile(secId)
+                            }
+                            removedSecondaries.add(secId)
+                            if (_uiState.value.trustedDevice) {
+                                runCatching { localVault.cacheDeletedNote(fp, secId) }
+                            }
+                            runCatching { localVault.deleteEditDraft(secId) }
+                        }
+                    }
+                    if (removedSecondaries.isNotEmpty()) {
+                        runCatching {
+                            persistMergedSettingsToDriveAndCache { remote ->
+                                remote.copy(
+                                    pinned_ids = remote.pinned_ids?.filterNot { it in removedSecondaries }?.takeIf { it.isNotEmpty() },
+                                    note_tags = remote.note_tags?.filterKeys { it !in removedSecondaries }?.takeIf { it.isNotEmpty() },
+                                    offlineSelectedIds = remote.offlineSelectedIds.filterNot { it in removedSecondaries },
+                                    trashedNotes = remote.trashedNotes + trashedMeta,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (_uiState.value.openNote?.id in removedSecondaries) {
+                    clearOpenNoteState()
+                }
+
+                _uiState.update { cur ->
+                    val nextEntries = cur.entries
+                        .filterNot { it.id in removedSecondaries }
+                        .map { if (it.id == primaryId) updatedPrimary else it }
+                    cur.copy(
+                        busyMessage = null,
+                        entries = nextEntries,
+                        securityAuditState = cur.securityAuditState.copy(mergePreview = null),
+                        toastMessage = "Merged into \"${preview.mergedTitle}\"",
+                    )
+                }
+
+                if (_uiState.value.openNote?.id == primaryId) {
+                    loadNoteInternal(updatedPrimary)
+                }
+                openSecurityAudit()
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Merge failed", "Could not apply safe merge."),
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- Wave 2: Dead Drop (.html) & Emergency Recovery Sheet Print (#9/#16)
+
+    fun createAndShareDeadDrop(
+        title: String,
+        content: String,
+        passphrase: String,
+        expiresInHours: Int? = null,
+    ) {
+        onUserActivity()
+        val check = DeadDropBuilder.validatePassphrase(passphrase)
+        if (!check.ok) {
+            _uiState.update { it.copy(toastMessage = check.reason) }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Encrypting Dead Drop...") }
+            try {
+                val expiresAtIso = expiresInHours?.takeIf { it > 0 }?.let { hrs ->
+                    Instant.now().plus(hrs.toLong(), ChronoUnit.HOURS).toString()
+                }
+                val deadDrop = withContext(Dispatchers.Default) {
+                    DeadDropBuilder.createWebCryptoDeadDrop(
+                        title = title,
+                        noteHtmlOrText = content,
+                        passphrase = passphrase,
+                        expiresAtIso = expiresAtIso,
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        pendingShareFileEvent = PendingShareFileEvent(
+                            fileName = deadDrop.filename,
+                            mimeType = "text/html",
+                            content = deadDrop.html,
+                            subject = "Encrypted Dead Drop: ${title.ifBlank { "Note" }}",
+                        ),
+                        toastMessage = "Dead Drop encrypted — ready to share",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Dead Drop failed", e.message ?: "Could not encrypt Dead Drop."),
+                    )
+                }
+            }
+        }
+    }
+
+    fun consumePendingShareFileEvent() {
+        _uiState.update { it.copy(pendingShareFileEvent = null) }
+    }
+
+    fun requestPrintEmergencyRecoverySheet(
+        masterHint: String = "",
+        recoveryCodes: List<String> = emptyList(),
+    ) {
+        onUserActivity()
+        val state = _uiState.value
+        _uiState.update {
+            it.copy(
+                pendingPrintEvent = EmergencyRecoveryPrintEvent(
+                    accountEmail = state.userEmail,
+                    displayName = state.fullName.ifBlank { state.username },
+                    masterHint = masterHint.trim(),
+                    recoveryCodes = recoveryCodes,
+                    generatedDateIso = LocalDate.now().toString(),
+                ),
+            )
+        }
+    }
+
+    fun consumePendingPrintEvent() {
+        _uiState.update { it.copy(pendingPrintEvent = null) }
+    }
+
+    // ---- Wave 2: Custom Templates (#34) -------------------------------------
+
+    fun saveCurrentNoteAsCustomTemplate(
+        name: String,
+        stripSecrets: Boolean = true,
+    ) {
+        onUserActivity()
+        val state = _uiState.value
+        val open = state.openNote ?: return
+        if (state.mode == VaultMode.OFFLINE || open.viewMode != NoteViewMode.RICH_TEXT) return
+
+        val html = HtmlCodec.serializeBlocksToHtml(open.blocks)
+        val result = NoteTemplates.createCustomTemplateFromNote(
+            name = name,
+            noteHtml = html,
+            existingTemplates = state.settings.customTemplates,
+            stripDetectedSecrets = stripSecrets,
+        )
+        when (val validation = result.validation) {
+            is TemplateValidationResult.Invalid -> {
+                _uiState.update { it.copy(toastMessage = validation.error) }
+            }
+            is TemplateValidationResult.Valid -> {
+                viewModelScope.launch {
+                    try {
+                        persistMergedSettingsToDriveAndCache { remote ->
+                            val merged = NoteTemplates.normalizeCustomTemplates(
+                                remote.customTemplates + validation.template,
+                            )
+                            remote.copy(customTemplates = merged)
+                        }
+                        val strippedNote = if (result.strippedSecrets) " (detected secrets stripped)" else ""
+                        _uiState.update {
+                            it.copy(toastMessage = "Saved template \"${validation.template.name}\"$strippedNote")
+                        }
+                    } catch (_: Exception) {
+                        _uiState.update { it.copy(toastMessage = "Could not save custom template.") }
+                    }
+                }
+            }
+        }
+    }
+
+    fun deleteCustomTemplate(templateId: String) {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        viewModelScope.launch {
+            try {
+                persistMergedSettingsToDriveAndCache { remote ->
+                    remote.copy(customTemplates = remote.customTemplates.filterNot { it.id == templateId })
+                }
+                _uiState.update { it.copy(toastMessage = "Custom template deleted") }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(toastMessage = "Could not delete custom template.") }
+            }
+        }
+    }
+
+    // ---- Wave 2: Quick Scratchpad (#32) -------------------------------------
+
+    fun setScratchpadNote(noteId: String?) {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        val cleanId = noteId?.trim()?.takeIf { it.isNotEmpty() }
+        viewModelScope.launch {
+            try {
+                persistMergedSettingsToDriveAndCache { remote ->
+                    remote.copy(scratchpadNoteId = cleanId)
+                }
+                _uiState.update {
+                    it.copy(
+                        toastMessage = if (cleanId != null) {
+                            "Set as Quick Scratchpad"
+                        } else {
+                            "Cleared Quick Scratchpad designation"
+                        },
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(toastMessage = "Could not update Scratchpad setting.") }
+            }
+        }
+    }
+
+    fun openScratchpad() {
+        onUserActivity()
+        val state = _uiState.value
+        val designatedId = state.settings.scratchpadNoteId
+        val entry = designatedId?.let { id -> state.entries.firstOrNull { it.id == id } }
+        if (entry == null) {
+            _uiState.update {
+                it.copy(
+                    scratchpadState = ScratchpadSheetState(
+                        isOpen = true,
+                        noteId = null,
+                        noteName = "Quick Scratchpad",
+                        previewText = "",
+                        isLoading = false,
+                    ),
+                )
+            }
+            return
+        }
+        if (entry.appProperties["Sensitive"] == "yes") {
+            _uiState.update {
+                it.copy(
+                    scratchpadState = ScratchpadSheetState(
+                        isOpen = true,
+                        noteId = entry.id,
+                        noteName = entry.name,
+                        previewText = "Sensitive note — open directly to unlock and view.",
+                        isLoading = false,
+                    ),
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                scratchpadState = ScratchpadSheetState(
+                    isOpen = true,
+                    noteId = entry.id,
+                    noteName = entry.name,
+                    isLoading = true,
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val preview = decryptNormalNoteBody(entry)?.second?.let { HtmlCodec.extractPlainText(it) }.orEmpty()
+            _uiState.update { cur ->
+                if (cur.scratchpadState.isOpen) {
+                    cur.copy(
+                        scratchpadState = cur.scratchpadState.copy(
+                            previewText = preview,
+                            isLoading = false,
+                        ),
+                    )
+                } else {
+                    cur
+                }
+            }
+        }
+    }
+
+    fun closeScratchpad() {
+        _uiState.update { it.copy(scratchpadState = ScratchpadSheetState(isOpen = false)) }
+    }
+
+    fun appendToScratchpad(line: String) {
+        onUserActivity()
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return
+        val state = _uiState.value
+        if (state.mode == VaultMode.OFFLINE) {
+            _uiState.update { it.copy(toastMessage = "Appending to Scratchpad requires an online connection.") }
+            return
+        }
+        val folders = vaultFolders ?: return
+        val fp = filePasswordChars ?: return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(scratchpadState = it.scratchpadState.copy(isLoading = true)) }
+            try {
+                val stamp = LocalDateTime.now().format(SCRATCHPAD_TIME_FMT)
+                val entryLine = "[$stamp] $trimmed"
+                val existingId = _uiState.value.settings.scratchpadNoteId
+                val existingEntry = existingId?.let { id -> _uiState.value.entries.firstOrNull { it.id == id } }
+
+                if (existingEntry != null && existingEntry.appProperties["Sensitive"] == "yes") {
+                    _uiState.update {
+                        it.copy(
+                            scratchpadState = it.scratchpadState.copy(isLoading = false),
+                            toastMessage = "Designated Scratchpad is a sensitive note — open it directly to edit.",
+                        )
+                    }
+                    return@launch
+                }
+
+                val targetEntry: DriveFileEntry
+                val newHtml: String
+                if (existingEntry == null) {
+                    val baseName = if (_uiState.value.entries.any { it.name.equals("Quick Scratchpad", ignoreCase = true) }) {
+                        SmartNoteParser.buildDuplicateNoteName("Quick Scratchpad", _uiState.value.entries.map { it.name })
+                    } else {
+                        "Quick Scratchpad"
+                    }
+                    val blocks = listOf(
+                        NoteBlock.ParagraphBlock(
+                            id = newBlockId(),
+                            segments = listOf(StyledSegment(text = entryLine)),
+                        ),
+                    )
+                    newHtml = HtmlCodec.serializeBlocksToHtml(blocks)
+                    val outerCipher = withContext(Dispatchers.Default) { crypto.encryptData(newHtml, fp) }
+                    val meta = NoteExport.newNoteMeta(sensitive = false)
+                    val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                    val created = driveApi.createTextFile(
+                        name = baseName,
+                        content = outerCipher,
+                        parentId = folders.entries,
+                        appProperties = meta,
+                    )
+                    val baseTarget = created.copy(
+                        name = baseName,
+                        appProperties = meta,
+                        size = cipherBytes,
+                        cached = true,
+                    )
+                    targetEntry = writeThroughUpsert(baseTarget, outerCipher)
+                    persistMergedSettingsToDriveAndCache { remote ->
+                        remote.copy(scratchpadNoteId = targetEntry.id)
+                    }
+                    _uiState.update { cur -> cur.copy(entries = cur.entries + targetEntry) }
+                } else {
+                    val currentCipher = driveApi.downloadText(existingEntry.id)
+                    val decrypted = withContext(Dispatchers.Default) { crypto.decryptData(currentCipher, fp) }
+                    if (SensitiveNote.isSensitiveContent(decrypted)) {
+                        _uiState.update {
+                            it.copy(
+                                scratchpadState = it.scratchpadState.copy(isLoading = false),
+                                toastMessage = "Designated Scratchpad is a sensitive note.",
+                            )
+                        }
+                        return@launch
+                    }
+                    val (_, bodyHtml) = HtmlCodec.parseLegacyNote(decrypted)
+                    val updatedBlocks = HtmlCodec.parseHtmlToBlocks(bodyHtml) + NoteBlock.ParagraphBlock(
+                        id = newBlockId(),
+                        segments = listOf(StyledSegment(text = entryLine)),
+                    )
+                    newHtml = HtmlCodec.serializeBlocksToHtml(updatedBlocks)
+                    val outerCipher = withContext(Dispatchers.Default) { crypto.encryptData(newHtml, fp) }
+                    val updatedMeta = NoteExport.updateNoteMeta(existingEntry.appProperties)
+                    val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                    driveApi.updateTextFile(
+                        fileId = existingEntry.id,
+                        content = outerCipher,
+                        appProperties = updatedMeta,
+                    )
+                    val baseTarget = existingEntry.copy(
+                        appProperties = updatedMeta,
+                        size = cipherBytes,
+                        cached = true,
+                    )
+                    targetEntry = writeThroughUpsert(baseTarget, outerCipher)
+                    _uiState.update { cur ->
+                        cur.copy(entries = cur.entries.map { if (it.id == targetEntry.id) targetEntry else it })
+                    }
+                }
+
+                val updatedPreview = HtmlCodec.extractPlainText(newHtml)
+                _uiState.update { cur ->
+                    cur.copy(
+                        scratchpadState = cur.scratchpadState.copy(
+                            noteId = targetEntry.id,
+                            noteName = targetEntry.name,
+                            previewText = updatedPreview,
+                            isLoading = false,
+                        ),
+                        toastMessage = "Added to ${targetEntry.name}",
+                    )
+                }
+
+                if (_uiState.value.openNote?.id == targetEntry.id && !_uiState.value.openNote!!.isDirty) {
+                    applyLoadedNoteToState(
+                        entry = targetEntry,
+                        decryptedContent = newHtml,
+                        isSensitive = false,
+                        notePassword = null,
+                        approxBytes = targetEntry.size,
+                        openInEditMode = _uiState.value.openNote?.editMode == true,
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        scratchpadState = it.scratchpadState.copy(isLoading = false),
+                        toastMessage = "Could not append to Scratchpad.",
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- Wave 2: Selective Offline Caching (#22) ----------------------------
+
+    fun updateOfflineCacheScope(scope: String) {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        val normalized = SettingsJson.normalizeOfflineCacheScope(scope)
+        viewModelScope.launch {
+            try {
+                persistMergedSettingsToDriveAndCache { remote ->
+                    remote.copy(offlineCacheScope = normalized)
+                }
+                _uiState.update { it.copy(toastMessage = "Offline cache scope: $normalized") }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(toastMessage = "Could not update offline scope.") }
+            }
+        }
+    }
+
+    fun toggleNoteOfflineSelected(noteId: String) {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        viewModelScope.launch {
+            try {
+                val merged = persistMergedSettingsToDriveAndCache { remote ->
+                    val cur = remote.offlineSelectedIds
+                    val next = if (noteId in cur) cur.filterNot { it == noteId } else cur + noteId
+                    remote.copy(offlineSelectedIds = next)
+                }
+                val included = noteId in merged.offlineSelectedIds
+                _uiState.update {
+                    it.copy(
+                        toastMessage = if (included) "Marked for offline access" else "Removed from offline selection",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(toastMessage = "Could not update offline selection.") }
+            }
+        }
+    }
+
+    fun setOfflineSelectedIds(ids: List<String>) {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        val cleaned = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        viewModelScope.launch {
+            try {
+                persistMergedSettingsToDriveAndCache { remote ->
+                    remote.copy(offlineSelectedIds = cleaned)
+                }
+                _uiState.update { it.copy(toastMessage = "Updated offline notes (${cleaned.size} selected)") }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(toastMessage = "Could not save offline note selection.") }
+            }
+        }
+    }
+
+    // ---- Wave 2: Camera Scanner (#8), Voice Memo (#10), PDF Attach (#31) ----
+
+    fun insertScannedImage(result: CapturedImageResult, alt: String = "Scanned document") {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return
+        if (!open.editMode || open.viewMode != NoteViewMode.RICH_TEXT) return
+        val embed = NoteBlock.ImageEmbedBlock(
+            id = newBlockId(),
+            dataUrl = result.dataUrl,
+            alt = alt,
+        )
+        insertBlocksAfterFocus(listOf(embed))
+        _uiState.update { it.copy(toastMessage = "Scanned image embedded (EXIF stripped)") }
+    }
+
+    fun insertVoiceMemo(result: VoiceMemoResult) {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return
+        if (!open.editMode || open.viewMode != NoteViewMode.RICH_TEXT) return
+        val embed = NoteBlock.AudioEmbedBlock(
+            id = newBlockId(),
+            dataUrl = result.dataUrl,
+        )
+        insertBlocksAfterFocus(listOf(embed))
+        _uiState.update {
+            it.copy(toastMessage = "Voice memo attached (${MediaCaptureHelper.formatDuration(result.durationMs)})")
+        }
+    }
+
+    fun attachPdfAndLink(fileName: String, pdfBytes: ByteArray) {
+        onUserActivity()
+        val state = _uiState.value
+        if (state.mode == VaultMode.OFFLINE) {
+            _uiState.update { it.copy(toastMessage = "Attaching PDFs requires an online connection.") }
+            return
+        }
+        val folders = vaultFolders ?: return
+        val fp = filePasswordChars ?: return
+
+        try {
+            InRamPdfHelper.validatePdfBytes(pdfBytes)
+        } catch (e: Exception) {
+            _uiState.update {
+                it.copy(alertDialog = AlertDialogState("Invalid PDF", e.message ?: "Selected file is not a valid PDF."))
+            }
+            return
+        }
+
+        val rawName = fileName.trim().ifEmpty { "Document.pdf" }
+        val uniqueName = if (state.entries.any { it.name.equals(rawName, ignoreCase = true) }) {
+            SmartNoteParser.buildDuplicateNoteName(rawName, state.entries.map { it.name })
+        } else {
+            rawName
+        }
+        val wasEditingRichText = state.openNote?.let { it.editMode && it.viewMode == NoteViewMode.RICH_TEXT } == true
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Encrypting & attaching PDF...") }
+            try {
+                val (dataUrl, outerCipher) = withContext(Dispatchers.Default) {
+                    val encoded = NoteExport.bytesToDataUrl(pdfBytes, "application/pdf")
+                    encoded to crypto.encryptData(encoded, fp)
+                }
+                val meta = NoteExport.uploadNoteMeta(fileType = "application/pdf", sensitive = false)
+                val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                val created = driveApi.createTextFile(
+                    name = uniqueName,
+                    content = outerCipher,
+                    parentId = folders.entries,
+                    appProperties = meta,
+                )
+                val baseEntry = created.copy(
+                    name = uniqueName,
+                    appProperties = meta,
+                    size = cipherBytes,
+                    cached = true,
+                )
+                val entry = writeThroughUpsert(baseEntry, outerCipher)
+
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        entries = cur.entries + entry,
+                    )
+                }
+
+                if (wasEditingRichText) {
+                    insertTextIntoCurrentBlock("\n[[$uniqueName]]")
+                    _uiState.update { it.copy(toastMessage = "PDF encrypted & linked as [[$uniqueName]]") }
+                } else {
+                    applyLoadedNoteToState(
+                        entry = entry,
+                        decryptedContent = dataUrl,
+                        isSensitive = false,
+                        notePassword = null,
+                        approxBytes = cipherBytes,
+                        openInEditMode = false,
+                    )
+                    _uiState.update { it.copy(toastMessage = "PDF uploaded & encrypted") }
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("PDF upload failed", "Could not attach PDF file."),
+                    )
+                }
+            }
+        }
     }
 
     // ---- Internal Helpers ---------------------------------------------------
@@ -5334,20 +7631,24 @@ class VaultViewModel(
         return mergedSettings
     }
 
-    private suspend fun writeThroughUpsert(entry: DriveFileEntry, cipher: String) {
+    private suspend fun writeThroughUpsert(entry: DriveFileEntry, cipher: String): DriveFileEntry {
         val state = _uiState.value
-        val fp = filePasswordChars ?: return
+        val fp = filePasswordChars ?: return entry
         if (state.mode == VaultMode.ONLINE && state.trustedDevice) {
-            runCatching {
+            val cachedEntry = runCatching {
                 localVault.cacheUpsertedNote(
                     filePassword = fp,
                     entry = entry,
                     cipher = cipher,
                     settingsJson = state.settings,
                 )
+            }.getOrNull()
+            if (cachedEntry != null) {
                 _uiState.update { it.copy(lastSyncAt = System.currentTimeMillis()) }
+                return cachedEntry
             }
         }
+        return entry
     }
 
     private fun installAccountVerifiedRefreshHandler() {
@@ -5381,13 +7682,191 @@ class VaultViewModel(
     }
 
     private fun clearOpenNoteState() {
+        closeCharacterGrid()
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        backlinksJob?.cancel()
+        backlinksJob = null
         cancelSecretRevealTimers()
         clearEditorHistory()
         setCurrentNotePassword(null)
         sessionSecurity.setSensitiveNoteOpen(false)
         savedContentHtml = null
         savedContentHash = null
-        _uiState.update { it.copy(openNote = null, revisionsState = null) }
+        _uiState.update {
+            it.copy(
+                openNote = null,
+                revisionsState = null,
+                backlinksState = BacklinksState(),
+            )
+        }
+    }
+
+    private fun buildRichTextSmartSnapshot(
+        blocks: List<NoteBlock>,
+        canonicalHtml: String,
+    ): RichTextSmartSnapshot {
+        val quickCopyLines = HtmlCodec.extractQuickCopyLines(blocks)
+        val plainText = HtmlCodec.extractPlainText(canonicalHtml)
+        val quickCopyFields = runCatching { SmartNoteParser.extractQuickCopyFields(canonicalHtml) }
+            .getOrDefault(emptyList())
+        val loginCombo = runCatching { SmartNoteParser.detectLoginComboFromHtml(canonicalHtml) }
+            .getOrNull()
+        val loginRelay = runCatching { SmartNoteParser.buildLoginRelaySequenceFromFields(quickCopyFields) }
+            .getOrDefault(LoginRelaySequence(emptyList()))
+        val inlineTags = runCatching { SmartNoteParser.extractInlineTags(canonicalHtml) }
+            .getOrDefault(emptyList())
+        val wikiLinks = runCatching { SmartNoteParser.extractWikiLinks(plainText) }
+            .getOrDefault(emptyList())
+        val headings = runCatching { SmartNoteParser.extractNoteHeadings(canonicalHtml) }
+            .getOrDefault(emptyList())
+        val wifiBlock = runCatching { SmartNoteParser.detectWifiBlock(plainText) }
+            .getOrNull()
+        val invalidLuhnCards = runCatching { SmartNoteParser.findInvalidLuhnCards(plainText) }
+            .getOrDefault(emptyList())
+        val embeddedPdfs = runCatching { InRamPdfHelper.extractEmbeddedPdfs(canonicalHtml) }
+            .getOrDefault(emptyList())
+        val pairedIdImages = runCatching { InRamPdfHelper.extractPairedIdImages(blocks) }
+            .getOrDefault(emptyList())
+        val rotatablePasswords = runCatching { SmartNoteParser.findRotatablePasswords(canonicalHtml) }
+            .getOrDefault(emptyList())
+
+        return RichTextSmartSnapshot(
+            quickCopyLines = quickCopyLines,
+            quickCopyFields = quickCopyFields,
+            loginCombo = loginCombo,
+            loginRelay = loginRelay,
+            inlineTags = inlineTags,
+            wikiLinks = wikiLinks,
+            headings = headings,
+            wifiBlock = wifiBlock,
+            invalidLuhnCards = invalidLuhnCards,
+            embeddedPdfs = embeddedPdfs,
+            pairedIdImages = pairedIdImages,
+            rotatablePasswords = rotatablePasswords,
+        )
+    }
+
+    private fun scheduleEditDraftSave(
+        noteId: String,
+        noteName: String,
+        contentHtml: String,
+        baseHash: String?,
+    ) {
+        val open = _uiState.value.openNote ?: return
+        // Security invariant: Sensitive notes NEVER save drafts to disk!
+        if (open.isSensitive || open.id != noteId) return
+        val fpSnapshot = filePasswordChars?.copyOf() ?: return
+
+        draftSaveJob?.cancel()
+        draftSaveJob = viewModelScope.launch {
+            try {
+                if (draftDebounceMs > 0L) {
+                    delay(draftDebounceMs)
+                }
+                val latestOpen = _uiState.value.openNote
+                if (latestOpen == null || latestOpen.id != noteId || latestOpen.isSensitive || !latestOpen.isDirty) {
+                    return@launch
+                }
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        localVault.saveEditDraft(
+                            noteId = noteId,
+                            noteName = noteName,
+                            contentHtml = contentHtml,
+                            baseHash = baseHash,
+                            isSensitive = false,
+                            filePassword = fpSnapshot,
+                        )
+                    }
+                }
+            } finally {
+                Arrays.fill(fpSnapshot, '\u0000')
+            }
+        }
+    }
+
+    private fun sweepEphemeralFiles() {
+        runCatching { InRamPdfHelper.sweepStaleEphemeralFiles(appContext) }
+        runCatching { MediaCaptureHelper.sweepStaleEphemeralFiles(appContext) }
+    }
+
+    private data class DecryptedNormalNote(
+        val entry: DriveFileEntry,
+        val bodyHtml: String,
+        val plainText: String,
+    )
+
+    private data class NormalNotesScanResult(
+        val notes: List<DecryptedNormalNote>,
+        val skippedSensitive: Int,
+    )
+
+    /**
+     * RAM-only decryption of non-sensitive rich-text notes shared by Expiry Radar, Backlinks,
+     * and Security / Duplicate Audits. Strictly skips locked Sensitive Notes and binary uploads.
+     */
+    private suspend fun decryptAllNormalNotesForScan(
+        skipNoteId: String? = null,
+    ): NormalNotesScanResult {
+        val entriesSnapshot = _uiState.value.entries
+        val results = ArrayList<DecryptedNormalNote>()
+        var skippedSensitive = 0
+
+        for (entry in entriesSnapshot) {
+            if (skipNoteId != null && entry.id == skipNoteId) continue
+            if (entry.appProperties["Sensitive"] == "yes") {
+                skippedSensitive++
+                continue
+            }
+            val fileType = entry.appProperties["FileType"]?.lowercase().orEmpty()
+            if (fileType.isNotEmpty() && fileType != "richtext") continue
+
+            val decryptedPair = decryptNormalNoteBody(entry)
+            if (decryptedPair == null) {
+                continue
+            }
+            val (isSensEnvelope, bodyHtml) = decryptedPair
+            if (isSensEnvelope) {
+                skippedSensitive++
+                continue
+            }
+            if (NoteExport.inferNoteType(bodyHtml) != "richtext") continue
+            val plainText = withContext(Dispatchers.Default) { HtmlCodec.extractPlainText(bodyHtml) }
+            results.add(DecryptedNormalNote(entry = entry, bodyHtml = bodyHtml, plainText = plainText))
+        }
+        return NormalNotesScanResult(notes = results, skippedSensitive = skippedSensitive)
+    }
+
+    private suspend fun decryptNormalNoteBody(entry: DriveFileEntry): Pair<Boolean, String>? {
+        val fp = filePasswordChars ?: return null
+        val state = _uiState.value
+        val cipher: String? = if (state.mode == VaultMode.OFFLINE) {
+            if (entry.cached && !entry.localKey.isNullOrBlank()) {
+                runCatching { localVault.readCachedEntryCipher(entry.localKey) }.getOrNull()
+            } else {
+                null
+            }
+        } else {
+            val localKey = entry.localKey
+            val cached = if (state.trustedDevice && entry.cached && !localKey.isNullOrBlank()) {
+                runCatching { localVault.readCachedEntryCipher(localKey) }.getOrNull()
+            } else {
+                null
+            }
+            cached ?: runCatching { driveApi.downloadText(entry.id) }.getOrNull()
+        }
+        if (cipher.isNullOrBlank()) return null
+
+        return withContext(Dispatchers.Default) {
+            val plainRaw = runCatching { crypto.decryptData(cipher, fp) }.getOrNull()
+                ?: return@withContext null
+            if (SensitiveNote.isSensitiveContent(plainRaw)) {
+                return@withContext true to ""
+            }
+            val (_, body) = HtmlCodec.parseLegacyNote(plainRaw)
+            false to body
+        }
     }
 
     private fun clearEditorHistory() {
@@ -5444,12 +7923,18 @@ class VaultViewModel(
     override fun onCleared() {
         super.onCleared()
         ramSearchJob?.cancel()
+        characterGridJob?.cancel()
+        draftSaveJob?.cancel()
+        auditScanJob?.cancel()
+        expiryScanJob?.cancel()
+        backlinksJob?.cancel()
         cancelSecretRevealTimers()
         clearPendingUnlockContexts()
         setFilePassword(null)
         setCurrentNotePassword(null)
         screenProtection.revokeTemporaryScreenshots()
         clipboard.clearOnLock()
+        sweepEphemeralFiles()
         container.setSessionCallbacks(null, null)
     }
 
@@ -5457,6 +7942,9 @@ class VaultViewModel(
         private const val MAX_RECENT_NOTES: Int = 5
         private const val MAX_UNDO_HISTORY: Int = 50
         private const val SECRET_REVEAL_TIMEOUT_MS: Long = 10_000L
+        internal const val DEFAULT_CHAR_GRID_TIMEOUT_SECONDS: Int = 10
+        internal const val DEFAULT_DRAFT_DEBOUNCE_MS: Long = 600L
+        private val SCRATCHPAD_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
         private val EXTENSION_RE = Regex("\\.[^.]+$")
 
         fun factory(container: AppContainer): ViewModelProvider.Factory =
@@ -5469,6 +7957,19 @@ class VaultViewModel(
                     return VaultViewModel(container) as T
                 }
             }
+
+        private fun sortOrderToMode(order: String?): NoteSortMode = when (order?.trim()?.lowercase()) {
+            "modified" -> NoteSortMode.MODIFIED_NEWEST
+            "recent" -> NoteSortMode.RECENT
+            else -> NoteSortMode.ALPHA_ASC
+        }
+
+        private fun modeToWebSortOrder(mode: NoteSortMode): String? = when (mode) {
+            NoteSortMode.ALPHA_ASC -> "alpha"
+            NoteSortMode.MODIFIED_NEWEST -> "modified"
+            NoteSortMode.RECENT -> "recent"
+            else -> null
+        }
 
         private fun stripExtension(name: String): String = EXTENSION_RE.replace(name, "")
 

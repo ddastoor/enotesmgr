@@ -43,28 +43,39 @@ class SecureClipboardManager(
     private var countdownJob: Job? = null
     private var generation: Long = 0L
 
+    @Volatile
+    internal var testClipboardWriter: ((String) -> Boolean)? = null
+
+    @Volatile
+    internal var testClipboardClearer: (() -> Unit)? = null
+
     /**
      * Copies [text] to the system clipboard flagged as sensitive and starts a wall-clock
      * auto-clear timer for [seconds]. Returns true if the clipboard write succeeded.
      */
     fun copySecret(text: String, label: String = "Copied", seconds: Int = 30): Boolean {
-        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            ?: return false
+        val delegate = testClipboardWriter
+        if (delegate != null) {
+            if (!delegate(text)) return false
+        } else {
+            val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return false
 
-        val clip = ClipData.newPlainText(CLIP_LABEL, text)
-        val extras = PersistableBundle().apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-            } else {
-                putBoolean(COMPAT_EXTRA_IS_SENSITIVE, true)
+            val clip = ClipData.newPlainText(CLIP_LABEL, text)
+            val extras = PersistableBundle().apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                } else {
+                    putBoolean(COMPAT_EXTRA_IS_SENSITIVE, true)
+                }
             }
-        }
-        clip.description.extras = extras
+            clip.description.extras = extras
 
-        try {
-            clipboard.setPrimaryClip(clip)
-        } catch (_: Throwable) {
-            return false
+            try {
+                clipboard.setPrimaryClip(clip)
+            } catch (_: Throwable) {
+                return false
+            }
         }
 
         val safeSeconds = seconds.coerceAtLeast(1)
@@ -162,6 +173,11 @@ class SecureClipboardManager(
     }
 
     private fun clearSystemClipboard() {
+        val delegate = testClipboardClearer
+        if (delegate != null) {
+            delegate()
+            return
+        }
         val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             ?: return
         try {

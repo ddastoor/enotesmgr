@@ -1,10 +1,31 @@
 package com.ddastoor.enotesmgr.viewmodel
 
 import android.app.PendingIntent
+import com.ddastoor.enotesmgr.core.audit.DuplicateAuditReport
+import com.ddastoor.enotesmgr.core.audit.HibpBreachReport
+import com.ddastoor.enotesmgr.core.audit.HibpProgress
+import com.ddastoor.enotesmgr.core.audit.LocalPasswordAuditReport
+import com.ddastoor.enotesmgr.core.audit.SafeMergePreview
+import com.ddastoor.enotesmgr.core.diff.LineDiffResult
+import com.ddastoor.enotesmgr.core.expiry.ExpiryRadar
+import com.ddastoor.enotesmgr.core.expiry.VaultExpiryReport
 import com.ddastoor.enotesmgr.core.export.ExportedNote
+import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
+import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
 import com.ddastoor.enotesmgr.core.richtext.FindMatch
 import com.ddastoor.enotesmgr.core.richtext.NoteBlock
 import com.ddastoor.enotesmgr.core.richtext.QuickCopyLine
+import com.ddastoor.enotesmgr.core.smart.CharGridCell
+import com.ddastoor.enotesmgr.core.smart.InvalidLuhnCard
+import com.ddastoor.enotesmgr.core.smart.LoginCombo
+import com.ddastoor.enotesmgr.core.smart.LoginRelaySequence
+import com.ddastoor.enotesmgr.core.smart.NoteHeading
+import com.ddastoor.enotesmgr.core.smart.NoteSortMode
+import com.ddastoor.enotesmgr.core.smart.NoteTitleRef
+import com.ddastoor.enotesmgr.core.smart.PasswordCandidateInfo
+import com.ddastoor.enotesmgr.core.smart.QuickCopyField
+import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
+import com.ddastoor.enotesmgr.core.smart.WifiBlock
 import com.ddastoor.enotesmgr.core.totp.QrMatrix
 import com.ddastoor.enotesmgr.data.local.VaultSyncProgress
 import com.ddastoor.enotesmgr.data.model.CachedVaultStats
@@ -45,6 +66,7 @@ enum class NoteViewMode {
     RICH_TEXT,
     IMAGE,
     AUDIO,
+    PDF,
     UNDISPLAYABLE,
     OFFLINE_NOT_CACHED,
 }
@@ -127,6 +149,106 @@ data class TotpEnrollmentState(
     val error: String? = null,
 )
 
+/**
+ * RAM-only banner state for crash-recovery encrypted edit drafts (#23).
+ * Strictly NEVER created for Sensitive Notes.
+ */
+data class RecoverableDraftState(
+    val noteId: String,
+    val savedAtMs: Long,
+    val contentHtml: String,
+)
+
+/**
+ * Volatile RAM-only 10-second Character-Position Grid (#29).
+ * Immediately dismissed on timeout, Privacy Curtain, screen capture, or vault lock.
+ */
+data class CharacterGridState(
+    val label: String,
+    val cells: List<CharGridCell>,
+    val remainingSeconds: Int = 10,
+)
+
+/**
+ * Encrypted 30-day Trash item (#17).
+ */
+data class TrashedVaultItem(
+    val id: String,
+    val name: String,
+    val deletedAt: String,
+    val sensitive: Boolean,
+    val daysRemaining: Int,
+)
+
+data class TrashDialogState(
+    val isOpen: Boolean = false,
+    val isLoading: Boolean = false,
+    val items: List<TrashedVaultItem> = emptyList(),
+    val error: String? = null,
+)
+
+data class ExpiryRadarDialogState(
+    val isOpen: Boolean = false,
+    val isLoading: Boolean = false,
+    val report: VaultExpiryReport? = null,
+    val error: String? = null,
+)
+
+data class SecurityAuditDialogState(
+    val isOpen: Boolean = false,
+    val isScanningLocal: Boolean = false,
+    val isCheckingHibp: Boolean = false,
+    val hibpProgress: HibpProgress? = null,
+    val localReport: LocalPasswordAuditReport? = null,
+    val hibpReport: HibpBreachReport? = null,
+    val duplicateReport: DuplicateAuditReport? = null,
+    val mergePreview: SafeMergePreview? = null,
+    val skippedSensitiveCount: Int = 0,
+    val error: String? = null,
+)
+
+data class BacklinksState(
+    val noteId: String = "",
+    val isLoading: Boolean = false,
+    val items: List<NoteTitleRef> = emptyList(),
+)
+
+data class ScratchpadSheetState(
+    val isOpen: Boolean = false,
+    val noteId: String? = null,
+    val noteName: String = "",
+    val previewText: String = "",
+    val isLoading: Boolean = false,
+)
+
+data class BulkModeState(
+    val enabled: Boolean = false,
+    val selectedIds: Set<String> = emptySet(),
+)
+
+/**
+ * One-shot event instructing MainActivity to share an ephemeral file (e.g. `.ics` reminder or
+ * offline encrypted Dead Drop `.html`) via Android Share Sheet using `FileProvider`.
+ */
+data class PendingShareFileEvent(
+    val fileName: String,
+    val mimeType: String,
+    val content: String,
+    val subject: String = fileName,
+)
+
+/**
+ * One-shot event instructing MainActivity to print an Emergency Recovery Sheet natively via
+ * Android `PrintManager` + `PrintedPdfDocument` (zero WebView, zero network).
+ */
+data class EmergencyRecoveryPrintEvent(
+    val accountEmail: String,
+    val displayName: String,
+    val masterHint: String,
+    val recoveryCodes: List<String>,
+    val generatedDateIso: String,
+)
+
 data class OpenNoteState(
     val id: String,
     val name: String,
@@ -146,6 +268,19 @@ data class OpenNoteState(
     val canRedo: Boolean = false,
     val quickCopyMode: Boolean = false,
     val quickCopyLines: List<QuickCopyLine> = emptyList(),
+    val quickCopyFields: List<QuickCopyField> = emptyList(),
+    val loginCombo: LoginCombo? = null,
+    val loginRelay: LoginRelaySequence = LoginRelaySequence(emptyList()),
+    val activeRelayStepIndex: Int = 0,
+    val inlineTags: List<String> = emptyList(),
+    val wikiLinks: List<String> = emptyList(),
+    val headings: List<NoteHeading> = emptyList(),
+    val wifiBlock: WifiBlock? = null,
+    val invalidLuhnCards: List<InvalidLuhnCard> = emptyList(),
+    val embeddedPdfs: List<EmbeddedPdfItem> = emptyList(),
+    val pairedIdImages: List<PairedIdImage> = emptyList(),
+    val rotatablePasswords: List<PasswordCandidateInfo> = emptyList(),
+    val recoverableDraft: RecoverableDraftState? = null,
     val findOpen: Boolean = false,
     val findQuery: String = "",
     val findMatches: List<FindMatch> = emptyList(),
@@ -156,6 +291,7 @@ data class OpenNoteState(
     val isMediaNote: Boolean
         get() = viewMode == NoteViewMode.IMAGE ||
             viewMode == NoteViewMode.AUDIO ||
+            viewMode == NoteViewMode.PDF ||
             viewMode == NoteViewMode.UNDISPLAYABLE
 }
 
@@ -164,6 +300,7 @@ data class RevisionPreviewState(
     val html: String,
     val blocks: List<NoteBlock>,
     val isRichText: Boolean,
+    val diffAgainstCurrent: LineDiffResult? = null,
 )
 
 data class RevisionsDialogState(
@@ -239,7 +376,11 @@ data class VaultUiState(
     val recentNoteIds: List<String> = emptyList(),
     val activeTagFilter: String? = null,
     val searchFilterQuery: String = "",
+    val sortMode: NoteSortMode = NoteSortMode.ALPHA_ASC,
+    val bulkMode: BulkModeState = BulkModeState(),
+    val shoulderSurfingMode: Boolean = false,
     val openNote: OpenNoteState? = null,
+    val backlinksState: BacklinksState = BacklinksState(),
 
     // Security overlays & banners
     val isPrivacyCurtainVisible: Boolean = false,
@@ -263,12 +404,19 @@ data class VaultUiState(
     val revisionsState: RevisionsDialogState? = null,
     val ramSearchState: RamSearchState = RamSearchState(),
     val unsavedChangesPrompt: UnsavedChangesPrompt? = null,
+    val characterGrid: CharacterGridState? = null,
+    val trashState: TrashDialogState = TrashDialogState(),
+    val expiryRadarState: ExpiryRadarDialogState = ExpiryRadarDialogState(),
+    val securityAuditState: SecurityAuditDialogState = SecurityAuditDialogState(),
+    val scratchpadState: ScratchpadSheetState = ScratchpadSheetState(),
 
     // Sync & hygiene telemetry
     val isSyncing: Boolean = false,
     val syncProgress: VaultSyncProgress? = null,
     val hygiene: VaultHygieneState = VaultHygieneState(),
     val exportedNoteEvent: ExportedNote? = null,
+    val pendingShareFileEvent: PendingShareFileEvent? = null,
+    val pendingPrintEvent: EmergencyRecoveryPrintEvent? = null,
 ) {
     val isDarkTheme: Boolean
         get() = settings.app_theme.equals("Dark", ignoreCase = true)
@@ -300,6 +448,29 @@ data class VaultUiState(
     val noteTagsMap: Map<String, List<String>>
         get() = settings.note_tags.orEmpty()
 
+    val trashedCount: Int
+        get() = settings.trashedNotes.size
+
+    val explicitExpiryDaysByNoteId: Map<String, Int>
+        get() {
+            if (settings.noteExpiries.isEmpty()) return emptyMap()
+            val today = ExpiryRadar.todayIsoLocal()
+            return buildMap {
+                settings.noteExpiries.forEach { (noteId, meta) ->
+                    val minDays = meta.allEntries()
+                        .mapNotNull { entry ->
+                            ExpiryRadar.normalizeDateToken(entry.date)?.let { iso ->
+                                ExpiryRadar.classifyExpiry(iso, today)?.daysRemaining
+                            }
+                        }
+                        .minOrNull()
+                    if (minDays != null) {
+                        put(noteId, minDays)
+                    }
+                }
+            }
+        }
+
     val allTags: List<String>
         get() = noteTagsMap.values
             .flatten()
@@ -308,33 +479,29 @@ data class VaultUiState(
             .distinct()
             .sortedBy { it.lowercase() }
 
+    val sortedEntries: List<DriveFileEntry>
+        get() = SmartNoteParser.sortVaultEntries(
+            entries = entries,
+            mode = sortMode,
+            pinnedIds = pinnedIds,
+            recentIds = recentNoteIds,
+            expiryDaysByNoteId = explicitExpiryDaysByNoteId,
+        )
+
     val filteredEntries: List<DriveFileEntry>
         get() {
-            val pins = pinnedIds
-            val tagsMap = noteTagsMap
-            val q = searchFilterQuery.trim().lowercase()
-            val tagFilter = activeTagFilter?.trim()?.takeIf { it.isNotEmpty() }
-            return entries
-                .asSequence()
-                .filter { entry ->
-                    if (tagFilter != null) {
-                        val entryTags = tagsMap[entry.id].orEmpty()
-                        if (entryTags.none { it.equals(tagFilter, ignoreCase = true) }) {
-                            return@filter false
-                        }
-                    }
-                    if (q.isNotEmpty()) {
-                        val nameMatch = entry.name.lowercase().contains(q)
-                        val tagMatch = tagsMap[entry.id].orEmpty().any { it.lowercase().contains(q) }
-                        nameMatch || tagMatch
-                    } else {
-                        true
-                    }
-                }
-                .sortedWith(
-                    compareByDescending<DriveFileEntry> { it.id in pins }
-                        .thenBy { it.name.lowercase() },
-                )
-                .toList()
+            val filtered = SmartNoteParser.filterVaultEntries(
+                entries = entries,
+                noteTags = noteTagsMap,
+                requiredTag = activeTagFilter,
+                query = searchFilterQuery,
+            )
+            return SmartNoteParser.sortVaultEntries(
+                entries = filtered,
+                mode = sortMode,
+                pinnedIds = pinnedIds,
+                recentIds = recentNoteIds,
+                expiryDaysByNoteId = explicitExpiryDaysByNoteId,
+            )
         }
 }

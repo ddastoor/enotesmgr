@@ -32,12 +32,14 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Password
+import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.VpnKey
@@ -89,6 +91,7 @@ import com.ddastoor.enotesmgr.core.pwgen.GeneratedPassword
 import com.ddastoor.enotesmgr.core.pwgen.PasswordGenerator
 import com.ddastoor.enotesmgr.core.templates.NoteTemplate
 import com.ddastoor.enotesmgr.core.templates.NoteTemplates
+import com.ddastoor.enotesmgr.data.model.CustomTemplateEntry
 import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.viewmodel.RecoveryCodesFlowState
@@ -114,6 +117,7 @@ fun RecoveryCodesScreen(
     val isBusy = uiState.busyMessage != null
     val isMandatory = flow?.mandatory == true
     var showRegenerateConfirm by remember { mutableStateOf(false) }
+    var showPrintDialog by remember { mutableStateOf(false) }
 
     // Prevent system back gesture from bypassing mandatory recovery-code confirmation.
     BackHandler(enabled = isMandatory) { /* Mandatory confirmation required. */ }
@@ -134,6 +138,17 @@ fun RecoveryCodesScreen(
                                 contentDescription = "Back",
                             )
                         }
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = { showPrintDialog = true },
+                        enabled = !isBusy,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Print,
+                            contentDescription = "Print Emergency Recovery Sheet",
+                        )
                     }
                 },
             )
@@ -175,6 +190,20 @@ fun RecoveryCodesScreen(
                 )
             }
         }
+    }
+
+    if (showPrintDialog) {
+        PrintEmergencySheetDialog(
+            accountEmail = uiState.userEmail,
+            recoveryCodes = flow?.codes.orEmpty(),
+            onPrint = { hint, includeCodes ->
+                viewModel.requestPrintEmergencyRecoverySheet(
+                    masterHint = hint,
+                    recoveryCodes = if (includeCodes) flow?.codes.orEmpty() else emptyList(),
+                )
+            },
+            onDismiss = { showPrintDialog = false },
+        )
     }
 
     if (showRegenerateConfirm) {
@@ -886,6 +915,8 @@ private fun GeneratorSwitchRow(
 fun TemplatePickerDialog(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
+    customTemplates: List<CustomTemplateEntry> = emptyList(),
+    onDeleteCustomTemplate: ((String) -> Unit)? = null,
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -915,8 +946,40 @@ fun TemplatePickerDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                Spacer(modifier = Modifier.height(2.dp))
+                if (customTemplates.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Your Custom Templates (${customTemplates.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    customTemplates.forEach { custom ->
+                        TemplateOptionCard(
+                            template = NoteTemplate(
+                                id = custom.id,
+                                name = custom.name,
+                                description = "Saved custom template",
+                                html = custom.html,
+                                isCustom = true,
+                            ),
+                            icon = Icons.Rounded.Checklist,
+                            onDelete = onDeleteCustomTemplate?.let { fn -> { fn(custom.id) } },
+                            onClick = {
+                                onSelect(custom.html)
+                                onDismiss()
+                            },
+                        )
+                    }
+                }
 
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Built-in Templates",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold,
+                )
                 NoteTemplates.ALL.forEach { template ->
                     TemplateOptionCard(
                         template = template,
@@ -926,6 +989,26 @@ fun TemplatePickerDialog(
                             onDismiss()
                         },
                     )
+                }
+
+                if (NoteTemplates.EXTENDED_PRESETS.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "More Presets",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    NoteTemplates.EXTENDED_PRESETS.forEach { template ->
+                        TemplateOptionCard(
+                            template = template,
+                            icon = templateIcon(template.id),
+                            onClick = {
+                                onSelect(template.html)
+                                onDismiss()
+                            },
+                        )
+                    }
                 }
 
                 Row(
@@ -945,6 +1028,7 @@ fun TemplatePickerDialog(
 private fun TemplateOptionCard(
     template: NoteTemplate,
     icon: ImageVector,
+    onDelete: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     OutlinedCard(
@@ -991,6 +1075,15 @@ private fun TemplateOptionCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            if (onDelete != null) {
+                IconButton(onClick = onDelete) {
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = "Delete custom template",
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
         }
     }

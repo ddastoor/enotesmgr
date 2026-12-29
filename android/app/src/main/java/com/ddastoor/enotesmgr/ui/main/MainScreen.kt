@@ -2,8 +2,9 @@ package com.ddastoor.enotesmgr.ui.main
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
-import android.media.MediaPlayer
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,61 +48,89 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.Label
+import androidx.compose.material.icons.automirrored.rounded.ListAlt
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CalendarToday
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.FileCopy
 import androidx.compose.material.icons.rounded.FormatBold
 import androidx.compose.material.icons.rounded.FormatItalic
 import androidx.compose.material.icons.rounded.FormatUnderlined
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Password
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhonelinkErase
+import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Place
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PostAdd
+import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -128,6 +158,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -136,10 +167,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -151,6 +182,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -176,8 +213,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
+import com.ddastoor.enotesmgr.core.diff.DiffLineType
 import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.export.NoteExport
+import com.ddastoor.enotesmgr.core.media.VoiceMemoPlayer
+import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
+import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
 import com.ddastoor.enotesmgr.core.richtext.EmbeddedMediaItem
 import com.ddastoor.enotesmgr.core.richtext.EmbeddedMediaKind
 import com.ddastoor.enotesmgr.core.richtext.FindMatch
@@ -187,6 +228,15 @@ import com.ddastoor.enotesmgr.core.richtext.NoteBlock
 import com.ddastoor.enotesmgr.core.richtext.QuickCopyLine
 import com.ddastoor.enotesmgr.core.richtext.StyledSegment
 import com.ddastoor.enotesmgr.core.richtext.TextEditResult
+import com.ddastoor.enotesmgr.core.smart.LineActionType
+import com.ddastoor.enotesmgr.core.smart.NoteHeading
+import com.ddastoor.enotesmgr.core.smart.NoteSortMode
+import com.ddastoor.enotesmgr.core.smart.QuickCopyField
+import com.ddastoor.enotesmgr.core.smart.ReadOnlyTokenType
+import com.ddastoor.enotesmgr.core.smart.RelayRole
+import com.ddastoor.enotesmgr.core.smart.SmartFieldType
+import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
+import com.ddastoor.enotesmgr.core.smart.TotpSpec
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
 import com.ddastoor.enotesmgr.data.model.DriveFileEntry
 import com.ddastoor.enotesmgr.ui.components.IncognitoKeyboardHost
@@ -194,16 +244,23 @@ import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
 import com.ddastoor.enotesmgr.ui.search.SearchDialog
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
+import com.ddastoor.enotesmgr.ui.tools.DeadDropDialog
+import com.ddastoor.enotesmgr.ui.tools.ExpiryRadarDialog
 import com.ddastoor.enotesmgr.ui.tools.PasswordGeneratorDialog
+import com.ddastoor.enotesmgr.ui.tools.PrintEmergencySheetDialog
+import com.ddastoor.enotesmgr.ui.tools.SecurityAuditDialog
 import com.ddastoor.enotesmgr.ui.tools.TemplatePickerDialog
+import com.ddastoor.enotesmgr.ui.tools.TrashDialog
+import com.ddastoor.enotesmgr.ui.viewer.IdCardViewerDialog
+import com.ddastoor.enotesmgr.ui.viewer.PdfViewerContent
+import com.ddastoor.enotesmgr.ui.viewer.PdfViewerSheet
+import com.ddastoor.enotesmgr.viewmodel.BacklinksState
 import com.ddastoor.enotesmgr.viewmodel.NoteViewMode
 import com.ddastoor.enotesmgr.viewmodel.OpenNoteState
 import com.ddastoor.enotesmgr.viewmodel.RevisionsDialogState
 import com.ddastoor.enotesmgr.viewmodel.UnsavedChoice
 import com.ddastoor.enotesmgr.viewmodel.VaultUiState
 import com.ddastoor.enotesmgr.viewmodel.VaultViewModel
-import java.io.File
-import java.io.RandomAccessFile
 import java.text.DateFormat
 import java.time.LocalDate
 import java.util.Date
@@ -218,14 +275,74 @@ private data class LocalGuardedPrompt(
     val action: () -> Unit,
 )
 
+private data class PendingSplitSelection(
+    val sourceText: String,
+    val selectionStart: Int,
+    val selectionEnd: Int,
+    val embeds: List<EmbeddedMediaItem>,
+    val suggestedTitle: String,
+)
+
+private class MainScreenModalState {
+    var showSearchDialog by mutableStateOf(false)
+    var showNewNoteDialog by mutableStateOf(false)
+    var newNoteSensitive by mutableStateOf(false)
+    var showRenameDialog by mutableStateOf(false)
+    var showDeleteDialog by mutableStateOf(false)
+    var showInfoSheet by mutableStateOf(false)
+    var showPasswordGenerator by mutableStateOf(false)
+    var showTemplatePicker by mutableStateOf(false)
+    var showWipeDataDialog by mutableStateOf(false)
+    var showForgetDeviceDialog by mutableStateOf(false)
+    var showRecoveryConfirmDialog by mutableStateOf(false)
+    var fullscreenZoomDataUrl by mutableStateOf<String?>(null)
+
+    // Wave 2 modals & sheets (strictly volatile RAM-only — ZERO rememberSaveable)
+    var showTocSheet by mutableStateOf(false)
+    var tocJumpEvent by mutableStateOf<Pair<Int, NoteHeading>?>(null)
+    var tocJumpNonce by mutableIntStateOf(0)
+    var showRotatePasswordDialog by mutableStateOf(false)
+    var pendingSplitSelection by mutableStateOf<PendingSplitSelection?>(null)
+    var showSaveTemplateDialog by mutableStateOf(false)
+    var showVoiceRecorderDialog by mutableStateOf(false)
+    var showWifiQrDialog by mutableStateOf(false)
+    var showExpiryEditorDialog by mutableStateOf(false)
+    var showDeadDropDialog by mutableStateOf(false)
+    var showPrintEmergencyDialog by mutableStateOf(false)
+    var showBulkTagDialog by mutableStateOf(false)
+    var showScanChooserDialog by mutableStateOf(false)
+    var activePdfSheet by mutableStateOf<Pair<String, String>?>(null)
+    var showIdCardViewer by mutableStateOf(false)
+
+    // Local unsaved-changes guard & pending editor insertion
+    var localGuardedPrompt by mutableStateOf<LocalGuardedPrompt?>(null)
+    var pendingPostSaveAction by mutableStateOf<(() -> Unit)?>(null)
+    var pendingEditorInsertion by mutableStateOf<Pair<Int, String>?>(null)
+    var editorInsertionNonce by mutableIntStateOf(0)
+
+    fun hasAnyLocalModalOpen(): Boolean =
+        showSearchDialog || showNewNoteDialog || showRenameDialog || showDeleteDialog ||
+            showInfoSheet || showPasswordGenerator || showTemplatePicker || showWipeDataDialog ||
+            showForgetDeviceDialog || showRecoveryConfirmDialog || showTocSheet ||
+            showRotatePasswordDialog || pendingSplitSelection != null || showSaveTemplateDialog ||
+            showVoiceRecorderDialog || showWifiQrDialog || showExpiryEditorDialog ||
+            showDeadDropDialog || showPrintEmergencyDialog || showBulkTagDialog ||
+            showScanChooserDialog || activePdfSheet != null || showIdCardViewer
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
     uiState: VaultUiState,
     viewModel: VaultViewModel,
+    isPrivacyCurtainActive: Boolean = false,
     onPickUploadFile: (sensitive: Boolean) -> Unit,
     onPickInlineImage: () -> Unit,
+    onScanDocumentCamera: () -> Unit = {},
+    onScanDocumentGallery: () -> Unit = {},
     onPickInlineAudio: () -> Unit,
+    onRequestAudioPermission: (onGranted: () -> Unit) -> Unit = { it() },
+    onPickAttachPdf: () -> Unit = {},
     onSaveExportedNote: (ExportedNote) -> Unit,
     onOpenDecryptSensitive: () -> Unit,
     onConnectSync: () -> Unit,
@@ -235,65 +352,53 @@ fun MainScreen(
     val context = LocalContext.current
     val extended = LocalENotesExtendedColors.current
 
-    // Modal & dialog flags
-    var showSearchDialog by rememberSaveable { mutableStateOf(false) }
-    var showNewNoteDialog by rememberSaveable { mutableStateOf(false) }
-    var newNoteSensitive by rememberSaveable { mutableStateOf(false) }
-    var showRenameDialog by rememberSaveable { mutableStateOf(false) }
-    var showDeleteDialog by rememberSaveable { mutableStateOf(false) }
-    var showInfoSheet by rememberSaveable { mutableStateOf(false) }
-    var showPasswordGenerator by rememberSaveable { mutableStateOf(false) }
-    var showTemplatePicker by rememberSaveable { mutableStateOf(false) }
-    var showWipeDataDialog by rememberSaveable { mutableStateOf(false) }
-    var showForgetDeviceDialog by rememberSaveable { mutableStateOf(false) }
-    var showRecoveryConfirmDialog by rememberSaveable { mutableStateOf(false) }
-    var fullscreenZoomDataUrl by remember { mutableStateOf<String?>(null) }
-
-    // Local unsaved-changes guard for actions leaving Main or replacing the current note
-    var localGuardedPrompt by remember { mutableStateOf<LocalGuardedPrompt?>(null) }
-    var pendingPostSaveAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-
-    // Pending cursor-targeted insertion from Password Generator or Template Picker
-    var pendingEditorInsertion by remember { mutableStateOf<Pair<Int, String>?>(null) }
-    var editorInsertionNonce by remember { mutableIntStateOf(0) }
+    // Volatile RAM-only modal & dialog state holder (ZERO rememberSaveable for vault UI states)
+    val modals = remember { MainScreenModalState() }
 
     val openNote = uiState.openNote
     val isOnlineMode = !uiState.isOffline
-    val hasNote = openNote != null
     val isRichText = openNote?.viewMode == NoteViewMode.RICH_TEXT
     val isEditing = openNote?.editMode == true
     val isMedia = openNote?.isMediaNote == true
 
     LaunchedEffect(openNote?.id, isEditing) {
         if (!isEditing) {
-            pendingEditorInsertion = null
+            modals.pendingEditorInsertion = null
         }
     }
 
     // Complete deferred local action once a requested Save finishes cleanly
-    LaunchedEffect(uiState.busyMessage, openNote?.isDirty, pendingPostSaveAction) {
-        val pending = pendingPostSaveAction ?: return@LaunchedEffect
+    LaunchedEffect(uiState.busyMessage, openNote?.isDirty, modals.pendingPostSaveAction) {
+        val pending = modals.pendingPostSaveAction ?: return@LaunchedEffect
         if (uiState.busyMessage == null && (openNote == null || !openNote.isDirty)) {
-            pendingPostSaveAction = null
+            modals.pendingPostSaveAction = null
             pending()
         }
     }
 
-    fun guardUnsaved(
-        message: String,
-        action: () -> Unit,
-    ) {
+    val guardUnsaved: (String, () -> Unit) -> Unit = { message, action ->
         if (viewModel.hasUnsavedChanges()) {
-            localGuardedPrompt = LocalGuardedPrompt(message = message, action = action)
+            modals.localGuardedPrompt = LocalGuardedPrompt(message = message, action = action)
         } else {
             action()
         }
     }
 
-    fun exportCurrentNote() {
-        val exported = viewModel.buildCurrentNoteExport() ?: return
-        onSaveExportedNote(exported)
-        viewModel.consumeExportedNote()
+    val exportCurrentNote: () -> Unit = {
+        val exported = viewModel.buildCurrentNoteExport()
+        if (exported != null) {
+            onSaveExportedNote(exported)
+            viewModel.consumeExportedNote()
+        }
+    }
+
+    val openSafeExternalUri: (String) -> Unit = { rawUri ->
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUri)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
     }
 
     // Intercept system Back gesture while editing with unsaved changes
@@ -301,236 +406,76 @@ fun MainScreen(
         viewModel.toggleEditMode()
     }
 
-    val sortedEntries = remember(uiState.entries, uiState.pinnedIds) {
-        val pins = uiState.pinnedIds
-        uiState.entries.sortedWith(
-            compareByDescending<DriveFileEntry> { it.id in pins }
-                .thenBy { it.name.lowercase() },
-        )
-    }
+    val sortedEntries = uiState.sortedEntries
+    val anyModalOpen = modals.hasAnyLocalModalOpen() ||
+        uiState.characterGrid != null || uiState.trashState.isOpen ||
+        uiState.expiryRadarState.isOpen || uiState.securityAuditState.isOpen ||
+        uiState.scratchpadState.isOpen || uiState.revisionsState != null
 
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            ModalDrawerSheet(
-                modifier = Modifier.width(304.dp),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(vertical = 12.dp),
-                ) {
-                    // Drawer header
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 12.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "eNotesMgr",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                Text(
-                                    text = uiState.fullName.ifBlank { uiState.username }.ifBlank { "Vault" },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = extended.nameAccent,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        if (uiState.userEmail.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = uiState.userEmail,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (uiState.isOffline) {
-                                extended.sensitiveContainer
-                            } else {
-                                MaterialTheme.colorScheme.secondaryContainer
-                            },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    imageVector = if (uiState.isOffline) Icons.Rounded.CloudOff else Icons.Rounded.CloudDone,
-                                    contentDescription = null,
-                                    tint = if (uiState.isOffline) extended.onSensitiveContainer else MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (uiState.isOffline) "Offline Read-Only" else "Connected to Drive",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (uiState.isOffline) extended.onSensitiveContainer else MaterialTheme.colorScheme.onSecondaryContainer,
-                                )
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-
-                    // Tools & Vault Actions
-                    NavigationDrawerItem(
-                        label = {
-                            Column {
-                                Text("Recovery Codes")
-                                if (uiState.isOffline) {
-                                    Text(
-                                        text = "Online only",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        },
-                        selected = false,
-                        onClick = {
-                            if (!uiState.isOffline) {
-                                scope.launch { drawerState.close() }
-                                guardUnsaved("You have unsaved changes. Save before generating recovery codes?") {
-                                    showRecoveryConfirmDialog = true
-                                }
-                            }
-                        },
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Key,
-                                contentDescription = null,
-                                tint = if (uiState.isOffline) {
-                                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                            )
-                        },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("Password Generator") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            showPasswordGenerator = true
-                        },
-                        icon = { Icon(Icons.Rounded.Password, contentDescription = null) },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("Decrypt .sensitive File") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onOpenDecryptSensitive()
-                        },
-                        icon = { Icon(Icons.Rounded.LockOpen, contentDescription = null) },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-
-                    if (uiState.trustedDevice || uiState.hasTrustedDeviceMeta) {
-                        NavigationDrawerItem(
-                            label = { Text("Forget this device") },
-                            selected = false,
-                            onClick = {
-                                scope.launch { drawerState.close() }
-                                guardUnsaved("You have unsaved changes. Save before forgetting this device?") {
-                                    showForgetDeviceDialog = true
-                                }
-                            },
-                            icon = { Icon(Icons.Rounded.PhonelinkErase, contentDescription = null) },
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                        )
-                    }
-
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-
-                    // Danger Zone
-                    Text(
-                        text = "DANGER ZONE",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
-                    )
-
-                    NavigationDrawerItem(
-                        label = {
-                            Column {
-                                Text(
-                                    text = "Wipe all App Data",
-                                    color = if (uiState.isOffline) {
-                                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                                    } else {
-                                        MaterialTheme.colorScheme.error
-                                    },
-                                )
-                                if (uiState.isOffline) {
-                                    Text(
-                                        text = "Online only",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        },
-                        selected = false,
-                        onClick = {
-                            if (!uiState.isOffline) {
-                                scope.launch { drawerState.close() }
-                                guardUnsaved("You have unsaved changes. Save before wiping app data?") {
-                                    showWipeDataDialog = true
-                                }
-                            }
-                        },
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteForever,
-                                contentDescription = null,
-                                tint = if (uiState.isOffline) {
-                                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                                } else {
-                                    MaterialTheme.colorScheme.error
-                                },
-                            )
-                        },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-                }
-            }
+            MainScreenDrawerContent(
+                uiState = uiState,
+                viewModel = viewModel,
+                modals = modals,
+                onCloseDrawer = { scope.launch { drawerState.close() } },
+                onGuardUnsaved = guardUnsaved,
+                onOpenDecryptSensitive = onOpenDecryptSensitive,
+            )
         },
     ) {
         Scaffold(
+            modifier = Modifier.onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (event.isCtrlPressed) {
+                    when (event.key) {
+                        Key.K -> {
+                            modals.showSearchDialog = true
+                            true
+                        }
+                        Key.N -> {
+                            if (isOnlineMode && !anyModalOpen) {
+                                guardUnsaved("You have unsaved changes. Save before creating a new note?") {
+                                    modals.newNoteSensitive = false
+                                    modals.showNewNoteDialog = true
+                                }
+                                true
+                            } else false
+                        }
+                        Key.S -> {
+                            if (isEditing && isOnlineMode) {
+                                viewModel.saveCurrentNote()
+                                true
+                            } else false
+                        }
+                        Key.L -> {
+                            guardUnsaved("You have unsaved changes. Save before locking?") {
+                                viewModel.lockNow()
+                            }
+                            true
+                        }
+                        else -> false
+                    }
+                } else if (!isEditing && !anyModalOpen && openNote != null && isRichText) {
+                    // Single-key Read-Only / Quick-Copy shortcuts (#28)
+                    when (event.key) {
+                        Key.C -> viewModel.copyPrimarySecret()
+                        Key.One -> viewModel.copyQuickCopySlot(1)
+                        Key.Two -> viewModel.copyQuickCopySlot(2)
+                        Key.Three -> viewModel.copyQuickCopySlot(3)
+                        Key.Four -> viewModel.copyQuickCopySlot(4)
+                        Key.Five -> viewModel.copyQuickCopySlot(5)
+                        Key.Six -> viewModel.copyQuickCopySlot(6)
+                        Key.Seven -> viewModel.copyQuickCopySlot(7)
+                        Key.Eight -> viewModel.copyQuickCopySlot(8)
+                        Key.Nine -> viewModel.copyQuickCopySlot(9)
+                        else -> false
+                    }
+                } else {
+                    false
+                }
+            },
             topBar = {
                 TopAppBar(
                     colors = TopAppBarDefaults.topAppBarColors(
@@ -563,6 +508,31 @@ fun MainScreen(
                         }
                     },
                     actions = {
+                        IconButton(onClick = { viewModel.toggleShoulderSurfingMode() }) {
+                            Icon(
+                                imageVector = if (uiState.shoulderSurfingMode) {
+                                    Icons.Rounded.VisibilityOff
+                                } else {
+                                    Icons.Rounded.Visibility
+                                },
+                                contentDescription = if (uiState.shoulderSurfingMode) {
+                                    "Shoulder-Surfing Mode ON"
+                                } else {
+                                    "Enable Shoulder-Surfing Mode"
+                                },
+                                tint = if (uiState.shoulderSurfingMode) {
+                                    extended.sensitive
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                        IconButton(onClick = { viewModel.openScratchpad() }) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.StickyNote2,
+                                contentDescription = "Quick Scratchpad",
+                            )
+                        }
                         IconButton(onClick = { viewModel.navigateToSettings() }) {
                             Icon(Icons.Rounded.Settings, contentDescription = "Settings")
                         }
@@ -579,154 +549,308 @@ fun MainScreen(
                 )
             },
         ) { innerPadding ->
-            Column(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                // Offline / Sync Banner
-                if (uiState.isOffline) {
-                    OfflineSyncBanner(
-                        isOnline = uiState.isOnline,
-                        isSyncing = uiState.isSyncing,
-                        lastSyncAt = uiState.lastSyncAt,
-                        onConnectSync = onConnectSync,
-                    )
-                } else if (uiState.isSyncing && uiState.syncProgress != null) {
-                    val prog = uiState.syncProgress
-                    val fraction = if (prog.total > 0) prog.done.toFloat() / prog.total.toFloat() else 0f
-                    LinearProgressIndicator(
-                        progress = { fraction.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+                val isTabletSplit = maxWidth >= 840.dp
 
-                // Note Selector + Search + Refresh + Note Action Toolbar
-                NoteToolbarSection(
-                    uiState = uiState,
-                    sortedEntries = sortedEntries,
-                    openNote = openNote,
-                    isOnlineMode = isOnlineMode,
-                    isRichText = isRichText,
-                    isEditing = isEditing,
-                    isMedia = isMedia,
-                    onSelectEntry = { viewModel.selectNote(it) },
-                    onOpenSearch = { showSearchDialog = true },
-                    onRefresh = { viewModel.refreshCurrentNote() },
-                    onNewNote = { sensitive ->
-                        guardUnsaved("You have unsaved changes. Save before creating a new note?") {
-                            newNoteSensitive = sensitive
-                            showNewNoteDialog = true
-                        }
-                    },
-                    onUploadFile = { sensitive ->
-                        guardUnsaved("You have unsaved changes. Save before uploading a file?") {
-                            onPickUploadFile(sensitive)
-                        }
-                    },
-                    onExport = { exportCurrentNote() },
-                    onSave = { viewModel.saveCurrentNote() },
-                    onRename = { showRenameDialog = true },
-                    onDelete = { showDeleteDialog = true },
-                )
-
-                // Clean Read-Only Bar (rich-text note open)
-                if (openNote != null && isRichText) {
-                    ReadOnlyActionBar(
-                        openNote = openNote,
-                        isOffline = uiState.isOffline,
-                        onToggleEdit = { viewModel.toggleEditMode() },
-                        onToggleFind = {
-                            if (openNote.findOpen) viewModel.closeInNoteFind() else viewModel.openInNoteFind()
-                        },
-                        onToggleQuickCopy = { viewModel.toggleQuickCopyMode() },
-                        onOpenInfo = { showInfoSheet = true },
-                    )
-
-                    // Collapsible In-Note Find Bar
-                    AnimatedVisibility(visible = openNote.findOpen) {
-                        InNoteFindBar(
-                            query = openNote.findQuery,
-                            matchCount = openNote.findMatches.size,
-                            activeIndex = openNote.activeFindIndex,
-                            onQueryChange = { viewModel.updateFindQuery(it) },
-                            onPrev = { viewModel.prevFindMatch() },
-                            onNext = { viewModel.nextFindMatch() },
-                            onClose = { viewModel.closeInNoteFind() },
+                Row(modifier = Modifier.fillMaxSize()) {
+                    // Tablet / Foldable / Chromebook Split-View Sidebar (>= 840dp)
+                    if (isTabletSplit) {
+                        TabletNotesSidebar(
+                            uiState = uiState,
+                            onSelectEntry = { entry -> viewModel.selectNote(entry) },
+                            onQueryChange = { q -> viewModel.setSearchFilterQuery(q) },
+                            onSelectTag = { tag -> viewModel.setActiveTagFilter(tag) },
+                            onChangeSortMode = { mode -> viewModel.setSortMode(mode) },
+                            onToggleBulkMode = { viewModel.toggleBulkMode() },
+                            onToggleBulkSelection = { id -> viewModel.toggleBulkSelection(id) },
+                            onBulkPin = { pin -> viewModel.bulkPinSelected(pin) },
+                            onBulkRequestTag = { modals.showBulkTagDialog = true },
+                            onBulkTrash = { viewModel.bulkMoveSelectedToTrash() },
+                            onNewNote = {
+                                guardUnsaved("You have unsaved changes. Save before creating a new note?") {
+                                    modals.newNoteSensitive = false
+                                    modals.showNewNoteDialog = true
+                                }
+                            },
+                            onOpenRamSearch = { modals.showSearchDialog = true },
+                            modifier = Modifier
+                                .width(320.dp)
+                                .fillMaxHeight(),
                         )
+                        VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
-                }
 
-                // Main Workspace Body
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                ) {
-                    when {
-                        openNote == null -> {
-                            EmptyWorkspaceView(
-                                entryCount = uiState.entries.size,
-                                isOffline = uiState.isOffline,
-                                onOpenSearch = { showSearchDialog = true },
-                                onCreateNote = {
-                                    newNoteSensitive = false
-                                    showNewNoteDialog = true
-                                },
-                            )
-                        }
-
-                        openNote.viewMode == NoteViewMode.RICH_TEXT && openNote.quickCopyMode && !openNote.editMode -> {
-                            QuickCopyLinesView(
-                                blocks = openNote.blocks,
-                                onCopyValue = { value, label ->
-                                    viewModel.copySecret(text = value, label = label)
-                                },
-                                onCopyFullLine = { full ->
-                                    viewModel.copySecret(text = full, label = "Copied line")
-                                },
-                            )
-                        }
-
-                        openNote.viewMode == NoteViewMode.RICH_TEXT && !openNote.editMode -> {
-                            NativeRichTextReadOnlyView(
-                                openNote = openNote,
-                                fontScale = uiState.fontScale,
-                                onRevealSecret = { key -> viewModel.revealSecretTemporarily(key) },
-                                onCopySecret = { secret ->
-                                    viewModel.copySecret(text = secret, label = "Copied secret")
-                                },
-                                onZoomImage = { dataUrl -> fullscreenZoomDataUrl = dataUrl },
-                            )
-                        }
-
-                        openNote.viewMode == NoteViewMode.RICH_TEXT && openNote.editMode -> {
-                            RichTextEditorPane(
-                                openNote = openNote,
-                                fontScale = uiState.fontScale,
-                                pendingInsertion = pendingEditorInsertion,
-                                onConsumePendingInsertion = { pendingEditorInsertion = null },
-                                onUpdateBlocks = { blocks -> viewModel.updateBlocks(blocks) },
-                                onUndo = { viewModel.undo() },
-                                onRedo = { viewModel.redo() },
-                                onInsertImage = onPickInlineImage,
-                                onInsertAudio = onPickInlineAudio,
-                                onOpenTemplates = { showTemplatePicker = true },
-                                onOpenPasswordGen = { showPasswordGenerator = true },
-                                onReadClipboard = { readSanitizedClipboardText(context) },
-                                onZoomImage = { dataUrl -> fullscreenZoomDataUrl = dataUrl },
-                            )
-                        }
-
-                        else -> {
-                            UploadedMediaViewer(
-                                openNote = openNote,
-                                maxOfflineMb = LocalVaultRepository.resolveMaxOfflineFileMb(uiState.settings),
-                                onOpenInfo = { showInfoSheet = true },
-                                onExport = { exportCurrentNote() },
+                    // Primary Note Workspace Column
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    ) {
+                        // Offline / Sync Banner
+                        if (uiState.isOffline) {
+                            OfflineSyncBanner(
+                                isOnline = uiState.isOnline,
+                                isSyncing = uiState.isSyncing,
+                                lastSyncAt = uiState.lastSyncAt,
                                 onConnectSync = onConnectSync,
-                                onZoomImage = { dataUrl -> fullscreenZoomDataUrl = dataUrl },
                             )
+                        } else if (uiState.isSyncing && uiState.syncProgress != null) {
+                            val prog = uiState.syncProgress
+                            val fraction = if (prog.total > 0) prog.done.toFloat() / prog.total.toFloat() else 0f
+                            LinearProgressIndicator(
+                                progress = { fraction.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        // Note Selector + Search + Refresh + Note Action Toolbar
+                        NoteToolbarSection(
+                            uiState = uiState,
+                            sortedEntries = sortedEntries,
+                            openNote = openNote,
+                            isOnlineMode = isOnlineMode,
+                            isRichText = isRichText,
+                            isEditing = isEditing,
+                            isMedia = isMedia,
+                            onSelectEntry = { viewModel.selectNote(it) },
+                            onOpenSearch = { modals.showSearchDialog = true },
+                            onRefresh = { viewModel.refreshCurrentNote() },
+                            onNewNote = { sensitive ->
+                                guardUnsaved("You have unsaved changes. Save before creating a new note?") {
+                                    modals.newNoteSensitive = sensitive
+                                    modals.showNewNoteDialog = true
+                                }
+                            },
+                            onUploadFile = { sensitive ->
+                                guardUnsaved("You have unsaved changes. Save before uploading a file?") {
+                                    onPickUploadFile(sensitive)
+                                }
+                            },
+                            onExport = { exportCurrentNote() },
+                            onSave = { viewModel.saveCurrentNote() },
+                            onRename = { modals.showRenameDialog = true },
+                            onDelete = { modals.showDeleteDialog = true },
+                        )
+
+                        // Encrypted Draft Recovery Banner (#23 — normal notes ONLY)
+                        val recoverableDraft = openNote?.recoverableDraft
+                        if (openNote != null && recoverableDraft != null && !openNote.isSensitive) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = "Unsaved encrypted draft found from ${formatTimestamp(recoverableDraft.savedAtMs)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { viewModel.discardPendingDraft() }) {
+                                        Text("Discard")
+                                    }
+                                    FilledTonalButton(
+                                        onClick = { viewModel.recoverPendingDraft() },
+                                        enabled = isOnlineMode,
+                                    ) {
+                                        Text("Recover")
+                                    }
+                                }
+                            }
+                        }
+
+                        // Invalid Luhn Card Warning Banner
+                        if (openNote != null && isRichText && openNote.invalidLuhnCards.isNotEmpty()) {
+                            Surface(
+                                color = extended.sensitiveContainer,
+                                contentColor = extended.onSensitiveContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WarningAmber,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "Possible typo in ${openNote.invalidLuhnCards.size} card number(s) (Luhn checksum failed).",
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                        }
+
+                        // Clean Read-Only / Smart Action Bar (rich-text note open)
+                        if (openNote != null && isRichText) {
+                            ReadOnlyActionBar(
+                                openNote = openNote,
+                                isOffline = uiState.isOffline,
+                                onToggleEdit = { viewModel.toggleEditMode() },
+                                onToggleFind = {
+                                    if (openNote.findOpen) viewModel.closeInNoteFind() else viewModel.openInNoteFind()
+                                },
+                                onToggleQuickCopy = { viewModel.toggleQuickCopyMode() },
+                                onOpenToc = { modals.showTocSheet = true },
+                                onOpenIdViewer = { modals.showIdCardViewer = true },
+                                onOpenWifiQr = { modals.showWifiQrDialog = true },
+                                onOpenRotatePassword = { modals.showRotatePasswordDialog = true },
+                                onOpenInfo = { modals.showInfoSheet = true },
+                            )
+
+                            // Collapsible In-Note Find Bar
+                            AnimatedVisibility(visible = openNote.findOpen) {
+                                InNoteFindBar(
+                                    query = openNote.findQuery,
+                                    matchCount = openNote.findMatches.size,
+                                    activeIndex = openNote.activeFindIndex,
+                                    onQueryChange = { viewModel.updateFindQuery(it) },
+                                    onPrev = { viewModel.prevFindMatch() },
+                                    onNext = { viewModel.nextFindMatch() },
+                                    onClose = { viewModel.closeInNoteFind() },
+                                )
+                            }
+                        }
+
+                        // Main Workspace Body
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        ) {
+                            when {
+                                openNote == null -> {
+                                    EmptyWorkspaceView(
+                                        entryCount = uiState.entries.size,
+                                        isOffline = uiState.isOffline,
+                                        onOpenSearch = { modals.showSearchDialog = true },
+                                        onCreateNote = {
+                                            modals.newNoteSensitive = false
+                                            modals.showNewNoteDialog = true
+                                        },
+                                    )
+                                }
+
+                                openNote.viewMode == NoteViewMode.RICH_TEXT && openNote.quickCopyMode && !openNote.editMode -> {
+                                    QuickCopyLinesView(
+                                        openNote = openNote,
+                                        shoulderSurfingMode = uiState.shoulderSurfingMode,
+                                        onCopyValue = { value, label ->
+                                            viewModel.copySecret(text = value, label = label)
+                                        },
+                                        onCopyFullLine = { full ->
+                                            viewModel.copySecret(text = full, label = "Copied line")
+                                        },
+                                        onCopyRelayStep = { idx -> viewModel.copyLoginRelayStep(idx) },
+                                        onOpenCharGrid = { lbl, secret -> viewModel.openCharacterGrid(lbl, secret) },
+                                        onOpenExternalUri = { uri -> openSafeExternalUri(uri) },
+                                        onOpenWifiQr = { modals.showWifiQrDialog = true },
+                                    )
+                                }
+
+                                openNote.viewMode == NoteViewMode.RICH_TEXT && !openNote.editMode -> {
+                                    NativeRichTextReadOnlyView(
+                                        openNote = openNote,
+                                        fontScale = uiState.fontScale,
+                                        shoulderSurfingMode = uiState.shoulderSurfingMode,
+                                        isPrivacyCurtainActive = isPrivacyCurtainActive,
+                                        backlinksState = uiState.backlinksState,
+                                        tocJumpEvent = modals.tocJumpEvent,
+                                        onRevealSecret = { key -> viewModel.revealSecretTemporarily(key) },
+                                        onCopySecret = { secret ->
+                                            viewModel.copySecret(text = secret, label = "Copied secret")
+                                        },
+                                        onOpenCharGrid = { lbl, secret -> viewModel.openCharacterGrid(lbl, secret) },
+                                        onJumpWikiLink = { target -> viewModel.jumpToWikiLink(target) },
+                                        onClickInlineTag = { tag ->
+                                            viewModel.setActiveTagFilter(tag)
+                                            modals.showSearchDialog = true
+                                        },
+                                        onOpenExternalUri = { uri -> openSafeExternalUri(uri) },
+                                        onLoadBacklinks = { viewModel.loadBacklinksForCurrentNote() },
+                                        onOpenBacklinkEntry = { id ->
+                                            uiState.entries.firstOrNull { it.id == id }?.let { viewModel.selectNote(it) }
+                                        },
+                                        onOpenEmbeddedPdf = { pdf -> modals.activePdfSheet = pdf.label to pdf.dataUri },
+                                        onOpenIdCardViewer = { modals.showIdCardViewer = true },
+                                        onZoomImage = { dataUrl -> modals.fullscreenZoomDataUrl = dataUrl },
+                                    )
+                                }
+
+                                openNote.viewMode == NoteViewMode.RICH_TEXT && openNote.editMode -> {
+                                    RichTextEditorPane(
+                                        openNote = openNote,
+                                        fontScale = uiState.fontScale,
+                                        isPrivacyCurtainActive = isPrivacyCurtainActive,
+                                        pendingInsertion = modals.pendingEditorInsertion,
+                                        onConsumePendingInsertion = { modals.pendingEditorInsertion = null },
+                                        onUpdateBlocks = { blocks -> viewModel.updateBlocks(blocks) },
+                                        onUndo = { viewModel.undo() },
+                                        onRedo = { viewModel.redo() },
+                                        onInsertImage = onPickInlineImage,
+                                        onScanDocument = { modals.showScanChooserDialog = true },
+                                        onRecordVoiceMemo = {
+                                            onRequestAudioPermission { modals.showVoiceRecorderDialog = true }
+                                        },
+                                        onAttachPdf = onPickAttachPdf,
+                                        onInsertAudio = onPickInlineAudio,
+                                        onOpenTemplates = { modals.showTemplatePicker = true },
+                                        onOpenPasswordGen = { modals.showPasswordGenerator = true },
+                                        onOpenRotatePassword = { modals.showRotatePasswordDialog = true },
+                                        onRequestSplitSelection = { text, start, end, embeds ->
+                                            val preview = SmartNoteParser.splitNoteSelection(
+                                                sourceText = text,
+                                                selectionStart = start,
+                                                selectionEnd = end,
+                                                sourceTitle = openNote.name,
+                                                existingNames = uiState.entries.map { it.name },
+                                                embeds = embeds,
+                                            )
+                                            if (preview != null) {
+                                                modals.pendingSplitSelection = PendingSplitSelection(
+                                                    sourceText = text,
+                                                    selectionStart = start,
+                                                    selectionEnd = end,
+                                                    embeds = embeds,
+                                                    suggestedTitle = preview.suggestedTitle,
+                                                )
+                                            }
+                                        },
+                                        onOpenEmbeddedPdf = { pdf -> modals.activePdfSheet = pdf.label to pdf.dataUri },
+                                        onOpenIdCardViewer = { modals.showIdCardViewer = true },
+                                        onReadClipboard = { readSanitizedClipboardText(context) },
+                                        onZoomImage = { dataUrl -> modals.fullscreenZoomDataUrl = dataUrl },
+                                    )
+                                }
+
+                                else -> {
+                                    UploadedMediaViewer(
+                                        openNote = openNote,
+                                        maxOfflineMb = LocalVaultRepository.resolveMaxOfflineFileMb(uiState.settings),
+                                        isPrivacyCurtainActive = isPrivacyCurtainActive,
+                                        onOpenInfo = { modals.showInfoSheet = true },
+                                        onExport = { exportCurrentNote() },
+                                        onConnectSync = onConnectSync,
+                                        onOpenFullscreenPdf = { title, dataUri -> modals.activePdfSheet = title to dataUri },
+                                        onZoomImage = { dataUrl -> modals.fullscreenZoomDataUrl = dataUrl },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -734,26 +858,372 @@ fun MainScreen(
         }
     }
 
-    // ---- Modals & Dialogs ---------------------------------------------------
+    MainScreenModals(
+        uiState = uiState,
+        viewModel = viewModel,
+        modals = modals,
+        openNote = openNote,
+        isOnlineMode = isOnlineMode,
+        isRichText = isRichText,
+        isEditing = isEditing,
+        isPrivacyCurtainActive = isPrivacyCurtainActive,
+        onExportCurrentNote = exportCurrentNote,
+        onScanDocumentCamera = onScanDocumentCamera,
+        onScanDocumentGallery = onScanDocumentGallery,
+    )
+}
 
-    if (showSearchDialog) {
+@Composable
+private fun MainScreenDrawerContent(
+    uiState: VaultUiState,
+    viewModel: VaultViewModel,
+    modals: MainScreenModalState,
+    onCloseDrawer: () -> Unit,
+    onGuardUnsaved: (String, () -> Unit) -> Unit,
+    onOpenDecryptSensitive: () -> Unit,
+) {
+    val extended = LocalENotesExtendedColors.current
+    ModalDrawerSheet(
+        modifier = Modifier.width(304.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 12.dp),
+        ) {
+            // Drawer header
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "eNotesMgr",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = uiState.fullName.ifBlank { uiState.username }.ifBlank { "Vault" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extended.nameAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (uiState.userEmail.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = uiState.userEmail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (uiState.isOffline) {
+                        extended.sensitiveContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = if (uiState.isOffline) Icons.Rounded.CloudOff else Icons.Rounded.CloudDone,
+                            contentDescription = null,
+                            tint = if (uiState.isOffline) extended.onSensitiveContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (uiState.isOffline) "Offline Read-Only" else "Connected to Drive",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (uiState.isOffline) extended.onSensitiveContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+            // Wave 2 Vault Intelligence & Productivity Tools
+            NavigationDrawerItem(
+                label = { Text("Quick Scratchpad") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.openScratchpad()
+                },
+                icon = { Icon(Icons.AutoMirrored.Rounded.StickyNote2, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Expiry Radar") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.openExpiryRadar()
+                },
+                icon = { Icon(Icons.Rounded.CalendarMonth, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Security & Breach Audit") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.openSecurityAudit()
+                },
+                icon = { Icon(Icons.Rounded.Security, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = {
+                    Column {
+                        Text("Encrypted Trash")
+                        if (uiState.isOffline) {
+                            Text(
+                                text = "Online only",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                badge = if (uiState.trashedCount > 0) {
+                    { Badge { Text(uiState.trashedCount.toString()) } }
+                } else null,
+                selected = false,
+                onClick = {
+                    if (!uiState.isOffline) {
+                        onCloseDrawer()
+                        viewModel.openTrashDialog()
+                    }
+                },
+                icon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Create Encrypted Dead Drop") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    modals.showDeadDropDialog = true
+                },
+                icon = { Icon(Icons.Rounded.Share, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Print Emergency Sheet") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    modals.showPrintEmergencyDialog = true
+                },
+                icon = { Icon(Icons.Rounded.Print, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+            // Core Tools & Vault Actions
+            NavigationDrawerItem(
+                label = {
+                    Column {
+                        Text("Recovery Codes")
+                        if (uiState.isOffline) {
+                            Text(
+                                text = "Online only",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                selected = false,
+                onClick = {
+                    if (!uiState.isOffline) {
+                        onCloseDrawer()
+                        onGuardUnsaved("You have unsaved changes. Save before generating recovery codes?") {
+                            modals.showRecoveryConfirmDialog = true
+                        }
+                    }
+                },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Key,
+                        contentDescription = null,
+                        tint = if (uiState.isOffline) {
+                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Password Generator") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    modals.showPasswordGenerator = true
+                },
+                icon = { Icon(Icons.Rounded.Password, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Decrypt .sensitive File") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    onOpenDecryptSensitive()
+                },
+                icon = { Icon(Icons.Rounded.LockOpen, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            if (uiState.trustedDevice || uiState.hasTrustedDeviceMeta) {
+                NavigationDrawerItem(
+                    label = { Text("Forget this device") },
+                    selected = false,
+                    onClick = {
+                        onCloseDrawer()
+                        onGuardUnsaved("You have unsaved changes. Save before forgetting this device?") {
+                            modals.showForgetDeviceDialog = true
+                        }
+                    },
+                    icon = { Icon(Icons.Rounded.PhonelinkErase, contentDescription = null) },
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                )
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+            // Danger Zone
+            Text(
+                text = "DANGER ZONE",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp),
+            )
+
+            NavigationDrawerItem(
+                label = {
+                    Column {
+                        Text(
+                            text = "Wipe all App Data",
+                            color = if (uiState.isOffline) {
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            },
+                        )
+                        if (uiState.isOffline) {
+                            Text(
+                                text = "Online only",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                selected = false,
+                onClick = {
+                    if (!uiState.isOffline) {
+                        onCloseDrawer()
+                        onGuardUnsaved("You have unsaved changes. Save before wiping app data?") {
+                            modals.showWipeDataDialog = true
+                        }
+                    }
+                },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteForever,
+                        contentDescription = null,
+                        tint = if (uiState.isOffline) {
+                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                    )
+                },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MainScreenModals(
+    uiState: VaultUiState,
+    viewModel: VaultViewModel,
+    modals: MainScreenModalState,
+    openNote: OpenNoteState?,
+    isOnlineMode: Boolean,
+    isRichText: Boolean,
+    isEditing: Boolean,
+    isPrivacyCurtainActive: Boolean,
+    onExportCurrentNote: () -> Unit,
+    onScanDocumentCamera: () -> Unit,
+    onScanDocumentGallery: () -> Unit,
+) {
+    if (modals.showSearchDialog) {
         SearchDialog(
             uiState = uiState,
             onSelectEntry = { entry -> viewModel.selectNote(entry) },
             onRunRamFullTextSearch = { query -> viewModel.runRamFullTextSearch(query) },
             onClearRamSearch = { viewModel.closeRamSearch() },
-            onDismiss = { showSearchDialog = false },
+            onDismiss = { modals.showSearchDialog = false },
+            onChangeSortMode = { mode -> viewModel.setSortMode(mode) },
+            onToggleBulkMode = { viewModel.toggleBulkMode() },
+            onToggleBulkSelection = { id -> viewModel.toggleBulkSelection(id) },
+            onBulkPin = { pin -> viewModel.bulkPinSelected(pin) },
+            onBulkRequestTag = { modals.showBulkTagDialog = true },
+            onBulkMoveToTrash = { viewModel.bulkMoveSelectedToTrash() },
         )
     }
 
-    if (showNewNoteDialog) {
+    if (modals.showNewNoteDialog) {
         NewNoteDialog(
-            sensitive = newNoteSensitive,
+            sensitive = modals.newNoteSensitive,
             onConfirm = { name, pwd ->
-                showNewNoteDialog = false
-                viewModel.createNewNote(name = name, sensitive = newNoteSensitive, notePassword = pwd)
+                modals.showNewNoteDialog = false
+                viewModel.createNewNote(name = name, sensitive = modals.newNoteSensitive, notePassword = pwd)
             },
-            onDismiss = { showNewNoteDialog = false },
+            onDismiss = { modals.showNewNoteDialog = false },
         )
     }
 
@@ -766,47 +1236,55 @@ fun MainScreen(
         )
     }
 
-    if (showRenameDialog && openNote != null) {
+    if (modals.showRenameDialog && openNote != null) {
         RenameNoteDialog(
             currentName = openNote.name,
             onRename = { newName ->
-                showRenameDialog = false
+                modals.showRenameDialog = false
                 viewModel.renameCurrentNote(newName)
             },
-            onDismiss = { showRenameDialog = false },
+            onDismiss = { modals.showRenameDialog = false },
         )
     }
 
-    if (showDeleteDialog && openNote != null) {
+    if (modals.showDeleteDialog && openNote != null) {
+        val trashDays = uiState.settings.trashDays
+        val usesTrash = trashDays > 0
         AlertDialog(
-            onDismissRequest = { showDeleteDialog = false },
+            onDismissRequest = { modals.showDeleteDialog = false },
             icon = {
                 Icon(
-                    imageVector = Icons.Rounded.Delete,
+                    imageVector = if (usesTrash) Icons.Rounded.DeleteOutline else Icons.Rounded.Delete,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.error,
                 )
             },
-            title = { Text("Delete note?") },
+            title = { Text(if (usesTrash) "Move note to Trash?" else "Delete note?") },
             text = {
-                Text("Permanently delete \"${openNote.name}\" from Google Drive and offline cache? This cannot be undone.")
+                Text(
+                    if (usesTrash) {
+                        "Move \"${openNote.name}\" to Encrypted Trash? You can restore it for $trashDays days before it is permanently purged."
+                    } else {
+                        "Permanently delete \"${openNote.name}\" from Google Drive and offline cache? This cannot be undone."
+                    },
+                )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        showDeleteDialog = false
-                        viewModel.deleteCurrentNote()
+                        modals.showDeleteDialog = false
+                        viewModel.deleteCurrentNote(permanent = !usesTrash)
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError,
                     ),
                 ) {
-                    Text("Delete")
+                    Text(if (usesTrash) "Move to Trash" else "Delete")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteDialog = false }) {
+                TextButton(onClick = { modals.showDeleteDialog = false }) {
                     Text("Cancel")
                 }
             },
@@ -824,26 +1302,26 @@ fun MainScreen(
     }
 
     // Local guarded Unsaved Changes dialog (Lock Now, Drawer navigation, New/Upload)
-    localGuardedPrompt?.let { prompt ->
+    modals.localGuardedPrompt?.let { prompt ->
         UnsavedChangesDialog(
             message = prompt.message,
             onSave = {
                 val action = prompt.action
-                localGuardedPrompt = null
-                pendingPostSaveAction = action
+                modals.localGuardedPrompt = null
+                modals.pendingPostSaveAction = action
                 viewModel.saveCurrentNote()
             },
             onDiscard = {
                 val action = prompt.action
-                localGuardedPrompt = null
+                modals.localGuardedPrompt = null
                 viewModel.exitEditModeWithChoice(UnsavedChoice.DISCARD)
                 action()
             },
-            onCancel = { localGuardedPrompt = null },
+            onCancel = { modals.localGuardedPrompt = null },
         )
     }
 
-    if (showInfoSheet && openNote != null) {
+    if (modals.showInfoSheet && openNote != null) {
         NoteInfoActionsModal(
             openNote = openNote,
             uiState = uiState,
@@ -851,14 +1329,46 @@ fun MainScreen(
             onAddTag = { tag -> viewModel.addTagToCurrentNote(tag) },
             onRemoveTag = { tag -> viewModel.removeTagFromCurrentNote(tag) },
             onExport = {
-                showInfoSheet = false
-                exportCurrentNote()
+                modals.showInfoSheet = false
+                onExportCurrentNote()
             },
             onOpenRevisions = {
-                showInfoSheet = false
+                modals.showInfoSheet = false
                 viewModel.loadRevisionsForCurrentNote()
             },
-            onDismiss = { showInfoSheet = false },
+            onDuplicateNote = {
+                modals.showInfoSheet = false
+                viewModel.duplicateCurrentNote()
+            },
+            onRotatePassword = {
+                modals.showInfoSheet = false
+                modals.showRotatePasswordDialog = true
+            },
+            onOpenExpiryEditor = {
+                modals.showInfoSheet = false
+                modals.showExpiryEditorDialog = true
+            },
+            onSaveAsTemplate = {
+                modals.showInfoSheet = false
+                modals.showSaveTemplateDialog = true
+            },
+            onCreateDeadDrop = {
+                modals.showInfoSheet = false
+                modals.showDeadDropDialog = true
+            },
+            onSetAsScratchpad = {
+                val already = uiState.settings.scratchpadNoteId == openNote.id
+                viewModel.setScratchpadNote(if (already) null else openNote.id)
+            },
+            onToggleOfflineSelected = {
+                viewModel.toggleNoteOfflineSelected(openNote.id)
+            },
+            onLoadBacklinks = { viewModel.loadBacklinksForCurrentNote() },
+            onOpenBacklink = { id ->
+                modals.showInfoSheet = false
+                uiState.entries.firstOrNull { it.id == id }?.let { viewModel.selectNote(it) }
+            },
+            onDismiss = { modals.showInfoSheet = false },
         )
     }
 
@@ -877,7 +1387,7 @@ fun MainScreen(
         )
     }
 
-    if (showPasswordGenerator) {
+    if (modals.showPasswordGenerator) {
         PasswordGeneratorDialog(
             canInsert = isRichText && isEditing,
             onCopy = { pwd ->
@@ -885,42 +1395,286 @@ fun MainScreen(
             },
             onInsert = { pwd ->
                 if (isRichText && isEditing) {
-                    editorInsertionNonce += 1
-                    pendingEditorInsertion = editorInsertionNonce to pwd
+                    modals.editorInsertionNonce += 1
+                    modals.pendingEditorInsertion = modals.editorInsertionNonce to pwd
                 } else {
                     viewModel.insertTextIntoCurrentBlock(pwd)
                 }
-                showPasswordGenerator = false
+                modals.showPasswordGenerator = false
             },
-            onDismiss = { showPasswordGenerator = false },
+            onDismiss = { modals.showPasswordGenerator = false },
         )
     }
 
-    if (showTemplatePicker) {
+    if (modals.showTemplatePicker) {
         TemplatePickerDialog(
+            customTemplates = uiState.settings.customTemplates,
+            onDeleteCustomTemplate = if (isOnlineMode) { id -> viewModel.deleteCustomTemplate(id) } else null,
             onSelect = { templateHtml ->
                 if (isRichText && isEditing) {
                     val draft = FreeFlowingTextCodec.documentToFreeFlowingText(
                         HtmlCodec.parseHtml(templateHtml),
                     )
                     if (draft.text.isNotEmpty()) {
-                        editorInsertionNonce += 1
-                        pendingEditorInsertion = editorInsertionNonce to draft.text
+                        modals.editorInsertionNonce += 1
+                        modals.pendingEditorInsertion = modals.editorInsertionNonce to draft.text
                     } else {
                         viewModel.insertTemplate(templateHtml)
                     }
                 } else {
                     viewModel.insertTemplate(templateHtml)
                 }
-                showTemplatePicker = false
+                modals.showTemplatePicker = false
             },
-            onDismiss = { showTemplatePicker = false },
+            onDismiss = { modals.showTemplatePicker = false },
         )
     }
 
-    if (showForgetDeviceDialog) {
+    // Wave 2 Smart Note & Vault Tools Modals
+    uiState.characterGrid?.let { gridState ->
+        CharacterGridDialog(
+            state = gridState,
+            shoulderSurfingMode = uiState.shoulderSurfingMode,
+            onDismiss = { viewModel.closeCharacterGrid() },
+        )
+    }
+
+    if (modals.showTocSheet && openNote != null) {
+        TableOfContentsSheet(
+            headings = openNote.headings,
+            canSplitOnline = isOnlineMode && isRichText,
+            onJumpToHeading = { heading ->
+                modals.tocJumpNonce += 1
+                modals.tocJumpEvent = modals.tocJumpNonce to heading
+            },
+            onSplitSection = { idx -> viewModel.splitSectionIntoNewNote(idx) },
+            onDismiss = { modals.showTocSheet = false },
+        )
+    }
+
+    if (modals.showRotatePasswordDialog && openNote != null) {
+        RotatePasswordDialog(
+            candidates = openNote.rotatablePasswords,
+            onConfirmRotate = { newPwd, targetOcc ->
+                viewModel.rotatePasswordInCurrentNote(
+                    newPassword = newPwd,
+                    targetOccurrence = targetOcc,
+                    autoSave = true,
+                )
+            },
+            onDismiss = { modals.showRotatePasswordDialog = false },
+        )
+    }
+
+    modals.pendingSplitSelection?.let { split ->
+        SplitNoteConfirmDialog(
+            suggestedTitle = split.suggestedTitle,
+            onConfirm = { title ->
+                viewModel.splitSelectionIntoNewNote(
+                    sourceText = split.sourceText,
+                    selectionStart = split.selectionStart,
+                    selectionEnd = split.selectionEnd,
+                    embeds = split.embeds,
+                    customTitle = title,
+                )
+            },
+            onDismiss = { modals.pendingSplitSelection = null },
+        )
+    }
+
+    if (modals.showSaveTemplateDialog && openNote != null && isRichText) {
+        val noteHtml = remember(openNote.blocks) { HtmlCodec.serializeBlocksToHtml(openNote.blocks) }
+        SaveCustomTemplateDialog(
+            defaultName = "${openNote.name} Template",
+            noteHtml = noteHtml,
+            onConfirm = { name, strip ->
+                viewModel.saveCurrentNoteAsCustomTemplate(name = name, stripSecrets = strip)
+            },
+            onDismiss = { modals.showSaveTemplateDialog = false },
+        )
+    }
+
+    if (modals.showVoiceRecorderDialog) {
+        VoiceMemoRecorderDialog(
+            isPrivacyCurtainActive = isPrivacyCurtainActive,
+            onMemoRecorded = { memo -> viewModel.insertVoiceMemo(memo) },
+            onDismiss = { modals.showVoiceRecorderDialog = false },
+        )
+    }
+
+    if (modals.showWifiQrDialog && openNote?.wifiBlock != null) {
+        WifiQrDialog(
+            wifi = openNote.wifiBlock,
+            onCopyPassword = {
+                viewModel.copySecret(openNote.wifiBlock.password, label = "Wi-Fi password", seconds = 30)
+            },
+            onDismiss = { modals.showWifiQrDialog = false },
+        )
+    }
+
+    if (uiState.scratchpadState.isOpen) {
+        ScratchpadSheetDialog(
+            state = uiState.scratchpadState,
+            isOffline = uiState.isOffline,
+            onAppendLine = { line -> viewModel.appendToScratchpad(line) },
+            onOpenFullNote = { id ->
+                uiState.entries.firstOrNull { it.id == id }?.let { viewModel.selectNote(it) }
+            },
+            onDismiss = { viewModel.closeScratchpad() },
+        )
+    }
+
+    if (modals.showExpiryEditorDialog && openNote != null) {
+        NoteExpiryEditorDialog(
+            noteName = openNote.name,
+            existingEntries = uiState.settings.noteExpiries[openNote.id]?.allEntries().orEmpty(),
+            isOffline = uiState.isOffline,
+            onAddExpiry = { date, label -> viewModel.setNoteExpiry(openNote.id, date, label) },
+            onRemoveExpiry = { date -> viewModel.removeNoteExpiry(openNote.id, date) },
+            onExportIcs = { title, iso -> viewModel.exportExpiryIcs(title, iso) },
+            onDismiss = { modals.showExpiryEditorDialog = false },
+        )
+    }
+
+    if (modals.showBulkTagDialog) {
+        BulkTagDialog(
+            selectedCount = uiState.bulkMode.selectedIds.size,
+            existingTags = uiState.allTags,
+            onConfirmTag = { tag -> viewModel.bulkAddTagToSelected(tag) },
+            onDismiss = { modals.showBulkTagDialog = false },
+        )
+    }
+
+    if (modals.showScanChooserDialog) {
         AlertDialog(
-            onDismissRequest = { showForgetDeviceDialog = false },
+            onDismissRequest = { modals.showScanChooserDialog = false },
+            icon = { Icon(Icons.Rounded.DocumentScanner, contentDescription = null) },
+            title = { Text("Scan Document") },
+            text = {
+                Text("Capture a photo with your camera or choose an image from Gallery. All GPS & camera EXIF metadata is stripped automatically.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        modals.showScanChooserDialog = false
+                        onScanDocumentCamera()
+                    },
+                ) {
+                    Text("Camera")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            modals.showScanChooserDialog = false
+                            onScanDocumentGallery()
+                        },
+                    ) {
+                        Text("Gallery (Strip EXIF)")
+                    }
+                    TextButton(onClick = { modals.showScanChooserDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            },
+        )
+    }
+
+    if (uiState.trashState.isOpen) {
+        TrashDialog(
+            state = uiState.trashState,
+            trashDays = uiState.settings.trashDays,
+            onRestore = { id -> viewModel.restoreTrashedNote(id) },
+            onDeleteForever = { id -> viewModel.permanentlyDeleteTrashedNote(id) },
+            onEmptyTrash = { viewModel.emptyTrash() },
+            onDismiss = { viewModel.closeTrashDialog() },
+        )
+    }
+
+    if (uiState.expiryRadarState.isOpen) {
+        ExpiryRadarDialog(
+            state = uiState.expiryRadarState,
+            onOpenNote = { id ->
+                uiState.entries.firstOrNull { it.id == id }?.let { viewModel.selectNote(it) }
+            },
+            onExportIcs = { title, iso -> viewModel.exportExpiryIcs(title, iso) },
+            onDismiss = { viewModel.closeExpiryRadar() },
+        )
+    }
+
+    if (uiState.securityAuditState.isOpen) {
+        SecurityAuditDialog(
+            state = uiState.securityAuditState,
+            isOffline = uiState.isOffline,
+            onRunHibp = { viewModel.runHibpBreachCheck() },
+            onOpenNote = { id ->
+                uiState.entries.firstOrNull { it.id == id }?.let { viewModel.selectNote(it) }
+            },
+            onPreviewMerge = { cluster, primaryId -> viewModel.previewDuplicateMerge(cluster, primaryId) },
+            onClearMergePreview = { viewModel.clearDuplicateMergePreview() },
+            onApplyMerge = { preview, moveTrash -> viewModel.applyDuplicateSafeMerge(preview, moveTrash) },
+            onDismiss = { viewModel.closeSecurityAudit() },
+        )
+    }
+
+    if (modals.showDeadDropDialog) {
+        val defaultTitle = openNote?.name ?: "Shared Secret"
+        val defaultBody = remember(openNote?.id, openNote?.blocks) {
+            if (openNote != null && openNote.viewMode == NoteViewMode.RICH_TEXT) {
+                HtmlCodec.serializeBlocksToHtml(openNote.blocks)
+            } else {
+                ""
+            }
+        }
+        DeadDropDialog(
+            initialTitle = defaultTitle,
+            initialContent = defaultBody,
+            onCopyPassphrase = { pass ->
+                viewModel.copySecret(pass, label = "Dead Drop passphrase", seconds = 30)
+            },
+            onCreateAndShare = { title, content, pass, hrs ->
+                viewModel.createAndShareDeadDrop(title, content, pass, hrs)
+            },
+            onDismiss = { modals.showDeadDropDialog = false },
+        )
+    }
+
+    if (modals.showPrintEmergencyDialog) {
+        PrintEmergencySheetDialog(
+            accountEmail = uiState.userEmail,
+            recoveryCodes = emptyList(),
+            onPrint = { hint, _ ->
+                viewModel.requestPrintEmergencyRecoverySheet(masterHint = hint)
+            },
+            onDismiss = { modals.showPrintEmergencyDialog = false },
+        )
+    }
+
+    modals.activePdfSheet?.let { (pdfTitle, pdfDataUri) ->
+        PdfViewerSheet(
+            title = pdfTitle,
+            pdfDataUri = pdfDataUri,
+            isPrivacyCurtainActive = isPrivacyCurtainActive,
+            onDismiss = { modals.activePdfSheet = null },
+            onExportDownload = if (openNote != null && openNote.viewMode == NoteViewMode.PDF) {
+                { onExportCurrentNote() }
+            } else null,
+        )
+    }
+
+    if (modals.showIdCardViewer && openNote != null && openNote.pairedIdImages.isNotEmpty()) {
+        IdCardViewerDialog(
+            images = openNote.pairedIdImages,
+            noteName = openNote.name,
+            isPrivacyCurtainActive = isPrivacyCurtainActive,
+            onDismiss = { modals.showIdCardViewer = false },
+        )
+    }
+
+    if (modals.showForgetDeviceDialog) {
+        AlertDialog(
+            onDismissRequest = { modals.showForgetDeviceDialog = false },
             icon = { Icon(Icons.Rounded.PhonelinkErase, contentDescription = null) },
             title = { Text("Forget this device?") },
             text = {
@@ -932,7 +1686,7 @@ fun MainScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        showForgetDeviceDialog = false
+                        modals.showForgetDeviceDialog = false
                         viewModel.forgetThisDevice()
                     },
                 ) {
@@ -940,16 +1694,16 @@ fun MainScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showForgetDeviceDialog = false }) {
+                TextButton(onClick = { modals.showForgetDeviceDialog = false }) {
                     Text("Cancel")
                 }
             },
         )
     }
 
-    if (showRecoveryConfirmDialog) {
+    if (modals.showRecoveryConfirmDialog) {
         AlertDialog(
-            onDismissRequest = { showRecoveryConfirmDialog = false },
+            onDismissRequest = { modals.showRecoveryConfirmDialog = false },
             icon = { Icon(Icons.Rounded.Key, contentDescription = null) },
             title = { Text("Generate new recovery codes?") },
             text = {
@@ -960,7 +1714,7 @@ fun MainScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        showRecoveryConfirmDialog = false
+                        modals.showRecoveryConfirmDialog = false
                         viewModel.regenerateRecoveryCodes()
                     },
                 ) {
@@ -968,28 +1722,249 @@ fun MainScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showRecoveryConfirmDialog = false }) {
+                TextButton(onClick = { modals.showRecoveryConfirmDialog = false }) {
                     Text("Cancel")
                 }
             },
         )
     }
 
-    if (showWipeDataDialog) {
+    if (modals.showWipeDataDialog) {
         WipeAppDataDialog(
             onConfirm = { masterPwd ->
-                showWipeDataDialog = false
+                modals.showWipeDataDialog = false
                 viewModel.wipeAllAppData(masterPwd)
             },
-            onDismiss = { showWipeDataDialog = false },
+            onDismiss = { modals.showWipeDataDialog = false },
         )
     }
 
-    fullscreenZoomDataUrl?.let { dataUrl ->
+    modals.fullscreenZoomDataUrl?.let { dataUrl ->
         FullscreenImageZoomDialog(
             dataUrl = dataUrl,
-            onDismiss = { fullscreenZoomDataUrl = null },
+            onDismiss = { modals.fullscreenZoomDataUrl = null },
         )
+    }
+}
+
+/**
+ * Responsive master-detail sidebar shown automatically on Tablets / Foldables / Chromebooks
+ * (`maxWidth >= 840.dp`). Includes instant filter, Sort menu, Tag chips, and Bulk Actions.
+ */
+@Composable
+private fun TabletNotesSidebar(
+    uiState: VaultUiState,
+    onSelectEntry: (DriveFileEntry) -> Unit,
+    onQueryChange: (String) -> Unit,
+    onSelectTag: (String?) -> Unit,
+    onChangeSortMode: (NoteSortMode) -> Unit,
+    onToggleBulkMode: () -> Unit,
+    onToggleBulkSelection: (String) -> Unit,
+    onBulkPin: (Boolean) -> Unit,
+    onBulkRequestTag: () -> Unit,
+    onBulkTrash: () -> Unit,
+    onNewNote: () -> Unit,
+    onOpenRamSearch: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val extended = LocalENotesExtendedColors.current
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    val bulkMode = uiState.bulkMode
+
+    Surface(
+        modifier = modifier,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Notes (${uiState.filteredEntries.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Row {
+                    Box {
+                        IconButton(onClick = { sortMenuExpanded = true }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = "Sort notes", modifier = Modifier.size(18.dp))
+                        }
+                        DropdownMenu(
+                            expanded = sortMenuExpanded,
+                            onDismissRequest = { sortMenuExpanded = false },
+                        ) {
+                            listOf(
+                                NoteSortMode.ALPHA_ASC to "Title A–Z",
+                                NoteSortMode.ALPHA_DESC to "Title Z–A",
+                                NoteSortMode.MODIFIED_NEWEST to "Updated Newest",
+                                NoteSortMode.MODIFIED_OLDEST to "Updated Oldest",
+                                NoteSortMode.RECENT to "Recent",
+                                NoteSortMode.EXPIRY_SOONEST to "Expiry Soonest",
+                            ).forEach { (mode, label) ->
+                                DropdownMenuItem(
+                                    text = { Text(if (uiState.sortMode == mode) "✓ $label" else label) },
+                                    onClick = {
+                                        sortMenuExpanded = false
+                                        onChangeSortMode(mode)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    if (!uiState.isOffline) {
+                        IconButton(onClick = onToggleBulkMode, modifier = Modifier.size(34.dp)) {
+                            Icon(
+                                Icons.Rounded.Checklist,
+                                contentDescription = "Bulk select",
+                                modifier = Modifier.size(18.dp),
+                                tint = if (bulkMode.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(onClick = onNewNote, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Rounded.Add, contentDescription = "New note", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+
+            SecureOutlinedTextField(
+                value = uiState.searchFilterQuery,
+                onValueChange = onQueryChange,
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("Filter notes...") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                isPassword = false,
+                singleLine = true,
+            )
+
+            if (uiState.allTags.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    item(key = "__sidebar_all__") {
+                        FilterChip(
+                            selected = uiState.activeTagFilter == null,
+                            onClick = { onSelectTag(null) },
+                            label = { Text("All") },
+                        )
+                    }
+                    items(uiState.allTags, key = { "sb_tag_$it" }) { tag ->
+                        val active = uiState.activeTagFilter.equals(tag, ignoreCase = true)
+                        FilterChip(
+                            selected = active,
+                            onClick = { onSelectTag(if (active) null else tag) },
+                            label = { Text("#$tag") },
+                        )
+                    }
+                }
+            }
+
+            if (bulkMode.enabled && !uiState.isOffline) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("${bulkMode.selectedIds.size} selected", style = MaterialTheme.typography.labelMedium)
+                        Row {
+                            IconButton(onClick = { onBulkPin(true) }, enabled = bulkMode.selectedIds.isNotEmpty(), modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.PushPin, contentDescription = "Pin", modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(onClick = onBulkRequestTag, enabled = bulkMode.selectedIds.isNotEmpty(), modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.AutoMirrored.Rounded.Label, contentDescription = "Tag", modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(onClick = onBulkTrash, enabled = bulkMode.selectedIds.isNotEmpty(), modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Trash", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(uiState.filteredEntries, key = { "sb_${it.id}" }) { entry ->
+                    val isOpen = uiState.openNote?.id == entry.id
+                    val isPinned = entry.id in uiState.pinnedIds
+                    val isSensitive = entry.appProperties["Sensitive"] == "yes"
+                    val isBulkChecked = entry.id in bulkMode.selectedIds
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (bulkMode.enabled) {
+                                    onToggleBulkSelection(entry.id)
+                                } else {
+                                    onSelectEntry(entry)
+                                }
+                            },
+                        shape = RoundedCornerShape(12.dp),
+                        color = when {
+                            isBulkChecked -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                            isOpen -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            else -> MaterialTheme.colorScheme.surface
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (isOpen || isBulkChecked) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant,
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (bulkMode.enabled) {
+                                Checkbox(
+                                    checked = isBulkChecked,
+                                    onCheckedChange = { onToggleBulkSelection(entry.id) },
+                                    modifier = Modifier.size(24.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            if (isPinned) {
+                                Icon(
+                                    Icons.Rounded.Star,
+                                    contentDescription = null,
+                                    tint = extended.sensitive,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Text(
+                                text = if (isSensitive) "🔒 ${entry.name}" else entry.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (isOpen) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onOpenRamSearch,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Full-Text RAM Search")
+            }
+        }
     }
 }
 
@@ -1336,6 +2311,10 @@ private fun ReadOnlyActionBar(
     onToggleEdit: () -> Unit,
     onToggleFind: () -> Unit,
     onToggleQuickCopy: () -> Unit,
+    onOpenToc: () -> Unit,
+    onOpenIdViewer: () -> Unit,
+    onOpenWifiQr: () -> Unit,
+    onOpenRotatePassword: () -> Unit,
     onOpenInfo: () -> Unit,
 ) {
     val extended = LocalENotesExtendedColors.current
@@ -1395,7 +2374,7 @@ private fun ReadOnlyActionBar(
                 label = { Text("Find") },
             )
 
-            // Copy Lines (Read-Only mode only)
+            // Quick-Copy Mode (Read-Only mode only)
             if (!openNote.editMode) {
                 FilterChip(
                     selected = openNote.quickCopyMode,
@@ -1407,7 +2386,67 @@ private fun ReadOnlyActionBar(
                             modifier = Modifier.size(16.dp),
                         )
                     },
-                    label = { Text("Copy Lines") },
+                    label = { Text("Quick-Copy") },
+                )
+            }
+
+            // Jump-to-Section TOC (#25)
+            if (openNote.headings.isNotEmpty()) {
+                AssistChip(
+                    onClick = onOpenToc,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ListAlt,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = { Text("TOC (${openNote.headings.size})") },
+                )
+            }
+
+            // Paired Front/Back ID Card Flip Viewer (#31)
+            if (openNote.pairedIdImages.size >= 2) {
+                AssistChip(
+                    onClick = onOpenIdViewer,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Badge,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = { Text("ID Flip") },
+                )
+            }
+
+            // Wi-Fi QR chip (#3)
+            if (openNote.wifiBlock != null) {
+                AssistChip(
+                    onClick = onOpenWifiQr,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Wifi,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = { Text("Wi-Fi QR") },
+                )
+            }
+
+            // One-Tap Rotate Password (#30)
+            if (!isOffline && openNote.rotatablePasswords.isNotEmpty()) {
+                AssistChip(
+                    onClick = onOpenRotatePassword,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Password,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = { Text("Rotate PW") },
                 )
             }
 
@@ -1496,19 +2535,45 @@ private fun InNoteFindBar(
 }
 
 // ============================================================================
-// One-Tap Quick-Copy View
+// One-Tap Quick-Copy Mode (#2) + 2-Step Mobile Login Relay (#24) + #123 Grid (#29)
 // ============================================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QuickCopyLinesView(
-    blocks: List<NoteBlock>,
+    openNote: OpenNoteState,
+    shoulderSurfingMode: Boolean,
     onCopyValue: (value: String, label: String) -> Unit,
     onCopyFullLine: (fullText: String) -> Unit,
+    onCopyRelayStep: (Int) -> Unit,
+    onOpenCharGrid: (label: String, secret: String) -> Unit,
+    onOpenExternalUri: (String) -> Unit,
+    onOpenWifiQr: () -> Unit,
 ) {
-    val lines = remember(blocks) { HtmlCodec.extractQuickCopyLines(blocks) }
+    val fields = openNote.quickCopyFields
+    val fallbackLines = remember(openNote.blocks, openNote.quickCopyLines) {
+        if (openNote.quickCopyLines.isNotEmpty()) openNote.quickCopyLines
+        else HtmlCodec.extractQuickCopyLines(openNote.blocks)
+    }
     val extended = LocalENotesExtendedColors.current
 
-    if (lines.isEmpty()) {
+    // Volatile per-session peek set for Shoulder-Surfing Mode (never rememberSaveable)
+    var peekedKeys by remember(openNote.id, shoulderSurfingMode) { mutableStateOf<Set<String>>(emptySet()) }
+
+    // Live 1s clock for in-note TOTP cards
+    val hasTotp = remember(fields, openNote.loginRelay) {
+        fields.any { it.totpSpec != null } || openNote.loginRelay.steps.any { it.totpSpec != null }
+    }
+    var nowMs by remember(openNote.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(hasTotp, openNote.id) {
+        if (!hasTotp) return@LaunchedEffect
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+
+    if (fields.isEmpty() && fallbackLines.isEmpty()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1516,7 +2581,7 @@ private fun QuickCopyLinesView(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = "No copyable lines found in this note.",
+                text = "No copyable fields found in this note.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1531,102 +2596,368 @@ private fun QuickCopyLinesView(
     ) {
         item(key = "qc_hint") {
             Text(
-                text = "Tap Copy for one-tap secret copy (auto-clears clipboard in 30s).",
+                text = if (shoulderSurfingMode) {
+                    "Shoulder-Surfing Mode ON: sensitive values are hidden. Tap Copy directly or tap the eye to peek."
+                } else {
+                    "Tap any card to copy (clipboard auto-clears in 30s). Press C or 1–9 on a hardware keyboard."
+                },
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (shoulderSurfingMode) extended.sensitive else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(bottom = 2.dp),
             )
         }
-        itemsIndexed(lines, key = { idx, _ -> "qc_$idx" }) { _, line ->
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                tonalElevation = 1.dp,
-            ) {
-                when (line) {
-                    is QuickCopyLine.KeyValue -> {
+
+        // 2-Step Mobile Login Relay Banner (#24)
+        if (openNote.loginRelay.steps.size >= 2) {
+            item(key = "qc_login_relay") {
+                val steps = openNote.loginRelay.steps
+                val activeIdx = openNote.activeRelayStepIndex.coerceIn(0, steps.lastIndex)
+                val activeStep = steps[activeIdx]
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    onCopyValue(line.value, "Copied ${line.label}")
-                                }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = line.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Bold,
+                            Text(
+                                text = "Mobile Login Relay",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "Step ${activeIdx + 1} of ${steps.size}",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            steps.forEachIndexed { idx, step ->
+                                val stepLabel = when (step.role) {
+                                    RelayRole.USERNAME -> "${idx + 1}. Username"
+                                    RelayRole.PASSWORD -> "${idx + 1}. Password"
+                                    RelayRole.TOTP -> "${idx + 1}. 2FA Code"
+                                }
+                                FilterChip(
+                                    selected = idx == activeIdx,
+                                    onClick = { onCopyRelayStep(idx) },
+                                    label = { Text(stepLabel) },
                                 )
-                                Spacer(modifier = Modifier.height(3.dp))
-                                Text(
-                                    text = line.valueDisplay,
-                                    style = MaterialTheme.typography.bodyLarge.copy(
-                                        fontFamily = if (line.valueMasked) FontFamily.Monospace else FontFamily.SansSerif,
-                                    ),
-                                    color = if (line.valueMasked) {
-                                        extended.hintAccent
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = { onCopyRelayStep(activeIdx) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                val cta = when (activeStep.role) {
+                                    RelayRole.USERNAME -> "Copy Username"
+                                    RelayRole.PASSWORD -> "Copy Password"
+                                    RelayRole.TOTP -> "Copy Live 2FA"
+                                }
+                                Text(cta)
+                            }
+                            if (openNote.loginCombo != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onCopyValue(openNote.loginCombo.password, "Copied password")
+                                        onOpenExternalUri(openNote.loginCombo.url)
                                     },
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            FilledTonalButton(
-                                onClick = { onCopyValue(line.value, "Copied ${line.label}") },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Copy")
-                            }
-                            Spacer(modifier = Modifier.width(4.dp))
-                            TextButton(
-                                onClick = { onCopyFullLine(line.fullText) },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                            ) {
-                                Text("Line", style = MaterialTheme.typography.labelMedium)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Open")
+                                }
                             }
                         }
                     }
+                }
+            }
+        }
 
-                    is QuickCopyLine.Plain -> {
+        // Wi-Fi QR quick card (#3)
+        if (openNote.wifiBlock != null) {
+            item(key = "qc_wifi_banner") {
+                Surface(
+                    onClick = onOpenWifiQr,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.Wifi, contentDescription = null)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Wi-Fi: ${openNote.wifiBlock.ssid}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "Tap to show scannable offline Wi-Fi QR code (${openNote.wifiBlock.security})",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (fields.isNotEmpty()) {
+            itemsIndexed(fields, key = { idx, f -> "qcf_${idx}_${f.lineIndex}_${f.label}" }) { idx, field ->
+                val isSensitiveField = isQuickCopyFieldSensitive(field)
+                val fieldKey = "qcf_$idx"
+                val isPeeked = fieldKey in peekedKeys
+                val shouldMaskValue = field.isMasked || (shoulderSurfingMode && isSensitiveField && !isPeeked)
+                val showCharGridButton = isCharGridEligible(field)
+                val slotBadge = if (idx < 9) "${idx + 1}" else null
+
+                val totpSpec = field.totpSpec
+                val liveTotpCode = if (totpSpec != null) {
+                    runCatching { SmartNoteParser.computeTotpCode(totpSpec, nowMs) }.getOrNull()
+                } else null
+                val liveTotpRemaining = if (totpSpec != null) {
+                    SmartNoteParser.remainingTotpSeconds(totpSpec.period, nowMs)
+                } else 0
+                val copyPayload = liveTotpCode ?: field.value
+                val formattedDisplay = when {
+                    totpSpec != null && liveTotpCode != null -> {
+                        if (shoulderSurfingMode && !isPeeked) {
+                            "••• ••• (${liveTotpRemaining}s)"
+                        } else {
+                            val grouped = if (liveTotpCode.length == 6) {
+                                "${liveTotpCode.substring(0, 3)} ${liveTotpCode.substring(3)}"
+                            } else liveTotpCode
+                            "$grouped  (${liveTotpRemaining}s)"
+                        }
+                    }
+                    shouldMaskValue -> "••••••••"
+                    else -> field.displayValue.ifBlank { field.value }
+                }
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    tonalElevation = 1.dp,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onCopyValue(copyPayload, "Copied ${field.label}") }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onCopyFullLine(line.fullText) }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = line.displayText,
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    fontFamily = if (line.hasSecret) FontFamily.Monospace else FontFamily.SansSerif,
-                                ),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (slotBadge != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                        ) {
+                                            Text(
+                                                text = slotBadge,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = FontFamily.Monospace,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = field.label.ifBlank { field.fieldType.name.replace('_', ' ') },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    if (field.card != null) {
+                                        Text(
+                                            text = if (field.card.luhnValid) "✓ ${field.card.brand}" else "⚠ Checksum",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (field.card.luhnValid) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Text(
+                                    text = formattedDisplay,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontFamily = if (shouldMaskValue || totpSpec != null || isSensitiveField) {
+                                            FontFamily.Monospace
+                                        } else {
+                                            FontFamily.SansSerif
+                                        },
+                                    ),
+                                    color = if (shouldMaskValue) extended.hintAccent else MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+
+                            if (isSensitiveField) {
+                                IconButton(
+                                    onClick = {
+                                        peekedKeys = if (isPeeked) peekedKeys - fieldKey else peekedKeys + fieldKey
+                                    },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPeeked) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = if (isPeeked) "Hide value" else "Peek value",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+
+                            if (showCharGridButton && copyPayload.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { onOpenCharGrid(field.label.ifBlank { "Secret" }, copyPayload) },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.GridOn,
+                                        contentDescription = "Character-Position Grid #123",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+
                             FilledTonalButton(
-                                onClick = { onCopyFullLine(line.fullText) },
+                                onClick = { onCopyValue(copyPayload, "Copied ${field.label}") },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.ContentCopy,
                                     contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(15.dp),
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("Copy")
+                            }
+                        }
+
+                        // Contextual safe line actions (Open URL / Mail / Call / UPI / Maps)
+                        val externalActions = field.actions.filter { it.type != LineActionType.TOTP && it.href.isNotBlank() }
+                        if (externalActions.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                externalActions.forEach { action ->
+                                    val icon = when (action.type) {
+                                        LineActionType.OPEN -> Icons.AutoMirrored.Rounded.OpenInNew
+                                        LineActionType.MAIL -> Icons.Rounded.Email
+                                        LineActionType.CALL -> Icons.Rounded.Call
+                                        LineActionType.UPI -> Icons.Rounded.Link
+                                        LineActionType.MAPS -> Icons.Rounded.Place
+                                        LineActionType.TOTP -> Icons.Rounded.Key
+                                    }
+                                    AssistChip(
+                                        onClick = { onOpenExternalUri(action.href) },
+                                        leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                                        label = { Text(action.label.ifBlank { action.type.name }) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            itemsIndexed(fallbackLines, key = { idx, _ -> "qc_fallback_$idx" }) { _, line ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    tonalElevation = 1.dp,
+                ) {
+                    when (line) {
+                        is QuickCopyLine.KeyValue -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onCopyValue(line.value, "Copied ${line.label}") }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = line.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Text(
+                                        text = if (line.valueMasked || shoulderSurfingMode) "••••••••" else line.valueDisplay,
+                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                            fontFamily = if (line.valueMasked) FontFamily.Monospace else FontFamily.SansSerif,
+                                        ),
+                                        color = if (line.valueMasked) extended.hintAccent else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                FilledTonalButton(
+                                    onClick = { onCopyValue(line.value, "Copied ${line.label}") },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("Copy")
+                                }
+                                TextButton(
+                                    onClick = { onCopyFullLine(line.fullText) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                ) {
+                                    Text("Line", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+
+                        is QuickCopyLine.Plain -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onCopyFullLine(line.fullText) }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (line.hasSecret && shoulderSurfingMode) "••••••••" else line.displayText,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontFamily = if (line.hasSecret) FontFamily.Monospace else FontFamily.SansSerif,
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                FilledTonalButton(
+                                    onClick = { onCopyFullLine(line.fullText) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("Copy")
+                                }
                             }
                         }
                     }
@@ -1636,16 +2967,52 @@ private fun QuickCopyLinesView(
     }
 }
 
+private fun isQuickCopyFieldSensitive(field: QuickCopyField): Boolean = when (field.fieldType) {
+    SmartFieldType.PASSWORD,
+    SmartFieldType.CVV,
+    SmartFieldType.CARD_NUMBER,
+    SmartFieldType.API_KEY,
+    SmartFieldType.TOTP,
+    SmartFieldType.MASKED_SECRET,
+    SmartFieldType.IBAN_ACCOUNT,
+    -> true
+    else -> field.isMasked
+}
+
+private fun isCharGridEligible(field: QuickCopyField): Boolean = when (field.fieldType) {
+    SmartFieldType.PASSWORD,
+    SmartFieldType.CVV,
+    SmartFieldType.CARD_NUMBER,
+    SmartFieldType.API_KEY,
+    SmartFieldType.MASKED_SECRET,
+    SmartFieldType.IBAN_ACCOUNT,
+    -> true
+    else -> field.isMasked
+}
+
 // ============================================================================
 // Pure Native Compose Rich-Text Read-Only Viewer (ZERO WebView)
 // ============================================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NativeRichTextReadOnlyView(
     openNote: OpenNoteState,
     fontScale: NoteFontScale,
+    shoulderSurfingMode: Boolean,
+    isPrivacyCurtainActive: Boolean,
+    backlinksState: BacklinksState,
+    tocJumpEvent: Pair<Int, NoteHeading>?,
     onRevealSecret: (String) -> Unit,
     onCopySecret: (String) -> Unit,
+    onOpenCharGrid: (label: String, secret: String) -> Unit,
+    onJumpWikiLink: (String) -> Unit,
+    onClickInlineTag: (String) -> Unit,
+    onOpenExternalUri: (String) -> Unit,
+    onLoadBacklinks: () -> Unit,
+    onOpenBacklinkEntry: (String) -> Unit,
+    onOpenEmbeddedPdf: (EmbeddedPdfItem) -> Unit,
+    onOpenIdCardViewer: () -> Unit,
     onZoomImage: (String) -> Unit,
 ) {
     val listState = rememberLazyListState()
@@ -1656,6 +3023,47 @@ private fun NativeRichTextReadOnlyView(
         val idx = activeMatch.blockIndex.coerceIn(0, (openNote.blocks.size - 1).coerceAtLeast(0))
         if (openNote.blocks.isNotEmpty()) {
             listState.animateScrollToItem(idx)
+        }
+    }
+
+    // Jump-to-Section TOC scroll (#25)
+    LaunchedEffect(tocJumpEvent) {
+        val heading = tocJumpEvent?.second ?: return@LaunchedEffect
+        if (openNote.blocks.isEmpty()) return@LaunchedEffect
+        val matchedIdx = openNote.blocks.indexOfFirst { block ->
+            val plain = when (block) {
+                is NoteBlock.ParagraphBlock -> block.segments.joinToString("") { it.text }.trim()
+                is NoteBlock.BulletBlock -> block.segments.joinToString("") { it.text }.trim()
+                is NoteBlock.ChecklistBlock -> block.segments.joinToString("") { it.text }.trim()
+                else -> ""
+            }
+            plain.equals(heading.label, ignoreCase = true) ||
+                plain.contains(heading.label, ignoreCase = true)
+        }
+        val target = if (matchedIdx >= 0) matchedIdx else heading.lineIndex.coerceIn(0, openNote.blocks.lastIndex)
+        listState.animateScrollToItem(target)
+    }
+
+    // Live 1s clock if the note contains any TOTP token
+    val hasAnyTotp = remember(openNote.blocks) {
+        openNote.blocks.any { blk ->
+            val text = when (blk) {
+                is NoteBlock.ParagraphBlock -> blk.segments.joinToString("") { it.text }
+                is NoteBlock.BulletBlock -> blk.segments.joinToString("") { it.text }
+                is NoteBlock.ChecklistBlock -> blk.segments.joinToString("") { it.text }
+                else -> ""
+            }
+            text.contains("otpauth://", ignoreCase = true) ||
+                text.contains("totp", ignoreCase = true) ||
+                text.contains("2fa", ignoreCase = true)
+        }
+    }
+    var nowMs by remember(openNote.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(hasAnyTotp, openNote.id) {
+        if (!hasAnyTotp) return@LaunchedEffect
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
         }
     }
 
@@ -1690,18 +3098,111 @@ private fun NativeRichTextReadOnlyView(
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // Quick Attachments Strip (Embedded PDFs & Paired Front/Back ID Card viewer)
+            if (openNote.embeddedPdfs.isNotEmpty() || openNote.pairedIdImages.size >= 2) {
+                item(key = "ro_smart_attachments") {
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (openNote.pairedIdImages.size >= 2) {
+                            AssistChip(
+                                onClick = onOpenIdCardViewer,
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Badge, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                label = { Text("View Front / Back ID (${openNote.pairedIdImages.size})") },
+                            )
+                        }
+                        openNote.embeddedPdfs.forEach { pdf ->
+                            AssistChip(
+                                onClick = { onOpenEmbeddedPdf(pdf) },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                label = { Text(pdf.label.ifBlank { "PDF Attachment" }) },
+                            )
+                        }
+                    }
+                }
+            }
+
             items(openNote.blocks, key = { it.id }) { block ->
                 val blockMatches = indexedMatchesByBlock[block.id].orEmpty()
                 ReadOnlyBlockItem(
                     block = block,
                     fontScale = fontScale,
+                    nowMs = nowMs,
+                    shoulderSurfingMode = shoulderSurfingMode,
+                    isPrivacyCurtainActive = isPrivacyCurtainActive,
                     blockMatches = blockMatches,
                     activeFindIndex = openNote.activeFindIndex,
                     revealedSecretKeys = openNote.revealedSecretKeys,
                     onRevealSecret = onRevealSecret,
                     onCopySecret = onCopySecret,
+                    onOpenCharGrid = onOpenCharGrid,
+                    onJumpWikiLink = onJumpWikiLink,
+                    onClickInlineTag = onClickInlineTag,
+                    onOpenExternalUri = onOpenExternalUri,
                     onZoomImage = onZoomImage,
                 )
+            }
+
+            // Incoming Backlinks footer (#18)
+            item(key = "ro_backlinks_footer") {
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(8.dp))
+                val isForThisNote = backlinksState.noteId == openNote.id
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = if (isForThisNote) {
+                                "Backlinks (${backlinksState.items.size})"
+                            } else {
+                                "Backlinks"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (!isForThisNote && !backlinksState.isLoading) {
+                            TextButton(onClick = onLoadBacklinks) {
+                                Text("Scan backlinks")
+                            }
+                        } else if (backlinksState.isLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        }
+                    }
+                    if (isForThisNote && backlinksState.items.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            backlinksState.items.forEach { ref ->
+                                AssistChip(
+                                    onClick = { onOpenBacklinkEntry(ref.id) },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    },
+                                    label = { Text(ref.name) },
+                                )
+                            }
+                        }
+                    } else if (isForThisNote && !backlinksState.isLoading) {
+                        Text(
+                            text = "No other notes link to [[${openNote.name}]].",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1712,11 +3213,18 @@ private fun NativeRichTextReadOnlyView(
 private fun ReadOnlyBlockItem(
     block: NoteBlock,
     fontScale: NoteFontScale,
+    nowMs: Long,
+    shoulderSurfingMode: Boolean,
+    isPrivacyCurtainActive: Boolean,
     blockMatches: List<IndexedValue<FindMatch>>,
     activeFindIndex: Int,
     revealedSecretKeys: Set<String>,
     onRevealSecret: (String) -> Unit,
     onCopySecret: (String) -> Unit,
+    onOpenCharGrid: (label: String, secret: String) -> Unit,
+    onJumpWikiLink: (String) -> Unit,
+    onClickInlineTag: (String) -> Unit,
+    onOpenExternalUri: (String) -> Unit,
     onZoomImage: (String) -> Unit,
 ) {
     val extended = LocalENotesExtendedColors.current
@@ -1751,6 +3259,9 @@ private fun ReadOnlyBlockItem(
                     segments = block.segments,
                     textStyle = textStyle,
                     monoBg = monoBg,
+                    nowMs = nowMs,
+                    shoulderSurfingMode = shoulderSurfingMode,
+                    isPrivacyCurtainActive = isPrivacyCurtainActive,
                     blockMatches = blockMatches,
                     activeFindIndex = activeFindIndex,
                     findHighlightBg = findHighlightBg,
@@ -1759,6 +3270,10 @@ private fun ReadOnlyBlockItem(
                     revealedSecretKeys = revealedSecretKeys,
                     onRevealSecret = onRevealSecret,
                     onCopySecret = onCopySecret,
+                    onOpenCharGrid = onOpenCharGrid,
+                    onJumpWikiLink = onJumpWikiLink,
+                    onClickInlineTag = onClickInlineTag,
+                    onOpenExternalUri = onOpenExternalUri,
                 )
             }
         }
@@ -1787,6 +3302,9 @@ private fun ReadOnlyBlockItem(
                         segments = block.segments,
                         textStyle = textStyle,
                         monoBg = monoBg,
+                        nowMs = nowMs,
+                        shoulderSurfingMode = shoulderSurfingMode,
+                        isPrivacyCurtainActive = isPrivacyCurtainActive,
                         blockMatches = blockMatches,
                         activeFindIndex = activeFindIndex,
                         findHighlightBg = findHighlightBg,
@@ -1795,6 +3313,10 @@ private fun ReadOnlyBlockItem(
                         revealedSecretKeys = revealedSecretKeys,
                         onRevealSecret = onRevealSecret,
                         onCopySecret = onCopySecret,
+                        onOpenCharGrid = onOpenCharGrid,
+                        onJumpWikiLink = onJumpWikiLink,
+                        onClickInlineTag = onClickInlineTag,
+                        onOpenExternalUri = onOpenExternalUri,
                     )
                 }
             }
@@ -1827,6 +3349,9 @@ private fun ReadOnlyBlockItem(
                         segments = block.segments,
                         textStyle = textStyle,
                         monoBg = monoBg,
+                        nowMs = nowMs,
+                        shoulderSurfingMode = shoulderSurfingMode,
+                        isPrivacyCurtainActive = isPrivacyCurtainActive,
                         blockMatches = blockMatches,
                         activeFindIndex = activeFindIndex,
                         findHighlightBg = findHighlightBg,
@@ -1835,6 +3360,10 @@ private fun ReadOnlyBlockItem(
                         revealedSecretKeys = revealedSecretKeys,
                         onRevealSecret = onRevealSecret,
                         onCopySecret = onCopySecret,
+                        onOpenCharGrid = onOpenCharGrid,
+                        onJumpWikiLink = onJumpWikiLink,
+                        onClickInlineTag = onClickInlineTag,
+                        onOpenExternalUri = onOpenExternalUri,
                     )
                 }
             }
@@ -1854,6 +3383,7 @@ private fun ReadOnlyBlockItem(
             NativeAudioPlayerCard(
                 dataUrl = block.dataUrl,
                 title = "Embedded Audio",
+                isPrivacyCurtainActive = isPrivacyCurtainActive,
                 showDelete = false,
                 onDelete = {},
             )
@@ -1868,6 +3398,9 @@ private fun RichSegmentsReadOnlyContent(
     segments: List<StyledSegment>,
     textStyle: androidx.compose.ui.text.TextStyle,
     monoBg: Color,
+    nowMs: Long,
+    shoulderSurfingMode: Boolean,
+    isPrivacyCurtainActive: Boolean,
     blockMatches: List<IndexedValue<FindMatch>>,
     activeFindIndex: Int,
     findHighlightBg: Color,
@@ -1876,11 +3409,34 @@ private fun RichSegmentsReadOnlyContent(
     revealedSecretKeys: Set<String>,
     onRevealSecret: (String) -> Unit,
     onCopySecret: (String) -> Unit,
+    onOpenCharGrid: (label: String, secret: String) -> Unit,
+    onJumpWikiLink: (String) -> Unit,
+    onClickInlineTag: (String) -> Unit,
+    onOpenExternalUri: (String) -> Unit,
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
-    val hasSecrets = remember(segments) { segments.any { it.isMasked } }
 
-    if (!hasSecrets) {
+    // Check if any segment needs interactive smart chips (masked secrets, TOTP, [[wiki]], #tags, URL/MAILTO/UPI)
+    val tokenizedSegments = remember(segments) {
+        segments.map { seg ->
+            if (seg.isMasked) {
+                seg to emptyList()
+            } else {
+                seg to SmartNoteParser.tokenizeReadOnlyText(
+                    text = seg.text,
+                    includeMaskedSecrets = true,
+                    includeInlineTags = true,
+                )
+            }
+        }
+    }
+    val hasInteractiveTokens = remember(tokenizedSegments) {
+        tokenizedSegments.any { (seg, tokens) ->
+            seg.isMasked || tokens.any { it.type != ReadOnlyTokenType.TEXT }
+        }
+    }
+
+    if (!hasInteractiveTokens) {
         val annotated = remember(
             segments,
             blockMatches,
@@ -1920,7 +3476,7 @@ private fun RichSegmentsReadOnlyContent(
         return
     }
 
-    // Mixed normal text + inline Tap-to-Reveal (10s) + Silent Copy chips
+    // Mixed rich text + interactive chips (Masked Secrets + #123, Live 2FA TOTP, [[Wiki Links]], #tags, Safe Links)
     FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1969,25 +3525,133 @@ private fun RichSegmentsReadOnlyContent(
             }
         }
 
-        segments.forEachIndexed { segIndex, seg ->
+        tokenizedSegments.forEachIndexed { segIndex, (seg, tokens) ->
             if (seg.isMasked) {
                 flushNormalRun(runStart)
                 val secretKey = "$blockId:$segIndex"
-                val isRevealed = secretKey in revealedSecretKeys
+                val isRevealed = !isPrivacyCurtainActive && (secretKey in revealedSecretKeys)
                 SecretSegmentChip(
+                    secretText = seg.text,
                     segment = seg,
                     isRevealed = isRevealed,
                     textStyle = textStyle,
-                    onToggleReveal = { onRevealSecret(secretKey) },
+                    onToggleReveal = { if (!isPrivacyCurtainActive) onRevealSecret(secretKey) },
                     onSilentCopy = { onCopySecret(seg.text) },
+                    onOpenCharGrid = { onOpenCharGrid("Masked Secret", seg.text) },
                     modifier = Modifier.align(Alignment.CenterVertically),
                 )
                 charCursor += seg.text.length
                 runStart = charCursor
             } else {
-                if (normalRun.isEmpty()) runStart = charCursor
-                normalRun.add(seg)
-                charCursor += seg.text.length
+                tokens.forEachIndexed { tokIndex, tok ->
+                    when (tok.type) {
+                        ReadOnlyTokenType.TEXT -> {
+                            if (normalRun.isEmpty()) runStart = charCursor
+                            normalRun.add(seg.copy(text = tok.raw))
+                        }
+                        ReadOnlyTokenType.MASKED_SECRET -> {
+                            flushNormalRun(runStart)
+                            val secret = tok.secretValue.orEmpty()
+                            val secretKey = "$blockId:$segIndex:tok:$tokIndex"
+                            val isRevealed = !isPrivacyCurtainActive && (secretKey in revealedSecretKeys)
+                            SecretSegmentChip(
+                                secretText = secret,
+                                segment = seg,
+                                isRevealed = isRevealed,
+                                textStyle = textStyle,
+                                onToggleReveal = { if (!isPrivacyCurtainActive) onRevealSecret(secretKey) },
+                                onSilentCopy = { onCopySecret(secret) },
+                                onOpenCharGrid = { onOpenCharGrid("Masked Secret", secret) },
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            )
+                            runStart = charCursor + tok.raw.length
+                        }
+                        ReadOnlyTokenType.TOTP -> {
+                            flushNormalRun(runStart)
+                            val spec = tok.totp
+                            if (spec != null) {
+                                LiveTotpChip(
+                                    spec = spec,
+                                    nowMs = nowMs,
+                                    shoulderSurfingMode = shoulderSurfingMode || isPrivacyCurtainActive,
+                                    onCopyCode = { code -> onCopySecret(code) },
+                                    modifier = Modifier.align(Alignment.CenterVertically),
+                                )
+                            } else {
+                                if (normalRun.isEmpty()) runStart = charCursor
+                                normalRun.add(seg.copy(text = tok.raw))
+                            }
+                            runStart = charCursor + tok.raw.length
+                        }
+                        ReadOnlyTokenType.WIKI -> {
+                            flushNormalRun(runStart)
+                            val target = tok.target.orEmpty()
+                            Surface(
+                                onClick = { if (target.isNotBlank()) onJumpWikiLink(target) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Text(
+                                        text = target.ifBlank { tok.raw },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                            runStart = charCursor + tok.raw.length
+                        }
+                        ReadOnlyTokenType.TAG -> {
+                            flushNormalRun(runStart)
+                            val tag = tok.tag.orEmpty()
+                            Surface(
+                                onClick = { if (tag.isNotBlank()) onClickInlineTag(tag) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            ) {
+                                Text(
+                                    text = "#$tag",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                            runStart = charCursor + tok.raw.length
+                        }
+                        ReadOnlyTokenType.URL,
+                        ReadOnlyTokenType.MAILTO,
+                        ReadOnlyTokenType.UPI,
+                        -> {
+                            flushNormalRun(runStart)
+                            val href = tok.href
+                            if (!href.isNullOrBlank()) {
+                                Text(
+                                    text = tok.raw,
+                                    style = textStyle.copy(
+                                        color = linkColor,
+                                        textDecoration = TextDecoration.Underline,
+                                    ),
+                                    modifier = Modifier
+                                        .align(Alignment.CenterVertically)
+                                        .clickable { onOpenExternalUri(href) },
+                                )
+                            } else {
+                                if (normalRun.isEmpty()) runStart = charCursor
+                                normalRun.add(seg.copy(text = tok.raw))
+                            }
+                            runStart = charCursor + tok.raw.length
+                        }
+                    }
+                    charCursor += tok.raw.length
+                }
             }
         }
         flushNormalRun(runStart)
@@ -1995,12 +3659,61 @@ private fun RichSegmentsReadOnlyContent(
 }
 
 @Composable
+private fun LiveTotpChip(
+    spec: TotpSpec,
+    nowMs: Long,
+    shoulderSurfingMode: Boolean,
+    onCopyCode: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val code = runCatching { SmartNoteParser.computeTotpCode(spec, nowMs) }.getOrNull() ?: "------"
+    val remaining = SmartNoteParser.remainingTotpSeconds(spec.period, nowMs)
+    val display = if (shoulderSurfingMode) {
+        "2FA ••• ••• (${remaining}s)"
+    } else {
+        val grouped = if (code.length == 6) "${code.substring(0, 3)} ${code.substring(3)}" else code
+        "2FA $grouped (${remaining}s)"
+    }
+    Surface(
+        onClick = { onCopyCode(code) },
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = if (remaining <= 5) {
+            MaterialTheme.colorScheme.errorContainer
+        } else {
+            MaterialTheme.colorScheme.primaryContainer
+        },
+        contentColor = if (remaining <= 5) {
+            MaterialTheme.colorScheme.onErrorContainer
+        } else {
+            MaterialTheme.colorScheme.onPrimaryContainer
+        },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(14.dp))
+            Text(
+                text = display,
+                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                fontWeight = FontWeight.Bold,
+            )
+            Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy 2FA code", modifier = Modifier.size(13.dp))
+        }
+    }
+}
+
+@Composable
 private fun SecretSegmentChip(
+    secretText: String,
     segment: StyledSegment,
     isRevealed: Boolean,
     textStyle: androidx.compose.ui.text.TextStyle,
     onToggleReveal: () -> Unit,
     onSilentCopy: () -> Unit,
+    onOpenCharGrid: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val extended = LocalENotesExtendedColors.current
@@ -2024,7 +3737,7 @@ private fun SecretSegmentChip(
             )
             Spacer(modifier = Modifier.width(5.dp))
             Text(
-                text = if (isRevealed) segment.text else "••••••••",
+                text = if (isRevealed) secretText else "••••••••",
                 style = textStyle.copy(
                     fontFamily = if (segment.mono || !isRevealed) FontFamily.Monospace else textStyle.fontFamily,
                     fontWeight = if (segment.bold) FontWeight.Bold else textStyle.fontWeight,
@@ -2033,7 +3746,18 @@ private fun SecretSegmentChip(
                 ),
                 color = MaterialTheme.colorScheme.onSurface,
             )
-            Spacer(modifier = Modifier.width(4.dp))
+            Spacer(modifier = Modifier.width(2.dp))
+            IconButton(
+                onClick = onOpenCharGrid,
+                modifier = Modifier.size(26.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.GridOn,
+                    contentDescription = "Open Character-Position Grid #123",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
             IconButton(
                 onClick = onSilentCopy,
                 modifier = Modifier.size(26.dp),
@@ -2070,15 +3794,23 @@ private fun segmentToSpanStyle(
 private fun RichTextEditorPane(
     openNote: OpenNoteState,
     fontScale: NoteFontScale,
+    isPrivacyCurtainActive: Boolean,
     pendingInsertion: Pair<Int, String>?,
     onConsumePendingInsertion: () -> Unit,
     onUpdateBlocks: (List<NoteBlock>) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onInsertImage: () -> Unit,
+    onScanDocument: () -> Unit,
+    onRecordVoiceMemo: () -> Unit,
+    onAttachPdf: () -> Unit,
     onInsertAudio: () -> Unit,
     onOpenTemplates: () -> Unit,
     onOpenPasswordGen: () -> Unit,
+    onOpenRotatePassword: () -> Unit,
+    onRequestSplitSelection: (text: String, start: Int, end: Int, embeds: List<EmbeddedMediaItem>) -> Unit,
+    onOpenEmbeddedPdf: (EmbeddedPdfItem) -> Unit,
+    onOpenIdCardViewer: () -> Unit,
     onReadClipboard: () -> String,
     onZoomImage: (String) -> Unit,
 ) {
@@ -2096,11 +3828,12 @@ private fun RichTextEditorPane(
     }
     var embeds by remember(openNote.id) { mutableStateOf(initialDraft.embeds) }
     var lastEmittedBlocks by remember(openNote.id) { mutableStateOf<List<NoteBlock>?>(openNote.blocks) }
-    var horizontalScrollEnabled by rememberSaveable(openNote.id) { mutableStateOf(false) }
+    var horizontalScrollEnabled by remember(openNote.id) { mutableStateOf(false) }
     var previewAudioEmbed by remember { mutableStateOf<EmbeddedMediaItem?>(null) }
 
     val verticalScrollState = rememberScrollState()
     val horizontalScrollState = rememberScrollState()
+    val hasSelection = textFieldValue.selection.start != textFieldValue.selection.end
 
     fun emitDocument(nextText: String, nextEmbeds: List<EmbeddedMediaItem>) {
         val nextBlocks = FreeFlowingTextCodec.freeFlowingTextToBlocks(nextText, nextEmbeds)
@@ -2122,7 +3855,7 @@ private fun RichTextEditorPane(
         }
     }
 
-    // Sync external mutations (Undo, Redo, Discard, Revision Restore, Image/Audio embed inserts)
+    // Sync external mutations (Undo, Redo, Discard, Revision Restore, Image/Audio embed inserts, Rotate PW, Split)
     // without clobbering the user's live cursor or partial typing during local edits.
     LaunchedEffect(openNote.id, openNote.blocks) {
         if (openNote.blocks === lastEmittedBlocks || openNote.blocks == lastEmittedBlocks) {
@@ -2185,7 +3918,7 @@ private fun RichTextEditorPane(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface),
     ) {
-        // Single Compact Horizontal-Scrolling Formatting Ribbon
+        // Single Compact Horizontal-Scrolling Formatting & Capture Ribbon
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainer,
             tonalElevation = 2.dp,
@@ -2315,6 +4048,21 @@ private fun RichTextEditorPane(
                         )
                     },
                 )
+                if (hasSelection) {
+                    FormatTextButton(
+                        label = "Split",
+                        icon = Icons.Rounded.ContentCut,
+                        active = true,
+                        onClick = {
+                            onRequestSplitSelection(
+                                textFieldValue.text,
+                                textFieldValue.selection.start,
+                                textFieldValue.selection.end,
+                                embeds,
+                            )
+                        },
+                    )
+                }
                 FormatDivider()
                 FormatTextButton(
                     label = "YYYY-MM-DD",
@@ -2339,6 +4087,13 @@ private fun RichTextEditorPane(
                     label = "🔑 Password",
                     onClick = onOpenPasswordGen,
                 )
+                if (openNote.rotatablePasswords.isNotEmpty()) {
+                    FormatTextButton(
+                        label = "Rotate PW",
+                        icon = Icons.Rounded.Password,
+                        onClick = onOpenRotatePassword,
+                    )
+                }
                 FormatTextButton(
                     label = if (horizontalScrollEnabled) "↔ Wrap" else "↔ Scroll",
                     active = horizontalScrollEnabled,
@@ -2346,13 +4101,28 @@ private fun RichTextEditorPane(
                 )
                 FormatDivider()
                 FormatIconButton(
+                    icon = Icons.Rounded.DocumentScanner,
+                    contentDescription = "Scan document (EXIF stripped)",
+                    onClick = onScanDocument,
+                )
+                FormatIconButton(
+                    icon = Icons.Rounded.Mic,
+                    contentDescription = "Record encrypted voice memo",
+                    onClick = onRecordVoiceMemo,
+                )
+                FormatIconButton(
+                    icon = Icons.Rounded.PictureAsPdf,
+                    contentDescription = "Attach PDF",
+                    onClick = onAttachPdf,
+                )
+                FormatIconButton(
                     icon = Icons.Rounded.AddPhotoAlternate,
                     contentDescription = "Insert image",
                     onClick = onInsertImage,
                 )
                 FormatIconButton(
                     icon = Icons.Rounded.AudioFile,
-                    contentDescription = "Insert audio",
+                    contentDescription = "Insert audio file",
                     onClick = onInsertAudio,
                 )
                 FormatTextButton(
@@ -2455,7 +4225,7 @@ private fun RichTextEditorPane(
                                 Box(modifier = Modifier.fillMaxWidth()) {
                                     if (textFieldValue.text.isEmpty()) {
                                         Text(
-                                            text = "Start writing your note…\nWrap ||secret|| to mask sensitive values.",
+                                            text = "Start writing your note…\nWrap ||secret|| to mask sensitive values, [[Title]] to link notes, or #tag to categorize.",
                                             style = MaterialTheme.typography.bodyLarge.copy(
                                                 fontSize = fontScale.bodySp,
                                                 lineHeight = fontScale.lineHeightSp,
@@ -2472,13 +4242,17 @@ private fun RichTextEditorPane(
             }
         }
 
-        // Compact Embedded Media Strip (rendered ONLY when media embeds are attached)
-        if (embeds.isNotEmpty()) {
+        // Compact Embedded Media / PDF / ID Flip Strip
+        if (embeds.isNotEmpty() || openNote.embeddedPdfs.isNotEmpty() || openNote.pairedIdImages.size >= 2) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             EmbeddedMediaStrip(
                 embeds = embeds,
+                embeddedPdfs = openNote.embeddedPdfs,
+                showIdFlipChip = openNote.pairedIdImages.size >= 2,
                 onPreviewImage = onZoomImage,
                 onPreviewAudio = { item -> previewAudioEmbed = item },
+                onOpenEmbeddedPdf = onOpenEmbeddedPdf,
+                onOpenIdCardViewer = onOpenIdCardViewer,
                 onRemoveEmbed = { item ->
                     val nextEmbeds = embeds.filterNot { it.id == item.id }
                     embeds = nextEmbeds
@@ -2496,6 +4270,7 @@ private fun RichTextEditorPane(
                 NativeAudioPlayerCard(
                     dataUrl = audioItem.dataUrl,
                     title = "Audio Memo",
+                    isPrivacyCurtainActive = isPrivacyCurtainActive,
                     showDelete = false,
                     onDelete = {},
                 )
@@ -2512,8 +4287,12 @@ private fun RichTextEditorPane(
 @Composable
 private fun EmbeddedMediaStrip(
     embeds: List<EmbeddedMediaItem>,
+    embeddedPdfs: List<EmbeddedPdfItem> = emptyList(),
+    showIdFlipChip: Boolean = false,
     onPreviewImage: (String) -> Unit,
     onPreviewAudio: (EmbeddedMediaItem) -> Unit,
+    onOpenEmbeddedPdf: (EmbeddedPdfItem) -> Unit = {},
+    onOpenIdCardViewer: () -> Unit = {},
     onRemoveEmbed: (EmbeddedMediaItem) -> Unit,
 ) {
     Surface(
@@ -2527,6 +4306,26 @@ private fun EmbeddedMediaStrip(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (showIdFlipChip) {
+                item(key = "__id_flip__") {
+                    AssistChip(
+                        onClick = onOpenIdCardViewer,
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Badge, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text("ID Flip") },
+                    )
+                }
+            }
+            items(embeddedPdfs, key = { "epdf_${it.index}_${it.label}" }) { pdf ->
+                AssistChip(
+                    onClick = { onOpenEmbeddedPdf(pdf) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = { Text(pdf.label.ifBlank { "PDF" }) },
+                )
+            }
             items(embeds, key = { it.id }) { item ->
                 EmbeddedMediaChip(
                     item = item,
@@ -2708,9 +4507,11 @@ private fun FormatDivider() {
 private fun UploadedMediaViewer(
     openNote: OpenNoteState,
     maxOfflineMb: Int,
+    isPrivacyCurtainActive: Boolean,
     onOpenInfo: () -> Unit,
     onExport: () -> Unit,
     onConnectSync: () -> Unit,
+    onOpenFullscreenPdf: (title: String, dataUri: String) -> Unit,
     onZoomImage: (String) -> Unit,
 ) {
     val extended = LocalENotesExtendedColors.current
@@ -2726,10 +4527,12 @@ private fun UploadedMediaViewer(
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val badgeText = when (openNote.viewMode) {
                     NoteViewMode.IMAGE -> "Image"
                     NoteViewMode.AUDIO -> "Audio"
+                    NoteViewMode.PDF -> "PDF"
                     NoteViewMode.OFFLINE_NOT_CACHED -> "Not Cached Offline"
                     else -> openNote.mediaMimeType ?: "File"
                 }
@@ -2753,6 +4556,19 @@ private fun UploadedMediaViewer(
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))
+                if (openNote.viewMode == NoteViewMode.PDF && !openNote.mediaDataUrl.isNullOrBlank()) {
+                    AssistChip(
+                        onClick = { onOpenFullscreenPdf(openNote.name, openNote.mediaDataUrl) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.ZoomIn,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text("Fullscreen") },
+                    )
+                }
                 AssistChip(
                     onClick = onOpenInfo,
                     leadingIcon = {
@@ -2772,7 +4588,7 @@ private fun UploadedMediaViewer(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(if (openNote.viewMode == NoteViewMode.PDF) 0.dp else 16.dp),
             contentAlignment = Alignment.Center,
         ) {
             when (openNote.viewMode) {
@@ -2789,9 +4605,21 @@ private fun UploadedMediaViewer(
                     NativeAudioPlayerCard(
                         dataUrl = openNote.mediaDataUrl.orEmpty(),
                         title = openNote.name,
+                        isPrivacyCurtainActive = isPrivacyCurtainActive,
                         showDelete = false,
                         onDelete = {},
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                NoteViewMode.PDF -> {
+                    PdfViewerContent(
+                        title = openNote.name,
+                        pdfDataUri = openNote.mediaDataUrl,
+                        isPrivacyCurtainActive = isPrivacyCurtainActive,
+                        showCloseButton = false,
+                        onExportDownload = onExport,
+                        modifier = Modifier.fillMaxSize(),
                     )
                 }
 
@@ -3128,17 +4956,16 @@ private fun NativeAudioPlayerCard(
     showDelete: Boolean,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
+    isPrivacyCurtainActive: Boolean = false,
 ) {
-    val context = LocalContext.current
-    var mediaPlayer by remember(dataUrl) { mutableStateOf<MediaPlayer?>(null) }
-    var tempFile by remember(dataUrl) { mutableStateOf<File?>(null) }
+    val player = remember(dataUrl) { VoiceMemoPlayer() }
     var isPreparing by remember(dataUrl) { mutableStateOf(true) }
     var isPlaying by remember(dataUrl) { mutableStateOf(false) }
     var durationMs by remember(dataUrl) { mutableIntStateOf(0) }
     var positionMs by remember(dataUrl) { mutableIntStateOf(0) }
     var errorMessage by remember(dataUrl) { mutableStateOf<String?>(null) }
 
-    // Prepare temp audio file and native MediaPlayer off the main thread
+    // Prepare pure in-RAM ByteArrayMediaDataSource off the main thread (ZERO disk writes)
     LaunchedEffect(dataUrl) {
         isPreparing = true
         isPlaying = false
@@ -3146,62 +4973,48 @@ private fun NativeAudioPlayerCard(
         durationMs = 0
         positionMs = 0
 
-        val prepared = withContext(Dispatchers.IO) {
+        val preparedDuration = withContext(Dispatchers.IO) {
             runCatching {
-                val (mime, bytes) = NoteExport.dataUrlToBytes(dataUrl)
-                    ?: throw IllegalArgumentException("Invalid audio payload")
-                val ext = audioExtForMime(mime)
-                val file = File.createTempFile("enotes_audio_", ".$ext", context.cacheDir)
-                file.writeBytes(bytes)
-                val mp = MediaPlayer().apply {
-                    setDataSource(file.absolutePath)
-                    prepare()
-                }
-                file to mp
+                player.prepareFromDataUri(
+                    dataUri = dataUrl,
+                    onCompletion = {
+                        isPlaying = false
+                        positionMs = 0
+                        runCatching { player.seekTo(0) }
+                    },
+                )
             }.getOrNull()
         }
 
-        if (prepared == null) {
+        if (preparedDuration == null) {
             isPreparing = false
             errorMessage = "Could not load audio track."
         } else {
-            val (file, mp) = prepared
-            tempFile = file
-            mediaPlayer = mp
-            durationMs = mp.duration.coerceAtLeast(0)
-            mp.setOnCompletionListener {
-                isPlaying = false
-                positionMs = 0
-                runCatching { mp.seekTo(0) }
-            }
+            durationMs = preparedDuration.coerceAtLeast(0)
             isPreparing = false
+        }
+    }
+
+    // Immediately pause playback whenever Privacy Curtain engages
+    LaunchedEffect(isPrivacyCurtainActive) {
+        if (isPrivacyCurtainActive && isPlaying) {
+            runCatching { player.pause() }
+            isPlaying = false
         }
     }
 
     // Track playback progress while playing
-    LaunchedEffect(isPlaying, mediaPlayer) {
-        val mp = mediaPlayer ?: return@LaunchedEffect
+    LaunchedEffect(isPlaying, player) {
         while (isPlaying) {
-            positionMs = runCatching { mp.currentPosition }.getOrDefault(positionMs)
+            positionMs = player.currentPositionMs()
             delay(200L)
         }
     }
 
-    // Strictly release MediaPlayer and wipe temp audio file on dispose
+    // Strictly release VoiceMemoPlayer and zero-wipe decrypted RAM buffer on dispose
     DisposableEffect(dataUrl) {
         onDispose {
-            runCatching {
-                val mp = mediaPlayer
-                if (mp != null) {
-                    if (mp.isPlaying) mp.stop()
-                    mp.release()
-                }
-            }
-            mediaPlayer = null
-            tempFile?.let { file ->
-                secureDeleteTempFile(file)
-            }
-            tempFile = null
+            runCatching { player.release() }
         }
     }
 
@@ -3270,12 +5083,11 @@ private fun NativeAudioPlayerCard(
                         ) {
                             FilledTonalIconButton(
                                 onClick = {
-                                    val mp = mediaPlayer ?: return@FilledTonalIconButton
                                     if (isPlaying) {
-                                        runCatching { mp.pause() }
+                                        runCatching { player.pause() }
                                         isPlaying = false
-                                    } else {
-                                        runCatching { mp.start() }
+                                    } else if (!isPrivacyCurtainActive) {
+                                        runCatching { player.play() }
                                         isPlaying = true
                                     }
                                 },
@@ -3293,7 +5105,7 @@ private fun NativeAudioPlayerCard(
                                     onValueChange = { newVal ->
                                         val target = newVal.toInt()
                                         positionMs = target
-                                        runCatching { mediaPlayer?.seekTo(target) }
+                                        runCatching { player.seekTo(target) }
                                     },
                                     valueRange = 0f..maxDur.toFloat(),
                                 )
@@ -3356,19 +5168,31 @@ private fun NoteInfoActionsModal(
     onRemoveTag: (String) -> Unit,
     onExport: () -> Unit,
     onOpenRevisions: () -> Unit,
+    onDuplicateNote: () -> Unit,
+    onRotatePassword: () -> Unit,
+    onOpenExpiryEditor: () -> Unit,
+    onSaveAsTemplate: () -> Unit,
+    onCreateDeadDrop: () -> Unit,
+    onSetAsScratchpad: () -> Unit,
+    onToggleOfflineSelected: () -> Unit,
+    onLoadBacklinks: () -> Unit,
+    onOpenBacklink: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var tagInput by rememberSaveable { mutableStateOf("") }
+    var tagInput by remember { mutableStateOf("") }
     val isPinned = openNote.id in uiState.pinnedIds
     val noteTags = uiState.noteTagsMap[openNote.id].orEmpty()
     val isOffline = uiState.isOffline
+    val isRichText = openNote.viewMode == NoteViewMode.RICH_TEXT
+    val isScratchpad = uiState.settings.scratchpadNoteId == openNote.id
+    val isOfflineSelected = openNote.id in uiState.settings.offlineSelectedIds
     val extended = LocalENotesExtendedColors.current
 
     val offlineCacheStatus = when {
         !uiState.trustedDevice -> "Not synced (device not trusted)"
         openNote.cached -> "Cached locally (encrypted)"
-        else -> "Not cached (exceeds offline limit)"
+        else -> "Not cached (offline scope / limit)"
     }
 
     ModalBottomSheet(
@@ -3406,7 +5230,7 @@ private fun NoteInfoActionsModal(
                     MetadataRow(
                         "Type",
                         openNote.meta["FileType"].orEmpty().ifBlank {
-                            if (openNote.viewMode == NoteViewMode.RICH_TEXT) "richtext" else openNote.mediaMimeType ?: "file"
+                            if (isRichText) "richtext" else openNote.mediaMimeType ?: "file"
                         },
                     )
                     MetadataRow("Size", formatByteSize(openNote.approxBytes))
@@ -3546,6 +5370,133 @@ private fun NoteInfoActionsModal(
                 }
             }
 
+            // Wave 2 Smart Note Actions Grid
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Smart Actions", style = MaterialTheme.typography.titleSmall)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (isRichText && !isOffline) {
+                            AssistChip(
+                                onClick = onDuplicateNote,
+                                leadingIcon = { Icon(Icons.Rounded.FileCopy, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("Duplicate") },
+                            )
+                            if (openNote.rotatablePasswords.isNotEmpty()) {
+                                AssistChip(
+                                    onClick = onRotatePassword,
+                                    leadingIcon = { Icon(Icons.Rounded.Password, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                    label = { Text("Rotate Password") },
+                                )
+                            }
+                            AssistChip(
+                                onClick = onSaveAsTemplate,
+                                leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("Save as Template") },
+                            )
+                            AssistChip(
+                                onClick = onSetAsScratchpad,
+                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.StickyNote2, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text(if (isScratchpad) "Unset Scratchpad" else "Set as Scratchpad") },
+                            )
+                        }
+                        if (!isOffline) {
+                            AssistChip(
+                                onClick = onOpenExpiryEditor,
+                                leadingIcon = { Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("Expiry Dates") },
+                            )
+                        }
+                        if (isRichText) {
+                            AssistChip(
+                                onClick = onCreateDeadDrop,
+                                leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("Dead Drop Share") },
+                            )
+                        }
+                        if (!isOffline && uiState.settings.offlineCacheScope == "selected") {
+                            FilterChip(
+                                selected = isOfflineSelected,
+                                onClick = onToggleOfflineSelected,
+                                leadingIcon = {
+                                    Icon(
+                                        if (isOfflineSelected) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                label = { Text(if (isOfflineSelected) "Keep Offline ✓" else "Keep Offline") },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Backlinks Section (#18)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val isForThisNote = uiState.backlinksState.noteId == openNote.id
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Backlinks", style = MaterialTheme.typography.titleSmall)
+                        if (uiState.backlinksState.isLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            TextButton(onClick = onLoadBacklinks) {
+                                Text(if (isForThisNote) "Rescan" else "Scan")
+                            }
+                        }
+                    }
+                    if (isForThisNote && uiState.backlinksState.items.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            uiState.backlinksState.items.forEach { ref ->
+                                AssistChip(
+                                    onClick = { onOpenBacklink(ref.id) },
+                                    leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                                    label = { Text(ref.name) },
+                                )
+                            }
+                        }
+                    } else if (isForThisNote) {
+                        Text(
+                            text = "No notes reference [[${openNote.name}]].",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text(
+                            text = "Tap Scan to find other cached notes linking to this note.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             // Export & Previous Versions Actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -3607,6 +5558,8 @@ private fun RevisionsDialog(
     onRestoreToEditor: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var showDiffView by remember(state.preview?.revision?.id) { mutableStateOf(true) }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -3614,7 +5567,7 @@ private fun RevisionsDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth(0.94f)
-                .heightIn(min = 320.dp, max = 640.dp),
+                .heightIn(min = 320.dp, max = 660.dp),
             shape = RoundedCornerShape(26.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 6.dp,
@@ -3673,11 +5626,35 @@ private fun RevisionsDialog(
                     )
                 } else if (state.preview != null) {
                     val preview = state.preview
-                    Text(
-                        text = "Decrypted revision · ${preview.revision.modifiedTime ?: preview.revision.id}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    val diff = preview.diffAgainstCurrent
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Revision · ${preview.revision.modifiedTime ?: preview.revision.id}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (preview.isRichText && diff != null) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterChip(
+                                    selected = showDiffView,
+                                    onClick = { showDiffView = true },
+                                    label = { Text("Diff (+${diff.addedCount}/-${diff.removedCount})") },
+                                )
+                                FilterChip(
+                                    selected = !showDiffView,
+                                    onClick = { showDiffView = false },
+                                    label = { Text("Full") },
+                                )
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(8.dp))
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -3686,9 +5663,61 @@ private fun RevisionsDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f, fill = false)
-                            .heightIn(max = 320.dp),
+                            .heightIn(max = 360.dp),
                     ) {
-                        if (preview.isRichText) {
+                        if (preview.isRichText && showDiffView && diff != null) {
+                            if (!diff.hasChanges) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Identical to current note content.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            } else {
+                                SelectionContainer {
+                                    LazyColumn(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 6.dp),
+                                    ) {
+                                        itemsIndexed(diff.lines, key = { idx, _ -> "diff_$idx" }) { _, line ->
+                                            val bg = when (line.type) {
+                                                DiffLineType.ADDED -> Color(0x282E7D32)
+                                                DiffLineType.REMOVED -> Color(0x28C62828)
+                                                DiffLineType.UNCHANGED -> Color.Transparent
+                                            }
+                                            val prefix = when (line.type) {
+                                                DiffLineType.ADDED -> "+ "
+                                                DiffLineType.REMOVED -> "- "
+                                                DiffLineType.UNCHANGED -> "  "
+                                            }
+                                            val fg = when (line.type) {
+                                                DiffLineType.ADDED -> Color(0xFF1B5E20)
+                                                DiffLineType.REMOVED -> MaterialTheme.colorScheme.error
+                                                DiffLineType.UNCHANGED -> MaterialTheme.colorScheme.onSurface
+                                            }
+                                            Text(
+                                                text = "$prefix${line.text}",
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                ),
+                                                color = fg,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(bg)
+                                                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (preview.isRichText) {
                             val plainPreview = remember(preview.html) {
                                 HtmlCodec.extractPlainText(preview.html)
                             }
@@ -3754,7 +5783,7 @@ private fun RevisionsDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
-                    val orderedRevisions = remember(state.revisions) { state.revisions.reversed() }
+                    val orderedRevisions = state.revisions
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3875,7 +5904,7 @@ private fun NewNoteDialog(
     onConfirm: (name: String, notePassword: String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var name by rememberSaveable { mutableStateOf("") }
+    var name by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
@@ -4226,38 +6255,6 @@ private fun decodeDataUrlBitmap(dataUrl: String): ImageBitmap? {
     val (_, bytes) = NoteExport.dataUrlToBytes(dataUrl) ?: return null
     val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
     return bmp.asImageBitmap()
-}
-
-private fun audioExtForMime(mime: String): String = when (mime.lowercase()) {
-    "audio/mpeg" -> "mp3"
-    "audio/wav", "audio/x-wav" -> "wav"
-    "audio/ogg" -> "ogg"
-    "audio/mp4", "audio/x-m4a" -> "m4a"
-    "audio/aac" -> "aac"
-    "audio/flac" -> "flac"
-    "audio/webm" -> "webm"
-    else -> "m4a"
-}
-
-private fun secureDeleteTempFile(file: File) {
-    runCatching {
-        if (file.exists() && file.isFile) {
-            val len = file.length()
-            if (len in 1..4_194_304L) {
-                RandomAccessFile(file, "rw").use { raf ->
-                    val zeros = ByteArray(4096)
-                    var remaining = len
-                    raf.seek(0L)
-                    while (remaining > 0L) {
-                        val toWrite = minOf(remaining, zeros.size.toLong()).toInt()
-                        raf.write(zeros, 0, toWrite)
-                        remaining -= toWrite
-                    }
-                }
-            }
-            file.delete()
-        }
-    }
 }
 
 private fun formatDurationMs(ms: Int): String {

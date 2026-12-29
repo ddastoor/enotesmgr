@@ -1,9 +1,22 @@
 package com.ddastoor.enotesmgr
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.print.PageRange
+import android.print.PrintAttributes
+import android.print.PrintDocumentAdapter
+import android.print.PrintDocumentInfo
+import android.print.PrintManager
+import android.print.pdf.PrintedPdfDocument
 import android.provider.OpenableColumns
 import android.view.MotionEvent
 import android.view.View
@@ -55,12 +68,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
 import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.export.NoteExport
+import com.ddastoor.enotesmgr.core.media.MediaCaptureHelper
 import com.ddastoor.enotesmgr.security.BiometricAuthHelper
 import com.ddastoor.enotesmgr.security.BiometricResult
 import com.ddastoor.enotesmgr.ui.auth.AuthDialogsHost
@@ -79,8 +94,12 @@ import com.ddastoor.enotesmgr.ui.theme.ENotesMgrTheme
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.ui.tools.DecryptSensitiveFileDialog
 import com.ddastoor.enotesmgr.ui.tools.RecoveryCodesScreen
+import com.ddastoor.enotesmgr.viewmodel.EmergencyRecoveryPrintEvent
+import com.ddastoor.enotesmgr.viewmodel.PendingShareFileEvent
 import com.ddastoor.enotesmgr.viewmodel.VaultScreen
 import com.ddastoor.enotesmgr.viewmodel.VaultViewModel
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.util.Arrays
 import kotlinx.coroutines.Dispatchers
@@ -91,7 +110,9 @@ private enum class OpenDocumentPurpose {
     UPLOAD_NORMAL,
     UPLOAD_SENSITIVE,
     INLINE_IMAGE,
+    SCAN_GALLERY,
     INLINE_AUDIO,
+    ATTACH_PDF,
     DECRYPT_SENSITIVE,
 }
 
@@ -115,6 +136,8 @@ class MainActivity : FragmentActivity() {
     private var pendingExportNote: ExportedNote? = null
     private var pendingRecoveryContent: String? = null
     private var pendingRecoveryFilename: String? = null
+    private var pendingCameraFile: File? = null
+    private var pendingAudioPermissionGranted: (() -> Unit)? = null
 
     // Compose-observable Activity-level transient UI states
     private var showDecryptSensitiveDialog by mutableStateOf(false)
@@ -127,6 +150,9 @@ class MainActivity : FragmentActivity() {
     private lateinit var openDocumentLauncher: ActivityResultLauncher<Array<String>>
     private lateinit var exportNoteLauncher: ActivityResultLauncher<String>
     private lateinit var saveRecoveryCodesLauncher: ActivityResultLauncher<String>
+    private lateinit var requestCameraPermissionLauncher: ActivityResultLauncher<String>
+    private lateinit var takePictureLauncher: ActivityResultLauncher<Uri>
+    private lateinit var requestAudioPermissionLauncher: ActivityResultLauncher<String>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -170,6 +196,20 @@ class MainActivity : FragmentActivity() {
                 launchCreateDocumentForExport(exported)
             }
 
+            // Share ephemeral .ics / Dead Drop .html file cleanly via FileProvider (zero Downloads/ writes)
+            LaunchedEffect(uiState.pendingShareFileEvent) {
+                val event = uiState.pendingShareFileEvent ?: return@LaunchedEffect
+                viewModel.consumePendingShareFileEvent()
+                shareEphemeralFile(event)
+            }
+
+            // Print offline Emergency Recovery Sheet via native Android PrintManager (zero WebView)
+            LaunchedEffect(uiState.pendingPrintEvent) {
+                val event = uiState.pendingPrintEvent ?: return@LaunchedEffect
+                viewModel.consumePendingPrintEvent()
+                printEmergencyRecoverySheet(event)
+            }
+
             // Surface ViewModel toast messages as Material 3 Snackbars
             LaunchedEffect(uiState.toastMessage) {
                 val msg = uiState.toastMessage ?: return@LaunchedEffect
@@ -183,6 +223,19 @@ class MainActivity : FragmentActivity() {
                 activitySnackbarEvent = null
                 snackbarHostState.showSnackbar(msg)
             }
+
+            val blurOnFocusLost = !hasWindowFocusState &&
+                uiState.settings.blur_on_window_blur == true &&
+                (uiState.screen == VaultScreen.MAIN ||
+                    uiState.screen == VaultScreen.SETTINGS ||
+                    uiState.screen == VaultScreen.RECOVERY_CODES) &&
+                !container.sessionSecurity.isSuspended()
+
+            val activeCaptureReason = screenProtectionState.captureReason
+                ?: uiState.screenProtection.captureReason
+            val forceCaptureCurtain = screenProtectionState.shouldForcePrivacyCurtain ||
+                uiState.screenProtection.shouldForcePrivacyCurtain
+            val isPrivacyCurtainActive = uiState.isPrivacyCurtainVisible || blurOnFocusLost || forceCaptureCurtain
 
             ENotesMgrTheme(darkTheme = uiState.isDarkTheme) {
                 IncognitoKeyboardHost {
@@ -286,6 +339,7 @@ class MainActivity : FragmentActivity() {
                                             MainScreen(
                                                 uiState = uiState,
                                                 viewModel = viewModel,
+                                                isPrivacyCurtainActive = isPrivacyCurtainActive,
                                                 onPickUploadFile = { sensitive ->
                                                     launchOpenDocument(
                                                         purpose = if (sensitive) {
@@ -302,10 +356,28 @@ class MainActivity : FragmentActivity() {
                                                         mimeTypes = arrayOf("image/*"),
                                                     )
                                                 },
+                                                onScanDocumentCamera = {
+                                                    requestAndLaunchCameraScan()
+                                                },
+                                                onScanDocumentGallery = {
+                                                    launchOpenDocument(
+                                                        purpose = OpenDocumentPurpose.SCAN_GALLERY,
+                                                        mimeTypes = arrayOf("image/*"),
+                                                    )
+                                                },
                                                 onPickInlineAudio = {
                                                     launchOpenDocument(
                                                         purpose = OpenDocumentPurpose.INLINE_AUDIO,
                                                         mimeTypes = arrayOf("audio/*"),
+                                                    )
+                                                },
+                                                onRequestAudioPermission = { onGranted ->
+                                                    requestAudioPermissionForMemo(onGranted)
+                                                },
+                                                onPickAttachPdf = {
+                                                    launchOpenDocument(
+                                                        purpose = OpenDocumentPurpose.ATTACH_PDF,
+                                                        mimeTypes = arrayOf("application/pdf"),
                                                     )
                                                 },
                                                 onSaveExportedNote = { exported ->
@@ -329,6 +401,12 @@ class MainActivity : FragmentActivity() {
                                                 viewModel = viewModel,
                                                 biometricAvailable = uiState.biometricAvailable,
                                                 onEnableBiometric = { launchBiometricEnrollment() },
+                                                onConnectSync = {
+                                                    viewModel.connectAndSyncOnline(
+                                                        context = this@MainActivity,
+                                                        silentOnly = false,
+                                                    )
+                                                },
                                                 onBack = { viewModel.navigateBackToMain() },
                                             )
                                         }
@@ -461,19 +539,7 @@ class MainActivity : FragmentActivity() {
 
                             // Privacy Curtain overlay on top of everything when backgrounded,
                             // focus-blurred, or exposed to screen recording / casting / virtual displays
-                            val blurOnFocusLost = !hasWindowFocusState &&
-                                uiState.settings.blur_on_window_blur == true &&
-                                (uiState.screen == VaultScreen.MAIN ||
-                                    uiState.screen == VaultScreen.SETTINGS ||
-                                    uiState.screen == VaultScreen.RECOVERY_CODES) &&
-                                !container.sessionSecurity.isSuspended()
-
-                            val activeCaptureReason = screenProtectionState.captureReason
-                                ?: uiState.screenProtection.captureReason
-                            val forceCaptureCurtain = screenProtectionState.shouldForcePrivacyCurtain ||
-                                uiState.screenProtection.shouldForcePrivacyCurtain
-
-                            if (uiState.isPrivacyCurtainVisible || blurOnFocusLost || forceCaptureCurtain) {
+                            if (isPrivacyCurtainActive) {
                                 PrivacyCurtainOverlay(
                                     captureReason = activeCaptureReason,
                                 )
@@ -557,6 +623,169 @@ class MainActivity : FragmentActivity() {
             val bytes = content.toByteArray(StandardCharsets.UTF_8)
             writeBytesToUri(uri, bytes, fileName)
         }
+
+        requestCameraPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestPermission(),
+        ) { granted ->
+            container.sessionSecurity.resumeTimers()
+            if (granted) {
+                launchCameraCapture()
+            } else {
+                activitySnackbarEvent = "Camera permission is required to scan documents."
+            }
+        }
+
+        takePictureLauncher = registerForActivityResult(
+            ActivityResultContracts.TakePicture(),
+        ) { success ->
+            container.sessionSecurity.resumeTimers()
+            val capturedFile = pendingCameraFile
+            pendingCameraFile = null
+            if (capturedFile == null) return@registerForActivityResult
+            lifecycleScope.launch {
+                val processed = withContext(Dispatchers.IO) {
+                    try {
+                        if (success && capturedFile.exists() && capturedFile.length() > 0L) {
+                            runCatching { MediaCaptureHelper.processAndWipeCapturedFile(capturedFile) }.getOrNull()
+                        } else {
+                            null
+                        }
+                    } finally {
+                        MediaCaptureHelper.secureWipeFile(capturedFile)
+                    }
+                }
+                if (processed != null) {
+                    viewModel.insertScannedImage(processed)
+                } else if (success) {
+                    activitySnackbarEvent = "Could not process scanned photo."
+                }
+            }
+        }
+
+        requestAudioPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestPermission(),
+        ) { granted ->
+            container.sessionSecurity.resumeTimers()
+            val callback = pendingAudioPermissionGranted
+            pendingAudioPermissionGranted = null
+            if (granted) {
+                callback?.invoke()
+            } else {
+                activitySnackbarEvent = "Microphone permission is required to record voice memos."
+            }
+        }
+    }
+
+    private fun requestAndLaunchCameraScan() {
+        val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasCamera) {
+            launchCameraCapture()
+        } else {
+            container.sessionSecurity.suspendTimers()
+            try {
+                requestCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            } catch (_: Exception) {
+                container.sessionSecurity.resumeTimers()
+                activitySnackbarEvent = "Could not request camera permission."
+            }
+        }
+    }
+
+    private fun launchCameraCapture() {
+        val authority = "${applicationContext.packageName}.fileprovider"
+        val (file, uri) = runCatching {
+            MediaCaptureHelper.createEphemeralCaptureUri(this, authority)
+        }.getOrElse {
+            activitySnackbarEvent = "Could not prepare camera capture."
+            return
+        }
+        pendingCameraFile = file
+        container.sessionSecurity.suspendTimers()
+        try {
+            takePictureLauncher.launch(uri)
+        } catch (_: Exception) {
+            pendingCameraFile = null
+            MediaCaptureHelper.secureWipeFile(file)
+            container.sessionSecurity.resumeTimers()
+            activitySnackbarEvent = "No camera app available on this device."
+        }
+    }
+
+    private fun requestAudioPermissionForMemo(onGranted: () -> Unit) {
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            onGranted()
+        } else {
+            pendingAudioPermissionGranted = onGranted
+            container.sessionSecurity.suspendTimers()
+            try {
+                requestAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            } catch (_: Exception) {
+                pendingAudioPermissionGranted = null
+                container.sessionSecurity.resumeTimers()
+                activitySnackbarEvent = "Could not request microphone permission."
+            }
+        }
+    }
+
+    private fun shareEphemeralFile(event: PendingShareFileEvent) {
+        lifecycleScope.launch {
+            val authority = "${applicationContext.packageName}.fileprovider"
+            val bytes = event.content.toByteArray(StandardCharsets.UTF_8)
+            val shared = withContext(Dispatchers.IO) {
+                runCatching {
+                    MediaCaptureHelper.createEphemeralShareUri(
+                        context = this@MainActivity,
+                        fileName = event.fileName,
+                        bytes = bytes,
+                        authority = authority,
+                    )
+                }.getOrNull()
+            }
+            Arrays.fill(bytes, 0.toByte())
+            if (shared == null) {
+                activitySnackbarEvent = "Could not prepare file for sharing."
+                return@launch
+            }
+            val (_, uri) = shared
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = event.mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, event.subject)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            container.sessionSecurity.suspendTimers()
+            try {
+                startActivity(Intent.createChooser(sendIntent, "Share ${event.fileName}"))
+            } catch (_: Exception) {
+                activitySnackbarEvent = "No app available to share ${event.fileName}."
+            } finally {
+                container.sessionSecurity.resumeTimers()
+            }
+        }
+    }
+
+    private fun printEmergencyRecoverySheet(event: EmergencyRecoveryPrintEvent) {
+        val printManager = getSystemService(Context.PRINT_SERVICE) as? PrintManager
+        if (printManager == null) {
+            activitySnackbarEvent = "Printing is not supported on this device."
+            return
+        }
+        val adapter = EmergencyRecoveryPrintAdapter(this, event)
+        container.sessionSecurity.suspendTimers()
+        try {
+            printManager.print(
+                "eNotesMgr_Emergency_Recovery_Sheet",
+                adapter,
+                PrintAttributes.Builder().build(),
+            )
+        } catch (_: Exception) {
+            activitySnackbarEvent = "Could not start print job."
+        } finally {
+            container.sessionSecurity.resumeTimers()
+        }
     }
 
     private fun launchGoogleAuthResolution(intentSender: android.content.IntentSender) {
@@ -617,6 +846,23 @@ class MainActivity : FragmentActivity() {
 
     private fun handlePickedDocument(uri: Uri, purpose: OpenDocumentPurpose) {
         lifecycleScope.launch {
+            if (
+                purpose == OpenDocumentPurpose.SCAN_GALLERY ||
+                (purpose == OpenDocumentPurpose.INLINE_IMAGE && viewModel.uiState.value.settings.stripGalleryExif)
+            ) {
+                val scanned = withContext(Dispatchers.IO) {
+                    runCatching {
+                        MediaCaptureHelper.decodeAndStripImageFromUri(this@MainActivity, uri)
+                    }.getOrNull()
+                }
+                if (scanned != null) {
+                    viewModel.insertScannedImage(scanned)
+                } else {
+                    activitySnackbarEvent = "Could not decode and strip EXIF from selected image."
+                }
+                return@launch
+            }
+
             val loaded = withContext(Dispatchers.IO) {
                 runCatching {
                     val fileName = resolveDisplayName(uri)
@@ -652,7 +898,9 @@ class MainActivity : FragmentActivity() {
                     )
                 }
 
-                OpenDocumentPurpose.INLINE_IMAGE -> {
+                OpenDocumentPurpose.INLINE_IMAGE,
+                OpenDocumentPurpose.SCAN_GALLERY,
+                -> {
                     val resolvedMime = mime.takeIf { it.startsWith("image/", ignoreCase = true) }
                         ?: NoteExport.detectMimeType(bytes, fileName)
                     viewModel.insertImageEmbed(bytes = bytes, mime = resolvedMime)
@@ -662,6 +910,10 @@ class MainActivity : FragmentActivity() {
                     val resolvedMime = mime.takeIf { it.startsWith("audio/", ignoreCase = true) }
                         ?: NoteExport.detectMimeType(bytes, fileName)
                     viewModel.insertAudioEmbed(bytes = bytes, mime = resolvedMime)
+                }
+
+                OpenDocumentPurpose.ATTACH_PDF -> {
+                    viewModel.attachPdfAndLink(fileName = fileName, pdfBytes = bytes)
                 }
 
                 OpenDocumentPurpose.DECRYPT_SENSITIVE -> {
@@ -968,3 +1220,164 @@ private fun BiometricMasterPasswordDialog(
         },
     )
 }
+
+/**
+ * Pure native Android [PrintDocumentAdapter] rendering an offline Emergency Recovery Sheet (#16)
+ * using [PrintedPdfDocument] + Canvas — zero WebView, zero network requests.
+ */
+private class EmergencyRecoveryPrintAdapter(
+    private val context: Context,
+    private val event: EmergencyRecoveryPrintEvent,
+) : PrintDocumentAdapter() {
+
+    private var pdfDocument: PrintedPdfDocument? = null
+
+    override fun onLayout(
+        oldAttributes: PrintAttributes?,
+        newAttributes: PrintAttributes,
+        cancellationSignal: CancellationSignal?,
+        callback: LayoutResultCallback,
+        extras: Bundle?,
+    ) {
+        pdfDocument?.close()
+        pdfDocument = PrintedPdfDocument(context, newAttributes)
+        if (cancellationSignal?.isCanceled == true) {
+            callback.onLayoutCancelled()
+            return
+        }
+        val info = PrintDocumentInfo.Builder("eNotesMgr-Emergency-Recovery-Sheet.pdf")
+            .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+            .setPageCount(1)
+            .build()
+        callback.onLayoutFinished(info, true)
+    }
+
+    override fun onWrite(
+        pages: Array<out PageRange>?,
+        destination: ParcelFileDescriptor,
+        cancellationSignal: CancellationSignal?,
+        callback: WriteResultCallback,
+    ) {
+        val doc = pdfDocument ?: run {
+            callback.onWriteFailed("Print document unavailable")
+            return
+        }
+        val page = doc.startPage(0)
+        if (cancellationSignal?.isCanceled == true) {
+            doc.finishPage(page)
+            callback.onWriteCancelled()
+            return
+        }
+        try {
+            val canvas = page.canvas
+            val left = 48f
+            val right = canvas.width - 48f
+            var y = 60f
+
+            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.BLACK
+                textSize = 20f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            }
+            val headingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.rgb(55, 48, 163)
+                textSize = 13f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            }
+            val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.DKGRAY
+                textSize = 11f
+                typeface = Typeface.SANS_SERIF
+            }
+            val monoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = android.graphics.Color.BLACK
+                textSize = 12f
+                typeface = Typeface.MONOSPACE
+            }
+            val linePaint = Paint().apply {
+                color = android.graphics.Color.LTGRAY
+                strokeWidth = 1f
+            }
+
+            canvas.drawText("eNotesMgr — Emergency Recovery Sheet", left, y, titlePaint)
+            y += 22f
+            canvas.drawText("Generated: ${event.generatedDateIso}   •   Store securely offline (e.g. safe / lockbox)", left, y, bodyPaint)
+            y += 14f
+            canvas.drawLine(left, y, right, y, linePaint)
+            y += 26f
+
+            canvas.drawText("1. Account & Vault Location", left, y, headingPaint)
+            y += 18f
+            canvas.drawText("Google Account: ${event.accountEmail.ifBlank { "(Not signed in)" }}", left, y, bodyPaint)
+            y += 16f
+            if (event.displayName.isNotBlank()) {
+                canvas.drawText("Owner Name: ${event.displayName}", left, y, bodyPaint)
+                y += 16f
+            }
+            canvas.drawText("Google Drive Folder: eNotes Manager / (Config, Entries, Recovery, Trash)", left, y, bodyPaint)
+            y += 26f
+
+            canvas.drawText("2. Master Password Hint (Do NOT write actual Master Password here)", left, y, headingPaint)
+            y += 18f
+            val hintText = event.masterHint.ifBlank { "____________________________________________________________" }
+            canvas.drawText("Hint: $hintText", left, y, bodyPaint)
+            y += 28f
+
+            canvas.drawText("3. Single-Use 16-Digit Recovery Codes", left, y, headingPaint)
+            y += 18f
+            if (event.recoveryCodes.isNotEmpty()) {
+                event.recoveryCodes.forEachIndexed { idx, code ->
+                    val colX = if (idx % 2 == 0) left else left + 250f
+                    val num = (idx + 1).toString().padStart(2, '0')
+                    canvas.drawText("$num.  $code", colX, y, monoPaint)
+                    if (idx % 2 == 1 || idx == event.recoveryCodes.lastIndex) {
+                        y += 20f
+                    }
+                }
+            } else {
+                canvas.drawText("Write or attach your 10 recovery codes from eNotesMgr Settings > Recovery Codes:", left, y, bodyPaint)
+                y += 22f
+                for (i in 1..5) {
+                    val leftNum = i.toString().padStart(2, '0')
+                    val rightNum = (i + 5).toString().padStart(2, '0')
+                    canvas.drawText("$leftNum.  ____ ____ ____ ____", left, y, monoPaint)
+                    canvas.drawText("$rightNum.  ____ ____ ____ ____", left + 250f, y, monoPaint)
+                    y += 22f
+                }
+            }
+
+            y += 18f
+            canvas.drawLine(left, y, right, y, linePaint)
+            y += 22f
+            canvas.drawText("4. How to Recover Your Vault", left, y, headingPaint)
+            y += 18f
+            val steps = listOf(
+                "• Sign in to eNotesMgr (Android or Web) with the Google Account listed above.",
+                "• On the Unlock screen, enter any unused 16-digit recovery code instead of your Master Password.",
+                "• Set a new Master Password — all notes remain encrypted with your vault key and immediately accessible.",
+                "• Sensitive Notes use their own per-note passwords; keep separate hints if needed.",
+            )
+            steps.forEach { step ->
+                canvas.drawText(step, left, y, bodyPaint)
+                y += 16f
+            }
+
+            doc.finishPage(page)
+            FileOutputStream(destination.fileDescriptor).use { out ->
+                doc.writeTo(out)
+            }
+            callback.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+        } catch (e: Exception) {
+            callback.onWriteFailed(e.message ?: "Failed to render recovery PDF")
+        } finally {
+            doc.close()
+            pdfDocument = null
+        }
+    }
+
+    override fun onFinish() {
+        pdfDocument?.close()
+        pdfDocument = null
+    }
+}
+

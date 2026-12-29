@@ -24,14 +24,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.Label
+import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FindInPage
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,7 +55,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +67,8 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.ddastoor.enotesmgr.core.smart.NoteSortMode
+import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
 import com.ddastoor.enotesmgr.data.model.DriveFileEntry
 import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
@@ -70,9 +79,13 @@ import kotlinx.coroutines.delay
 /**
  * Full-featured Material 3 Note Search dialog supporting:
  * - Instant title & encrypted-tag filtering with horizontal tag filter chips
+ * - Sort selector (`Title A-Z / Z-A`, `Updated`, `Recent`, `Expiry Soonest`) & Bulk Mode
  * - Deduplicated `Recent` (RAM-only last 5), `Pinned` (`★`), and `All Notes` sections when query is empty
  * - Opt-in `Search inside notes (RAM)` full-text decryption scan (normal notes only, sensitive notes skipped,
  *   all plaintext snippets cleared immediately when closed)
+ *
+ * Security invariant: uses strictly volatile `remember` (NEVER `rememberSaveable`) so queries & tags
+ * never leak into Android's SavedState Bundle.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -82,15 +95,24 @@ fun SearchDialog(
     onRunRamFullTextSearch: (String) -> Unit,
     onClearRamSearch: () -> Unit,
     onDismiss: () -> Unit,
+    onChangeSortMode: ((NoteSortMode) -> Unit)? = null,
+    onToggleBulkMode: (() -> Unit)? = null,
+    onToggleBulkSelection: ((String) -> Unit)? = null,
+    onBulkPin: ((Boolean) -> Unit)? = null,
+    onBulkRequestTag: (() -> Unit)? = null,
+    onBulkMoveToTrash: (() -> Unit)? = null,
 ) {
-    var query by rememberSaveable { mutableStateOf("") }
-    var selectedTag by rememberSaveable { mutableStateOf<String?>(null) }
-    var ramSearchMode by rememberSaveable { mutableStateOf(false) }
+    // Strictly volatile RAM state — NEVER use rememberSaveable for search queries!
+    var query by remember { mutableStateOf("") }
+    var selectedTag by remember { mutableStateOf<String?>(null) }
+    var ramSearchMode by remember { mutableStateOf(false) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
 
     val extended = LocalENotesExtendedColors.current
     val pinnedIds = uiState.pinnedIds
     val tagsMap = uiState.noteTagsMap
     val allTags = uiState.allTags
+    val bulkMode = uiState.bulkMode
 
     // Guarantee RAM search results are cleared whenever this dialog leaves composition.
     DisposableEffect(Unit) {
@@ -120,20 +142,39 @@ fun SearchDialog(
     }
 
     fun pickEntry(entry: DriveFileEntry) {
+        if (bulkMode.enabled && onToggleBulkSelection != null) {
+            onToggleBulkSelection(entry.id)
+            return
+        }
         onClearRamSearch()
         onSelectEntry(entry)
         onDismiss()
     }
 
-    val tagFilteredEntries = remember(uiState.entries, tagsMap, selectedTag) {
+    val tagFilteredEntries = remember(
+        uiState.entries,
+        tagsMap,
+        selectedTag,
+        uiState.sortMode,
+        pinnedIds,
+        uiState.recentNoteIds,
+        uiState.explicitExpiryDaysByNoteId,
+    ) {
         val tag = selectedTag?.trim()?.takeIf { it.isNotEmpty() }
-        if (tag == null) {
+        val filtered = if (tag == null) {
             uiState.entries
         } else {
             uiState.entries.filter { entry ->
                 tagsMap[entry.id].orEmpty().any { it.equals(tag, ignoreCase = true) }
             }
         }
+        SmartNoteParser.sortVaultEntries(
+            entries = filtered,
+            mode = uiState.sortMode,
+            pinnedIds = pinnedIds,
+            recentIds = uiState.recentNoteIds,
+            expiryDaysByNoteId = uiState.explicitExpiryDaysByNoteId,
+        )
     }
 
     val trimmedQuery = query.trim()
@@ -173,11 +214,112 @@ fun SearchDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    if (onChangeSortMode != null) {
+                        Box {
+                            IconButton(onClick = { sortMenuExpanded = true }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Sort,
+                                    contentDescription = "Sort notes",
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = sortMenuExpanded,
+                                onDismissRequest = { sortMenuExpanded = false },
+                            ) {
+                                val options = listOf(
+                                    NoteSortMode.ALPHA_ASC to "Title A–Z",
+                                    NoteSortMode.ALPHA_DESC to "Title Z–A",
+                                    NoteSortMode.MODIFIED_NEWEST to "Updated Newest",
+                                    NoteSortMode.MODIFIED_OLDEST to "Updated Oldest",
+                                    NoteSortMode.RECENT to "Recently Opened",
+                                    NoteSortMode.EXPIRY_SOONEST to "Expiry Soonest",
+                                )
+                                options.forEach { (mode, label) ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = if (uiState.sortMode == mode) "✓ $label" else label,
+                                                fontWeight = if (uiState.sortMode == mode) FontWeight.Bold else FontWeight.Normal,
+                                            )
+                                        },
+                                        onClick = {
+                                            sortMenuExpanded = false
+                                            onChangeSortMode(mode)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (onToggleBulkMode != null && !uiState.isOffline) {
+                        IconButton(onClick = onToggleBulkMode) {
+                            Icon(
+                                imageVector = Icons.Rounded.Checklist,
+                                contentDescription = if (bulkMode.enabled) "Exit bulk select" else "Bulk select notes",
+                                tint = if (bulkMode.enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                     IconButton(onClick = { closeDialog() }) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Close search",
                         )
+                    }
+                }
+
+                // Bulk Actions Bar
+                if (bulkMode.enabled && !uiState.isOffline) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "${bulkMode.selectedIds.size} selected",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                if (onBulkPin != null) {
+                                    IconButton(
+                                        onClick = { onBulkPin(true) },
+                                        enabled = bulkMode.selectedIds.isNotEmpty(),
+                                    ) {
+                                        Icon(Icons.Rounded.PushPin, contentDescription = "Bulk pin", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (onBulkRequestTag != null) {
+                                    IconButton(
+                                        onClick = onBulkRequestTag,
+                                        enabled = bulkMode.selectedIds.isNotEmpty(),
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Rounded.Label, contentDescription = "Bulk tag", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (onBulkMoveToTrash != null) {
+                                    IconButton(
+                                        onClick = onBulkMoveToTrash,
+                                        enabled = bulkMode.selectedIds.isNotEmpty(),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Bulk move to Trash",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -386,7 +528,6 @@ fun SearchDialog(
                         val pinnedEntries = remember(tagFilteredEntries, pinnedIds, recentIdSet) {
                             tagFilteredEntries
                                 .filter { it.id in pinnedIds && it.id !in recentIdSet }
-                                .sortedBy { it.name.lowercase() }
                         }
                         val pinnedIdSet = remember(pinnedEntries) {
                             pinnedEntries.map { it.id }.toSet()
@@ -394,7 +535,6 @@ fun SearchDialog(
                         val remainingEntries = remember(tagFilteredEntries, recentIdSet, pinnedIdSet) {
                             tagFilteredEntries
                                 .filter { it.id !in recentIdSet && it.id !in pinnedIdSet }
-                                .sortedBy { it.name.lowercase() }
                         }
 
                         if (tagFilteredEntries.isEmpty()) {
@@ -423,6 +563,8 @@ fun SearchDialog(
                                             tags = tagsMap[entry.id].orEmpty(),
                                             isOffline = uiState.isOffline,
                                             isCurrentlyOpen = uiState.openNote?.id == entry.id,
+                                            bulkModeEnabled = bulkMode.enabled,
+                                            isBulkSelected = entry.id in bulkMode.selectedIds,
                                             sensitiveTint = extended.sensitive,
                                             sensitiveContainer = extended.sensitiveContainer,
                                             onSensitiveContainer = extended.onSensitiveContainer,
@@ -442,6 +584,8 @@ fun SearchDialog(
                                             tags = tagsMap[entry.id].orEmpty(),
                                             isOffline = uiState.isOffline,
                                             isCurrentlyOpen = uiState.openNote?.id == entry.id,
+                                            bulkModeEnabled = bulkMode.enabled,
+                                            isBulkSelected = entry.id in bulkMode.selectedIds,
                                             sensitiveTint = extended.sensitive,
                                             sensitiveContainer = extended.sensitiveContainer,
                                             onSensitiveContainer = extended.onSensitiveContainer,
@@ -461,6 +605,8 @@ fun SearchDialog(
                                             tags = tagsMap[entry.id].orEmpty(),
                                             isOffline = uiState.isOffline,
                                             isCurrentlyOpen = uiState.openNote?.id == entry.id,
+                                            bulkModeEnabled = bulkMode.enabled,
+                                            isBulkSelected = entry.id in bulkMode.selectedIds,
                                             sensitiveTint = extended.sensitive,
                                             sensitiveContainer = extended.sensitiveContainer,
                                             onSensitiveContainer = extended.onSensitiveContainer,
@@ -472,16 +618,12 @@ fun SearchDialog(
                         }
                     } else {
                         val qLower = trimmedQuery.lowercase()
-                        val matching = remember(tagFilteredEntries, tagsMap, pinnedIds, qLower) {
+                        val matching = remember(tagFilteredEntries, tagsMap, qLower) {
                             tagFilteredEntries
                                 .filter { entry ->
                                     entry.name.lowercase().contains(qLower) ||
                                         tagsMap[entry.id].orEmpty().any { it.lowercase().contains(qLower) }
                                 }
-                                .sortedWith(
-                                    compareByDescending<DriveFileEntry> { it.id in pinnedIds }
-                                        .thenBy { it.name.lowercase() },
-                                )
                         }
 
                         if (matching.isEmpty()) {
@@ -530,6 +672,8 @@ fun SearchDialog(
                                         tags = tagsMap[entry.id].orEmpty(),
                                         isOffline = uiState.isOffline,
                                         isCurrentlyOpen = uiState.openNote?.id == entry.id,
+                                        bulkModeEnabled = bulkMode.enabled,
+                                        isBulkSelected = entry.id in bulkMode.selectedIds,
                                         sensitiveTint = extended.sensitive,
                                         sensitiveContainer = extended.sensitiveContainer,
                                         onSensitiveContainer = extended.onSensitiveContainer,
@@ -579,6 +723,8 @@ private fun SearchEntryRow(
     tags: List<String>,
     isOffline: Boolean,
     isCurrentlyOpen: Boolean,
+    bulkModeEnabled: Boolean = false,
+    isBulkSelected: Boolean = false,
     sensitiveTint: androidx.compose.ui.graphics.Color,
     sensitiveContainer: androidx.compose.ui.graphics.Color,
     onSensitiveContainer: androidx.compose.ui.graphics.Color,
@@ -595,10 +741,11 @@ private fun SearchEntryRow(
     }
 
     val containerColor = when {
+        isBulkSelected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
         isCurrentlyOpen -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
         else -> MaterialTheme.colorScheme.surfaceContainerLow
     }
-    val borderColor = if (isCurrentlyOpen) {
+    val borderColor = if (isCurrentlyOpen || isBulkSelected) {
         MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
     } else {
         MaterialTheme.colorScheme.outlineVariant
@@ -618,6 +765,12 @@ private fun SearchEntryRow(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (bulkModeEnabled) {
+                Checkbox(
+                    checked = isBulkSelected,
+                    onCheckedChange = { onClick() },
+                )
+            }
             Icon(
                 imageVector = leadingIcon,
                 contentDescription = null,
