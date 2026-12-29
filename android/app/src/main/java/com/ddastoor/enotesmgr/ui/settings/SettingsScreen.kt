@@ -1,0 +1,2132 @@
+package com.ddastoor.enotesmgr.ui.settings
+
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PhonelinkErase
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.ddastoor.enotesmgr.core.crypto.PasswordRules
+import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
+import com.ddastoor.enotesmgr.security.SessionSecurityController
+import com.ddastoor.enotesmgr.security.ThreatAction
+import com.ddastoor.enotesmgr.ui.components.QrCodeCard
+import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
+import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
+import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
+import com.ddastoor.enotesmgr.viewmodel.TotpEnrollmentState
+import com.ddastoor.enotesmgr.viewmodel.VaultUiState
+import com.ddastoor.enotesmgr.viewmodel.VaultViewModel
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val GOOGLE_DEVICE_ACTIVITY_URL = "https://myaccount.google.com/device-activity"
+
+private data class DropdownOption<T>(
+    val value: T,
+    val label: String,
+)
+
+private val OFFLINE_TTL_OPTIONS = listOf(
+    DropdownOption(7, "7 days"),
+    DropdownOption(14, "14 days"),
+    DropdownOption(30, "30 days (default)"),
+    DropdownOption(90, "90 days"),
+    DropdownOption(0, "Never"),
+)
+
+private val OFFLINE_MAX_MB_OPTIONS = listOf(
+    DropdownOption(2, "2 MB"),
+    DropdownOption(10, "10 MB"),
+    DropdownOption(25, "25 MB (default)"),
+    DropdownOption(0, "No limit"),
+)
+
+private val SENSITIVE_RELOCK_OPTIONS = listOf(
+    DropdownOption(0, "Off"),
+    DropdownOption(15, "15 seconds"),
+    DropdownOption(30, "30 seconds (default)"),
+    DropdownOption(60, "60 seconds"),
+)
+
+private val BACKGROUND_LOCK_OPTIONS = listOf(
+    DropdownOption<Int?>(null, "Normal (session timeout)"),
+    DropdownOption<Int?>(0, "Immediate (when backgrounded)"),
+    DropdownOption<Int?>(30, "30 seconds"),
+    DropdownOption<Int?>(60, "60 seconds"),
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    uiState: VaultUiState,
+    viewModel: VaultViewModel,
+    biometricAvailable: Boolean,
+    onEnableBiometric: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val extended = LocalENotesExtendedColors.current
+    val isBusy = uiState.busyMessage != null || uiState.isSyncing
+    val isOffline = uiState.isOffline
+
+    // Draft fields synchronized whenever remote settings or local prefs refresh.
+    var timeoutInput by remember(uiState.settings) {
+        mutableStateOf(uiState.settings.session_timeout_seconds.toString())
+    }
+    var timeoutValidationError by remember(uiState.settings) { mutableStateOf<String?>(null) }
+    var theme by remember(uiState.settings) {
+        mutableStateOf(if (uiState.isDarkTheme) "Dark" else "Light")
+    }
+    var fontSize by remember(uiState.settings) {
+        mutableStateOf(NoteFontScale.fromSetting(uiState.settings.note_font_size).settingValue)
+    }
+    var offlineTtlDays by remember(uiState.settings) {
+        mutableIntStateOf(LocalVaultRepository.resolveTtlDays(uiState.settings))
+    }
+    var offlineMaxFileMb by remember(uiState.settings) {
+        mutableIntStateOf(LocalVaultRepository.resolveMaxOfflineFileMb(uiState.settings))
+    }
+    var sensitiveRelockSeconds by remember(uiState.settings) {
+        mutableIntStateOf(
+            uiState.settings.sensitive_relock_seconds
+                ?: SessionSecurityController.DEFAULT_SENSITIVE_RELOCK_SECONDS,
+        )
+    }
+    var backgroundLockSeconds by remember(uiState.settings) {
+        mutableStateOf(uiState.settings.background_lock_seconds)
+    }
+    val blurOnWindowBlur = uiState.settings.blur_on_window_blur ?: false
+
+    var requireMasterWithBiometrics by remember(uiState.localSecurityPrefs) {
+        mutableStateOf(uiState.localSecurityPrefs.requireMasterWithBiometrics)
+    }
+    var blockOnRootTamper by remember(uiState.localSecurityPrefs) {
+        mutableStateOf(uiState.localSecurityPrefs.blockOnRootTamper)
+    }
+
+    // Modal visibility states
+    var showForgetConfirm by remember { mutableStateOf(false) }
+    var showDisableTotpDialog by remember { mutableStateOf(false) }
+    var showChangePasswordDialog by remember { mutableStateOf(false) }
+    var showRevokeDevicesDialog by remember { mutableStateOf(false) }
+    var revokeBaselineEpoch by remember { mutableStateOf<Int?>(null) }
+    var showPostRevokeDialog by remember { mutableStateOf(false) }
+    var showWipeDataDialog by remember { mutableStateOf(false) }
+
+    // Automatically close Disable TOTP dialog when TOTP flips off.
+    LaunchedEffect(uiState.isTotpEnabled) {
+        if (!uiState.isTotpEnabled && showDisableTotpDialog) {
+            showDisableTotpDialog = false
+        }
+    }
+
+    // Detect successful device_epoch increment -> present post-revoke security follow-up modal.
+    LaunchedEffect(uiState.settings.device_epoch, revokeBaselineEpoch) {
+        val baseline = revokeBaselineEpoch
+        val currentEpoch = uiState.settings.device_epoch ?: 0
+        if (baseline != null && currentEpoch > baseline) {
+            revokeBaselineEpoch = null
+            showRevokeDevicesDialog = false
+            viewModel.dismissAlert()
+            showPostRevokeDialog = true
+        }
+    }
+
+    val saveAllSettings: () -> Unit = {
+        val parsed = timeoutInput.trim().toIntOrNull()
+        if (
+            parsed == null ||
+            parsed < SessionSecurityController.MIN_SESSION_TIMEOUT_SECONDS ||
+            parsed > SessionSecurityController.MAX_SESSION_TIMEOUT_SECONDS
+        ) {
+            timeoutValidationError =
+                "Enter a value between ${SessionSecurityController.MIN_SESSION_TIMEOUT_SECONDS} " +
+                    "and ${SessionSecurityController.MAX_SESSION_TIMEOUT_SECONDS} seconds."
+        } else {
+            timeoutValidationError = null
+            viewModel.saveSettings(
+                timeoutSeconds = parsed,
+                theme = theme,
+                fontSize = fontSize,
+                offlineTtlDays = offlineTtlDays,
+                offlineMaxFileMb = offlineMaxFileMb,
+                sensitiveRelockSeconds = sensitiveRelockSeconds,
+                backgroundLockSeconds = backgroundLockSeconds,
+                blurOnWindowBlur = blurOnWindowBlur,
+                requireMasterWithBiometrics = requireMasterWithBiometrics,
+                blockOnRootTamper = blockOnRootTamper,
+            )
+        }
+    }
+
+    // Persist Android-local toggles immediately while offline (since TopAppBar Save is disabled offline).
+    val persistLocalPrefsIfOffline: (Boolean, Boolean) -> Unit = { reqMaster, blockRoot ->
+        if (isOffline) {
+            viewModel.saveSettings(
+                timeoutSeconds = uiState.settings.session_timeout_seconds,
+                theme = uiState.settings.app_theme,
+                fontSize = NoteFontScale.fromSetting(uiState.settings.note_font_size).settingValue,
+                offlineTtlDays = LocalVaultRepository.resolveTtlDays(uiState.settings),
+                offlineMaxFileMb = LocalVaultRepository.resolveMaxOfflineFileMb(uiState.settings),
+                sensitiveRelockSeconds = uiState.settings.sensitive_relock_seconds
+                    ?: SessionSecurityController.DEFAULT_SENSITIVE_RELOCK_SECONDS,
+                backgroundLockSeconds = uiState.settings.background_lock_seconds,
+                blurOnWindowBlur = blurOnWindowBlur,
+                requireMasterWithBiometrics = reqMaster,
+                blockOnRootTamper = blockRoot,
+            )
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings") },
+                navigationIcon = {
+                    IconButton(onClick = onBack, enabled = !isBusy) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back",
+                        )
+                    }
+                },
+                actions = {
+                    Button(
+                        onClick = saveAllSettings,
+                        enabled = !isBusy && !isOffline,
+                        modifier = Modifier.padding(end = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Save,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Save")
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (isOffline) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = extended.sensitiveContainer,
+                    contentColor = extended.onSensitiveContainer,
+                    border = BorderStroke(1.dp, extended.sensitive.copy(alpha = 0.45f)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudOff,
+                            contentDescription = null,
+                            tint = extended.sensitive,
+                        )
+                        Text(
+                            text = "Offline mode — Connect & Sync with Google to change synced vault settings. Device-local toggles still apply immediately.",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            if (
+                !uiState.inlineError.isNullOrBlank() &&
+                !showDisableTotpDialog &&
+                !showChangePasswordDialog &&
+                !showRevokeDevicesDialog &&
+                uiState.totpEnrollment == null
+            ) {
+                SettingsErrorBanner(message = uiState.inlineError)
+            }
+
+            // ---- 1. General -------------------------------------------------
+            SettingsSectionCard(
+                title = "General",
+                icon = Icons.Rounded.Security,
+            ) {
+                OutlinedTextField(
+                    value = timeoutInput,
+                    onValueChange = { raw ->
+                        timeoutInput = raw.filter { it in '0'..'9' }.take(4)
+                        timeoutValidationError = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isOffline && !isBusy,
+                    label = { Text("Session Timeout (seconds)") },
+                    supportingText = {
+                        Text(
+                            timeoutValidationError
+                                ?: "Auto-lock vault after inactivity (60–3600 seconds, default 300).",
+                        )
+                    },
+                    isError = timeoutValidationError != null,
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done,
+                    ),
+                )
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "App Theme",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    val themes = listOf("Light", "Dark")
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        themes.forEachIndexed { index, option ->
+                            SegmentedButton(
+                                selected = theme.equals(option, ignoreCase = true),
+                                onClick = { theme = option },
+                                enabled = !isOffline && !isBusy,
+                                shape = SegmentedButtonDefaults.itemShape(index, themes.size),
+                                label = { Text(option) },
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Note Font Size",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    val sizes = listOf("Compact", "Normal", "Large")
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        sizes.forEachIndexed { index, option ->
+                            SegmentedButton(
+                                selected = fontSize.equals(option, ignoreCase = true),
+                                onClick = { fontSize = option },
+                                enabled = !isOffline && !isBusy,
+                                shape = SegmentedButtonDefaults.itemShape(index, sizes.size),
+                                label = { Text(option) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ---- 2. Biometric Protection (Android Hardware) -----------------
+            SettingsSectionCard(
+                title = "Biometric Protection (Android Hardware)",
+                icon = Icons.Rounded.Fingerprint,
+            ) {
+                val backing = uiState.hygiene.keystoreBacking.ifBlank { "Hardware TEE" }
+                val isHardwareBacked = backing.contains("StrongBox", ignoreCase = true) ||
+                    backing.contains("TEE", ignoreCase = true)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (uiState.biometricEnrolled) {
+                            "Biometric Unlock: Enabled"
+                        } else {
+                            "Biometric Unlock: Not enabled"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    StatusBadge(
+                        text = backing,
+                        containerColor = if (isHardwareBacked) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            extended.sensitiveContainer
+                        },
+                        contentColor = if (isHardwareBacked) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            extended.onSensitiveContainer
+                        },
+                    )
+                }
+
+                Text(
+                    text = "Class-3 strong biometric unlock wraps your local vault key inside Android Keystore ($backing). " +
+                        "Enrolling new device fingerprints automatically invalidates the key.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                if (!biometricAvailable) {
+                    Text(
+                        text = "Class-3 strong biometric hardware is unavailable or not set up in Android Settings.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else {
+                    if (uiState.biometricEnrolled) {
+                        OutlinedButton(
+                            onClick = { viewModel.disableBiometricUnlock() },
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("Disable Biometric Unlock")
+                        }
+                    } else {
+                        FilledTonalButton(
+                            onClick = onEnableBiometric,
+                            enabled = !isBusy,
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Fingerprint,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Enable Biometric Unlock")
+                        }
+                        if (!uiState.trustedDevice) {
+                            Text(
+                                text = "Requires trusting & syncing this device first (see Offline & Trusted Device below).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                SettingsSwitchRow(
+                    title = "Also require Master Password with Biometrics",
+                    subtitle = "Require both Master Password and Class-3 biometrics on unlock (2-factor local unlock).",
+                    checked = requireMasterWithBiometrics,
+                    enabled = !isBusy,
+                    onCheckedChange = { checked ->
+                        requireMasterWithBiometrics = checked
+                        persistLocalPrefsIfOffline(checked, blockOnRootTamper)
+                    },
+                )
+            }
+
+            // ---- 3. Offline & Trusted Device --------------------------------
+            SettingsSectionCard(
+                title = "Offline & Trusted Device",
+                icon = Icons.Rounded.Devices,
+            ) {
+                val stats = uiState.hygiene.cachedStats
+                val lastSync = uiState.lastSyncAt ?: stats?.lastSyncAt
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (uiState.trustedDevice) "Trusted on this device" else "Not trusted",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    StatusBadge(
+                        text = if (uiState.trustedDevice) "Trusted" else "Online Only",
+                        containerColor = if (uiState.trustedDevice) {
+                            extended.success.copy(alpha = 0.16f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (uiState.trustedDevice) {
+                            extended.success
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+
+                Text(
+                    text = buildString {
+                        append(
+                            if (lastSync != null) {
+                                "Last synced: ${formatSettingsTimestamp(lastSync)}"
+                            } else {
+                                "Not yet synced on this device"
+                            },
+                        )
+                        if (stats != null && stats.trusted) {
+                            append(" · ${stats.cachedEntryCount} notes cached (${formatSettingsBytes(stats.totalBytes)})")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                val syncProgress = uiState.syncProgress
+                if (uiState.isSyncing && syncProgress != null && syncProgress.total > 0) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        LinearProgressIndicator(
+                            progress = {
+                                (syncProgress.done.toFloat() / syncProgress.total.toFloat())
+                                    .coerceIn(0f, 1f)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "Syncing ${syncProgress.done} / ${syncProgress.total}: ${syncProgress.entry.name}",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                SettingsDropdownField(
+                    label = "Auto-Expiry TTL",
+                    supportingText = "Automatically wipe the local offline cache if unused without Google sign-in.",
+                    options = OFFLINE_TTL_OPTIONS,
+                    selectedValue = offlineTtlDays,
+                    enabled = !isOffline && !isBusy,
+                    onSelect = { offlineTtlDays = it },
+                )
+
+                SettingsDropdownField(
+                    label = "Offline File Size Limit",
+                    supportingText = "Maximum encrypted note size cached locally for offline read-only access.",
+                    options = OFFLINE_MAX_MB_OPTIONS,
+                    selectedValue = offlineMaxFileMb,
+                    enabled = !isOffline && !isBusy,
+                    onSelect = { offlineMaxFileMb = it },
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = { viewModel.connectAndSyncOnline(context, silentOnly = false) },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudSync,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = when {
+                                isOffline -> "Connect & Sync"
+                                uiState.trustedDevice -> "Sync Now"
+                                else -> "Trust & Sync"
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    if (uiState.trustedDevice || uiState.hasTrustedDeviceMeta) {
+                        OutlinedButton(
+                            onClick = { showForgetConfirm = true },
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("Forget this device")
+                        }
+                    }
+                }
+            }
+
+            // ---- 4. Two-Factor Auth (TOTP) ----------------------------------
+            SettingsSectionCard(
+                title = "Two-Factor Auth (TOTP)",
+                icon = Icons.Rounded.Shield,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (uiState.isTotpEnabled) "Status: Enabled" else "Status: Not enabled",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    StatusBadge(
+                        text = if (uiState.isTotpEnabled) "Enabled" else "Off",
+                        containerColor = if (uiState.isTotpEnabled) {
+                            extended.success.copy(alpha = 0.16f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (uiState.isTotpEnabled) {
+                            extended.success
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+
+                Text(
+                    text = "Protects app unlock with a 6-digit authenticator code (works offline). " +
+                        "Security note: TOTP is verified locally against your encrypted settings — it adds a strong " +
+                        "unlock barrier inside the app, while your Master Password remains the cryptographic key. " +
+                        "Recovery codes can disable TOTP if you ever lose your authenticator app.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                if (!uiState.isTotpEnabled) {
+                    FilledTonalButton(
+                        onClick = { viewModel.startTotpEnrollment() },
+                        enabled = !isOffline && !isBusy,
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCode2,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Enable TOTP")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.clearInlineError()
+                            showDisableTotpDialog = true
+                        },
+                        enabled = !isOffline && !isBusy,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text("Disable TOTP")
+                    }
+                }
+            }
+
+            // ---- 5. Security & Privacy --------------------------------------
+            SettingsSectionCard(
+                title = "Security & Privacy",
+                icon = Icons.Rounded.Lock,
+            ) {
+                SettingsDropdownField(
+                    label = "Sensitive-Note Auto-Re-Lock",
+                    supportingText = "Automatically re-lock open sensitive notes after backgrounding or inactivity.",
+                    options = SENSITIVE_RELOCK_OPTIONS,
+                    selectedValue = sensitiveRelockSeconds,
+                    enabled = !isOffline && !isBusy,
+                    onSelect = { sensitiveRelockSeconds = it },
+                )
+
+                SettingsDropdownField(
+                    label = "Lock-on-Background",
+                    supportingText = "Automatically lock the entire vault when switching away from eNotesMgr.",
+                    options = BACKGROUND_LOCK_OPTIONS,
+                    selectedValue = backgroundLockSeconds,
+                    enabled = !isOffline && !isBusy,
+                    onSelect = { backgroundLockSeconds = it },
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                val screenProtection = uiState.screenProtection
+                val tempAllowed = screenProtection.isTempScreenshotsActive
+                val remainingSec = screenProtection.remainingTempScreenshotSeconds
+                val screenCaptured = screenProtection.isScreenCaptured
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Screenshot Protection (FLAG_SECURE)",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    StatusBadge(
+                        text = when {
+                            screenCaptured -> "Capture Blocked"
+                            tempAllowed -> "Allowed · ${formatCountdownMmSs(remainingSec)}"
+                            else -> "FLAG_SECURE ON"
+                        },
+                        containerColor = when {
+                            screenCaptured -> MaterialTheme.colorScheme.errorContainer
+                            tempAllowed -> extended.sensitiveContainer
+                            else -> extended.success.copy(alpha = 0.16f)
+                        },
+                        contentColor = when {
+                            screenCaptured -> MaterialTheme.colorScheme.error
+                            tempAllowed -> extended.onSensitiveContainer
+                            else -> extended.success
+                        },
+                    )
+                }
+
+                SettingsSwitchRow(
+                    title = "Allow Screenshots for Feedback (5 min)",
+                    subtitle = when {
+                        screenCaptured ->
+                            "Blocked: ${screenProtection.captureReason ?: "Screen recording or external display detected"}. FLAG_SECURE and Privacy Curtain are enforced."
+                        tempAllowed ->
+                            "Screenshots temporarily allowed · Auto-reverts to FLAG_SECURE ON in ${formatCountdownMmSs(remainingSec)}, or immediately on vault lock or app background."
+                        else ->
+                            "Screenshots, screen recording, and Recents thumbnails are blocked by default. Temporarily allow screenshots for 5 minutes to capture feedback; auto-reverts at 0:00, on lock, or on background."
+                    },
+                    checked = tempAllowed,
+                    enabled = !isBusy && !screenCaptured,
+                    onCheckedChange = { checked ->
+                        viewModel.setTemporaryScreenshotsAllowed(checked)
+                    },
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                SettingsSwitchRow(
+                    title = "Hard-Block Unlock on Root / USB Debugging / Suspicious Overlays",
+                    subtitle = "Active tampering (debugger, ptrace, Frida, Xposed) is ALWAYS hard-blocked. Enable this to also refuse unlock on rooted/Magisk/test-keys devices, ADB USB debugging, or third-party screen-reading accessibility services.",
+                    checked = blockOnRootTamper,
+                    enabled = !isBusy,
+                    onCheckedChange = { checked ->
+                        blockOnRootTamper = checked
+                        viewModel.setHardBlockRootAndUsb(checked)
+                    },
+                )
+            }
+
+            // ---- 6. Account & Lost-Phone Security ---------------------------
+            SettingsSectionCard(
+                title = "Account & Lost-Phone Security",
+                icon = Icons.Rounded.PhonelinkErase,
+            ) {
+                Text(
+                    text = "Update your Master Password anytime, or remotely revoke offline access on lost or stolen devices.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                FilledTonalButton(
+                    onClick = {
+                        viewModel.clearInlineError()
+                        showChangePasswordDialog = true
+                    },
+                    enabled = !isOffline && !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Key,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Change Master Password")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        viewModel.clearInlineError()
+                        showRevokeDevicesDialog = true
+                    },
+                    enabled = !isOffline && !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhonelinkErase,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Lost Phone? Revoke All Trusted Devices")
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = "Danger Zone",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        Text(
+                            text = "Permanently deletes all eNotesMgr notes, settings, and recovery codes from Google Drive and wipes this device.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Button(
+                            onClick = { showWipeDataDialog = true },
+                            enabled = !isOffline && !isBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteForever,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Wipe all App Data")
+                        }
+                    }
+                }
+            }
+
+            // ---- 7. Vault Hygiene Summary -----------------------------------
+            SettingsSectionCard(
+                title = "Vault Hygiene Summary",
+                icon = Icons.Rounded.VerifiedUser,
+                trailingAction = {
+                    IconButton(
+                        onClick = { viewModel.refreshHygieneStats() },
+                        enabled = !isBusy,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Refresh vault hygiene summary",
+                        )
+                    }
+                },
+            ) {
+                val hygiene = uiState.hygiene
+                val threatAssessment = hygiene.threatAssessment ?: uiState.threatAssessment
+                val integrityReport = hygiene.integrityReport ?: uiState.integrityReport
+                val stats = hygiene.cachedStats
+                val sp = uiState.screenProtection
+
+                HygieneRow(
+                    label = "Recovery Codes",
+                    value = hygiene.recoveryCodesStatus,
+                    valueColor = when {
+                        hygiene.recoveryCodesCount != null && hygiene.recoveryCodesCount <= 1 ->
+                            MaterialTheme.colorScheme.error
+                        hygiene.recoveryCodesCount != null && hygiene.recoveryCodesCount <= 3 ->
+                            extended.sensitive
+                        hygiene.recoveryCodesCount != null -> extended.success
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                HygieneRow(
+                    label = "Two-Factor Auth (TOTP)",
+                    value = if (uiState.isTotpEnabled) "Enabled" else "Not enabled",
+                    valueColor = if (uiState.isTotpEnabled) extended.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                HygieneRow(
+                    label = "Hardware Keystore Backing",
+                    value = hygiene.keystoreBacking.ifBlank { "Checking..." },
+                    valueColor = if (
+                        hygiene.keystoreBacking.contains("StrongBox", ignoreCase = true) ||
+                        hygiene.keystoreBacking.contains("TEE", ignoreCase = true)
+                    ) {
+                        extended.success
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                HygieneRow(
+                    label = "Screen Protection",
+                    value = when {
+                        sp.isScreenCaptured -> "Capture Blocked"
+                        sp.isTempScreenshotsActive ->
+                            "Temp Screenshots (${formatCountdownMmSs(sp.remainingTempScreenshotSeconds)})"
+                        else -> "FLAG_SECURE Active"
+                    },
+                    valueColor = when {
+                        sp.isScreenCaptured -> MaterialTheme.colorScheme.error
+                        sp.isTempScreenshotsActive -> extended.sensitive
+                        else -> extended.success
+                    },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                HygieneRow(
+                    label = "Device Integrity",
+                    value = when {
+                        threatAssessment != null -> when (threatAssessment.action) {
+                            ThreatAction.ALLOW -> "Clean"
+                            ThreatAction.WARN ->
+                                "Warning (${threatAssessment.findings.size} indicator(s))"
+                            ThreatAction.HARD_BLOCK ->
+                                "Hard-Blocked (${threatAssessment.findings.size} indicator(s))"
+                        }
+                        integrityReport == null -> "Checking..."
+                        integrityReport.isCompromised ->
+                            "Warning (${integrityReport.findings.size} indicator(s))"
+                        else -> "Clean"
+                    },
+                    valueColor = when {
+                        threatAssessment != null -> when (threatAssessment.action) {
+                            ThreatAction.ALLOW -> extended.success
+                            ThreatAction.WARN -> extended.sensitive
+                            ThreatAction.HARD_BLOCK -> MaterialTheme.colorScheme.error
+                        }
+                        integrityReport == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                        integrityReport.isCompromised -> MaterialTheme.colorScheme.error
+                        else -> extended.success
+                    },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                HygieneRow(
+                    label = "Offline Vault Cache",
+                    value = if (stats != null && stats.trusted) {
+                        "${stats.cachedEntryCount} notes · ${formatSettingsBytes(stats.totalBytes)}"
+                    } else {
+                        "Not cached"
+                    },
+                    valueColor = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+
+    // ---- Modal Flows --------------------------------------------------------
+
+    if (showForgetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showForgetConfirm = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteForever,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text("Forget this device?") },
+            text = {
+                Text(
+                    "This clears all cached notes, offline settings, and biometric unlock keys on this device. " +
+                        "Your Google Drive notes are NOT deleted.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showForgetConfirm = false
+                        viewModel.forgetThisDevice()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("Forget device")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showForgetConfirm = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    uiState.totpEnrollment?.let { enrollment ->
+        TotpEnrollmentDialog(
+            enrollment = enrollment,
+            isBusy = isBusy,
+            onCopyKey = {
+                viewModel.copySecret(
+                    text = enrollment.secret,
+                    label = "TOTP setup key",
+                    seconds = 30,
+                )
+            },
+            onEnable = { masterPwd, code ->
+                viewModel.enableTotp(masterPwd, enrollment.secret, code)
+            },
+            onCancel = { viewModel.cancelTotpEnrollment() },
+        )
+    }
+
+    if (showDisableTotpDialog) {
+        DisableTotpDialog(
+            isBusy = isBusy,
+            errorMessage = uiState.inlineError,
+            onDisable = { masterPwd, code ->
+                viewModel.disableTotp(masterPwd, code)
+            },
+            onDismiss = {
+                viewModel.clearInlineError()
+                showDisableTotpDialog = false
+            },
+        )
+    }
+
+    if (showChangePasswordDialog) {
+        ChangeMasterPasswordDialog(
+            isBusy = isBusy,
+            serverError = uiState.inlineError,
+            succeededToast = uiState.toastMessage == "Master password updated",
+            onSubmit = { currentPwd, newPwd ->
+                viewModel.changeMasterPassword(currentPwd, newPwd)
+            },
+            onDismiss = {
+                viewModel.clearInlineError()
+                showChangePasswordDialog = false
+            },
+        )
+    }
+
+    if (showRevokeDevicesDialog) {
+        RevokeTrustedDevicesDialog(
+            isBusy = isBusy,
+            isCurrentDeviceTrusted = uiState.trustedDevice,
+            errorMessage = uiState.inlineError,
+            onRevoke = { masterPwd, keepCurrent ->
+                revokeBaselineEpoch = uiState.settings.device_epoch ?: 0
+                viewModel.revokeAllTrustedDevices(masterPwd, keepCurrent)
+            },
+            onDismiss = {
+                revokeBaselineEpoch = null
+                viewModel.clearInlineError()
+                showRevokeDevicesDialog = false
+            },
+        )
+    }
+
+    if (showPostRevokeDialog) {
+        PostRevokeSecurityDialog(
+            onChangePasswordNow = {
+                showPostRevokeDialog = false
+                viewModel.clearInlineError()
+                showChangePasswordDialog = true
+            },
+            onDismiss = { showPostRevokeDialog = false },
+        )
+    }
+
+    if (showWipeDataDialog) {
+        WipeAllDataDialog(
+            isBusy = isBusy,
+            onWipe = { masterPwd ->
+                showWipeDataDialog = false
+                viewModel.wipeAllAppData(masterPwd)
+            },
+            onDismiss = { showWipeDataDialog = false },
+        )
+    }
+}
+
+// ---- Settings Dialogs -------------------------------------------------------
+
+@Composable
+private fun TotpEnrollmentDialog(
+    enrollment: TotpEnrollmentState,
+    isBusy: Boolean,
+    onCopyKey: () -> Unit,
+    onEnable: (masterPassword: String, code: String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    var masterPassword by remember { mutableStateOf("") }
+    var showMaster by remember { mutableStateOf(false) }
+    var totpCode by remember { mutableStateOf("") }
+    var intentError by remember { mutableStateOf<String?>(null) }
+
+    val cleanCode = totpCode.filter { it in '0'..'9' }
+    val submit: () -> Unit = {
+        if (!isBusy && masterPassword.isNotEmpty() && cleanCode.length == 6) {
+            focusManager.clearFocus()
+            onEnable(masterPassword, cleanCode)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = { if (!isBusy) onCancel() },
+        properties = DialogProperties(
+            dismissOnClickOutside = false,
+            dismissOnBackPress = !isBusy,
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 20.dp)
+                .widthIn(max = 500.dp),
+            shape = RoundedCornerShape(26.dp),
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.QrCode2,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = "Enable Two-Factor Auth (TOTP)",
+                        style = MaterialTheme.typography.headlineSmall,
+                    )
+                }
+
+                // Step 1: Verify Master Password
+                Text(
+                    text = "1. Verify your Master Password",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                SecureOutlinedTextField(
+                    value = masterPassword,
+                    onValueChange = { masterPassword = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Master Password") },
+                    isPassword = true,
+                    passwordVisible = showMaster,
+                    onTogglePasswordVisibility = { showMaster = !showMaster },
+                    enabled = !isBusy,
+                    imeAction = ImeAction.Next,
+                    keyboardActions = KeyboardActions(
+                        onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                    ),
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                // Step 2: Add to Authenticator App
+                Text(
+                    text = "2. Add account to your authenticator app",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    QrCodeCard(
+                        matrix = enrollment.qrMatrix,
+                        modifier = Modifier.size(196.dp),
+                    )
+
+                    FilledTonalButton(
+                        onClick = {
+                            intentError = null
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(enrollment.otpAuthUri))
+                                context.startActivity(intent)
+                            } catch (_: ActivityNotFoundException) {
+                                intentError = "No authenticator app found on this device. " +
+                                    "Install Google Authenticator, Aegis, or Authy, or copy the setup key below."
+                            }
+                        },
+                        enabled = !isBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Open in Authenticator App")
+                    }
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Manual setup key (Base32)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = enrollment.formattedSecret,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                textAlign = TextAlign.Center,
+                            )
+                            OutlinedButton(
+                                onClick = onCopyKey,
+                                enabled = !isBusy,
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Copy key (30s)")
+                            }
+                        }
+                    }
+                }
+
+                if (!intentError.isNullOrBlank()) {
+                    SettingsErrorBanner(message = intentError!!)
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                // Step 3: Live 6-digit verification code
+                Text(
+                    text = "3. Verify live 6-digit code",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+
+                SecureOutlinedTextField(
+                    value = totpCode,
+                    onValueChange = { raw -> totpCode = raw.filter { it in '0'..'9' }.take(6) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("6-digit Authenticator Code") },
+                    placeholder = { Text("000000") },
+                    isPassword = false,
+                    isError = !enrollment.error.isNullOrBlank(),
+                    enabled = !isBusy,
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Done,
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                )
+
+                if (!enrollment.error.isNullOrBlank()) {
+                    SettingsErrorBanner(message = enrollment.error)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onCancel, enabled = !isBusy) {
+                        Text("Cancel")
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = submit,
+                        enabled = !isBusy && masterPassword.isNotEmpty() && cleanCode.length == 6,
+                    ) {
+                        if (isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                        Text("Activate TOTP")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DisableTotpDialog(
+    isBusy: Boolean,
+    errorMessage: String?,
+    onDisable: (masterPassword: String, code: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val focusManager = LocalFocusManager.current
+    var masterPassword by remember { mutableStateOf("") }
+    var showMaster by remember { mutableStateOf(false) }
+    var code by remember { mutableStateOf("") }
+    val cleanCode = code.filter { it in '0'..'9' }
+
+    val submit: () -> Unit = {
+        if (!isBusy && masterPassword.isNotEmpty() && cleanCode.length == 6) {
+            focusManager.clearFocus()
+            onDisable(masterPassword, cleanCode)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        properties = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = !isBusy),
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.Shield,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+            )
+        },
+        title = { Text("Disable Two-Factor Auth") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Verify both your Master Password and a current 6-digit authenticator code to disable TOTP.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                SecureOutlinedTextField(
+                    value = masterPassword,
+                    onValueChange = { masterPassword = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Master Password") },
+                    isPassword = true,
+                    passwordVisible = showMaster,
+                    onTogglePasswordVisibility = { showMaster = !showMaster },
+                    enabled = !isBusy,
+                    imeAction = ImeAction.Next,
+                    keyboardActions = KeyboardActions(
+                        onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                    ),
+                )
+                SecureOutlinedTextField(
+                    value = code,
+                    onValueChange = { raw -> code = raw.filter { it in '0'..'9' }.take(6) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Current 6-digit Code") },
+                    placeholder = { Text("000000") },
+                    isPassword = false,
+                    enabled = !isBusy,
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Done,
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                )
+                if (!errorMessage.isNullOrBlank()) {
+                    SettingsErrorBanner(message = errorMessage)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = submit,
+                enabled = !isBusy && masterPassword.isNotEmpty() && cleanCode.length == 6,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+            ) {
+                Text("Disable TOTP")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isBusy) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+@Composable
+private fun ChangeMasterPasswordDialog(
+    isBusy: Boolean,
+    serverError: String?,
+    succeededToast: Boolean,
+    onSubmit: (currentMaster: String, newMaster: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val focusManager = LocalFocusManager.current
+    var currentMaster by remember { mutableStateOf("") }
+    var newMaster by remember { mutableStateOf("") }
+    var confirmMaster by remember { mutableStateOf("") }
+    var showCurrent by remember { mutableStateOf(false) }
+    var showNew by remember { mutableStateOf(false) }
+    var showConfirm by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(succeededToast) {
+        if (succeededToast) {
+            onDismiss()
+        }
+    }
+
+    val attemptSubmit: () -> Unit = {
+        val ruleError = PasswordRules.validateMasterPassword(newMaster)
+        when {
+            currentMaster.isEmpty() -> localError = "Enter your current Master Password."
+            ruleError != null -> localError = ruleError
+            newMaster != confirmMaster -> localError = "The two new passwords do not match."
+            else -> {
+                localError = null
+                focusManager.clearFocus()
+                onSubmit(currentMaster, newMaster)
+            }
+        }
+    }
+
+    val effectiveError = localError ?: serverError
+
+    Dialog(
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        properties = DialogProperties(
+            dismissOnClickOutside = false,
+            dismissOnBackPress = !isBusy,
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 460.dp),
+            shape = RoundedCornerShape(26.dp),
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Change Master Password",
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Text(
+                    text = "Re-encrypts your vault key with a new Master Password. Your existing notes and recovery codes remain intact.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                SecureOutlinedTextField(
+                    value = currentMaster,
+                    onValueChange = {
+                        currentMaster = it
+                        localError = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Current Master Password") },
+                    isPassword = true,
+                    passwordVisible = showCurrent,
+                    onTogglePasswordVisibility = { showCurrent = !showCurrent },
+                    enabled = !isBusy,
+                    imeAction = ImeAction.Next,
+                    keyboardActions = KeyboardActions(
+                        onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                    ),
+                )
+
+                SecureOutlinedTextField(
+                    value = newMaster,
+                    onValueChange = {
+                        newMaster = it
+                        localError = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("New Master Password") },
+                    isPassword = true,
+                    passwordVisible = showNew,
+                    onTogglePasswordVisibility = { showNew = !showNew },
+                    enabled = !isBusy,
+                    imeAction = ImeAction.Next,
+                    keyboardActions = KeyboardActions(
+                        onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                    ),
+                )
+
+                SecureOutlinedTextField(
+                    value = confirmMaster,
+                    onValueChange = {
+                        confirmMaster = it
+                        localError = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Confirm New Master Password") },
+                    isPassword = true,
+                    passwordVisible = showConfirm,
+                    onTogglePasswordVisibility = { showConfirm = !showConfirm },
+                    enabled = !isBusy,
+                    imeAction = ImeAction.Done,
+                    keyboardActions = KeyboardActions(onDone = { attemptSubmit() }),
+                )
+
+                Text(
+                    text = "At least 8 characters, at least 1 digit, and not exactly 16 digits.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                if (!effectiveError.isNullOrBlank()) {
+                    SettingsErrorBanner(message = effectiveError)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = onDismiss, enabled = !isBusy) {
+                        Text("Cancel")
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = attemptSubmit,
+                        enabled = !isBusy && currentMaster.isNotEmpty() &&
+                            newMaster.isNotEmpty() && confirmMaster.isNotEmpty(),
+                    ) {
+                        if (isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                        Text("Update Password")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RevokeTrustedDevicesDialog(
+    isBusy: Boolean,
+    isCurrentDeviceTrusted: Boolean,
+    errorMessage: String?,
+    onRevoke: (masterPassword: String, keepCurrentDevice: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var masterPassword by remember { mutableStateOf("") }
+    var showMaster by remember { mutableStateOf(false) }
+    var keepCurrent by remember(isCurrentDeviceTrusted) { mutableStateOf(isCurrentDeviceTrusted) }
+
+    val submit: () -> Unit = {
+        if (!isBusy && masterPassword.isNotEmpty()) {
+            onRevoke(masterPassword, if (isCurrentDeviceTrusted) keepCurrent else false)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        properties = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = !isBusy),
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.PhonelinkErase,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+            )
+        },
+        title = { Text("Revoke All Trusted Devices") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Increments your remote device epoch on Google Drive. Any lost or stolen phone or browser " +
+                        "will automatically wipe its offline cache as soon as it reconnects.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+
+                if (isCurrentDeviceTrusted) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .toggleable(
+                                value = keepCurrent,
+                                enabled = !isBusy,
+                                role = Role.Checkbox,
+                                onValueChange = { keepCurrent = it },
+                            )
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = keepCurrent, onCheckedChange = null, enabled = !isBusy)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Keep this current device trusted",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+
+                SecureOutlinedTextField(
+                    value = masterPassword,
+                    onValueChange = { masterPassword = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Verify Master Password") },
+                    isPassword = true,
+                    passwordVisible = showMaster,
+                    onTogglePasswordVisibility = { showMaster = !showMaster },
+                    enabled = !isBusy,
+                    imeAction = ImeAction.Done,
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                )
+
+                if (!errorMessage.isNullOrBlank()) {
+                    SettingsErrorBanner(message = errorMessage)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = submit,
+                enabled = !isBusy && masterPassword.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+            ) {
+                Text("Revoke Devices")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isBusy) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+@Composable
+private fun PostRevokeSecurityDialog(
+    onChangePasswordNow: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val extended = LocalENotesExtendedColors.current
+    var browserError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                tint = extended.success,
+            )
+        },
+        title = { Text("Trusted Devices Revoked") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "All other trusted devices have been revoked and will wipe their local offline caches on next reconnect. " +
+                        "For a lost or stolen device, complete these two follow-up steps:",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+
+                FilledTonalButton(
+                    onClick = onChangePasswordNow,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Key,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Change Master Password Now")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        browserError = null
+                        try {
+                            val intent = Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse(GOOGLE_DEVICE_ACTIVITY_URL),
+                            )
+                            context.startActivity(intent)
+                        } catch (_: ActivityNotFoundException) {
+                            browserError = "No web browser found. Open $GOOGLE_DEVICE_ACTIVITY_URL on another device."
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Open Google Device Activity")
+                }
+
+                if (!browserError.isNullOrBlank()) {
+                    SettingsErrorBanner(message = browserError!!)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Done")
+            }
+        },
+    )
+}
+
+@Composable
+private fun WipeAllDataDialog(
+    isBusy: Boolean,
+    onWipe: (masterPassword: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var understood by remember { mutableStateOf(false) }
+    var masterPassword by remember { mutableStateOf("") }
+    var showMaster by remember { mutableStateOf(false) }
+
+    val submit: () -> Unit = {
+        if (!isBusy && understood && masterPassword.isNotEmpty()) {
+            onWipe(masterPassword)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        properties = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = !isBusy),
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.DeleteForever,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+            )
+        },
+        title = { Text("Wipe All App Data?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "This permanently deletes your entire \"eNotes Manager\" folder on Google Drive " +
+                        "(all notes, settings, config, and recovery codes) and wipes this device's offline vault. " +
+                        "This action CANNOT be undone.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .toggleable(
+                            value = understood,
+                            enabled = !isBusy,
+                            role = Role.Checkbox,
+                            onValueChange = { understood = it },
+                        )
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = understood, onCheckedChange = null, enabled = !isBusy)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "I understand all my encrypted notes will be permanently deleted.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+
+                SecureOutlinedTextField(
+                    value = masterPassword,
+                    onValueChange = { masterPassword = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Enter Master Password to confirm") },
+                    isPassword = true,
+                    passwordVisible = showMaster,
+                    onTogglePasswordVisibility = { showMaster = !showMaster },
+                    enabled = !isBusy,
+                    imeAction = ImeAction.Done,
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = submit,
+                enabled = !isBusy && understood && masterPassword.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+            ) {
+                Text("Wipe Everything")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isBusy) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+// ---- Reusable Settings Section & Form Components ----------------------------
+
+@Composable
+private fun SettingsSectionCard(
+    title: String,
+    icon: ImageVector,
+    trailingAction: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    ElevatedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                if (trailingAction != null) {
+                    trailingAction()
+                }
+            }
+            content()
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun <T> SettingsDropdownField(
+    label: String,
+    supportingText: String,
+    options: List<DropdownOption<T>>,
+    selectedValue: T,
+    enabled: Boolean,
+    onSelect: (T) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val selectedLabel = options.firstOrNull { it.value == selectedValue }?.label
+        ?: selectedValue?.toString().orEmpty()
+
+    ExposedDropdownMenuBox(
+        expanded = expanded && enabled,
+        onExpandedChange = { if (enabled) expanded = !expanded },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        OutlinedTextField(
+            value = selectedLabel,
+            onValueChange = {},
+            readOnly = true,
+            enabled = enabled,
+            label = { Text(label) },
+            supportingText = { Text(supportingText) },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded && enabled) },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = enabled)
+                .fillMaxWidth(),
+        )
+        ExposedDropdownMenu(
+            expanded = expanded && enabled,
+            onDismissRequest = { expanded = false },
+        ) {
+            options.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(option.label) },
+                    onClick = {
+                        onSelect(option.value)
+                        expanded = false
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            enabled = enabled,
+        )
+    }
+}
+
+@Composable
+private fun HygieneRow(
+    label: String,
+    value: String,
+    valueColor: Color,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelLarge,
+            color = valueColor,
+            textAlign = TextAlign.End,
+        )
+    }
+}
+
+@Composable
+private fun StatusBadge(
+    text: String,
+    containerColor: Color,
+    contentColor: Color,
+) {
+    Surface(
+        shape = CircleShape,
+        color = containerColor,
+        contentColor = contentColor,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun SettingsErrorBanner(message: String) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = "Error",
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+    }
+}
+
+private fun formatSettingsTimestamp(epochMs: Long): String =
+    runCatching {
+        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(epochMs))
+    }.getOrDefault("")
+
+private fun formatSettingsBytes(bytes: Long): String = when {
+    bytes <= 0L -> "0 B"
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+}
+
+private fun formatCountdownMmSs(seconds: Int): String {
+    val safe = seconds.coerceAtLeast(0)
+    val mins = safe / 60
+    val secs = safe % 60
+    return String.format(Locale.US, "%d:%02d", mins, secs)
+}

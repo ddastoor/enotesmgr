@@ -1,0 +1,97 @@
+package com.ddastoor.enotesmgr
+
+import android.content.Context
+import com.ddastoor.enotesmgr.core.crypto.SodiumCryptoEngine
+import com.ddastoor.enotesmgr.data.auth.GoogleDriveAuthManager
+import com.ddastoor.enotesmgr.data.drive.DriveApiClient
+import com.ddastoor.enotesmgr.data.local.LocalVaultDatabase
+import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
+import com.ddastoor.enotesmgr.data.local.RoomVaultMetadataStore
+import com.ddastoor.enotesmgr.data.network.NetworkMonitor
+import com.ddastoor.enotesmgr.security.AndroidKeystoreManager
+import com.ddastoor.enotesmgr.security.IntegrityChecker
+import com.ddastoor.enotesmgr.security.ScreenProtectionMonitor
+import com.ddastoor.enotesmgr.security.SecureClipboardManager
+import com.ddastoor.enotesmgr.security.SessionSecurityController
+import com.goterl.lazysodium.LazySodiumAndroid
+import com.goterl.lazysodium.SodiumAndroid
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import java.io.File
+
+/**
+ * Application-scoped dependency container holding long-lived singletons for crypto,
+ * Keystore hardware wrapping, Google Drive API/Auth, encrypted offline Room storage,
+ * clipboard auto-wipe, network monitoring, integrity inspection, screen-capture protection,
+ * and session security.
+ */
+class AppContainer(context: Context) {
+    val appContext: Context = context.applicationContext
+
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    val cryptoEngine: SodiumCryptoEngine = SodiumCryptoEngine(LazySodiumAndroid(SodiumAndroid()))
+
+    val keystoreManager: AndroidKeystoreManager = AndroidKeystoreManager()
+
+    val driveApiClient: DriveApiClient = DriveApiClient()
+
+    val googleDriveAuthManager: GoogleDriveAuthManager = GoogleDriveAuthManager()
+
+    val database: LocalVaultDatabase = LocalVaultDatabase.getInstance(appContext)
+
+    val metadataStore: RoomVaultMetadataStore = RoomVaultMetadataStore(database)
+
+    val localVaultRepository: LocalVaultRepository = LocalVaultRepository(
+        store = metadataStore,
+        blobDir = File(appContext.filesDir, VAULT_BLOBS_DIR_NAME),
+        blobProtector = keystoreManager,
+        crypto = cryptoEngine,
+    )
+
+    val clipboardManager: SecureClipboardManager = SecureClipboardManager(
+        context = appContext,
+        scope = appScope,
+    )
+
+    val networkMonitor: NetworkMonitor = NetworkMonitor(appContext)
+
+    val integrityChecker: IntegrityChecker = IntegrityChecker
+
+    val screenProtectionMonitor: ScreenProtectionMonitor = ScreenProtectionMonitor(appContext)
+
+    @Volatile
+    private var onLockVaultCallback: (() -> Unit)? = null
+
+    @Volatile
+    private var onRelockSensitiveNoteCallback: (() -> Unit)? = null
+
+    val sessionSecurity: SessionSecurityController = SessionSecurityController(
+        scope = appScope,
+        onLockVault = { onLockVaultCallback?.invoke() },
+        onRelockSensitiveNote = { onRelockSensitiveNoteCallback?.invoke() },
+    )
+
+    init {
+        sessionSecurity.registerTempScreenshotRevoker {
+            screenProtectionMonitor.revokeTemporaryScreenshots()
+        }
+        screenProtectionMonitor.setOnCaptureStateChanged { captured ->
+            sessionSecurity.setExternalScreenCaptureActive(captured)
+        }
+        screenProtectionMonitor.startDisplayMonitoring()
+    }
+
+    fun setSessionCallbacks(
+        onLockVault: (() -> Unit)?,
+        onRelockSensitiveNote: (() -> Unit)?,
+    ) {
+        onLockVaultCallback = onLockVault
+        onRelockSensitiveNoteCallback = onRelockSensitiveNote
+    }
+
+    companion object {
+        private const val VAULT_BLOBS_DIR_NAME: String = "vault_blobs"
+    }
+}

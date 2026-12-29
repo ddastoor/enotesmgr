@@ -89,3 +89,15 @@ the owner says so.
 - Don't run suites one at a time for a test run you report (not
   `--jobs 1`, not `node tests/<suite>` by hand); `--jobs 1` is only for
   watching a single suite's output live while debugging.
+
+## Three-Platform Sync & Interoperability (standing rule from the repo owner)
+
+eNotesMgr ships across three platforms that share the same user vault: **PC web**, **Mobile web**, and **Native Android (`android/`)**.
+
+- **Keep all three platforms in sync**: Develop on `feature/phase3-potentials` (or the active feature branch) and, whenever changes are requested going forward, update and test **PC web**, **Mobile web**, and **Native Android (`android/`)** together so all three stay in sync.
+- **Maintain 100% seamless 3-way vault interoperability**:
+  - Identical cryptographic format (Argon2id + XSalsa20-Poly1305) and identical Google Drive folder layout across all three platforms.
+  - Lossless `settings.json` read-merge-write that preserves unknown keys across platforms.
+  - Lossless HTML rich-text round-trip across PC web, Mobile web, and Native Android.
+  - **PC-only Trusted Devices Admin Console** strictly enforced: never unlocked on Mobile web or Native Android without the Recovery Code / Override Key escape hatch.
+- **Verification & branch safety**: Keep `main` untouched until explicit owner approval; run both Android Gradle (`testDebugUnitTest`, `lintDebug`, `assembleDebug` in `android/`) and affected Web/CLI suites (`node tests/run-all.mjs`) before pushing.
