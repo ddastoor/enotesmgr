@@ -1711,17 +1711,91 @@ function parsePasswordLineSegment(rawHtml) {
     return { label, prefixHtml, valueHtml, suffixHtml, oldPassword };
 }
 
+const ROTATE_STANDALONE_NON_VALUE_LABEL_RE =
+    /^(?:website|url|site|login(?:\s*url)?|portal|host(?:\s*\/\s*endpoint)?|endpoint|link|app(?:\s*url)?|web(?:\s*site|\s*address)?|domain|user\s*(?:name|id)?|login(?:\s*(?:id|name))?|e-?mail(?:\s*(?:address|id))?|account\s*(?:id|name)|customer\s*id|client\s*id|member\s*id|crn|handle|uid|id|notes?|2fa|totp|otp|authenticator|mfa)(?:\s+(?:secret|key|code|seed|uri|token|setup))?$/i;
+
+function parseStandalonePasswordLabelSegment(rawHtml) {
+    const visible = stripTagsAndDecode(rawHtml).trim().replace(/^[-*•]\s+/, "");
+    if (!visible || visible.length > 48) return null;
+    if (/^(?:https?|ftp|mailto|tel|upi|otpauth|javascript|data|blob|vbscript):/i.test(visible)) {
+        return null;
+    }
+    const hasColon = /[:=]\s*$/.test(visible);
+    const label = visible.replace(/\s*[:=]\s*$/, "").trim();
+    if (!label || label.includes(":") || label.includes("=")) return null;
+    if (!isActiveRotatePasswordLabel(label)) return null;
+    return { label, hasColon };
+}
+
+function tryExtractNextLinePasswordValue(sourceHtml, labelSeg, labelInfo, nextSeg) {
+    if (!labelSeg || !nextSeg) return null;
+
+    // Never pair across horizontal rules or explicit heading tags.
+    const between = sourceHtml.slice(labelSeg.end, nextSeg.start);
+    if (/<(?:hr|h[1-6])\b/i.test(between)) return null;
+
+    const hadBlankBetween =
+        /\r?\n[ \t]*\r?\n/.test(between) ||
+        /<(?:div|p)\b[^>]*>\s*(?:<br\s*\/?>\s*)?<\/(?:div|p)\s*>/i.test(between) ||
+        /<br\s*\/?>\s*<br\s*\/?>/i.test(between);
+
+    const trimmedRaw = nextSeg.rawHtml.trim();
+    const visible = stripTagsAndDecode(trimmedRaw).trim();
+    if (!visible) return null;
+
+    const isPipeMasked = visible.startsWith("||") && visible.endsWith("||") && visible.length > 4;
+    const isWholeSecretSpan =
+        /^<span\b[^>]*\bclass="[^"]*\bsecret-mask\b[^"]*"[^>]*>[\s\S]*<\/span\s*>$/i.test(trimmedRaw);
+    const isWholeMasked = isWholeSecretSpan || isPipeMasked;
+
+    if (!isWholeMasked) {
+        // Never consume another key-value line (e.g. "App Password: ...", "Previous password (...): ...", "Notes: ...").
+        if (splitKeyValueLine(visible)) return null;
+        const noBullet = visible.replace(/^[-*•]\s+/, "");
+        if (/^[A-Za-z][A-Za-z0-9\s/()#-]{0,36}:\s*$/.test(noBullet)) return null;
+        const strippedLabel = noBullet.replace(/\s*[:=]\s*$/, "").trim();
+        if (
+            ROTATE_STANDALONE_NON_VALUE_LABEL_RE.test(strippedLabel) ||
+            isActiveRotatePasswordLabel(strippedLabel) ||
+            isPreviousPasswordLabel(strippedLabel)
+        ) {
+            return null;
+        }
+        // Never swallow URLs or bare email addresses as a password value.
+        if (/^(?:https?|ftp|mailto|tel|upi|otpauth|javascript|data|blob|vbscript):/i.test(noBullet)) {
+            return null;
+        }
+        if (/^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,63}$/.test(noBullet)) {
+            return null;
+        }
+        if (noBullet.length > 128) return null;
+        const words = noBullet.split(/\s+/);
+        if (hadBlankBetween && words.length > 1) return null;
+        if (!labelInfo.hasColon && words.length >= 4 && !/[0-9!@#$%^&*_\-+=?~]/.test(noBullet)) {
+            return null;
+        }
+    }
+
+    let oldPassword = visible;
+    if (isPipeMasked) {
+        oldPassword = visible.slice(2, -2).trim();
+    }
+    return { oldPassword };
+}
+
 /**
  * Pure HTML password rotation helper (Browser + Node 22, zero DOM dependency).
  * Finds the active Password / Passphrase / Passcode / Pwd / Login Password line
- * (strictly skipping Previous password* lines and non-password secrets like
- * 2FA, PIN, CVV, Recovery), replaces the value with an escaped `.secret-mask`
- * span, and appends a timestamped `Previous password (YYYY-MM-DD):` archive
- * line when the prior password is non-empty, non-placeholder, and distinct.
+ * — supporting both same-line (`Password: value`) and multi-line (`Password` ↵
+ * `value`) blocks while strictly skipping Previous password* lines and
+ * non-password secrets like 2FA, PIN, CVV, Recovery — replaces the value with
+ * an escaped `.secret-mask` span, and appends a timestamped
+ * `Previous password (YYYY-MM-DD):` archive line when the prior password is
+ * non-empty, non-placeholder, and distinct.
  *
  * @param {string} html
  * @param {string} newPassword
- * @param {{ dateStr?: string, targetLineIndex?: number|null, escapeHtmlFn?: (s: string) => string }} [options]
+ * @param {{ dateStr?: string, targetLineIndex?: number|null, targetOccurrence?: number|null, escapeHtmlFn?: (s: string) => string }} [options]
  * @returns {{ updated: boolean, reason?: string, html: string, oldPassword?: string, archivedOld?: boolean, dateStr?: string }}
  */
 export function rotatePasswordInHtml(html, newPassword, options = {}) {
@@ -1751,66 +1825,143 @@ export function rotatePasswordInHtml(html, newPassword, options = {}) {
             ? options.targetLineIndex
             : null;
 
+    const hasTargetOccurrence =
+        options?.targetOccurrence !== undefined && options?.targetOccurrence !== null;
+    const targetOccurrence =
+        hasTargetOccurrence &&
+        typeof options.targetOccurrence === "number" &&
+        Number.isInteger(options.targetOccurrence) &&
+        options.targetOccurrence >= 0
+            ? options.targetOccurrence
+            : (hasTargetOccurrence ? -1 : null);
+
     const segments = extractHtmlLineSegments(sourceHtml);
     if (segments.length === 0) {
         return { updated: false, reason: "no_password_line", html: sourceHtml };
     }
 
-    let chosenSeg = null;
-    let chosenParsed = null;
-
-    if (targetLineIndex !== null) {
-        if (targetLineIndex < segments.length) {
-            const seg = segments[targetLineIndex];
-            const parsed = parsePasswordLineSegment(seg.rawHtml);
-            if (parsed) {
-                chosenSeg = seg;
-                chosenParsed = parsed;
-            }
-        }
-    } else {
-        let emptyFallbackSeg = null;
-        let emptyFallbackParsed = null;
-
-        for (const seg of segments) {
-            const parsed = parsePasswordLineSegment(seg.rawHtml);
-            if (!parsed) continue;
+    // Collect ordered active password candidates (same-line + multi-line label -> next-line value).
+    const candidates = [];
+    for (let idx = 0; idx < segments.length; idx++) {
+        const seg = segments[idx];
+        const parsed = parsePasswordLineSegment(seg.rawHtml);
+        if (parsed) {
             if (parsed.oldPassword.length > 0) {
-                chosenSeg = seg;
-                chosenParsed = parsed;
-                break;
+                candidates.push({
+                    kind: "inline",
+                    segIndex: idx,
+                    valueSegIndex: idx,
+                    seg,
+                    parsed,
+                    oldPassword: parsed.oldPassword,
+                });
+                continue;
             }
-            if (!emptyFallbackSeg) {
-                emptyFallbackSeg = seg;
-                emptyFallbackParsed = parsed;
+            // Empty same-line label (e.g. "<strong>Password:</strong>"): check next line for value first.
+            if (idx + 1 < segments.length) {
+                const mlVal = tryExtractNextLinePasswordValue(
+                    sourceHtml,
+                    seg,
+                    { label: parsed.label, hasColon: true },
+                    segments[idx + 1]
+                );
+                if (mlVal) {
+                    candidates.push({
+                        kind: "multiline",
+                        segIndex: idx,
+                        valueSegIndex: idx + 1,
+                        seg,
+                        valueSeg: segments[idx + 1],
+                        label: parsed.label,
+                        oldPassword: mlVal.oldPassword,
+                    });
+                    idx++;
+                    continue;
+                }
             }
+            candidates.push({
+                kind: "inline",
+                segIndex: idx,
+                valueSegIndex: idx,
+                seg,
+                parsed,
+                oldPassword: "",
+            });
+            continue;
         }
 
-        if (!chosenSeg && emptyFallbackSeg) {
-            chosenSeg = emptyFallbackSeg;
-            chosenParsed = emptyFallbackParsed;
+        // Standalone password label without colon (e.g. "<div>Password</div><div>Pajuhf187</div>").
+        const standalone = parseStandalonePasswordLabelSegment(seg.rawHtml);
+        if (standalone && idx + 1 < segments.length) {
+            const mlVal = tryExtractNextLinePasswordValue(
+                sourceHtml,
+                seg,
+                standalone,
+                segments[idx + 1]
+            );
+            if (mlVal) {
+                candidates.push({
+                    kind: "multiline",
+                    segIndex: idx,
+                    valueSegIndex: idx + 1,
+                    seg,
+                    valueSeg: segments[idx + 1],
+                    label: standalone.label,
+                    oldPassword: mlVal.oldPassword,
+                });
+                idx++;
+            }
         }
     }
 
-    if (!chosenSeg || !chosenParsed) {
+    if (candidates.length === 0) {
         return { updated: false, reason: "no_password_line", html: sourceHtml };
     }
 
-    const hasTrailingSpace =
-        /[ \t]$/.test(chosenParsed.prefixHtml) ||
-        /(?:&nbsp;|&#160;|&#x0*a0;)$/i.test(chosenParsed.prefixHtml);
-    const spacer = hasTrailingSpace ? "" : " ";
+    let chosen = null;
+    if (targetLineIndex !== null) {
+        chosen =
+            candidates.find(
+                (c) => c.segIndex === targetLineIndex || c.valueSegIndex === targetLineIndex
+            ) || null;
+    } else if (targetOccurrence !== null) {
+        chosen =
+            targetOccurrence >= 0 && targetOccurrence < candidates.length
+                ? candidates[targetOccurrence]
+                : null;
+    } else {
+        chosen = candidates.find((c) => c.oldPassword.length > 0) || candidates[0];
+    }
+
+    if (!chosen) {
+        return { updated: false, reason: "no_password_line", html: sourceHtml };
+    }
 
     const maskedNew = `<span class="secret-mask">${esc(newPassword)}</span>`;
-    const replacedSegment =
-        chosenParsed.prefixHtml + spacer + maskedNew + chosenParsed.suffixHtml;
+    let updatedHtml;
 
-    let updatedHtml =
-        sourceHtml.slice(0, chosenSeg.start) +
-        replacedSegment +
-        sourceHtml.slice(chosenSeg.end);
+    if (chosen.kind === "multiline") {
+        const leadWsMatch = /^[ \t]*/.exec(chosen.valueSeg.rawHtml);
+        const leadWs = leadWsMatch ? leadWsMatch[0] : "";
+        const replacedSegment = leadWs + maskedNew;
+        updatedHtml =
+            sourceHtml.slice(0, chosen.valueSeg.start) +
+            replacedSegment +
+            sourceHtml.slice(chosen.valueSeg.end);
+    } else {
+        const hasTrailingSpace =
+            /[ \t]$/.test(chosen.parsed.prefixHtml) ||
+            /(?:&nbsp;|&#160;|&#x0*a0;)$/i.test(chosen.parsed.prefixHtml);
+        const spacer = hasTrailingSpace ? "" : " ";
+        const replacedSegment =
+            chosen.parsed.prefixHtml + spacer + maskedNew + chosen.parsed.suffixHtml;
+        updatedHtml =
+            sourceHtml.slice(0, chosen.seg.start) +
+            replacedSegment +
+            sourceHtml.slice(chosen.seg.end);
+    }
 
-    const oldPassword = chosenParsed.oldPassword;
+    const oldPassword = chosen.oldPassword;
     const shouldArchive =
         oldPassword.length > 0 &&
         !isArchiveSkipPlaceholder(oldPassword) &&

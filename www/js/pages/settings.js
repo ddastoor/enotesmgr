@@ -114,7 +114,7 @@ import { computeLineDiff, htmlToDiffLines } from "../lib/diff.js";
 import { normalizeCustomTemplates } from "../lib/templates.js";
 import { reconnectOfflineSession } from "../lib/reconnect.js";
 import { resolveNoteSortOrder, DEFAULT_NOTE_SORT_ORDER } from "../lib/noteTools.js";
-import { flushOfflineOutboxBeforeSync } from "./main.js";
+import { flushOfflineOutboxBeforeSync, createInteractiveLoginMapperController } from "./main.js";
 import { openRecoverySheetModal } from "./menu.js";
 
 const MIN_TIMEOUT = 60;
@@ -1326,16 +1326,23 @@ async function loadSettings(
         console.error(e);
     } finally {
         if (generation === loadGeneration) {
-            for (const c of onlineControls) if (c) c.disabled = false;
+            await refreshOfflineUi();
+            if (generation !== loadGeneration) return;
+            const offlineManaged = new Set([
+                refs.trustSyncBtn,
+                refs.webauthnEnableBtn,
+                refs.webauthnModeSelect,
+            ]);
+            for (const c of onlineControls) {
+                if (c && !offlineManaged.has(c)) c.disabled = false;
+            }
             const hasOverride = Boolean(wave5State && wave5State.hasOverrideKey);
             refs.requireOverrideNewDeviceCheckbox.disabled = !hasOverride;
             refs.overrideRemoveBtn.disabled = !hasOverride;
-            if (!isLocalVaultSupported()) refs.trustSyncBtn.disabled = true;
             if (typeof renderSelectivePicker === "function") renderSelectivePicker();
             if (typeof renderScratchpadSelect === "function") {
                 renderScratchpadSelect(state.settingsJson && state.settingsJson.scratchpad_note_id);
             }
-            await refreshOfflineUi();
             await refreshOverrideKeyUi({ fetchDrive: true });
         }
     }
@@ -1572,10 +1579,12 @@ async function onSave(refs, wave5State, selectiveState) {
                 try {
                     let resyncResult = null;
                     await withStatus("Syncing offline vault...", async () => {
-                        const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
+                        const [cf, entriesList] = await Promise.all([
+                            findChild(state.folders.config, CONFIG_FILE_NAME),
+                            listChildrenForSync(state.folders.entries),
+                        ]);
                         if (!cf) throw new Error("Missing config.json in Google Drive");
                         const configCipher = await downloadText(cf.id);
-                        const entriesList = await listChildrenForSync(state.folders.entries);
                         resyncResult = await syncVaultFromDrive({
                             accountKey: acctKey,
                             filePassword: filePassword(),
@@ -1586,7 +1595,11 @@ async function onSave(refs, wave5State, selectiveState) {
                             username: state.username,
                             fullName: state.fullName,
                             entriesList,
-                            downloadFn: (id) => downloadText(id),
+                            downloadFn: (id, item) =>
+                                downloadText(id, {
+                                    sizeBytes: item?.sizeBytes,
+                                    onRateLimit: item?.onRateLimit,
+                                }),
                             onProgress: ({ done, total }) => {
                                 const msg = total > 0
                                     ? `Syncing offline vault (${done}/${total})...`
@@ -1681,14 +1694,19 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
             let settingsCipher;
             let entriesList;
             try {
-                const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
+                const [cf, sf, listedEntries] = await Promise.all([
+                    findChild(state.folders.config, CONFIG_FILE_NAME),
+                    findChild(state.folders.config, SETTINGS_FILE_NAME),
+                    listChildrenForSync(state.folders.entries),
+                ]);
                 if (!cf) throw new Error("Missing config.json in Google Drive");
-                configCipher = await downloadText(cf.id);
-
-                const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
-                settingsCipher = sf ? await downloadText(sf.id) : null;
-
-                entriesList = await listChildrenForSync(state.folders.entries);
+                const [dlConfigCipher, dlSettingsCipher] = await Promise.all([
+                    downloadText(cf.id),
+                    sf ? downloadText(sf.id) : Promise.resolve(null),
+                ]);
+                configCipher = dlConfigCipher;
+                settingsCipher = dlSettingsCipher;
+                entriesList = listedEntries;
             } catch (listErr) {
                 if (listErr && typeof listErr === "object" && !listErr.syncStep) {
                     listErr.syncStep = "listEntries";
@@ -1705,7 +1723,11 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
                 username: state.username,
                 fullName: state.fullName,
                 entriesList,
-                downloadFn: (id) => downloadText(id),
+                downloadFn: (id, item) =>
+                    downloadText(id, {
+                        sizeBytes: item?.sizeBytes,
+                        onRateLimit: item?.onRateLimit,
+                    }),
                 onProgress: ({ done, total }) => {
                     if (total > 0) showStatus(`Syncing offline vault (${done}/${total})...`);
                 },
@@ -2556,12 +2578,16 @@ function triggerFileDownload(filename, contentStr, mime = "application/json") {
 async function syncLocalVaultIfTrusted(refreshOfflineUi) {
     if (!state.trustedDevice || !isLocalVaultSupported()) return;
     try {
-        const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
+        const [cf, sf, entriesList] = await Promise.all([
+            findChild(state.folders.config, CONFIG_FILE_NAME),
+            findChild(state.folders.config, SETTINGS_FILE_NAME),
+            listChildrenForSync(state.folders.entries),
+        ]);
         if (!cf) return;
-        const configCipher = await downloadText(cf.id);
-        const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
-        const settingsCipher = sf ? await downloadText(sf.id) : null;
-        const entriesList = await listChildrenForSync(state.folders.entries);
+        const [configCipher, settingsCipher] = await Promise.all([
+            downloadText(cf.id),
+            sf ? downloadText(sf.id) : Promise.resolve(null),
+        ]);
         await syncVaultFromDrive({
             accountKey: state.activeAccountKey,
             filePassword: filePassword(),
@@ -2572,7 +2598,11 @@ async function syncLocalVaultIfTrusted(refreshOfflineUi) {
             username: state.username,
             fullName: state.fullName,
             entriesList,
-            downloadFn: (id) => downloadText(id),
+            downloadFn: (id, item) =>
+                downloadText(id, {
+                    sizeBytes: item?.sizeBytes,
+                    onRateLimit: item?.onRateLimit,
+                }),
             totpEnabled: Boolean(state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.enabled),
         });
         state.lastSyncAt = Date.now();
@@ -4268,21 +4298,6 @@ function buildCompanionSection(section) {
 
 // --- Phase 3 Wave 8: Batch "Scan & Convert Login Notes" Wizard ---------------
 
-function describeBatchPreservedBlock(blockHtml) {
-    if (typeof blockHtml !== "string" || !blockHtml.trim()) return "";
-    const doc = new DOMParser().parseFromString(blockHtml, "text/html");
-    const body = doc && doc.body;
-    if (!body) return "";
-    const imgCount = body.querySelectorAll("img").length;
-    const audioCount = body.querySelectorAll("audio").length;
-    const text = (body.textContent || "").replace(/\s+/g, " ").trim();
-    const parts = [];
-    if (text) parts.push(text);
-    if (imgCount > 0) parts.push(imgCount === 1 ? "[Embedded image]" : `[${imgCount} embedded images]`);
-    if (audioCount > 0) parts.push(audioCount === 1 ? "[Embedded audio]" : `[${audioCount} embedded audio clips]`);
-    return parts.join(" ");
-}
-
 function buildBatchLoginCopyName(baseName, usedNamesLower) {
     const cleanBase = String(baseName || "Untitled").trim() || "Untitled";
     let candidate = `${cleanBase} (Login)`;
@@ -4297,104 +4312,6 @@ function buildBatchLoginCopyName(baseName, usedNamesLower) {
     candidate = `${cleanBase} (Login ${idx})`;
     usedNamesLower.add(candidate.toLowerCase());
     return candidate;
-}
-
-function createBatchLoginCard(entry, index, onRemove) {
-    const card = document.createElement("div");
-    card.className = "lc-entry-card";
-
-    const header = document.createElement("div");
-    header.className = "lc-entry-header";
-
-    const title = document.createElement("span");
-    title.className = "lc-entry-title";
-    title.textContent = `Login #${index + 1}`;
-
-    const removeBtn = document.createElement("button");
-    removeBtn.type = "button";
-    removeBtn.className = "btn btn-tonal btn-xs lc-remove-entry";
-    removeBtn.textContent = "Remove";
-    removeBtn.addEventListener("click", () => {
-        if (typeof onRemove === "function") onRemove(card);
-    });
-
-    header.append(title, removeBtn);
-
-    const grid = document.createElement("div");
-    grid.className = "lc-field-grid";
-
-    const makeField = (labelText, clsName, value, placeholder, opts = {}) => {
-        const wrap = document.createElement("div");
-        wrap.className = "lc-field" + (opts.full ? " lc-field-full" : "");
-        const lbl = document.createElement("label");
-        lbl.textContent = labelText;
-        const input = document.createElement("input");
-        input.type = opts.type || "text";
-        input.className = `text-input ${clsName}`;
-        input.autocomplete = opts.autocomplete || "off";
-        input.spellcheck = false;
-        input.placeholder = placeholder;
-        input.value = typeof value === "string" ? value : "";
-        if (opts.autofocus) input.setAttribute("autofocus", "");
-        wrap.append(lbl, input);
-        return { wrap, input };
-    };
-
-    const labelField = makeField("Label", "lc-label", entry?.label || "", "e.g. Personal, Work");
-    const websiteField = makeField("Website", "lc-website", entry?.website || "", "https://example.com", {
-        autofocus: index === 0,
-    });
-    const usernameField = makeField("Username / Email", "lc-username", entry?.username || "", "Username or email");
-
-    const pwWrap = document.createElement("div");
-    pwWrap.className = "lc-field";
-    const pwLabel = document.createElement("label");
-    pwLabel.textContent = "Password";
-    const pwInputRow = document.createElement("div");
-    pwInputRow.className = "lc-pw-wrap";
-    const pwInput = document.createElement("input");
-    pwInput.type = "password";
-    pwInput.className = "text-input lc-password";
-    pwInput.autocomplete = "new-password";
-    pwInput.spellcheck = false;
-    pwInput.placeholder = "Password";
-    pwInput.value = typeof entry?.password === "string" ? entry.password : "";
-    const pwToggle = document.createElement("button");
-    pwToggle.type = "button";
-    pwToggle.className = "btn btn-tonal btn-sm lc-pw-toggle";
-    pwToggle.textContent = "\u{1F441}";
-    pwToggle.setAttribute("aria-label", "Show password");
-    pwToggle.setAttribute("aria-pressed", "false");
-    pwToggle.addEventListener("click", () => {
-        const show = pwInput.type === "password";
-        pwInput.type = show ? "text" : "password";
-        pwToggle.setAttribute("aria-pressed", String(show));
-        pwToggle.setAttribute("aria-label", show ? "Hide password" : "Show password");
-    });
-    pwInputRow.append(pwInput, pwToggle);
-    pwWrap.append(pwLabel, pwInputRow);
-
-    const totpField = makeField(
-        "2FA / TOTP (optional)",
-        "lc-totp",
-        entry?.totpRaw || entry?.totpSpec?.raw || entry?.totpSpec?.secret || "",
-        "Base32 secret or otpauth://totp/...",
-        { full: true }
-    );
-
-    grid.append(labelField.wrap, websiteField.wrap, usernameField.wrap, pwWrap, totpField.wrap);
-    card.append(header, grid);
-    return card;
-}
-
-function collectBatchEditedEntries(entriesListEl) {
-    return Array.from(entriesListEl.querySelectorAll(".lc-entry-card")).map((cardEl) => ({
-        label: (cardEl.querySelector(".lc-label")?.value || "").trim(),
-        website: (cardEl.querySelector(".lc-website")?.value || "").trim(),
-        username: (cardEl.querySelector(".lc-username")?.value || "").trim(),
-        password: (cardEl.querySelector(".lc-password")?.value || "").trim(),
-        totpRaw: (cardEl.querySelector(".lc-totp")?.value || "").trim(),
-    }));
 }
 
 async function scanNotesForBatchLoginConversion() {
@@ -4583,7 +4500,9 @@ function openBatchConvertWizardModal({ candidates, skippedSensitive, allNamesLow
     const notesPreview = document.createElement("div");
     notesPreview.id = "bc-notes-preview";
     notesPreview.className = "lc-notes-preview";
-    notesWrap.append(notesLabel, notesPreview);
+    const assignBar = document.createElement("div");
+    assignBar.className = "lc-assign-bar";
+    notesWrap.append(notesLabel, notesPreview, assignBar);
     card.appendChild(notesWrap);
 
     const errorEl = document.createElement("p");
@@ -4639,6 +4558,16 @@ function openBatchConvertWizardModal({ candidates, skippedSensitive, allNamesLow
         errorEl.hidden = false;
     };
 
+    const mapperCtrl = createInteractiveLoginMapperController({
+        dialog,
+        entriesListEl,
+        notesLabelEl: notesLabel,
+        notesPreviewEl: notesPreview,
+        assignBarEl: assignBar,
+        onClearError: () => setError(""),
+        isBusy: () => busy || closed,
+    });
+
     const setBusy = (nextBusy) => {
         busy = nextBusy;
         applyBtn.disabled = nextBusy;
@@ -4646,25 +4575,7 @@ function openBatchConvertWizardModal({ candidates, skippedSensitive, allNamesLow
         skipBtn.disabled = nextBusy;
         doneBtn.disabled = nextBusy;
         addEntryBtn.disabled = nextBusy;
-    };
-
-    const renumberCards = () => {
-        const cards = entriesListEl.querySelectorAll(".lc-entry-card");
-        cards.forEach((c, i) => {
-            const t = c.querySelector(".lc-entry-title");
-            if (t) t.textContent = `Login #${i + 1}`;
-        });
-    };
-
-    const appendCard = (entry) => {
-        const idx = entriesListEl.querySelectorAll(".lc-entry-card").length;
-        const cardEl = createBatchLoginCard(entry, idx, (target) => {
-            if (busy) return;
-            target.remove();
-            renumberCards();
-        });
-        entriesListEl.appendChild(cardEl);
-        return cardEl;
+        mapperCtrl.setBusyState(nextBusy);
     };
 
     const renderCandidate = () => {
@@ -4672,34 +4583,7 @@ function openBatchConvertWizardModal({ candidates, skippedSensitive, allNamesLow
         if (!cand) return;
         setError("");
         progressEl.textContent = `Candidate ${currentIdx + 1} of ${candidates.length} \u2014 ${cand.name}`;
-        entriesListEl.textContent = "";
-
-        const seedLogins = cand.plan.logins && cand.plan.logins.length > 0
-            ? cand.plan.logins
-            : [{ label: cand.name, website: "", username: "", password: "", totpRaw: "" }];
-        for (const login of seedLogins) {
-            appendCard(login);
-        }
-
-        const blocks = Array.isArray(cand.plan.remainingBlocks) ? cand.plan.remainingBlocks : [];
-        notesPreview.textContent = "";
-        if (blocks.length === 0) {
-            notesLabel.textContent = "Preserved under Notes: (0 extra blocks)";
-            const emptyLine = document.createElement("div");
-            emptyLine.className = "lc-notes-preview-line muted small";
-            emptyLine.textContent = "No extra unconsumed lines or media.";
-            notesPreview.appendChild(emptyLine);
-        } else {
-            notesLabel.textContent = `Preserved under Notes: (${blocks.length} block${blocks.length === 1 ? "" : "s"} kept verbatim)`;
-            for (const block of blocks) {
-                const text = describeBatchPreservedBlock(block);
-                if (!text) continue;
-                const lineEl = document.createElement("div");
-                lineEl.className = "lc-notes-preview-line";
-                lineEl.textContent = text;
-                notesPreview.appendChild(lineEl);
-            }
-        }
+        mapperCtrl.load(cand.html, cand.name);
     };
 
     const updateSummaryBanner = () => {
@@ -4719,8 +4603,7 @@ function openBatchConvertWizardModal({ candidates, skippedSensitive, allNamesLow
             dialog.returnValue = "";
             if (dialog.open && typeof dialog.close === "function") dialog.close();
         } catch (_) {}
-        entriesListEl.textContent = "";
-        notesPreview.textContent = "";
+        mapperCtrl.destroy();
         dialog.remove();
         updateSummaryBanner();
     };
@@ -4745,14 +4628,23 @@ function openBatchConvertWizardModal({ candidates, skippedSensitive, allNamesLow
     };
 
     const buildSanitizedHtmlForCurrent = () => {
-        const cand = candidates[currentIdx];
-        const edited = collectBatchEditedEntries(entriesListEl);
-        const hasAnyInput = edited.some((r) => r.website || r.username || r.password || r.totpRaw);
+        mapperCtrl.syncDomToMapper();
+        const snap = mapperCtrl.getState();
+        const hasAnyInput = Boolean(
+            snap &&
+            snap.entries.some(
+                (r) =>
+                    (r.website && r.website.trim()) ||
+                    (r.username && r.username.trim()) ||
+                    (r.password && r.password.trim()) ||
+                    (r.totpRaw && r.totpRaw.trim())
+            )
+        );
         if (!hasAnyInput) {
             setError("Enter at least one credential field (website, username, password, or 2FA secret) before applying.");
             return null;
         }
-        const nextPlan = buildLoginConversionPlan(cand.html, cand.name, edited);
+        const nextPlan = mapperCtrl.buildFinalPlan();
         if (!nextPlan.canConvert || !nextPlan.html) {
             setError("Enter at least one valid website URL, username, password, or 2FA secret.");
             return null;
@@ -4894,9 +4786,7 @@ function openBatchConvertWizardModal({ candidates, skippedSensitive, allNamesLow
 
     addEntryBtn.addEventListener("click", () => {
         if (busy || closed) return;
-        const newCard = appendCard({ label: "", website: "", username: "", password: "", totpRaw: "" });
-        const focusEl = newCard.querySelector(".lc-website") || newCard.querySelector(".lc-label");
-        if (focusEl) focusEl.focus();
+        mapperCtrl.addEntry();
     });
 
     dialog.addEventListener("cancel", onCancel);

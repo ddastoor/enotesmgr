@@ -148,13 +148,11 @@ const ALL_HTML_VOID_TAGS = new Set([
     "link", "meta", "param", "source", "track", "wbr",
 ]);
 
-const SANITIZE_ALLOWED_CLASSES = new Set([
-    "media-embed",
-    "secret-mask",
-    "mono-inline",
-    "checklist-row",
-    "checklist-box",
-]);
+const SANITIZE_ALLOWED_CLASSES_BY_TAG = Object.freeze({
+    span: new Set(["secret-mask"]),
+    code: new Set(["mono-inline"]),
+    div: new Set(["media-embed", "checklist-row"]),
+});
 
 const BLOCK_BOUNDARY_TAGS = new Set([
     "address", "article", "aside", "blockquote", "dd", "details", "dialog",
@@ -173,6 +171,69 @@ const EMPTY_NOTES_HEADER_RE = /^notes?\s*[:=]?\s*$/i;
 const TEXT_DIVIDER_RE = /^[-=*_]{3,}$/;
 const MARKDOWN_HEADING_RE = /^#{1,4}\s+(.+?)(?:\s+#{1,4})?$/;
 const EQUALS_HEADING_RE = /^={2,}\s*(.+?)\s*={2,}$/;
+
+const STANDALONE_TOTP_LABEL_RE =
+    /^(?:2fa|totp|otp|authenticator|mfa)(?:\s+(?:secret|key|code|seed|uri|token|setup))?$/i;
+
+const INDIAN_IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+const INDIAN_PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+
+const ISO_DATE_RE = /^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/;
+const DMY_DATE_RE = /^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}$/;
+const MONTH_YEAR_DATE_RE = /^(?:\d{4}[-/]\d{1,2}|\d{1,2}[-/]\d{4})$/;
+const ISO_DATETIME_RE =
+    /^\d{4}-\d{2}-\d{2}[T_]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/i;
+const TIME_TOKEN_RE = /^\d{1,2}:\d{2}(?::\d{2})?(?:[ap]m)?$/i;
+const NAMED_MONTH_DATE_RE =
+    /^(?:\d{1,2}[-./]?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[-./]?\d{2,4}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[-./]?\d{1,2}[-./]?\d{2,4})$/i;
+
+const CURRENCY_TOKEN_RE =
+    /^(?:-?[+$£€¥₹]\d[\d,.]*%?|-?\d[\d,.]*%|(?:USD|INR|EUR|GBP|AUD|CAD|JPY|RS\.?)\d[\d,.]*)$/i;
+const PHONE_LIKE_TOKEN_RE = /^[+]?(?:\(\d{1,5}\)|\d{1,5})(?:[-.]?\d{2,6}){1,4}$/;
+const MASKED_PLACEHOLDER_TOKEN_RE =
+    /^(?:(?:x{3,}|[*•●▪◦]{3,})[-_.]?[A-Za-z0-9]*|[A-Za-z0-9]*[-_.]?(?:x{4,}|[*•●▪◦]{4,}))$/i;
+
+const PASSWORD_SYMBOL_RE = /[!@#$%^&*_\-+=?~]/;
+const UNLABELED_USERNAME_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]{2,47}$/;
+
+const COMMON_WEB_TLDS = new Set([
+    "com", "org", "net", "edu", "gov", "mil", "int",
+    "io", "co", "app", "dev", "ai", "me", "tv", "cc", "gg", "sh", "so", "to", "ly",
+    "uk", "us", "ca", "au", "nz", "de", "fr", "nl", "ch", "se", "no", "fi", "dk",
+    "it", "es", "pt", "pl", "cz", "at", "be", "ie", "in", "jp", "kr", "cn", "hk",
+    "tw", "sg", "my", "ph", "id", "th", "vn", "br", "mx", "ar", "cl", "za", "il",
+    "tr", "ua", "ru", "ae", "sa",
+    "info", "biz", "xyz", "site", "online", "store", "shop", "cloud", "tech",
+    "bank", "finance", "pay", "live", "pro", "page", "link", "click", "work",
+    "world", "global", "digital", "services", "solutions", "systems", "network",
+    "email", "mail", "ac", "localhost",
+]);
+
+const GENERIC_NON_USERNAME_WORDS = new Set([
+    "the", "and", "for", "with", "from", "this", "that", "these", "those",
+    "have", "has", "had", "are", "was", "were", "will", "would", "could", "should",
+    "not", "but", "all", "any", "can", "out", "new", "old", "yes", "nah",
+    "test", "testing", "sample", "example", "demo", "temp", "tmp",
+    "note", "notes", "memo", "memos", "reminder", "reminders", "draft",
+    "hello", "hi", "hey", "thanks", "thank", "please", "sorry", "welcome",
+    "todo", "todos", "task", "tasks", "list", "lists", "checklist", "agenda",
+    "meeting", "meetings",
+    "milk", "bread", "eggs", "apples", "butter", "cheese", "coffee", "tea",
+    "sugar", "rice", "water", "groceries", "grocery", "shopping",
+    "lunch", "dinner", "breakfast",
+    "none", "null", "undefined", "true", "false", "nan", "empty", "blank",
+    "website", "url", "site", "link", "portal", "domain", "host",
+    "username", "user", "login", "email", "password", "passphrase", "passcode",
+    "passwd", "pwd", "pass", "secret", "pin", "otp", "totp", "2fa",
+    "bank", "banking", "account", "accounts", "card", "cards", "credit", "debit",
+    "branch", "ifsc", "pan", "cvv", "aadhaar", "aadhar", "passport",
+    "phone", "mobile", "address", "home", "work", "office", "personal",
+    "private", "public", "misc", "other", "general", "info", "details", "summary",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
+    "today", "tomorrow", "yesterday",
+]);
 
 // ============================================================================
 // 1. Public-Suffix-Aware & Anti-Phishing Domain Matching
@@ -716,13 +777,21 @@ function sanitizeHtmlFragment(dirtyHtml) {
             continue;
         }
 
+        const allowedClassesForTag = Object.prototype.hasOwnProperty.call(
+            SANITIZE_ALLOWED_CLASSES_BY_TAG,
+            tag
+        )
+            ? SANITIZE_ALLOWED_CLASSES_BY_TAG[tag]
+            : null;
         const keptClasses = [];
         const seenCls = new Set();
-        const rawClass = attrs.get("class") || "";
-        for (const cls of rawClass.trim().split(/\s+/)) {
-            if (SANITIZE_ALLOWED_CLASSES.has(cls) && !seenCls.has(cls)) {
-                seenCls.add(cls);
-                keptClasses.push(cls);
+        if (allowedClassesForTag) {
+            const rawClass = attrs.get("class") || "";
+            for (const cls of rawClass.trim().split(/\s+/)) {
+                if (allowedClassesForTag.has(cls) && !seenCls.has(cls)) {
+                    seenCls.add(cls);
+                    keptClasses.push(cls);
+                }
             }
         }
 
@@ -731,6 +800,7 @@ function sanitizeHtmlFragment(dirtyHtml) {
             cleanAttrs += ` class="${escapeAttr(keptClasses.join(" "))}"`;
         }
         if (
+            tag === "div" &&
             keptClasses.includes("media-embed") &&
             (attrs.get("contenteditable") || "").trim().toLowerCase() === "false"
         ) {
@@ -1405,6 +1475,348 @@ function isLikelyBoldHeadingLine(item) {
     return true;
 }
 
+function isWholeSecretMaskFragment(cleanInline) {
+    const trimmed = typeof cleanInline === "string" ? cleanInline.trim() : "";
+    return /^<span\b[^>]*\bclass="[^"]*\bsecret-mask\b[^"]*"[^>]*>[\s\S]*<\/span\s*>$/i.test(trimmed);
+}
+
+function isDateOrTimeToken(str) {
+    return (
+        ISO_DATE_RE.test(str) ||
+        DMY_DATE_RE.test(str) ||
+        MONTH_YEAR_DATE_RE.test(str) ||
+        ISO_DATETIME_RE.test(str) ||
+        TIME_TOKEN_RE.test(str) ||
+        NAMED_MONTH_DATE_RE.test(str)
+    );
+}
+
+function isPhoneLikeToken(str) {
+    if (!PHONE_LIKE_TOKEN_RE.test(str)) return false;
+    const digits = str.replace(/\D/g, "");
+    if (digits.length < 7 || digits.length > 15) return false;
+    return /[+().-]/.test(str) || /^(?:00|1800|1860)/.test(digits);
+}
+
+function isFilenameToken(str) {
+    const dotIdx = str.lastIndexOf(".");
+    if (dotIdx <= 0 || dotIdx >= str.length - 1) return false;
+    const ext = str.slice(dotIdx + 1).toLowerCase();
+    return NON_DOMAIN_FILE_EXTENSIONS.has(ext);
+}
+
+function isDomainLikeToken(str) {
+    if (isLoopbackHost(str)) return true;
+    const host = extractHostname(str);
+    if (!host) return false;
+    if (isLoopbackHost(host)) return true;
+    if (!host.includes(".")) return false;
+    const parts = host.split(".");
+    if (parts[0] === "www") return true;
+    if (parts.length >= 3) return true;
+    const tld = parts[parts.length - 1];
+    return COMMON_WEB_TLDS.has(tld);
+}
+
+/**
+ * Strictly determine whether an unlabeled standalone token looks like a real
+ * password (zero-false-positive heuristic for free-flowing notes).
+ *
+ * Accepts standalone `||...||` masked tokens (non-placeholder) or single
+ * non-whitespace tokens of length 6–64 having at least 2 character classes
+ * (letters, digits, password symbols), while rejecting URLs/domains, emails,
+ * filenames, dates/times, phone numbers, pure numbers/years/currency,
+ * Indian IFSC/PAN codes, and placeholders.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isLikelyUnlabeledPassword(text) {
+    if (typeof text !== "string" || CONTROL_CHAR_RE.test(text)) return false;
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+
+    // Special case: standalone ||masked|| token.
+    if (trimmed.startsWith("||") && trimmed.endsWith("||") && trimmed.length > 4) {
+        const inner = trimmed.slice(2, -2).trim();
+        if (!inner || inner.length > 128) return false;
+        if (isPlaceholderPassword(inner) || MASKED_PLACEHOLDER_TOKEN_RE.test(inner)) return false;
+        if (/^(?:https?|ftp|mailto|tel|upi|otpauth|javascript|data|blob|vbscript|file|chrome|about):/i.test(inner)) {
+            return false;
+        }
+        if (BARE_EMAIL_LINE_RE.test(inner)) return false;
+        const innerHost = extractHostname(inner);
+        if (innerHost && (innerHost.includes(".") || isLoopbackHost(innerHost))) return false;
+        return true;
+    }
+
+    // Must be a single non-whitespace token of length 6–64.
+    if (/\s/.test(trimmed)) return false;
+    if (trimmed.length < 6 || trimmed.length > 64) return false;
+
+    // Reject placeholders (••••, ****, xxxx1234, your-password, etc.).
+    if (isPlaceholderPassword(trimmed) || MASKED_PLACEHOLDER_TOKEN_RE.test(trimmed)) return false;
+
+    // Reject URL schemes, domains, loopback hosts, emails, file paths, and filenames.
+    if (/^(?:https?|ftp|mailto|tel|upi|otpauth|javascript|data|blob|vbscript|file|chrome|about):/i.test(trimmed)) {
+        return false;
+    }
+    if (trimmed.startsWith("/") || /^[A-Za-z]:\\/.test(trimmed)) return false;
+    if (BARE_EMAIL_LINE_RE.test(trimmed)) return false;
+    const host = extractHostname(trimmed);
+    if (host && (host.includes(".") || isLoopbackHost(host))) return false;
+    if (isFilenameToken(trimmed)) return false;
+
+    // Reject dates, times, phone numbers, pure numbers/years/currency, and version strings.
+    if (isDateOrTimeToken(trimmed)) return false;
+    if (isPhoneLikeToken(trimmed)) return false;
+    if (CURRENCY_TOKEN_RE.test(trimmed)) return false;
+    if (/^v\d+(?:\.\d+){1,3}$/i.test(trimmed)) return false;
+
+    // Reject Indian IFSC and PAN identifiers.
+    if (INDIAN_IFSC_RE.test(trimmed) || INDIAN_PAN_RE.test(trimmed)) return false;
+
+    const hasLetter = /[A-Za-z]/.test(trimmed);
+    const hasDigit = /[0-9]/.test(trimmed);
+    const hasSymbol = PASSWORD_SYMBOL_RE.test(trimmed);
+
+    // Reject pure-digit/punctuation numeric sequences (phones, IPs, SSNs, card/account numbers, dates, decimals).
+    if (!hasLetter && /^[+()\d.,/-]+$/.test(trimmed)) return false;
+    if (/^\d+$/.test(trimmed)) return false;
+
+    // Reject bare lowercase hashtags like #personal or #notes.
+    if (/^#[a-z]{3,32}$/.test(trimmed)) return false;
+
+    // Require at least 2 distinct character classes: letters, digits, password symbols.
+    const classCount = (hasLetter ? 1 : 0) + (hasDigit ? 1 : 0) + (hasSymbol ? 1 : 0);
+    return classCount >= 2;
+}
+
+/**
+ * Strictly determine whether an unlabeled standalone token looks like a real
+ * username / login handle / email (zero-false-positive heuristic).
+ *
+ * Accepts valid non-placeholder bare emails OR single non-whitespace tokens of
+ * length 3–48 matching `/^[A-Za-z0-9][A-Za-z0-9._@+-]{2,47}$/` while rejecting
+ * URLs/domains, filenames, dates/times, phone numbers, Indian IFSC/PAN codes,
+ * numeric decimals/years, placeholders, and generic prose/list words.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isLikelyUnlabeledUsername(text) {
+    if (typeof text !== "string" || CONTROL_CHAR_RE.test(text)) return false;
+    const trimmed = text.trim();
+    if (!trimmed || /\s/.test(trimmed)) return false;
+    if (isPlaceholderUsername(trimmed)) return false;
+
+    // 1. Valid non-placeholder bare email (e.g. "alice@example.com").
+    if (BARE_EMAIL_LINE_RE.test(trimmed)) return true;
+
+    // 2. Single handle/ID token (length 3–48).
+    if (!UNLABELED_USERNAME_TOKEN_RE.test(trimmed)) return false;
+    if (trimmed.includes("@")) return false;
+
+    // Reject domains/URLs, filenames, dates/times, phone numbers, currency, IFSC/PAN, placeholders.
+    if (isDomainLikeToken(trimmed)) return false;
+    if (isFilenameToken(trimmed)) return false;
+    if (isDateOrTimeToken(trimmed)) return false;
+    if (isPhoneLikeToken(trimmed)) return false;
+    if (CURRENCY_TOKEN_RE.test(trimmed)) return false;
+    if (INDIAN_IFSC_RE.test(trimmed) || INDIAN_PAN_RE.test(trimmed)) return false;
+    if (MASKED_PLACEHOLDER_TOKEN_RE.test(trimmed)) return false;
+
+    // Reject pure 3–4 digit numbers (e.g. years like "2026" or small counts) and dotted/hyphenated numeric strings.
+    if (/^\d{3,4}$/.test(trimmed)) return false;
+    if (/^\d+(?:[.-]\d+)+$/.test(trimmed)) return false;
+
+    // Reject generic prose / memo / grocery / field-label words.
+    if (GENERIC_NON_USERNAME_WORDS.has(trimmed.toLowerCase())) return false;
+
+    return true;
+}
+
+function getStandaloneCredentialLabel(item) {
+    if (!item || item.kind !== "line" || item.hasMedia || item.hasSecretMask) return null;
+    const raw = item.text.trim().replace(/^[-*•]\s+/, "");
+    if (!raw || raw.length > 48) return null;
+    if (/^(?:https?|ftp|mailto|tel|upi|otpauth|javascript|data|blob|vbscript|file|chrome|about):/i.test(raw)) {
+        return null;
+    }
+
+    const hasColon = /[:=]\s*$/.test(raw);
+    const label = raw.replace(/\s*[:=]\s*$/, "").trim();
+    if (!label || label.includes(":") || label.includes("=")) return null;
+    if (isPreviousPasswordLabel(label) || EMPTY_NOTES_HEADER_RE.test(label)) return null;
+
+    const roles = [];
+    if (STANDALONE_TOTP_LABEL_RE.test(label)) {
+        roles.push("totp");
+    }
+    if (URL_LABEL_RE.test(label)) {
+        roles.push("website");
+    }
+    if (PASSWORD_LABEL_RE.test(label) && !NON_PASSWORD_LABEL_RE.test(label)) {
+        roles.push("password");
+    }
+    if (USERNAME_LABEL_RE.test(label) && !NON_USERNAME_LABEL_RE.test(label)) {
+        roles.push("username");
+    }
+    if (roles.length === 0) return null;
+    return { label, hasColon, roles };
+}
+
+function isNextLineDisqualifiedAsValue(nextItem) {
+    if (!nextItem || nextItem.kind !== "line" || nextItem.hasMedia) return true;
+    const plain = nextItem.text.trim().replace(/^[-*•]\s+/, "");
+    if (!plain) return true;
+
+    // Standalone masked value (whole line is <span class="secret-mask">...</span> or ||...||)
+    // is never disqualified as a label/heading.
+    const isPipeMasked = plain.startsWith("||") && plain.endsWith("||") && plain.length > 4;
+    if ((nextItem.hasSecretMask && isWholeSecretMaskFragment(nextItem.cleanInline)) || isPipeMasked) {
+        return false;
+    }
+
+    // Never consume another standalone credential label, Notes: header, or bold section heading.
+    if (getStandaloneCredentialLabel(nextItem)) return true;
+    if (EMPTY_NOTES_HEADER_RE.test(plain)) return true;
+    if (isLikelyBoldHeadingLine(nextItem)) return true;
+
+    // Never consume a key-value field line (e.g. "Password: ..." or "IFSC: HDFC0001234"),
+    // while still allowing schemeless host:port values (e.g. "hdfcbank.co.in:8443", "localhost:3000").
+    const kv = splitKeyValueText(plain);
+    if (kv) {
+        const maybeWeb = normalizeWebsiteTarget(plain, { allowBareSchemeless: true });
+        if (!maybeWeb || maybeWeb.remainder) {
+            if (
+                isPreviousPasswordLabel(kv.label) ||
+                EMPTY_NOTES_HEADER_RE.test(kv.label) ||
+                URL_LABEL_RE.test(kv.label) ||
+                USERNAME_LABEL_RE.test(kv.label) ||
+                PASSWORD_LABEL_RE.test(kv.label) ||
+                NON_PASSWORD_LABEL_RE.test(kv.label) ||
+                NON_USERNAME_LABEL_RE.test(kv.label) ||
+                TOTP_LABEL_HINT_RE.test(kv.label) ||
+                /^[A-Za-z][A-Za-z0-9\s/()#-]{0,36}:\s/.test(plain) ||
+                /^[A-Za-z][A-Za-z0-9\s/()#-]{0,36}:$/.test(plain)
+            ) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+function tryPairMultilineLabelWithValue(labelInfo, labelItem, nextItem, hadBlankBetween) {
+    if (isNextLineDisqualifiedAsValue(nextItem)) return null;
+    const plainVal = nextItem.text.trim().replace(/^[-*•]\s+/, "");
+    const unwrapped = unwrapPipeMask(plainVal);
+    const isMasked =
+        (nextItem.hasSecretMask && isWholeSecretMaskFragment(nextItem.cleanInline)) ||
+        (plainVal.startsWith("||") && plainVal.endsWith("||") && plainVal.length > 4);
+
+    // Avoid pairing across a blank line from a bold structured template placeholder row.
+    if (hadBlankBetween && labelItem.hasBoldLabel) return null;
+
+    for (const role of labelInfo.roles) {
+        if (role === "totp") {
+            const totpSpec = tryParseTotpFromItem(plainVal, { label: labelInfo.label, value: plainVal });
+            if (totpSpec) {
+                return { role: "totp", label: labelInfo.label, value: plainVal };
+            }
+            continue;
+        }
+
+        if (role === "website") {
+            let web = normalizeWebsiteTarget(plainVal, { allowBareSchemeless: true });
+            if (!web && nextItem.links?.length > 0) {
+                for (const lnk of nextItem.links) {
+                    web = normalizeWebsiteTarget(lnk.href, { allowBareSchemeless: false });
+                    if (web) break;
+                }
+            }
+            if (web) {
+                return { role: "website", label: labelInfo.label, value: plainVal };
+            }
+            continue;
+        }
+
+        if (role === "password") {
+            if (!unwrapped || isPlaceholderPassword(unwrapped)) continue;
+            if (/^(?:https?|ftp|mailto|tel|upi|otpauth|javascript|data):/i.test(unwrapped)) continue;
+            if (!isMasked) {
+                if (BARE_EMAIL_LINE_RE.test(unwrapped)) continue;
+                if (unwrapped.length > 128) continue;
+                const words = unwrapped.split(/\s+/);
+                if (hadBlankBetween && words.length > 1) continue;
+                if (!labelInfo.hasColon && words.length >= 4 && !/[0-9!@#$%^&*_\-+=?~]/.test(unwrapped)) {
+                    continue;
+                }
+            }
+            return { role: "password", label: labelInfo.label, value: plainVal };
+        }
+
+        if (role === "username") {
+            if (!unwrapped || isPlaceholderUsername(unwrapped)) continue;
+            if (unwrapped.length > 120) continue;
+            const words = unwrapped.split(/\s+/);
+            if (hadBlankBetween && words.length > 1) continue;
+            if (words.length > 3 || (words.length > 1 && /[.!?]$/.test(unwrapped))) continue;
+            if (!labelInfo.hasColon && words.length > 1) continue;
+            return { role: "username", label: labelInfo.label, value: plainVal };
+        }
+    }
+
+    return null;
+}
+
+function pairMultilineLabelValueItems(items) {
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const labelInfo = getStandaloneCredentialLabel(item);
+        if (labelInfo) {
+            let nextIdx = i + 1;
+            let hadBlankBetween = false;
+            if (nextIdx < items.length && items[nextIdx].kind === "blank") {
+                hadBlankBetween = true;
+                nextIdx++;
+            }
+            if (nextIdx < items.length) {
+                const nextItem = items[nextIdx];
+                const paired = tryPairMultilineLabelWithValue(labelInfo, item, nextItem, hadBlankBetween);
+                if (paired) {
+                    const sourceItems = hadBlankBetween
+                        ? [item, items[i + 1], nextItem]
+                        : [item, nextItem];
+                    out.push({
+                        kind: "line",
+                        text: `${paired.label}: ${paired.value}`,
+                        rawHtml: nextItem.rawHtml,
+                        cleanInline: nextItem.cleanInline,
+                        links: nextItem.links || [],
+                        hasSecretMask: Boolean(nextItem.hasSecretMask),
+                        hasBoldLabel: false,
+                        isWholeBold: false,
+                        hasMedia: false,
+                        listItem: Boolean(item.listItem && nextItem.listItem),
+                        pairedRole: paired.role,
+                        pairedLabel: paired.label,
+                        pairedValue: paired.value,
+                        sourceItems,
+                    });
+                    i = nextIdx;
+                    continue;
+                }
+            }
+        }
+        out.push(item);
+    }
+    return out;
+}
+
 function classifyBlockItem(item) {
     if (item.kind === "blank") return { type: "blank" };
     if (item.kind === "hr") return { type: "hr" };
@@ -1417,6 +1829,63 @@ function classifyBlockItem(item) {
     let effectiveLinks = item.links || [];
     let valueMasked = item.hasSecretMask;
     let labelBold = item.hasBoldLabel;
+
+    // Direct classification for multi-line label -> next-line value pairs.
+    if (item.pairedRole) {
+        if (item.pairedRole === "totp") {
+            const totpSpec = tryParseTotpFromItem(item.pairedValue, {
+                label: item.pairedLabel,
+                value: item.pairedValue,
+            });
+            if (totpSpec) {
+                return {
+                    type: "totp",
+                    totpSpec,
+                    totpRaw: totpSpec.raw || totpSpec.secret || "",
+                    isStructuredRow: false,
+                };
+            }
+        } else if (item.pairedRole === "website") {
+            let web = normalizeWebsiteTarget(item.pairedValue, { allowBareSchemeless: true });
+            if (!web && effectiveLinks.length > 0) {
+                for (const lnk of effectiveLinks) {
+                    web = normalizeWebsiteTarget(lnk.href, { allowBareSchemeless: false });
+                    if (web) break;
+                }
+            }
+            if (web) {
+                return {
+                    type: "website",
+                    website: web.website,
+                    domain: web.domain,
+                    remainder: web.remainder,
+                    explicit: true,
+                    isStructuredRow: false,
+                };
+            }
+        } else if (item.pairedRole === "password") {
+            const cleanPass = unwrapPipeMask(item.pairedValue);
+            if (cleanPass && !isPlaceholderPassword(cleanPass)) {
+                return {
+                    type: "password",
+                    password: cleanPass,
+                    isStructuredRow: false,
+                    isMasked: valueMasked,
+                };
+            }
+        } else if (item.pairedRole === "username") {
+            const cleanUser = unwrapPipeMask(item.pairedValue);
+            if (cleanUser && !isPlaceholderUsername(cleanUser)) {
+                return {
+                    type: "username",
+                    username: cleanUser,
+                    explicit: true,
+                    isStructuredRow: false,
+                };
+            }
+        }
+        return { type: "other" };
+    }
 
     if (item.kind === "tableRow") {
         if (item.cells && item.cells.length === 2) {
@@ -1712,16 +2181,409 @@ function collectRemainingBlocksFromEntries(entries) {
     return out;
 }
 
+function tryParseSameLineDelimitedPair(item) {
+    if (!item || item.kind !== "line" || item.hasMedia || isLikelyBoldHeadingLine(item)) {
+        return null;
+    }
+    const normalizedText = item.text.trim().replace(/^[-*•]\s+/, "");
+    if (!normalizedText) return null;
+    if (/^(?:https?|ftp|mailto|tel|upi|otpauth|javascript|data|blob|vbscript|file|chrome|about):/i.test(normalizedText)) {
+        return null;
+    }
+    // Never split labeled key-value lines (e.g. "Branch: Mumbai / West" or "Notes: foo / bar").
+    if (splitKeyValueText(normalizedText)) return null;
+
+    // Preserve tabs and 2+ consecutive spaces from cleanInline (item.text collapses whitespace).
+    const rawPreserved = stripTagsToPlainText(item.cleanInline || item.rawHtml)
+        .replace(/^[\t ]+/, "")
+        .replace(/[\t ]+$/, "")
+        .replace(/^[-*•]\s+/, "");
+    if (!rawPreserved) return null;
+
+    // Never mis-split a standalone ||masked|| line.
+    if (rawPreserved.startsWith("||") && rawPreserved.endsWith("||")) return null;
+
+    const patterns = [
+        /^([^\s|]+)\s*(?<!\|)\|(?!\|)\s*(\|\|[^|\n]+\|\||[^\s|]+)$/,
+        /^([^\s/]+)\s*\/\s*([^\s/]+)$/,
+        /^(\S+)\s+[-–—]\s+(\S+)$/,
+        /^(\S+)(?:\t+|[ ]{2,})(\S+)$/,
+    ];
+
+    for (const re of patterns) {
+        const m = re.exec(rawPreserved);
+        if (!m) continue;
+        const candLeft = m[1].trim();
+        const candRight = m[2].trim();
+        if (isLikelyUnlabeledUsername(candLeft) && isLikelyUnlabeledPassword(candRight)) {
+            return {
+                username: candLeft,
+                password: unwrapPipeMask(candRight),
+            };
+        }
+    }
+
+    return null;
+}
+
+function tryExtractStandaloneWebsiteForUnlabeled(item) {
+    if (!item || item.kind !== "line" || item.hasMedia) return null;
+    const cls = classifyBlockItem(item);
+    if (cls.type === "website") {
+        return {
+            website: cls.website,
+            domain: cls.domain,
+            extraNoteHtml: cls.remainder ? `<div>${escapeHtml(cls.remainder)}</div>` : "",
+        };
+    }
+    if (cls.type === "bare_website") {
+        return {
+            website: cls.website,
+            domain: cls.domain,
+            extraNoteHtml: "",
+        };
+    }
+    return null;
+}
+
+function tryExtractStandaloneUnlabeledPassword(item) {
+    if (!item || item.kind !== "line" || item.hasMedia || isLikelyBoldHeadingLine(item)) {
+        return null;
+    }
+    const plain = item.text.trim().replace(/^[-*•]\s+/, "");
+    if (!plain) return null;
+
+    // Special case: whole standalone .secret-mask block (not a labeled row like "Password: <span...>").
+    if (item.hasSecretMask && isWholeSecretMaskFragment(item.cleanInline)) {
+        const inner = unwrapPipeMask(plain);
+        if (
+            inner &&
+            inner.length <= 128 &&
+            !isPlaceholderPassword(inner) &&
+            !MASKED_PLACEHOLDER_TOKEN_RE.test(inner) &&
+            !/^(?:https?|ftp|mailto|tel|upi|otpauth|javascript|data|blob|vbscript|file|chrome|about):/i.test(inner) &&
+            !BARE_EMAIL_LINE_RE.test(inner)
+        ) {
+            const host = extractHostname(inner);
+            if (!host || (!host.includes(".") && !isLoopbackHost(host))) {
+                return inner;
+            }
+        }
+        return null;
+    }
+
+    // Never treat an explicit key-value line (e.g. "IFSC: HDFC0001234", "Previous password: ...") as an unlabeled password.
+    const isPipeMasked = plain.startsWith("||") && plain.endsWith("||") && plain.length > 4;
+    if (!isPipeMasked && splitKeyValueText(plain)) return null;
+
+    if (isLikelyUnlabeledPassword(plain)) {
+        return unwrapPipeMask(plain);
+    }
+    return null;
+}
+
+function tryExtractStandaloneUnlabeledUsername(item) {
+    if (!item || item.kind !== "line" || item.hasMedia || isLikelyBoldHeadingLine(item)) {
+        return null;
+    }
+    const cls = classifyBlockItem(item);
+    if (cls.type === "username" && cls.username) {
+        return cls.username;
+    }
+    const plain = item.text.trim().replace(/^[-*•]\s+/, "");
+    if (!plain) return null;
+    if (splitKeyValueText(plain)) return null;
+    if (isLikelyUnlabeledUsername(plain)) {
+        return plain;
+    }
+    return null;
+}
+
+function buildSourceBlockMeta(rawItem) {
+    const cleanHtml = sanitizeHtmlFragment(rawItem?.rawHtml || "").trim();
+    const text = typeof rawItem?.text === "string" ? rawItem.text.trim() : "";
+    const isImage = !text && /<(?:img|audio)\b/i.test(cleanHtml);
+    return {
+        text,
+        html: cleanHtml,
+        isImage,
+    };
+}
+
+function appendItemAsSourceBlocks(targetList, item, assignments, extraNoteHtml = "") {
+    if (!item || item.kind === "blank" || item.kind === "hr") return;
+    const assignedClone = () => assignments.map((a) => ({ ...a }));
+
+    if (Array.isArray(item.sourceItems)) {
+        for (const srcItem of item.sourceItems) {
+            if (!srcItem || srcItem.kind === "blank" || srcItem.kind === "hr") continue;
+            const meta = buildSourceBlockMeta(srcItem);
+            if (!meta.text && !meta.isImage) continue;
+            targetList.push({
+                blockIndex: targetList.length,
+                text: meta.text,
+                html: meta.html,
+                isImage: meta.isImage,
+                assignments: assignedClone(),
+            });
+        }
+    } else {
+        const meta = buildSourceBlockMeta(item);
+        if (meta.text || meta.isImage) {
+            targetList.push({
+                blockIndex: targetList.length,
+                text: meta.text,
+                html: meta.html,
+                isImage: meta.isImage,
+                assignments: assignedClone(),
+            });
+        }
+    }
+
+    if (extraNoteHtml) {
+        const cleanExtra = sanitizeHtmlFragment(extraNoteHtml).trim();
+        const extraText = stripTagsToPlainText(cleanExtra).trim();
+        if (extraText) {
+            targetList.push({
+                blockIndex: targetList.length,
+                text: extraText,
+                html: cleanExtra,
+                isImage: false,
+                assignments: [],
+            });
+        }
+    }
+}
+
+function extractUnlabeledLoginsFromItems(parsedItems, cleanNoteTitle) {
+    const consumed = new Array(parsedItems.length).fill(false);
+    const consumedHeading = new Array(parsedItems.length).fill(false);
+    const extraNoteHtmlByIdx = new Array(parsedItems.length).fill("");
+    const detected = [];
+
+    let activeHeadingIdx = -1;
+    let activeHeadingTitle = "";
+
+    const attachAdjacentHeading = (blockStartIdx) => {
+        let prevIdx = blockStartIdx - 1;
+        if (prevIdx >= 0 && parsedItems[prevIdx].kind === "blank") prevIdx--;
+        if (
+            prevIdx >= 0 &&
+            prevIdx === activeHeadingIdx &&
+            !consumed[activeHeadingIdx] &&
+            !EMPTY_NOTES_HEADER_RE.test(activeHeadingTitle)
+        ) {
+            const title = activeHeadingTitle;
+            consumed[activeHeadingIdx] = true;
+            consumedHeading[activeHeadingIdx] = true;
+            activeHeadingIdx = -1;
+            activeHeadingTitle = "";
+            return title;
+        }
+        return "";
+    };
+
+    for (let j = 0; j < parsedItems.length; j++) {
+        const item = parsedItems[j];
+
+        if (item.kind === "hr") {
+            activeHeadingIdx = -1;
+            activeHeadingTitle = "";
+            continue;
+        }
+        if (item.kind === "blank") {
+            continue;
+        }
+        if (item.kind === "heading" || isLikelyBoldHeadingLine(item)) {
+            activeHeadingIdx = j;
+            activeHeadingTitle = item.text.trim();
+            continue;
+        }
+        if (item.kind !== "line" || consumed[j]) continue;
+
+        // Rule B: Same-line 2-token delimited pair (e.g. "Ddastoor / Pajuhf187").
+        const sameLinePair = tryParseSameLineDelimitedPair(item);
+        if (sameLinePair) {
+            consumed[j] = true;
+            let blockStartIdx = j;
+            let website = "";
+            let domain = "";
+            let websiteItemIdx = -1;
+
+            if (j - 1 >= 0 && !consumed[j - 1]) {
+                const webPrev = tryExtractStandaloneWebsiteForUnlabeled(parsedItems[j - 1]);
+                if (webPrev) {
+                    website = webPrev.website;
+                    domain = webPrev.domain;
+                    websiteItemIdx = j - 1;
+                    consumed[j - 1] = true;
+                    blockStartIdx = j - 1;
+                    if (webPrev.extraNoteHtml) extraNoteHtmlByIdx[j - 1] = webPrev.extraNoteHtml;
+                }
+            }
+
+            const headingTitle = attachAdjacentHeading(blockStartIdx);
+            detected.push({
+                headingTitle,
+                website,
+                domain,
+                username: sameLinePair.username,
+                password: sameLinePair.password,
+                websiteItemIdx,
+                usernameItemIdx: j,
+                passwordItemIdx: j,
+            });
+            continue;
+        }
+
+        // Rule A: Adjacent unlabeled Username (j-1) + Password (j) lines,
+        // with optional preceding bare domain/URL on line (j-2).
+        const candidatePass = tryExtractStandaloneUnlabeledPassword(item);
+        if (candidatePass && j - 1 >= 0 && !consumed[j - 1]) {
+            const candidateUser = tryExtractStandaloneUnlabeledUsername(parsedItems[j - 1]);
+            if (candidateUser) {
+                consumed[j - 1] = true;
+                consumed[j] = true;
+                let blockStartIdx = j - 1;
+                let website = "";
+                let domain = "";
+                let websiteItemIdx = -1;
+
+                if (j - 2 >= 0 && !consumed[j - 2]) {
+                    const webPrev2 = tryExtractStandaloneWebsiteForUnlabeled(parsedItems[j - 2]);
+                    if (webPrev2) {
+                        website = webPrev2.website;
+                        domain = webPrev2.domain;
+                        websiteItemIdx = j - 2;
+                        consumed[j - 2] = true;
+                        blockStartIdx = j - 2;
+                        if (webPrev2.extraNoteHtml) extraNoteHtmlByIdx[j - 2] = webPrev2.extraNoteHtml;
+                    }
+                }
+
+                const headingTitle = attachAdjacentHeading(blockStartIdx);
+                detected.push({
+                    headingTitle,
+                    website,
+                    domain,
+                    username: candidateUser,
+                    password: candidatePass,
+                    websiteItemIdx,
+                    usernameItemIdx: j - 1,
+                    passwordItemIdx: j,
+                });
+            }
+        }
+    }
+
+    if (detected.length === 0) {
+        return null;
+    }
+
+    const assignmentsByItemIdx = new Map();
+    const pushAssign = (itemIdx, entryIndex, field, value) => {
+        if (itemIdx < 0 || !value) return;
+        let list = assignmentsByItemIdx.get(itemIdx);
+        if (!list) {
+            list = [];
+            assignmentsByItemIdx.set(itemIdx, list);
+        }
+        list.push({ entryIndex, field, value });
+    };
+
+    const logins = detected.map((d, idx) => {
+        let label = "";
+        if (d.headingTitle && !GENERIC_TEMPLATE_HEADING_RE.test(d.headingTitle)) {
+            label = d.headingTitle;
+        } else if (detected.length > 1) {
+            label = `Login ${idx + 1}`;
+        } else {
+            label = cleanNoteTitle;
+        }
+        pushAssign(d.websiteItemIdx, idx, "website", d.website);
+        pushAssign(d.usernameItemIdx, idx, "username", d.username);
+        pushAssign(d.passwordItemIdx, idx, "password", d.password);
+        return {
+            label,
+            website: d.website,
+            domain: d.domain,
+            username: d.username,
+            password: d.password,
+            totpRaw: "",
+            totpSpec: null,
+            inferred: true,
+        };
+    });
+
+    const remainingEntries = [];
+    const sourceBlocks = [];
+
+    for (let i = 0; i < parsedItems.length; i++) {
+        const item = parsedItems[i];
+        if (item.kind === "hr" || item.kind === "blank") continue;
+        if (consumedHeading[i]) continue;
+
+        const itemAssignments = assignmentsByItemIdx.get(i) || [];
+        if (consumed[i]) {
+            appendItemAsSourceBlocks(sourceBlocks, item, itemAssignments, extraNoteHtmlByIdx[i]);
+            if (extraNoteHtmlByIdx[i]) {
+                remainingEntries.push({
+                    item,
+                    cls: { type: "other" },
+                    consumed: true,
+                    extraNoteHtml: extraNoteHtmlByIdx[i],
+                });
+            }
+            continue;
+        }
+
+        const cls = item.kind === "line" ? classifyBlockItem(item) : { type: item.kind };
+        if (cls.type !== "empty_notes_header") {
+            appendItemAsSourceBlocks(sourceBlocks, item, []);
+        }
+
+        if (Array.isArray(item.sourceItems)) {
+            for (const srcItem of item.sourceItems) {
+                remainingEntries.push({ item: srcItem, cls: { type: "other" }, consumed: false });
+            }
+            continue;
+        }
+        remainingEntries.push({
+            item,
+            cls,
+            consumed: false,
+            extraNoteHtml: extraNoteHtmlByIdx[i],
+        });
+    }
+
+    const remainingBlocks = collectRemainingBlocksFromEntries(remainingEntries);
+
+    return {
+        logins,
+        remainingBlocks,
+        sourceBlocks,
+        hasCredentials: logins.length > 0,
+    };
+}
+
 /**
  * Extract all login blocks (single or multi-login) from free-flowing note HTML
  * or plain text, while preserving 100% of every unconsumed line/block (including
  * embedded raster images, safe links, IFSC codes, customer-care numbers,
  * security Q&As, and Previous password archives) in `remainingBlocks`.
  *
+ * Supports both same-line (`Username: alice`) and multi-line (`Username\nalice`)
+ * label/value pairs by default. Smart unlabeled credential heuristics (adjacent
+ * username+password lines and same-line delimited pairs) are opt-in via
+ * `options.includeUnlabeled` (default `false` so live autofill stays conservative;
+ * automatically enabled as fallback inside `buildLoginConversionPlan` when 0
+ * labeled logins are found).
+ *
  * Strictly skips locked Sensitive Note envelopes and binary data: payloads.
  *
  * @param {string} html
  * @param {string} [noteTitle=""]
+ * @param {{ includeUnlabeled?: boolean }} [options={}]
  * @returns {{
  *   logins: Array<{
  *     label: string,
@@ -1730,24 +2592,35 @@ function collectRemainingBlocksFromEntries(entries) {
  *     username: string,
  *     password: string,
  *     totpRaw: string,
- *     totpSpec: object | null
+ *     totpSpec: object | null,
+ *     inferred?: boolean
  *   }>,
  *   remainingBlocks: string[],
+ *   sourceBlocks: Array<{
+ *     blockIndex: number,
+ *     text: string,
+ *     html: string,
+ *     isImage: boolean,
+ *     assignments: Array<{ entryIndex: number, field: string, value: string }>
+ *   }>,
  *   hasCredentials: boolean
  * }}
  */
-export function extractAllLoginsFromHtml(html, noteTitle = "") {
+export function extractAllLoginsFromHtml(html, noteTitle = "", options = {}) {
     if (typeof html !== "string" || !html.trim()) {
-        return { logins: [], remainingBlocks: [], hasCredentials: false };
+        return { logins: [], remainingBlocks: [], sourceBlocks: [], hasCredentials: false };
     }
     if (isSensitiveContent(html) || html.trimStart().startsWith("data:")) {
-        return { logins: [], remainingBlocks: [], hasCredentials: false };
+        return { logins: [], remainingBlocks: [], sourceBlocks: [], hasCredentials: false };
     }
 
-    const parsedItems = parseHtmlToBlockItems(html);
-    if (parsedItems.length === 0) {
-        return { logins: [], remainingBlocks: [], hasCredentials: false };
+    const rawParsedItems = parseHtmlToBlockItems(html);
+    if (rawParsedItems.length === 0) {
+        return { logins: [], remainingBlocks: [], sourceBlocks: [], hasCredentials: false };
     }
+
+    const parsedItems = pairMultilineLabelValueItems(rawParsedItems);
+    const includeUnlabeled = Boolean(options && options.includeUnlabeled);
 
     const drafts = [];
     let current = createDraftBlock();
@@ -1868,8 +2741,12 @@ export function extractAllLoginsFromHtml(html, noteTitle = "") {
         if (isLoneTotpBlock && mergedFinalized.length > 0) {
             const prev = mergedFinalized[mergedFinalized.length - 1];
             if (prev.isValidLogin && !prev.draft.totpSpec) {
+                const offset = prev.draft.items.length;
                 prev.draft.totpSpec = draft.totpSpec;
                 prev.draft.totpRaw = draft.totpRaw;
+                if (draft.totpItemIdx !== -1) {
+                    prev.draft.totpItemIdx = offset + draft.totpItemIdx;
+                }
                 prev.draft.items.push(...draft.items);
                 continue;
             }
@@ -1880,22 +2757,43 @@ export function extractAllLoginsFromHtml(html, noteTitle = "") {
     const validBlocks = mergedFinalized.filter((b) => b.isValidLogin);
     const cleanNoteTitle = typeof noteTitle === "string" ? noteTitle.trim() : "";
 
+    // When 0 labeled logins were found and unlabeled heuristics are opted in,
+    // fall back to strict unlabeled credential detection while preserving all other lines.
+    if (validBlocks.length === 0 && includeUnlabeled) {
+        const unlabeledResult = extractUnlabeledLoginsFromItems(parsedItems, cleanNoteTitle);
+        if (unlabeledResult) {
+            return unlabeledResult;
+        }
+    }
+
     const logins = [];
     const remainingEntries = [];
+    const sourceBlocks = [];
 
     let loginCounter = 0;
     for (const { draft, isValidLogin } of mergedFinalized) {
         if (!isValidLogin) {
             if (draft.headingItem) {
                 remainingEntries.push({ item: draft.headingItem, cls: { type: "heading" }, consumed: false });
+                appendItemAsSourceBlocks(sourceBlocks, draft.headingItem, []);
             }
             for (const entry of draft.items) {
-                // Never drop lines from a non-credential block (restore consumed flag).
-                remainingEntries.push({ ...entry, consumed: false });
+                // Never drop lines from a non-credential block (restore consumed flag & paired source items).
+                if (entry.cls?.type !== "empty_notes_header") {
+                    appendItemAsSourceBlocks(sourceBlocks, entry.item, []);
+                }
+                if (Array.isArray(entry.item.sourceItems)) {
+                    for (const srcItem of entry.item.sourceItems) {
+                        remainingEntries.push({ item: srcItem, cls: { type: "other" }, consumed: false });
+                    }
+                } else {
+                    remainingEntries.push({ ...entry, consumed: false });
+                }
             }
             continue;
         }
 
+        const entryIndex = loginCounter;
         loginCounter++;
         let label = "";
         if (draft.headingTitle && !GENERIC_TEMPLATE_HEADING_RE.test(draft.headingTitle)) {
@@ -1918,8 +2816,38 @@ export function extractAllLoginsFromHtml(html, noteTitle = "") {
 
         // Any unconsumed lines inside a credential block (e.g. IFSC, Customer Care,
         // Previous password, embedded images, safe links) are preserved verbatim!
-        for (const entry of draft.items) {
+        for (let localIdx = 0; localIdx < draft.items.length; localIdx++) {
+            const entry = draft.items[localIdx];
             remainingEntries.push(entry);
+
+            const clsType = entry.cls?.type;
+            if (
+                clsType === "empty_notes_header" ||
+                clsType === "website_placeholder" ||
+                clsType === "username_placeholder" ||
+                clsType === "password_placeholder"
+            ) {
+                continue;
+            }
+
+            const itemAssignments = [];
+            if (localIdx === draft.websiteItemIdx && draft.website) {
+                itemAssignments.push({ entryIndex, field: "website", value: draft.website });
+            }
+            if (localIdx === draft.usernameItemIdx && draft.username) {
+                itemAssignments.push({ entryIndex, field: "username", value: draft.username });
+            }
+            if (localIdx === draft.passwordItemIdx && draft.password) {
+                itemAssignments.push({ entryIndex, field: "password", value: draft.password });
+            }
+            if (localIdx === draft.totpItemIdx && (draft.totpRaw || draft.totpSpec)) {
+                const totpVal = draft.totpRaw || draft.totpSpec?.raw || draft.totpSpec?.secret || "";
+                if (totpVal) {
+                    itemAssignments.push({ entryIndex, field: "totp", value: totpVal });
+                }
+            }
+
+            appendItemAsSourceBlocks(sourceBlocks, entry.item, itemAssignments, entry.extraNoteHtml);
         }
     }
 
@@ -1928,6 +2856,7 @@ export function extractAllLoginsFromHtml(html, noteTitle = "") {
     return {
         logins,
         remainingBlocks,
+        sourceBlocks,
         hasCredentials: logins.length > 0,
     };
 }
@@ -1983,7 +2912,7 @@ export function scoreDomainSearchMatch(queryDomain, noteTitle, noteHtml = "") {
 
             // Also detect domain matches on standalone Website:/URL: lines or http(s) links
             // even when a note doesn't yet store a password.
-            const items = parseHtmlToBlockItems(htmlStr);
+            const items = pairMultilineLabelValueItems(parseHtmlToBlockItems(htmlStr));
             for (const item of items) {
                 if (item.links) {
                     for (const lnk of item.links) {
@@ -2059,7 +2988,7 @@ export function isAlreadyStructuredLogin(html) {
     if (typeof html !== "string" || !html.trim()) return false;
     if (isSensitiveContent(html) || html.trimStart().startsWith("data:")) return false;
 
-    const items = parseHtmlToBlockItems(html);
+    const items = pairMultilineLabelValueItems(parseHtmlToBlockItems(html));
     if (items.length === 0) return false;
 
     let structuredWebsiteCount = 0;
@@ -2162,6 +3091,58 @@ function normalizeEditedEntry(entry, index, totalCount, noteTitle) {
     };
 }
 
+function normalizeRemainingBlocksForNotes(blocks) {
+    const out = [];
+    let pendingTableRows = [];
+    let pendingListItems = [];
+
+    const flushTable = () => {
+        if (pendingTableRows.length > 0) {
+            out.push(`<table><tbody>${pendingTableRows.join("")}</tbody></table>`);
+            pendingTableRows = [];
+        }
+    };
+    const flushList = () => {
+        if (pendingListItems.length > 0) {
+            out.push(`<ul>${pendingListItems.join("")}</ul>`);
+            pendingListItems = [];
+        }
+    };
+
+    for (const blk of blocks) {
+        let rawHtml = "";
+        if (typeof blk === "string") {
+            rawHtml = sanitizeHtmlFragment(blk).trim();
+        } else if (blk && typeof blk === "object") {
+            if (typeof blk.html === "string" && blk.html.trim()) {
+                rawHtml = sanitizeHtmlFragment(blk.html).trim();
+            } else if (typeof blk.text === "string" && blk.text.trim()) {
+                rawHtml = `<div>${escapeHtml(blk.text.trim())}</div>`;
+            }
+        }
+        if (!rawHtml) continue;
+
+        if (/^<tr\b[\s\S]*<\/tr\s*>$/i.test(rawHtml)) {
+            flushList();
+            pendingTableRows.push(rawHtml);
+            continue;
+        }
+        if (/^<li\b[\s\S]*<\/li\s*>$/i.test(rawHtml)) {
+            flushTable();
+            pendingListItems.push(rawHtml);
+            continue;
+        }
+
+        flushTable();
+        flushList();
+        out.push(rawHtml);
+    }
+
+    flushTable();
+    flushList();
+    return out;
+}
+
 /**
  * Build a lossless, allowlist-sanitized Login Template conversion plan matching
  * `templates.js` for single-login or multi-login notes, followed by
@@ -2172,20 +3153,25 @@ function normalizeEditedEntry(entry, index, totalCount, noteTitle) {
  * @param {string} html
  * @param {string} [noteTitle=""]
  * @param {Array<{ label?: string, website?: string, username?: string, password?: string, totpRaw?: string, totpSpec?: object|null }> | null} [editedEntries=null]
+ * @param {{ remainingBlocks?: Array<string | { text?: string, html?: string }> }} [options={}]
  * @returns {{
  *   canConvert: boolean,
  *   alreadyStructured: boolean,
- *   logins: Array<{ label: string, website: string, domain: string, username: string, password: string, totpRaw: string, totpSpec: object | null }>,
+ *   logins: Array<{ label: string, website: string, domain: string, username: string, password: string, totpRaw: string, totpSpec: object | null, inferred?: boolean }>,
  *   remainingBlocks: string[],
+ *   sourceBlocks: Array<{ blockIndex: number, text: string, html: string, isImage: boolean, assignments: Array<{ entryIndex: number, field: string, value: string }> }>,
  *   html: string,
  *   preservedCount: number,
  *   hasCredentials: boolean
  * }}
  */
-export function buildLoginConversionPlan(html, noteTitle = "", editedEntries = null) {
+export function buildLoginConversionPlan(html, noteTitle = "", editedEntries = null, options = {}) {
     const cleanTitle = typeof noteTitle === "string" ? noteTitle.trim() : "";
     const alreadyStructured = isAlreadyStructuredLogin(html);
-    const extracted = extractAllLoginsFromHtml(html, cleanTitle);
+    let extracted = extractAllLoginsFromHtml(html, cleanTitle);
+    if (extracted.logins.length === 0) {
+        extracted = extractAllLoginsFromHtml(html, cleanTitle, { includeUnlabeled: true });
+    }
 
     let effectiveLogins;
     if (Array.isArray(editedEntries)) {
@@ -2196,9 +3182,23 @@ export function buildLoginConversionPlan(html, noteTitle = "", editedEntries = n
         effectiveLogins = extracted.logins;
     }
 
-    const remainingBlocks = extracted.remainingBlocks
-        .map((block) => sanitizeHtmlFragment(block).trim())
-        .filter(Boolean);
+    const remainingBlocks = options && Array.isArray(options.remainingBlocks)
+        ? normalizeRemainingBlocksForNotes(options.remainingBlocks)
+        : extracted.remainingBlocks
+            .map((block) => sanitizeHtmlFragment(block).trim())
+            .filter(Boolean);
+
+    const sourceBlocks = Array.isArray(extracted.sourceBlocks)
+        ? extracted.sourceBlocks.map((b) => ({
+            blockIndex: b.blockIndex,
+            text: b.text,
+            html: b.html,
+            isImage: Boolean(b.isImage),
+            assignments: Array.isArray(b.assignments)
+                ? b.assignments.map((a) => ({ ...a }))
+                : [],
+        }))
+        : [];
 
     if (effectiveLogins.length === 0) {
         return {
@@ -2206,6 +3206,7 @@ export function buildLoginConversionPlan(html, noteTitle = "", editedEntries = n
             alreadyStructured,
             logins: [],
             remainingBlocks,
+            sourceBlocks,
             html: typeof html === "string" ? sanitizeHtmlFragment(html) : "",
             preservedCount: remainingBlocks.length,
             hasCredentials: false,
@@ -2256,8 +3257,378 @@ export function buildLoginConversionPlan(html, noteTitle = "", editedEntries = n
         alreadyStructured,
         logins: effectiveLogins,
         remainingBlocks,
+        sourceBlocks,
         html: builtHtml,
         preservedCount: remainingBlocks.length,
         hasCredentials: true,
+    };
+}
+
+// ============================================================================
+// 6. Interactive Tap/Highlight Field Mapper (Shared by Single & Batch Modals)
+// ============================================================================
+
+const VALID_MAPPER_FIELDS = new Set(["website", "username", "password", "totp"]);
+
+function mapperFieldToEntryProp(field) {
+    return field === "totp" ? "totpRaw" : field;
+}
+
+function extractCleanBlockValueForField(block, field) {
+    const rawText = typeof block?.text === "string" ? block.text.trim() : "";
+    if (!rawText) return "";
+
+    const kv = splitKeyValueText(rawText);
+    if (kv && kv.value) {
+        const label = kv.label;
+        const val = unwrapPipeMask(kv.value);
+        if (field === "website" && URL_LABEL_RE.test(label)) {
+            return val;
+        }
+        if (field === "username" && USERNAME_LABEL_RE.test(label) && !NON_USERNAME_LABEL_RE.test(label)) {
+            return val;
+        }
+        if (
+            field === "password" &&
+            ((PASSWORD_LABEL_RE.test(label) && !NON_PASSWORD_LABEL_RE.test(label)) ||
+                isPreviousPasswordLabel(label))
+        ) {
+            return val;
+        }
+        if (field === "totp" && (TOTP_LABEL_HINT_RE.test(label) || STANDALONE_TOTP_LABEL_RE.test(label))) {
+            return val;
+        }
+    }
+
+    if (field === "website") {
+        const directWeb = normalizeWebsiteTarget(rawText, { allowBareSchemeless: true });
+        if (!directWeb && typeof block?.html === "string" && block.html) {
+            const links = extractAnchorLinksFromFragment(block.html);
+            if (links.length === 1 && links[0].href) {
+                return links[0].href;
+            }
+        }
+    }
+
+    if (rawText.startsWith("||") && rawText.endsWith("||") && rawText.length > 4) {
+        return unwrapPipeMask(rawText);
+    }
+    return rawText;
+}
+
+/**
+ * Pure, stateful Interactive Tap/Highlight Field Mapper shared by both the
+ * Single-Note Login Converter (`main.js`) and Batch Conversion Wizard (`settings.js`).
+ *
+ * Guarantees lossless field assignment, lossless swapping when fixing misclassified
+ * guesses, substring extraction without losing surrounding prose, and automatic
+ * return of blocks to `Notes:` whenever a field is cleared or an entry is removed.
+ *
+ * @param {string} html
+ * @param {string} [noteTitle=""]
+ */
+export function createInteractiveLoginMapper(html, noteTitle = "") {
+    const cleanTitle = typeof noteTitle === "string" ? noteTitle.trim() : "";
+    const initialPlan = buildLoginConversionPlan(html, cleanTitle);
+
+    let entries;
+    if (initialPlan.logins.length > 0) {
+        entries = initialPlan.logins.map((l, idx) => ({
+            label: l.label || (initialPlan.logins.length > 1 ? `Login ${idx + 1}` : (cleanTitle || "Login 1")),
+            website: l.website || "",
+            username: l.username || "",
+            password: l.password || "",
+            totpRaw: l.totpRaw || l.totpSpec?.raw || l.totpSpec?.secret || "",
+        }));
+    } else {
+        entries = [
+            {
+                label: cleanTitle || "Login 1",
+                website: "",
+                username: "",
+                password: "",
+                totpRaw: "",
+            },
+        ];
+    }
+
+    const blocks = initialPlan.sourceBlocks.map((b) => ({
+        blockIndex: b.blockIndex,
+        text: b.text,
+        html: b.html,
+        isImage: Boolean(b.isImage),
+        assignments: b.assignments.map((a) => ({ ...a })),
+    }));
+
+    let activeEntryIndex = 0;
+
+    const isValidEntryIndex = (idx) => Number.isInteger(idx) && idx >= 0 && idx < entries.length;
+    const isValidBlockIndex = (idx) => Number.isInteger(idx) && idx >= 0 && idx < blocks.length;
+
+    const removeFieldAssignmentsAcrossBlocks = (targetEntryIdx, targetField, exceptBlockIdx = -1) => {
+        const returnedBlockIndices = [];
+        for (const blk of blocks) {
+            if (blk.blockIndex === exceptBlockIdx) continue;
+            const beforeLen = blk.assignments.length;
+            if (beforeLen === 0) continue;
+            blk.assignments = blk.assignments.filter(
+                (a) => !(a.entryIndex === targetEntryIdx && a.field === targetField)
+            );
+            if (beforeLen > 0 && blk.assignments.length === 0) {
+                returnedBlockIndices.push(blk.blockIndex);
+            }
+        }
+        return returnedBlockIndices;
+    };
+
+    const getState = () => ({
+        entries: entries.map((e) => ({ ...e })),
+        blocks: blocks.map((b) => ({
+            blockIndex: b.blockIndex,
+            text: b.text,
+            html: b.html,
+            isImage: b.isImage,
+            assignments: b.assignments.map((a) => ({ ...a })),
+        })),
+        activeEntryIndex,
+        remainingBlocks: blocks
+            .filter((b) => b.assignments.length === 0)
+            .map((b) => ({
+                blockIndex: b.blockIndex,
+                text: b.text,
+                html: b.html,
+                isImage: b.isImage,
+            })),
+        assignedCount: blocks.filter((b) => b.assignments.length > 0).length,
+    });
+
+    const setActiveEntry = (entryIndex) => {
+        if (typeof entryIndex !== "number" || !Number.isFinite(entryIndex)) {
+            return activeEntryIndex;
+        }
+        const intIdx = Math.trunc(entryIndex);
+        activeEntryIndex = Math.max(0, Math.min(intIdx, entries.length - 1));
+        return activeEntryIndex;
+    };
+
+    const addEntry = () => {
+        const nextNum = entries.length + 1;
+        entries.push({
+            label: `Login ${nextNum}`,
+            website: "",
+            username: "",
+            password: "",
+            totpRaw: "",
+        });
+        activeEntryIndex = entries.length - 1;
+        return activeEntryIndex;
+    };
+
+    const removeEntry = (entryIndex) => {
+        if (!isValidEntryIndex(entryIndex)) {
+            return { ok: false, reason: "invalid_entry", activeEntryIndex, returnedBlockIndices: [] };
+        }
+
+        const returnedBlockIndices = [];
+        for (const blk of blocks) {
+            const beforeLen = blk.assignments.length;
+            if (beforeLen === 0) continue;
+            blk.assignments = blk.assignments.filter((a) => a.entryIndex !== entryIndex);
+            if (beforeLen > 0 && blk.assignments.length === 0) {
+                returnedBlockIndices.push(blk.blockIndex);
+            }
+        }
+
+        if (entries.length === 1) {
+            entries[0] = {
+                label: cleanTitle || "Login 1",
+                website: "",
+                username: "",
+                password: "",
+                totpRaw: "",
+            };
+            activeEntryIndex = 0;
+        } else {
+            entries.splice(entryIndex, 1);
+            for (const blk of blocks) {
+                for (const a of blk.assignments) {
+                    if (a.entryIndex > entryIndex) {
+                        a.entryIndex -= 1;
+                    }
+                }
+            }
+            activeEntryIndex = Math.max(0, Math.min(activeEntryIndex, entries.length - 1));
+        }
+
+        return {
+            ok: true,
+            activeEntryIndex,
+            entriesCount: entries.length,
+            returnedBlockIndices,
+        };
+    };
+
+    const updateFieldManually = (entryIndex, field, value) => {
+        if (!isValidEntryIndex(entryIndex)) {
+            return { ok: false, reason: "invalid_entry", returnedBlockIndices: [] };
+        }
+        const rawField = typeof field === "string" ? field.trim() : "";
+        const canonicalField = rawField === "totpRaw" ? "totp" : rawField;
+        if (canonicalField !== "label" && !VALID_MAPPER_FIELDS.has(canonicalField)) {
+            return { ok: false, reason: "invalid_field", returnedBlockIndices: [] };
+        }
+
+        const strVal = typeof value === "string" ? value : String(value ?? "");
+        const prop = canonicalField === "label" ? "label" : mapperFieldToEntryProp(canonicalField);
+        entries[entryIndex][prop] = strVal;
+
+        let returnedBlockIndices = [];
+        if (canonicalField !== "label" && strVal.trim() === "") {
+            returnedBlockIndices = removeFieldAssignmentsAcrossBlocks(entryIndex, canonicalField);
+        }
+
+        return { ok: true, value: strVal, returnedBlockIndices };
+    };
+
+    const assignWholeBlock = (blockIndex, entryIndex, field) => {
+        if (!VALID_MAPPER_FIELDS.has(field)) {
+            return { ok: false, reason: "invalid_field" };
+        }
+        if (!isValidEntryIndex(entryIndex)) {
+            return { ok: false, reason: "invalid_entry" };
+        }
+        if (!isValidBlockIndex(blockIndex)) {
+            return { ok: false, reason: "invalid_block" };
+        }
+
+        const block = blocks[blockIndex];
+        if (block.isImage || !block.text.trim()) {
+            return { ok: false, reason: "image_block" };
+        }
+
+        const value = extractCleanBlockValueForField(block, field);
+        if (!value) {
+            return { ok: false, reason: "image_block" };
+        }
+
+        // 1. Lossless swap: release any OTHER block previously assigned to (entryIndex, field).
+        const returnedBlockIndices = removeFieldAssignmentsAcrossBlocks(entryIndex, field, blockIndex);
+
+        // 2. If this block was previously assigned to any OTHER field/entry (e.g. parser swapped
+        //    username & password, or same-line split reassigned to a single field), detach those
+        //    old assignments cleanly and clear stale values that still match the moved block.
+        const priorOthers = block.assignments.filter(
+            (a) => !(a.entryIndex === entryIndex && a.field === field)
+        );
+        for (const oldAssign of priorOthers) {
+            const oldEntry = entries[oldAssign.entryIndex];
+            const oldProp = mapperFieldToEntryProp(oldAssign.field);
+            if (oldEntry && oldEntry[oldProp] === oldAssign.value) {
+                oldEntry[oldProp] = "";
+                const siblingReturns = removeFieldAssignmentsAcrossBlocks(
+                    oldAssign.entryIndex,
+                    oldAssign.field,
+                    blockIndex
+                );
+                for (const idx of siblingReturns) {
+                    if (!returnedBlockIndices.includes(idx)) returnedBlockIndices.push(idx);
+                }
+            }
+        }
+
+        // 3. Record single clean assignment on this block and update entry field.
+        block.assignments = [{ entryIndex, field, value }];
+        const prop = mapperFieldToEntryProp(field);
+        entries[entryIndex][prop] = value;
+
+        return { ok: true, value, returnedBlockIndices };
+    };
+
+    const assignSubstring = (blockIndex, selectedText, entryIndex, field) => {
+        if (!VALID_MAPPER_FIELDS.has(field)) {
+            return { ok: false, reason: "invalid_field" };
+        }
+        if (!isValidEntryIndex(entryIndex)) {
+            return { ok: false, reason: "invalid_entry" };
+        }
+        if (!isValidBlockIndex(blockIndex)) {
+            return { ok: false, reason: "invalid_block" };
+        }
+
+        const block = blocks[blockIndex];
+        if (block.isImage) {
+            return { ok: false, reason: "image_block" };
+        }
+
+        const cleanSelection = typeof selectedText === "string" ? selectedText.trim() : "";
+        if (!cleanSelection) {
+            return { ok: false, reason: "empty_selection" };
+        }
+
+        // Selecting the entire block text delegates to whole-block assignment (avoids duplicating line in Notes:).
+        if (cleanSelection === block.text.trim()) {
+            const res = assignWholeBlock(blockIndex, entryIndex, field);
+            return { ...res, keptInNotes: false };
+        }
+
+        // Release any whole block that previously supplied (entryIndex, field) so it returns to Notes:.
+        const returnedBlockIndices = removeFieldAssignmentsAcrossBlocks(entryIndex, field);
+
+        const prop = mapperFieldToEntryProp(field);
+        entries[entryIndex][prop] = cleanSelection;
+
+        return {
+            ok: true,
+            value: cleanSelection,
+            keptInNotes: true,
+            returnedBlockIndices,
+        };
+    };
+
+    const returnBlockToNotes = (blockIndex) => {
+        if (!isValidBlockIndex(blockIndex)) {
+            return { ok: false, reason: "invalid_block", clearedFields: [] };
+        }
+
+        const block = blocks[blockIndex];
+        const prevAssignments = block.assignments.slice();
+        block.assignments = [];
+
+        const clearedFields = [];
+        for (const assign of prevAssignments) {
+            const entry = entries[assign.entryIndex];
+            const prop = mapperFieldToEntryProp(assign.field);
+            if (entry && entry[prop] === assign.value) {
+                entry[prop] = "";
+                clearedFields.push({
+                    entryIndex: assign.entryIndex,
+                    field: assign.field,
+                    value: assign.value,
+                });
+                // Also release any sibling multi-line label block that shared this exact assignment.
+                removeFieldAssignmentsAcrossBlocks(assign.entryIndex, assign.field, blockIndex);
+            }
+        }
+
+        return { ok: true, clearedFields };
+    };
+
+    const buildFinalPlan = () => {
+        const snapshot = getState();
+        return buildLoginConversionPlan(html, cleanTitle, snapshot.entries, {
+            remainingBlocks: snapshot.remainingBlocks,
+        });
+    };
+
+    return {
+        getState,
+        setActiveEntry,
+        addEntry,
+        removeEntry,
+        updateFieldManually,
+        assignWholeBlock,
+        assignSubstring,
+        returnBlockToNotes,
+        buildFinalPlan,
     };
 }

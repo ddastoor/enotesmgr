@@ -2401,9 +2401,741 @@ document.getElementById("btn-next-step").addEventListener("click", () => {
         }
 
         // ====================================================================
-        // 7. Global Integrity Audit (Errors, CSP, External Net, Locked Files, Branding)
+        // 7. Interactive Tap/Highlight Login Mapper UI (Desktop + Mobile 360x700)
         // ====================================================================
-        console.log("\n=== 7. Global Integrity Audit ===");
+        console.log("\n=== 7. Interactive Tap/Highlight Login Mapper UI (Desktop, Mobile 360x700, Batch & Edge Cases) ===");
+        {
+            drive.clear();
+            const ctx = await createRoutedContext({ viewport: { width: 1280, height: 800 } });
+            const page = await openPage(ctx);
+            await setupAccount(page);
+
+            const pngDataUrl = `data:${M.MEDIA["picture.png"].mime};base64,${M.MEDIA["picture.png"].b64}`;
+
+            // 7a. User's Exact Screenshot Note ("This is a test\nDdastoor\nPajuhf187") + Mobile 360x700 sticky actions
+            await createNoteViaUi(
+                page,
+                "Screenshot Note",
+                "<div>This is a test</div><div>Ddastoor</div><div>Pajuhf187</div>"
+            );
+            await page.click("#btn-note-info");
+            await page.waitForSelector("#btn-convert-login");
+            await page.click("#btn-convert-login");
+            await page.waitForSelector("#login-convert-modal[open]");
+
+            const screenshotState = await page.evaluate(() => {
+                const dlg = document.getElementById("login-convert-modal");
+                const card = dlg.querySelector(".lc-entry-card");
+                const label = dlg.querySelector(".lc-notes-preview-label")?.textContent || "";
+                const rows = Array.from(dlg.querySelectorAll(".lc-source-lines .lc-source-line")).map((r) => ({
+                    text: r.querySelector(".lc-line-text")?.textContent || "",
+                    assigned: r.classList.contains("is-assigned"),
+                    badges: Array.from(r.querySelectorAll(".lc-line-badge")).map((b) => b.textContent.trim()),
+                }));
+                const assignDisabled = Array.from(dlg.querySelectorAll(".btn-lc-assign")).every((b) => b.disabled);
+                const returnDisabled = Boolean(dlg.querySelector(".btn-lc-return-notes")?.disabled);
+                return {
+                    username: card.querySelector(".lc-username").value,
+                    password: card.querySelector(".lc-password").value,
+                    activeTarget: card.classList.contains("is-active-target"),
+                    label,
+                    rows,
+                    assignDisabled,
+                    returnDisabled,
+                };
+            });
+
+            ok(
+                screenshotState.username === "Ddastoor" &&
+                    screenshotState.password === "Pajuhf187" &&
+                    screenshotState.activeTarget &&
+                    screenshotState.label.includes("1 kept under Notes:") &&
+                    screenshotState.rows.length === 3 &&
+                    screenshotState.rows[0].text === "This is a test" &&
+                    !screenshotState.rows[0].assigned &&
+                    screenshotState.rows[1].text === "Ddastoor" &&
+                    screenshotState.rows[1].assigned &&
+                    screenshotState.rows[1].badges.includes("Username") &&
+                    screenshotState.rows[2].text === "Pajuhf187" &&
+                    screenshotState.rows[2].assigned &&
+                    screenshotState.rows[2].badges.includes("Password") &&
+                    screenshotState.assignDisabled &&
+                    screenshotState.returnDisabled,
+                "7a. Exact screenshot note pre-fills Ddastoor/Pajuhf187, marks 1 kept under Notes: & Username/Password badges, and disables assign chips until selection"
+            );
+
+            // Resize to Mobile 360x700 while open -> BOTH Cancel and Apply Conversion 100% visible inside viewport with zero horizontal overflow
+            await page.setViewportSize({ width: 360, height: 700 });
+            await page.waitForTimeout(100);
+            const mobileViewportAudit = await page.evaluate(() => {
+                const dlg = document.getElementById("login-convert-modal");
+                const card = dlg.querySelector(".native-modal-card");
+                const cancelRect = document.getElementById("btn-lc-cancel").getBoundingClientRect();
+                const applyRect = document.getElementById("btn-lc-apply").getBoundingClientRect();
+                const inViewport = (r) =>
+                    r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= 700 && r.left >= 0 && r.right <= 360;
+                return {
+                    docScrollW: document.documentElement.scrollWidth,
+                    docClientW: document.documentElement.clientWidth,
+                    dlgScrollW: dlg.scrollWidth,
+                    dlgClientW: dlg.clientWidth,
+                    cardScrollW: card.scrollWidth,
+                    cardClientW: card.clientWidth,
+                    cancelVisible: inViewport(cancelRect),
+                    applyVisible: inViewport(applyRect),
+                    cancelBottom: Math.round(cancelRect.bottom),
+                    applyBottom: Math.round(applyRect.bottom),
+                };
+            });
+            ok(
+                mobileViewportAudit.cancelVisible &&
+                    mobileViewportAudit.applyVisible &&
+                    mobileViewportAudit.docScrollW <= mobileViewportAudit.docClientW + 1 &&
+                    mobileViewportAudit.dlgScrollW <= mobileViewportAudit.dlgClientW + 1 &&
+                    mobileViewportAudit.cardScrollW <= mobileViewportAudit.cardClientW + 1,
+                `7b. Mobile 360x700: Cancel (bottom=${mobileViewportAudit.cancelBottom}) & Apply Conversion (bottom=${mobileViewportAudit.applyBottom}) are 100% visible inside viewport with zero overflow`
+            );
+
+            await page.click("#btn-lc-cancel");
+            await page.waitForFunction(() => !document.getElementById("login-convert-modal"));
+
+            // 7c. Interactive 1-Tap Line Assign, Keyboard Toggle & Misclassification Swap on Mobile 360x700
+            await createNoteViaUi(
+                page,
+                "Swap Misclass Note",
+                "<div>Info note</div><div>WrongGuess99</div><div>RealUserHandle</div><div>RealSecret#77</div>"
+            );
+            await page.click("#btn-note-info");
+            await page.waitForSelector("#btn-convert-login");
+            await page.click("#btn-convert-login");
+            await page.waitForSelector("#login-convert-modal[open]");
+
+            // Keyboard Enter toggles selection on first source line
+            const firstRow = page.locator("#login-convert-modal .lc-source-line").first();
+            await firstRow.focus();
+            await page.keyboard.press("Enter");
+            const kbSelectedOn = await firstRow.evaluate((el) => el.classList.contains("is-selected"));
+            await page.keyboard.press("Enter");
+            const kbSelectedOff = await firstRow.evaluate((el) => !el.classList.contains("is-selected"));
+
+            // Tap RealUserHandle -> Username
+            await page.locator("#login-convert-modal .lc-source-line", { hasText: "RealUserHandle" }).click();
+            await page.click('#login-convert-modal .btn-lc-assign[data-assign-field="username"]');
+
+            // Tap RealSecret#77 -> Password
+            await page.locator("#login-convert-modal .lc-source-line", { hasText: "RealSecret#77" }).click();
+            await page.click('#login-convert-modal .btn-lc-assign[data-assign-field="password"]');
+
+            // Tap WrongGuess99: if still assigned, return to Notes; also explicitly verify Return to Notes round-trip
+            const wrongRow = page.locator("#login-convert-modal .lc-source-line", { hasText: "WrongGuess99" });
+            await wrongRow.click();
+            const wrongWasAssigned = await wrongRow.evaluate((el) => el.classList.contains("is-assigned"));
+            if (!wrongWasAssigned) {
+                await page.click('#login-convert-modal .btn-lc-assign[data-assign-field="website"]');
+            }
+            const wrongAssignedNow = await wrongRow.evaluate((el) => el.classList.contains("is-assigned"));
+            await page.click("#login-convert-modal .btn-lc-return-notes");
+            const wrongReturned = await page.evaluate(() => {
+                const rows = Array.from(document.querySelectorAll("#login-convert-modal .lc-source-line"));
+                const target = rows.find((r) => (r.querySelector(".lc-line-text")?.textContent || "") === "WrongGuess99");
+                return {
+                    assigned: Boolean(target?.classList.contains("is-assigned")),
+                    websiteVal: document.querySelector("#login-convert-modal .lc-website")?.value || "",
+                    labelText: document.querySelector("#login-convert-modal .lc-notes-preview-label")?.textContent || "",
+                };
+            });
+
+            await page.click("#btn-lc-apply");
+            await page.waitForFunction(() => !document.getElementById("login-convert-modal"));
+            await waitStatus(page);
+
+            const swappedHtml = decryptNormalNote("Swap Misclass Note");
+            const swappedExtracted = LP.extractAllLoginsFromHtml(swappedHtml, "Swap Misclass Note");
+            const swapNotesIdx = swappedHtml.indexOf("Notes:");
+            const swapNotesTail = swapNotesIdx >= 0 ? swappedHtml.slice(swapNotesIdx) : "";
+            const countOcc = (hay, needle) => hay.split(needle).length - 1;
+
+            ok(
+                kbSelectedOn &&
+                    kbSelectedOff &&
+                    wrongAssignedNow &&
+                    !wrongReturned.assigned &&
+                    wrongReturned.websiteVal === "" &&
+                    wrongReturned.labelText.includes("2 kept under Notes:"),
+                "7c. Keyboard Enter toggles selection & Return to Notes unassigns line and clears field cleanly"
+            );
+            ok(
+                LP.isAlreadyStructuredLogin(swappedHtml) &&
+                    swappedExtracted.logins.length === 1 &&
+                    swappedExtracted.logins[0].username === "RealUserHandle" &&
+                    swappedExtracted.logins[0].password === "RealSecret#77" &&
+                    swapNotesTail.includes("Info note") &&
+                    swapNotesTail.includes("WrongGuess99") &&
+                    countOcc(swappedHtml, "RealUserHandle") === 1 &&
+                    countOcc(swappedHtml, "RealSecret#77") === 1 &&
+                    countOcc(swappedHtml, "Info note") === 1 &&
+                    countOcc(swappedHtml, "WrongGuess99") === 1,
+                "7d. 1-Tap Line Assign & Misclassification Swap on Mobile 360x700 saves exact Username/Password & preserves Info note + WrongGuess99 under Notes: with ZERO duplicates or drops"
+            );
+
+            // Return to Desktop 1280x800 for Substring Highlight, Multi-Login, Image Block & Batch Wizard
+            await page.setViewportSize({ width: 1280, height: 800 });
+
+            // 7e. Interactive Highlight Substring Assign
+            await createNoteViaUi(
+                page,
+                "Substring Prose Note",
+                "<div>My bank login is ddastoor and support is 1800-123-4567</div>"
+            );
+            await page.click("#btn-note-info");
+            await page.waitForSelector("#btn-convert-login");
+            await page.click("#btn-convert-login");
+            await page.waitForSelector("#login-convert-modal[open]");
+
+            await page.evaluate(() => {
+                const textEl = document.querySelector("#login-convert-modal .lc-source-line .lc-line-text");
+                const textNode = textEl.firstChild;
+                const start = textNode.nodeValue.indexOf("ddastoor");
+                const range = document.createRange();
+                range.setStart(textNode, start);
+                range.setEnd(textNode, start + "ddastoor".length);
+                const sel = window.getSelection();
+                sel.removeAllRanges();
+                sel.addRange(range);
+            });
+            await page.waitForFunction(() => {
+                const hint = document.querySelector("#login-convert-modal .lc-assign-hint")?.textContent || "";
+                const btn = document.querySelector('#login-convert-modal .btn-lc-assign[data-assign-field="username"]');
+                return hint.includes("ddastoor") && hint.includes("keeps rest of line in Notes:") && btn && !btn.disabled;
+            }, { timeout: 5000 });
+
+            await page.click('#login-convert-modal .btn-lc-assign[data-assign-field="username"]');
+            const afterSubAssign = await page.evaluate(() => {
+                const dlg = document.getElementById("login-convert-modal");
+                const row = dlg.querySelector(".lc-source-line");
+                return {
+                    username: dlg.querySelector(".lc-username").value,
+                    lineAssigned: Boolean(row?.classList.contains("is-assigned")),
+                    label: dlg.querySelector(".lc-notes-preview-label")?.textContent || "",
+                };
+            });
+            await page.click("#btn-lc-apply");
+            await page.waitForFunction(() => !document.getElementById("login-convert-modal"));
+            await waitStatus(page);
+
+            const subFinalHtml = decryptNormalNote("Substring Prose Note");
+            const subNotesIdx = subFinalHtml.indexOf("Notes:");
+            const subNotesTail = subNotesIdx >= 0 ? subFinalHtml.slice(subNotesIdx) : "";
+            ok(
+                afterSubAssign.username === "ddastoor" &&
+                    !afterSubAssign.lineAssigned &&
+                    afterSubAssign.label.includes("1 kept under Notes:") &&
+                    subFinalHtml.includes("ddastoor") &&
+                    subNotesTail.includes("My bank login is ddastoor and support is 1800-123-4567"),
+                "7e. Highlight Substring Assign extracts 'ddastoor' into Username while keeping full prose sentence unassigned under Notes:"
+            );
+
+            // 7f. Multi-Login Interactive Assignment & Remove Returns Lines to Notes:
+            await createNoteViaUi(
+                page,
+                "Multi Assign Note",
+                "<div>PrimaryMemo</div><div>SecondHandle</div><div>SecondPass#88</div><div>FooterNote</div>"
+            );
+            await page.click("#btn-note-info");
+            await page.waitForSelector("#btn-convert-login");
+            await page.click("#btn-convert-login");
+            await page.waitForSelector("#login-convert-modal[open]");
+
+            await page.click("#btn-lc-add-entry");
+            const afterAddTarget = await page.evaluate(() => {
+                const cards = document.querySelectorAll("#login-convert-modal .lc-entry-card");
+                return {
+                    count: cards.length,
+                    card0Active: cards[0]?.classList.contains("is-active-target"),
+                    card1Active: cards[1]?.classList.contains("is-active-target"),
+                    targetText: document.querySelector("#login-convert-modal .lc-assign-target")?.textContent || "",
+                };
+            });
+
+            // Switch to card 0 and back to card 1 to verify target toggling
+            await page.locator("#login-convert-modal .lc-entry-card").nth(0).click();
+            const targetAfterClick0 = await page.textContent("#login-convert-modal .lc-assign-target");
+            await page.locator("#login-convert-modal .lc-entry-card").nth(1).click();
+
+            // Assign SecondHandle & SecondPass#88 to Login 2
+            await page.locator("#login-convert-modal .lc-source-line", { hasText: "SecondHandle" }).click();
+            await page.click('#login-convert-modal .btn-lc-assign[data-assign-field="username"]');
+            await page.locator("#login-convert-modal .lc-source-line", { hasText: "SecondPass#88" }).click();
+            await page.click('#login-convert-modal .btn-lc-assign[data-assign-field="password"]');
+
+            const multiAssigned = await page.evaluate(() => {
+                const cards = document.querySelectorAll("#login-convert-modal .lc-entry-card");
+                const badges = Array.from(document.querySelectorAll("#login-convert-modal .lc-line-badge")).map((b) =>
+                    b.textContent.trim()
+                );
+                return {
+                    card1User: cards[1]?.querySelector(".lc-username")?.value || "",
+                    card1Pass: cards[1]?.querySelector(".lc-password")?.value || "",
+                    badges,
+                };
+            });
+
+            // Remove Login 2 -> verify lines return to Notes:
+            await page.locator("#login-convert-modal .lc-entry-card").nth(1).locator(".lc-remove-entry").click();
+            const afterRemoveMulti = await page.evaluate(() => {
+                const rows = Array.from(document.querySelectorAll("#login-convert-modal .lc-source-line"));
+                const byText = (t) => rows.find((r) => (r.querySelector(".lc-line-text")?.textContent || "") === t);
+                return {
+                    cardCount: document.querySelectorAll("#login-convert-modal .lc-entry-card").length,
+                    targetText: document.querySelector("#login-convert-modal .lc-assign-target")?.textContent || "",
+                    secondHandleAssigned: Boolean(byText("SecondHandle")?.classList.contains("is-assigned")),
+                    secondPassAssigned: Boolean(byText("SecondPass#88")?.classList.contains("is-assigned")),
+                };
+            });
+            await page.click("#btn-lc-cancel");
+            await page.waitForFunction(() => !document.getElementById("login-convert-modal"));
+
+            ok(
+                afterAddTarget.count === 2 &&
+                    !afterAddTarget.card0Active &&
+                    afterAddTarget.card1Active &&
+                    afterAddTarget.targetText.includes("Login 2") &&
+                    targetAfterClick0.includes("Login 1") &&
+                    multiAssigned.card1User === "SecondHandle" &&
+                    multiAssigned.card1Pass === "SecondPass#88" &&
+                    multiAssigned.badges.includes("Login 2 \u00b7 Username") &&
+                    multiAssigned.badges.includes("Login 2 \u00b7 Password") &&
+                    afterRemoveMulti.cardCount === 1 &&
+                    afterRemoveMulti.targetText.includes("Login 1") &&
+                    !afterRemoveMulti.secondHandleAssigned &&
+                    !afterRemoveMulti.secondPassAssigned,
+                "7f. Multi-Login interactive assignment switches active targets cleanly, labels Login 2 badges, and returns lines to Notes: on Remove"
+            );
+
+            // 7g. Negative/Edge: Image-Only Block (.is-image-block) keeps assign buttons disabled & preserves image
+            await createNoteViaUi(
+                page,
+                "Image Guard Note",
+                `<div>Website: imgbank.co.in</div><div>Username: img_user</div><div>Password: ||ImgPass#33||</div><div><img src="${pngDataUrl}" alt="Card Scan" /></div>`
+            );
+            await page.click("#btn-note-info");
+            await page.waitForSelector("#btn-convert-login");
+            await page.click("#btn-convert-login");
+            await page.waitForSelector("#login-convert-modal[open]");
+
+            // First select a normal line (enables assign buttons), then click .is-image-block -> disables all assign buttons
+            await page.locator("#login-convert-modal .lc-source-line:not(.is-image-block)").first().click();
+            const enabledBeforeImg = await page.evaluate(
+                () => !document.querySelector('#login-convert-modal .btn-lc-assign[data-assign-field="username"]').disabled
+            );
+            await page.locator("#login-convert-modal .lc-source-line.is-image-block").first().click({ force: true });
+            const imgClickState = await page.evaluate(() => {
+                const dlg = document.getElementById("login-convert-modal");
+                const imgRow = dlg.querySelector(".lc-source-line.is-image-block");
+                return {
+                    allAssignDisabled: Array.from(dlg.querySelectorAll(".btn-lc-assign")).every((b) => b.disabled),
+                    returnDisabled: Boolean(dlg.querySelector(".btn-lc-return-notes")?.disabled),
+                    ariaDisabled: imgRow?.getAttribute("aria-disabled"),
+                    imgText: imgRow?.textContent || "",
+                };
+            });
+            await page.click("#btn-lc-apply");
+            await page.waitForFunction(() => !document.getElementById("login-convert-modal"));
+            await waitStatus(page);
+
+            const imgConvertedHtml = decryptNormalNote("Image Guard Note");
+            const imgNotesTail = imgConvertedHtml.slice(Math.max(0, imgConvertedHtml.indexOf("Notes:")));
+            ok(
+                enabledBeforeImg &&
+                    imgClickState.allAssignDisabled &&
+                    imgClickState.returnDisabled &&
+                    imgClickState.ariaDisabled === "true" &&
+                    imgClickState.imgText.includes("Embedded image") &&
+                    imgNotesTail.includes(M.MEDIA["picture.png"].b64),
+                "7g. Negative: clicking .is-image-block disables all assign chips and preserves embedded PNG verbatim under Notes:"
+            );
+
+            // 7h. Batch Wizard Interactive Assignment & Mobile 360x700 zero overflow
+            seedDriveNote(
+                "Batch Interactive Bank",
+                "<div>Website: batchtap.co.in</div><div>old_wrong_user</div><div>Password: ||BatchTap#66||</div><div>real_batch_user</div><div>Branch: Pune</div>"
+            );
+            await page.click("#btn-settings");
+            await page.waitForSelector("#btn-batch-convert-logins:not([disabled])");
+            await page.click("#btn-batch-convert-logins");
+            await page.waitForSelector("#batch-convert-modal[open]");
+
+            // Advance past any other unstructured notes until "Batch Interactive Bank" is active
+            for (let guard = 0; guard < 5; guard++) {
+                const prog = (await page.textContent("#bc-progress")) || "";
+                if (prog.includes("Batch Interactive Bank")) break;
+                await page.click("#btn-bc-skip");
+                await page.waitForTimeout(100);
+            }
+
+            // First assign old_wrong_user as Username, then tap real_batch_user -> verify lossless swap!
+            await page.locator("#batch-convert-modal .lc-source-line", { hasText: "old_wrong_user" }).click();
+            await page.click('#batch-convert-modal .btn-lc-assign[data-assign-field="username"]');
+            await page.locator("#batch-convert-modal .lc-source-line", { hasText: "real_batch_user" }).click();
+            await page.click('#batch-convert-modal .btn-lc-assign[data-assign-field="username"]');
+            const batchInteractiveCheck = await page.evaluate(() => {
+                const dlg = document.getElementById("batch-convert-modal");
+                const rows = Array.from(dlg.querySelectorAll(".lc-source-line"));
+                const oldRow = rows.find((r) => (r.querySelector(".lc-line-text")?.textContent || "") === "old_wrong_user");
+                return {
+                    usernameVal: dlg.querySelector(".lc-username")?.value || "",
+                    oldAssigned: Boolean(oldRow?.classList.contains("is-assigned")),
+                    lineCount: rows.length,
+                };
+            });
+
+            // Mobile 360x700 zero overflow on #batch-convert-modal
+            await page.setViewportSize({ width: 360, height: 700 });
+            await page.waitForTimeout(100);
+            const batchMobileOverflow = await page.evaluate(() => {
+                const dlg = document.getElementById("batch-convert-modal");
+                const card = dlg.querySelector(".native-modal-card");
+                const rect = dlg.getBoundingClientRect();
+                return {
+                    docScrollW: document.documentElement.scrollWidth,
+                    docClientW: document.documentElement.clientWidth,
+                    dlgScrollW: dlg.scrollWidth,
+                    dlgClientW: dlg.clientWidth,
+                    cardScrollW: card.scrollWidth,
+                    cardClientW: card.clientWidth,
+                    rectLeft: rect.left,
+                    rectRight: rect.right,
+                };
+            });
+
+            await page.click("#btn-bc-apply");
+            await page.waitForFunction(() => {
+                const dlg = document.getElementById("batch-convert-modal");
+                if (!dlg) return true;
+                const prog = document.getElementById("bc-progress")?.textContent || "";
+                return !prog.includes("Batch Interactive Bank");
+            }, { timeout: 10000 });
+            if (await page.locator("#batch-convert-modal[open]").count()) {
+                await page.click("#btn-bc-done");
+            }
+            await page.waitForFunction(() => !document.getElementById("batch-convert-modal"));
+
+            const batchSavedHtml = decryptNormalNote("Batch Interactive Bank");
+            const batchSavedExtracted = LP.extractAllLoginsFromHtml(batchSavedHtml, "Batch Interactive Bank");
+            const batchNotesTail = batchSavedHtml.slice(Math.max(0, batchSavedHtml.indexOf("Notes:")));
+
+            ok(
+                batchInteractiveCheck.lineCount >= 4 &&
+                    batchInteractiveCheck.usernameVal === "real_batch_user" &&
+                    !batchInteractiveCheck.oldAssigned &&
+                    LP.isAlreadyStructuredLogin(batchSavedHtml) &&
+                    batchSavedExtracted.logins[0]?.username === "real_batch_user" &&
+                    batchNotesTail.includes("old_wrong_user") &&
+                    batchNotesTail.includes("Branch: Pune"),
+                "7h. Batch Wizard (#batch-convert-modal) supports 1-tap .lc-source-lines assignment & lossless swap into saved note"
+            );
+            ok(
+                batchMobileOverflow.docScrollW <= batchMobileOverflow.docClientW + 1 &&
+                    batchMobileOverflow.dlgScrollW <= batchMobileOverflow.dlgClientW + 1 &&
+                    batchMobileOverflow.cardScrollW <= batchMobileOverflow.cardClientW + 1 &&
+                    batchMobileOverflow.rectLeft >= -1 &&
+                    batchMobileOverflow.rectRight <= 361,
+                `7i. Mobile 360x700: #batch-convert-modal has zero horizontal overflow (doc=${batchMobileOverflow.docScrollW}/${batchMobileOverflow.docClientW}, dlg=${batchMobileOverflow.dlgScrollW}/${batchMobileOverflow.dlgClientW}, right=${Math.round(batchMobileOverflow.rectRight)})`
+            );
+
+            await collectPageCspEvents(page);
+            await ctx.close();
+        }
+
+        // ====================================================================
+        // 8. End-to-End Rotate Password <-> Converter / Bridge / Hygiene / Multi-Login
+        // ====================================================================
+        console.log("\n=== 8. Rotate Password <-> Login Parser / Converter / Bridge / Hygiene / Multi-Login Interop ===");
+        {
+            drive.clear();
+            const ctx = await createRoutedContext({ viewport: { width: 1280, height: 800 } });
+            const page = await openPage(ctx);
+            await setupAccount(page);
+
+            const ensureEditMode = async (p) => {
+                const inEdit = await p.evaluate(
+                    () => document.getElementById("btn-edit-toggle")?.getAttribute("aria-pressed") === "true"
+                );
+                if (!inEdit) {
+                    await p.click("#btn-edit-toggle");
+                }
+                await p.waitForSelector("#btn-rotate-password:visible", { timeout: 10000 });
+            };
+
+            // Install postMessage bridge helper in page
+            await page.evaluate(() => {
+                window.__interopSeq = 0;
+                window.__interopBridgeCall = (payload, expectedType, timeoutMs = 4000) =>
+                    new Promise((resolve, reject) => {
+                        const requestId = `ir_${++window.__interopSeq}_${Math.random().toString(36).slice(2, 8)}`;
+                        const timer = setTimeout(() => {
+                            window.removeEventListener("message", onMsg);
+                            reject(new Error(`Timeout waiting for ${expectedType}`));
+                        }, timeoutMs);
+                        const onMsg = (ev) => {
+                            if (ev.source !== window || ev.origin !== window.location.origin) return;
+                            const d = ev.data;
+                            if (!d || d.channel !== "enotesmgr-companion-v2") return;
+                            if (d.requestId !== requestId || d.type !== expectedType) return;
+                            clearTimeout(timer);
+                            window.removeEventListener("message", onMsg);
+                            resolve(d);
+                        };
+                        window.addEventListener("message", onMsg);
+                        window.postMessage(
+                            { channel: "enotesmgr-companion-v2", ...payload, requestId },
+                            window.location.origin
+                        );
+                    });
+            });
+
+            // 8a. Convert -> Rotate -> Bridge / Batch / Hygiene Interop
+            await createNoteViaUi(
+                page,
+                "HDFC Interop Note",
+                "<div>This is a test</div><div>Ddastoor</div><div>Pajuhf187</div>"
+            );
+            await page.click("#btn-note-info");
+            await page.waitForSelector("#btn-convert-login");
+            await page.click("#btn-convert-login");
+            await page.waitForSelector("#login-convert-modal[open]");
+            await page.fill("#login-convert-modal .lc-website", "hdfcbank.co.in");
+            await page.click("#btn-lc-apply");
+            await page.waitForFunction(() => !document.getElementById("login-convert-modal"));
+            await waitStatus(page);
+
+            // Edit -> Rotate Password -> verify single-login hides #rotate-pw-target -> Apply -> Save
+            await ensureEditMode(page);
+            await page.click("#btn-rotate-password");
+            await page.waitForSelector("#rotate-password-modal[open]");
+
+            const singleRotateUi = await page.evaluate(() => ({
+                targetHidden: Boolean(document.getElementById("rotate-pw-target")?.hidden),
+                preview: document.getElementById("rotate-pw-preview")?.textContent?.trim() || "",
+            }));
+            await page.click("#btn-rotate-pw-apply");
+            await page.waitForFunction(() => !document.getElementById("rotate-password-modal"));
+            await page.click("#tb-save");
+            await waitStatus(page);
+
+            const hdfcRotatedHtml = decryptNormalNote("HDFC Interop Note");
+            const hdfcExtracted = LP.extractAllLoginsFromHtml(hdfcRotatedHtml, "HDFC Interop Note");
+            ok(
+                singleRotateUi.targetHidden &&
+                    singleRotateUi.preview.length >= 16 &&
+                    singleRotateUi.preview !== "Pajuhf187" &&
+                    hdfcExtracted.logins.length === 1 &&
+                    hdfcExtracted.logins[0].password === singleRotateUi.preview &&
+                    /Previous password \(\d{4}-\d{2}-\d{2}\):/.test(hdfcRotatedHtml) &&
+                    hdfcRotatedHtml.includes('<span class="secret-mask">Pajuhf187</span>') &&
+                    hdfcRotatedHtml.includes("This is a test"),
+                "8a. Convert -> Rotate hides #rotate-pw-target on single login, updates active password & archives old password masked"
+            );
+
+            // Live extensionBridge FETCH_CREDENTIAL returns ONLY the NEW rotated password!
+            const bridgeAfterRotate = await page.evaluate(async (host) => {
+                const ack = await window.__interopBridgeCall(
+                    { type: "ENOTESMGR_BRIDGE_HELLO" },
+                    "ENOTESMGR_BRIDGE_ACK"
+                );
+                const q = await window.__interopBridgeCall(
+                    { type: "ENOTESMGR_QUERY_MATCHES", nonce: ack.nonce, hostname: host },
+                    "ENOTESMGR_QUERY_MATCHES_RESULT"
+                );
+                const first = q.matches?.[0];
+                const cred = first
+                    ? await window.__interopBridgeCall(
+                          {
+                              type: "ENOTESMGR_FETCH_CREDENTIAL",
+                              nonce: ack.nonce,
+                              matchId: first.matchId,
+                              hostname: host,
+                          },
+                          "ENOTESMGR_FETCH_CREDENTIAL_RESULT"
+                      )
+                    : null;
+                return { q, cred };
+            }, MOCK_BANK_HOST);
+
+            ok(
+                bridgeAfterRotate.q?.ok === true &&
+                    bridgeAfterRotate.q.matches.length === 1 &&
+                    bridgeAfterRotate.cred?.ok === true &&
+                    bridgeAfterRotate.cred.username === "Ddastoor" &&
+                    bridgeAfterRotate.cred.password === singleRotateUi.preview &&
+                    bridgeAfterRotate.cred.password !== "Pajuhf187",
+                "8b. Live extensionBridge FETCH_CREDENTIAL returns ONLY the NEW rotated password (never archived Pajuhf187)"
+            );
+
+            // Settings Batch Wizard skips rotated structured note AND Password Hygiene Audit ignores archived old password!
+            await page.click("#btn-settings");
+            await page.waitForSelector("#btn-batch-convert-logins:not([disabled])");
+            await page.click("#btn-batch-convert-logins");
+            await page.waitForSelector("#set-batch-convert-status:not([hidden])");
+            const batchAfterRotate = await page.evaluate(() => ({
+                modalOpen: Boolean(document.getElementById("batch-convert-modal")),
+                status: document.getElementById("set-batch-convert-status")?.textContent?.trim() || "",
+            }));
+
+            await page.click("#btn-audit-passwords");
+            await page.waitForSelector("#audit-results:not([hidden])");
+            const hygieneAfterRotate = await page.evaluate(() => ({
+                summary: document.getElementById("audit-local-summary")?.textContent?.trim() || "",
+                fullText: document.getElementById("audit-results")?.textContent?.trim() || "",
+            }));
+
+            ok(
+                !batchAfterRotate.modalOpen &&
+                    batchAfterRotate.status.includes("No unstructured login notes found"),
+                `8c. Settings Batch Wizard skips rotated structured note ("${batchAfterRotate.status}")`
+            );
+            ok(
+                hygieneAfterRotate.summary.includes("Checked: 1") &&
+                    hygieneAfterRotate.summary.includes("Weak: 0") &&
+                    hygieneAfterRotate.fullText.includes("All audited passwords look strong and unique"),
+                `8d. Settings Password Hygiene Audit ignores archived weak old password ("${hygieneAfterRotate.summary}")`
+            );
+
+            await page.click("#set-cancel");
+            await onMain(page);
+            await waitStatus(page);
+
+            // 8e. Rotate FIRST -> Convert SECOND
+            await createNoteViaUi(
+                page,
+                "ICICI Rotate First",
+                "<div>Website: icicibank.co.in</div><div>Username: user1</div><div>Password: ||OldWeak123||</div>"
+            );
+            await ensureEditMode(page);
+            await page.click("#btn-rotate-password");
+            await page.waitForSelector("#rotate-password-modal[open]");
+            const iciciRotatedPw = await page.evaluate(
+                () => document.getElementById("rotate-pw-preview")?.textContent?.trim() || ""
+            );
+            await page.click("#btn-rotate-pw-apply");
+            await page.waitForFunction(() => !document.getElementById("rotate-password-modal"));
+            await page.click("#tb-save");
+            await waitStatus(page);
+
+            await page.click("#btn-note-info");
+            await page.waitForSelector("#btn-convert-login");
+            await page.click("#btn-convert-login");
+            await page.waitForSelector("#login-convert-modal[open]");
+
+            const rotateFirstPrefill = await page.evaluate(() => {
+                const dlg = document.getElementById("login-convert-modal");
+                const prevRow = Array.from(dlg.querySelectorAll(".lc-source-line")).find((r) =>
+                    (r.querySelector(".lc-line-text")?.textContent || "").includes("Previous password")
+                );
+                return {
+                    website: dlg.querySelector(".lc-website")?.value || "",
+                    username: dlg.querySelector(".lc-username")?.value || "",
+                    password: dlg.querySelector(".lc-password")?.value || "",
+                    prevFound: Boolean(prevRow),
+                    prevAssigned: Boolean(prevRow?.classList.contains("is-assigned")),
+                };
+            });
+            await page.click("#btn-lc-apply");
+            await page.waitForFunction(() => !document.getElementById("login-convert-modal"));
+            await waitStatus(page);
+
+            const iciciConvertedHtml = decryptNormalNote("ICICI Rotate First");
+            const iciciNotesTail = iciciConvertedHtml.slice(Math.max(0, iciciConvertedHtml.indexOf("Notes:")));
+            const iciciExtracted = LP.extractAllLoginsFromHtml(iciciConvertedHtml, "ICICI Rotate First");
+            ok(
+                rotateFirstPrefill.website.includes("icicibank.co.in") &&
+                    rotateFirstPrefill.username === "user1" &&
+                    rotateFirstPrefill.password === iciciRotatedPw &&
+                    rotateFirstPrefill.prevFound &&
+                    !rotateFirstPrefill.prevAssigned &&
+                    LP.isAlreadyStructuredLogin(iciciConvertedHtml) &&
+                    iciciExtracted.logins[0]?.password === iciciRotatedPw &&
+                    /Previous password \(\d{4}-\d{2}-\d{2}\):/.test(iciciNotesTail) &&
+                    iciciNotesTail.includes('<span class="secret-mask">OldWeak123</span>'),
+                "8e. Rotate FIRST -> Convert SECOND extracts active rotated password & preserves Previous password masked (<span class=\"secret-mask\">) inside Notes:"
+            );
+
+            // 8f. Multi-Login Converted Note -> Rotate Login 2 via #rotate-pw-target
+            await createNoteViaUi(
+                page,
+                "Dual Portal Bank",
+                [
+                    "<div><b>Personal</b></div>",
+                    "<div>Website: personal.hdfcbank.co.in</div>",
+                    "<div>Username: alice</div>",
+                    "<div>Password: ||PassOne#11||</div>",
+                    "<div><br></div>",
+                    "<div><b>Corporate</b></div>",
+                    "<div>Website: corp.hdfcbank.co.in</div>",
+                    "<div>Username: corp_alice</div>",
+                    "<div>Password: ||PassTwo#22||</div>",
+                    "<div>Account manager: Raj</div>",
+                ].join("")
+            );
+            await page.click("#btn-note-info");
+            await page.waitForSelector("#btn-convert-login");
+            await page.click("#btn-convert-login");
+            await page.waitForSelector("#login-convert-modal[open]");
+            await page.click("#btn-lc-apply");
+            await page.waitForFunction(() => !document.getElementById("login-convert-modal"));
+            await waitStatus(page);
+
+            await ensureEditMode(page);
+            await page.click("#btn-rotate-password");
+            await page.waitForSelector("#rotate-password-modal[open]");
+
+            const multiRotateUi = await page.evaluate(() => {
+                const sel = document.getElementById("rotate-pw-target");
+                const opts = sel
+                    ? Array.from(sel.options).map((o) => ({ value: o.value, text: o.textContent.trim() }))
+                    : [];
+                return {
+                    visible: Boolean(sel && !sel.hidden && sel.offsetParent !== null),
+                    opts,
+                    preview: document.getElementById("rotate-pw-preview")?.textContent?.trim() || "",
+                };
+            });
+
+            await page.selectOption("#rotate-pw-target", "1");
+            await page.click("#btn-rotate-pw-apply");
+            await page.waitForFunction(() => !document.getElementById("rotate-password-modal"));
+            await page.click("#tb-save");
+            await waitStatus(page);
+
+            const dualRotatedHtml = decryptNormalNote("Dual Portal Bank");
+            const dualExtracted = LP.extractAllLoginsFromHtml(dualRotatedHtml, "Dual Portal Bank");
+            ok(
+                multiRotateUi.visible &&
+                    multiRotateUi.opts.length === 2 &&
+                    multiRotateUi.opts[0].value === "0" &&
+                    multiRotateUi.opts[0].text.includes("Login 1") &&
+                    multiRotateUi.opts[0].text.includes("Personal") &&
+                    multiRotateUi.opts[0].text.includes("alice") &&
+                    multiRotateUi.opts[1].value === "1" &&
+                    multiRotateUi.opts[1].text.includes("Login 2") &&
+                    multiRotateUi.opts[1].text.includes("Corporate") &&
+                    multiRotateUi.opts[1].text.includes("corp_alice") &&
+                    dualExtracted.logins.length === 2 &&
+                    dualExtracted.logins[0].password === "PassOne#11" &&
+                    dualExtracted.logins[1].password === multiRotateUi.preview &&
+                    dualRotatedHtml.includes('<span class="secret-mask">PassTwo#22</span>') &&
+                    dualRotatedHtml.includes("Account manager: Raj"),
+                "8f. Multi-login converted note shows #rotate-pw-target with 2 labeled options, rotates ONLY Login 2 while keeping Login 1 completely untouched"
+            );
+
+            await collectPageCspEvents(page);
+            await ctx.close();
+        }
+
+        // ====================================================================
+        // 9. Global Integrity Audit (Errors, CSP, External Net, Locked Files, Branding)
+        // ====================================================================
+        console.log("\n=== 9. Global Integrity Audit ===");
         ok(
             allPageErrors.length === 0,
             "0 uncaught pageerrors across all Wave 8 browser flows" +
@@ -2444,6 +3176,9 @@ document.getElementById("btn-next-step").addEventListener("click", () => {
         const wave8Files = [
             "www/js/lib/loginParser.js",
             "www/js/lib/extensionBridge.js",
+            "www/js/pages/main.js",
+            "www/js/pages/settings.js",
+            "www/css/styles.css",
             "chrome-extension/content/inline-suggest.js",
             "chrome-extension/content/vault-bridge.js",
             "chrome-extension/lib/companion-ui.js",
@@ -2455,7 +3190,7 @@ document.getElementById("btn-next-step").addEventListener("click", () => {
         const bareHits = wave8Files.filter((rel) => bareNameRe.test(fs.readFileSync(path.join(ROOT, rel), "utf8")));
         ok(
             bareHits.length === 0,
-            "0 bare product-name typos across Wave 8 libraries, extension, and test suites" +
+            "0 bare product-name typos across Wave 8 libraries, UI pages, styles, extension, and test suites" +
                 (bareHits.length ? ": " + bareHits.join(", ") : "")
         );
 

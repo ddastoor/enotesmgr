@@ -420,7 +420,7 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             const largeJpgBuf = Buffer.concat([realJpg, padBuf]);
             const largeJpgDataUrl = `data:image/jpeg;base64,${largeJpgBuf.toString("base64")}`;
 
-            const largeNotes = [];
+            const bigNotes = [];
             let totalDriveCipherBytes = 0;
             for (let i = 1; i <= 5; i++) {
                 const isRichPhoto = i <= 3;
@@ -435,7 +435,7 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
                     ? { FileType: "richtext", CreationMethod: "new" }
                     : { FileType: "image", CreationMethod: "upload" };
                 const driveRec = addDriveEntry(entriesFolder.id, { id, name, content: cipher, appProperties });
-                largeNotes.push({
+                bigNotes.push({
                     id,
                     name,
                     localKey: `v2-large-local-${i}`,
@@ -456,7 +456,7 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
                 syncedAt: Date.now() - 60_000,
                 totpEnabled: false,
                 entries: [
-                    ...largeNotes.slice(0, 4).map((n) => ({
+                    ...bigNotes.slice(0, 4).map((n) => ({
                         id: n.id,
                         name: n.name,
                         appProperties: n.driveRec.appProperties,
@@ -468,15 +468,15 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
                         localKey: n.localKey,
                     })),
                     {
-                        id: largeNotes[4].id,
-                        name: largeNotes[4].name,
-                        appProperties: largeNotes[4].driveRec.appProperties,
+                        id: bigNotes[4].id,
+                        name: bigNotes[4].name,
+                        appProperties: bigNotes[4].driveRec.appProperties,
                         modifiedTime: "2025-01-01T00:00:00.000Z",
                         size: oldNote5Cipher.length,
                         md5Checksum: "outdated-md5-forces-redownload",
                         cached: true,
                         skipReason: null,
-                        localKey: largeNotes[4].localKey,
+                        localKey: bigNotes[4].localKey,
                     },
                     {
                         id: "deleted-on-drive-v2",
@@ -494,8 +494,8 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             const v2ManifestCipher = C.encryptVerified(JSON.stringify(v2ManifestObj), fp);
 
             const v2SeedEntries = [
-                ...largeNotes.slice(0, 4).map((n) => ({ localKey: n.localKey, cipher: n.cipher })),
-                { localKey: largeNotes[4].localKey, cipher: oldNote5Cipher },
+                ...bigNotes.slice(0, 4).map((n) => ({ localKey: n.localKey, cipher: n.cipher })),
+                { localKey: bigNotes[4].localKey, cipher: oldNote5Cipher },
                 { localKey: "v2-stale-local-gc", cipher: staleV2Cipher },
             ];
             const totalSeedMb = v2SeedEntries.reduce((s, e) => s + e.cipher.length, 0) / (1024 * 1024);
@@ -536,7 +536,7 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
                     dbInfoAfterSync.stores.includes("edit_drafts") &&
                     dbInfoAfterSync.entryKeys.length === 5 &&
                     !dbInfoAfterSync.entryKeys.includes("v2-stale-local-gc") &&
-                    !dbInfoAfterSync.entryKeys.includes(largeNotes[4].localKey) &&
+                    !dbInfoAfterSync.entryKeys.includes(bigNotes[4].localKey) &&
                     getAllAfterSync === 0,
                 `v2 -> v5 upgrade & ~${totalDriveMb.toFixed(1)} MB sync succeeded cleanly (v=${dbInfoAfterSync.version}, 9 stores, 5 entries, stale v2 GC'd, 0 incomplete alerts, 0 getAll calls)`
             );
@@ -1453,6 +1453,178 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             await ctx3f.close();
             drive.offline = false;
             drive.gisOffline = false;
+
+            // 3g. Real-Chromium Parallel Sync, 429 Retry-After Recovery, Hung-Socket Timeout & Parallel Partial Failures:
+            //     - 12 notes with 90ms mock Drive latency -> peakConcurrent >= 3 && <= 6, zero vault_entries.getAll()
+            //     - Transient HTTP 429 with Retry-After: 1 header on note #4 -> recovers cleanly
+            //     - Live hung-socket AbortController timeout via downloadText(id, { headerTimeoutMs: 120 }) -> aborts & recovers
+            //     - Out-of-order parallel partial failures (item #9 fails fast, item #3 fails slower) -> modal reports item 3/12!
+            const ctx3g = await createRoutedContext({
+                viewport: { width: 390, height: 844 },
+                hasTouch: true,
+                isMobile: true,
+            });
+            await ctx3g.addInitScript(() => {
+                const origGetAll = IDBObjectStore.prototype.getAll;
+                window.__parallelSyncEntriesGetAll = 0;
+                IDBObjectStore.prototype.getAll = function (...args) {
+                    if (this && this.name === "vault_entries") {
+                        window.__parallelSyncEntriesGetAll++;
+                        throw new Error("getAll() is forbidden on vault_entries during parallel sync");
+                    }
+                    return origGetAll.apply(this, args);
+                };
+            });
+            const page3g = await ctx3g.newPage();
+            attachTrackers(page3g, "s3g-parallel-sync");
+            await page3g.goto(BASE);
+
+            const { fp: fp3g, entriesFolder: entries3g } = await setupFreshAccount(page3g, "parallel@enotesmgr.test");
+            const parNotes = [];
+            for (let i = 1; i <= 12; i++) {
+                const num = String(i).padStart(2, "0");
+                parNotes.push(
+                    addDriveEntry(entries3g.id, {
+                        id: `par-note-${num}`,
+                        name: `Parallel-Note-${num}`,
+                        content: C.encryptVerified(`<div>Parallel Stress Content #${num}</div>`, fp3g),
+                    })
+                );
+            }
+            await logout(page3g);
+
+            let curConcurrent3g = 0;
+            let peakConcurrent3g = 0;
+            let hits429RetryAfter = 0;
+            let hangSocketHits = 0;
+            const pendingTimers3g = [];
+            let partialMode3g = false;
+
+            const parallelRoute3g = async (route) => {
+                const url = route.request().url();
+                if (url.includes("/files/hang-socket-3g?alt=media")) {
+                    hangSocketHits++;
+                    if (hangSocketHits === 1) {
+                        // Hold socket open far past 120ms headerTimeoutMs so real Chromium AbortController cancels it.
+                        await new Promise((resolve) => {
+                            const t = setTimeout(resolve, 2500);
+                            pendingTimers3g.push(t);
+                        });
+                        return route.abort("timedout").catch(() => {});
+                    }
+                    return route.fulfill({ status: 200, contentType: "text/plain", body: "HUNG_SOCKET_RECOVERED_3G" });
+                }
+
+                const m = /\/files\/(par-note-\d+)\?alt=media/.exec(url);
+                if (m) {
+                    const fid = m[1];
+                    if (partialMode3g) {
+                        if (fid === "par-note-09") {
+                            return route.abort("failed");
+                        }
+                        if (fid === "par-note-03") {
+                            await new Promise((r) => setTimeout(r, 80));
+                            return route.abort("failed");
+                        }
+                    }
+                    if (!partialMode3g && fid === "par-note-04" && hits429RetryAfter === 0) {
+                        hits429RetryAfter++;
+                        return route.fulfill({
+                            status: 429,
+                            headers: { "Retry-After": "1" },
+                            contentType: "application/json",
+                            body: JSON.stringify({ error: { code: 429, message: "Rate Limit Exceeded" } }),
+                        });
+                    }
+                    curConcurrent3g++;
+                    if (curConcurrent3g > peakConcurrent3g) peakConcurrent3g = curConcurrent3g;
+                    try {
+                        await new Promise((r) => setTimeout(r, 90));
+                    } finally {
+                        curConcurrent3g--;
+                    }
+                }
+                return route.fallback();
+            };
+            await ctx3g.route("https://www.googleapis.com/**", parallelRoute3g);
+
+            try {
+                await login(page3g);
+                await page3g.check("#mp-trust-device");
+                const parSyncStart = Date.now();
+                await unlockInput(page3g, MASTER_PW);
+                await onMain(page3g);
+                await waitStatusGone(page3g, 30000);
+                const parSyncElapsed = Date.now() - parSyncStart;
+
+                const sawIncomplete3g = (await modal(page3g, "Offline sync incomplete").count()) > 0;
+                const sawPartial3g = (await modal(page3g, "Offline sync partially complete").count()) > 0;
+                const getAllCount3g = await page3g.evaluate(() => window.__parallelSyncEntriesGetAll || 0);
+                const dbAfter3g = await dumpVaultIdbMeta(page3g);
+
+                ok(
+                    peakConcurrent3g >= 3 &&
+                        peakConcurrent3g <= 6 &&
+                        hits429RetryAfter === 1 &&
+                        !sawIncomplete3g &&
+                        !sawPartial3g &&
+                        dbAfter3g.entryKeys.length === 12 &&
+                        getAllCount3g === 0,
+                    `real-Chromium 12-note parallel sync hit peakConcurrent=${peakConcurrent3g} (3..6), recovered HTTP 429 Retry-After: 1, cached 12/12 in ${parSyncElapsed}ms with 0 vault_entries.getAll()`
+                );
+
+                // Verify live Chromium AbortController cancels a genuinely hung socket & recovers on retry #2
+                const hangRecovery = await page3g.evaluate(async () => {
+                    const d = await import("./js/drive.js");
+                    const t0 = Date.now();
+                    const text = await d.downloadText("hang-socket-3g", {
+                        headerTimeoutMs: 120,
+                        bodyTimeoutMs: 500,
+                    });
+                    return { text, elapsedMs: Date.now() - t0 };
+                });
+                ok(
+                    hangRecovery.text === "HUNG_SOCKET_RECOVERED_3G" &&
+                        hangSocketHits === 2 &&
+                        hangRecovery.elapsedMs < 2200,
+                    `real-Chromium hung-socket AbortController aborted after 120ms and recovered on attempt #2 (${hangRecovery.elapsedMs}ms)`
+                );
+
+                // Trigger out-of-order parallel partial failure on fresh Sync Now after forgetting device:
+                // item #9 fails immediately while item #3 fails 80ms later -> modal MUST deterministically report item 3/12!
+                await page3g.click("#btn-settings");
+                await page3g.waitForFunction(() => {
+                    const b = document.getElementById("btn-forget-device");
+                    return b && !b.hidden && !b.disabled;
+                }, null, { timeout: 15000 });
+                await page3g.click("#btn-forget-device");
+                await clickModal(page3g, "Forget this device", "OK");
+                await waitStatusGone(page3g);
+
+                partialMode3g = true;
+                await page3g.click("#btn-trust-sync");
+                const parPartialModal = modal(page3g, "Offline sync partially complete");
+                await parPartialModal.waitFor({ timeout: 25000 });
+                const parPartialText = await parPartialModal.textContent();
+                await clickModal(page3g, "Offline sync partially complete", "OK");
+                await waitStatusGone(page3g);
+                const dbAfterParPartial = await dumpVaultIdbMeta(page3g);
+                const getAllAfterParPartial = await page3g.evaluate(() => window.__parallelSyncEntriesGetAll || 0);
+
+                ok(
+                    dbAfterParPartial.entryKeys.length === 10 &&
+                        parPartialText.includes("10/12") &&
+                        parPartialText.includes("2 notes") &&
+                        parPartialText.includes("item 3/12") &&
+                        getAllAfterParPartial === 0,
+                    `real-Chromium parallel partial failure committed 10/12 notes and deterministically reported item 3/12 ("${parPartialText.trim()}") with 0 getAll()`
+                );
+            } finally {
+                for (const t of pendingTimers3g) clearTimeout(t);
+                await ctx3g.close();
+                drive.offline = false;
+                drive.gisOffline = false;
+            }
         }
 
         // =====================================================================

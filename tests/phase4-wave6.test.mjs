@@ -49,6 +49,8 @@ const C = await imp("www/js/crypto/crypto.js");
 await C.cryptoReady;
 const V = await imp("www/js/lib/localVault.js");
 const NT = await imp("www/js/lib/noteTools.js");
+const D = await imp("www/js/drive.js");
+const S = await imp("www/js/state.js");
 
 // ============================================================================
 // In-memory IndexedDB mock with versioned upgrades, indexes, and strict
@@ -60,10 +62,12 @@ function createMockIndexedDB({
     suppressUpgrade = false,
     forbidEntriesGetAll = true,
     disableIndexes = false,
+    onVaultEntryPut = null,
 } = {}) {
     let currentVersion = initialVersion;
     let entriesGetAllCalls = 0;
     let entriesCursorCalls = 0;
+    let entriesWriteTxCalls = 0;
     let openCalls = 0;
     const stores = new Map();
 
@@ -98,8 +102,12 @@ function createMockIndexedDB({
                         },
                     };
                 },
-                transaction(_names) {
-                    const tx = {};
+                transaction(names, mode = "readonly") {
+                    const nameList = Array.isArray(names) ? names : [names];
+                    if (mode === "readwrite" && nameList.includes("vault_entries")) {
+                        entriesWriteTxCalls++;
+                    }
+                    const tx = { aborted: false };
                     const storeObj = (name) => {
                         const s = stores.get(name);
                         if (!s) throw new Error(`Missing object store: ${name}`);
@@ -159,6 +167,9 @@ function createMockIndexedDB({
                                 return r;
                             },
                             put(v, k) {
+                                if (name === "vault_entries" && typeof onVaultEntryPut === "function") {
+                                    onVaultEntryPut(v, k);
+                                }
                                 const key = s.keyPath ? v[s.keyPath] : k;
                                 s.data.set(key, structuredClone(v));
                                 const r = {};
@@ -206,10 +217,17 @@ function createMockIndexedDB({
                         return obj;
                     };
                     queueMicrotask(() => {
-                        if (tx.oncomplete) tx.oncomplete();
+                        if (tx.aborted) {
+                            if (tx.onabort) tx.onabort();
+                        } else if (tx.oncomplete) {
+                            tx.oncomplete();
+                        }
                     });
                     return {
                         objectStore: storeObj,
+                        abort() {
+                            tx.aborted = true;
+                        },
                         set oncomplete(fn) {
                             tx.oncomplete = fn;
                         },
@@ -242,10 +260,12 @@ function createMockIndexedDB({
         getVersion: () => currentVersion,
         getEntriesGetAllCalls: () => entriesGetAllCalls,
         getEntriesCursorCalls: () => entriesCursorCalls,
+        getEntriesWriteTxCalls: () => entriesWriteTxCalls,
         getOpenCalls: () => openCalls,
         resetCounters: () => {
             entriesGetAllCalls = 0;
             entriesCursorCalls = 0;
+            entriesWriteTxCalls = 0;
             openCalls = 0;
         },
     };
@@ -2637,6 +2657,610 @@ console.log("13. noteTools.js: buildLoginRelaySequence");
             Array.isArray(res.steps) && res.steps.length === 0 && res.getNextAfter(0) === null,
             `buildLoginRelaySequence handles invalid/empty input ${JSON.stringify(badInput)} gracefully`
         );
+    }
+}
+
+// ============================================================================
+// 14. Parallel Sync Pool, RAM Cap, Adaptive 429, Batched IDB & Drive Timeouts
+// ============================================================================
+console.log("14. Parallel sync pool, size-aware RAM cap, adaptive 429, batched IDB, rollback & drive.js timeouts");
+{
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const syncOrigIndexedDB = globalThis.indexedDB;
+    try {
+        // 14a. Parallel speedup, bounded concurrency (<= 6), exact dispatch/manifest order, monotonic onProgress
+        {
+            const mock = createMockIndexedDB({ forbidEntriesGetAll: true });
+            globalThis.indexedDB = mock.idb;
+
+            const noteCount = 18;
+            const ciphers = new Map();
+            const entries = [];
+            for (let i = 1; i <= noteCount; i++) {
+                const id = `n${i}`;
+                const c = C.encryptVerified(`<p>Parallel note ${i}</p>`, FILE_PWD_A);
+                ciphers.set(id, c);
+                entries.push({
+                    id,
+                    name: `Note ${i}`,
+                    modifiedTime: `2026-12-28T00:${String(i).padStart(2, "0")}:00Z`,
+                    size: c.length,
+                    md5Checksum: `md5-${id}`,
+                });
+            }
+
+            let active = 0;
+            let peakConcurrency = 0;
+            const dispatchedIds = [];
+            const progressDone = [];
+            let downloadStartMs = 0;
+            let downloadEndMs = 0;
+
+            const res = await V.syncVaultFromDrive({
+                accountKey: "primary",
+                filePassword: FILE_PWD_A,
+                configCipher: "cfg-par-1",
+                settingsCipher: C.encryptVerified(JSON.stringify({ offline_cache_ttl_days: 30 }), FILE_PWD_A),
+                settingsJson: { offline_cache_ttl_days: 30 },
+                accountEmail: "par@enotesmgr.test",
+                entriesList: entries,
+                downloadFn: async (id) => {
+                    if (downloadStartMs === 0) downloadStartMs = Date.now();
+                    dispatchedIds.push(id);
+                    active++;
+                    if (active > peakConcurrency) peakConcurrency = active;
+                    await sleep(40);
+                    active--;
+                    downloadEndMs = Date.now();
+                    return ciphers.get(id);
+                },
+                onProgress: ({ done, total }) => {
+                    if (total === noteCount) progressDone.push(done);
+                },
+            });
+            const downloadElapsedMs = downloadEndMs - downloadStartMs;
+            const expectedIds = Array.from({ length: noteCount }, (_, i) => `n${i + 1}`);
+            const expectedDone = Array.from({ length: noteCount }, (_, i) => i + 1);
+
+            ok(
+                peakConcurrency >= 4 && peakConcurrency <= V.SYNC_MAX_CONCURRENCY,
+                `18-note parallel sync ran bounded concurrency (peak=${peakConcurrency}, cap=${V.SYNC_MAX_CONCURRENCY})`
+            );
+            ok(
+                downloadElapsedMs < 350,
+                `18 notes @ 40ms latency downloaded in ${downloadElapsedMs}ms (~${(720 / Math.max(1, downloadElapsedMs)).toFixed(1)}x faster than 720ms serial floor)`
+            );
+            ok(
+                deepEq(dispatchedIds, expectedIds),
+                "parallel sync dispatches downloads in strict original index order (n1..n18)"
+            );
+            ok(
+                deepEq(res.manifest.entries.map((e) => e.id), expectedIds),
+                "parallel sync preserves exact original manifest entry order (n1..n18)"
+            );
+            ok(
+                deepEq(progressDone, expectedDone),
+                "onProgress fires strictly monotonically 1..18"
+            );
+            ok(
+                res.syncedCount === noteCount &&
+                    res.downloadedCount === noteCount &&
+                    res.partialFailures === 0 &&
+                    mock.getOpenCalls() === 1 &&
+                    mock.getEntriesGetAllCalls() === 0 &&
+                    mock.getEntriesCursorCalls() >= 1 &&
+                    mock.getEntriesWriteTxCalls() <= 6,
+                `18-note sync reused 1 IDB connection (opens=${mock.getOpenCalls()}), batched vault_entries writes (txs=${mock.getEntriesWriteTxCalls()}), 0 getAll()`
+            );
+        }
+
+        // 14b. Size-aware RAM budget, medium cap (<= 2), large (> 4 MiB) exclusivity & zero deadlock on 18 MiB > 14 MiB cap
+        {
+            const mock = createMockIndexedDB({ forbidEntriesGetAll: true });
+            globalThis.indexedDB = mock.idb;
+
+            const KB = 1024;
+            const MB = 1024 * 1024;
+            const mixedSpecs = [
+                { id: "s1", size: 100 * KB },
+                { id: "s2", size: 100 * KB },
+                { id: "s3", size: 100 * KB },
+                { id: "m1", size: 2 * MB },
+                { id: "m2", size: 2 * MB },
+                { id: "m3", size: 2 * MB },
+                { id: "l1", size: 6 * MB },
+                { id: "h1", size: 18 * MB }, // > SYNC_MAX_INFLIGHT_BYTES (14 MiB) — must NEVER deadlock!
+                { id: "s4", size: 100 * KB },
+                { id: "s5", size: 100 * KB },
+                { id: "s6", size: 100 * KB },
+            ];
+            const sizeById = new Map(mixedSpecs.map((s) => [s.id, s.size]));
+            const tinyCipher = C.encryptVerified("<p>Size-tier test blob</p>", FILE_PWD_A);
+
+            let activeTotal = 0;
+            let activeMed = 0;
+            let activeLarge = 0;
+            let peakMed = 0;
+            let peakLarge = 0;
+            let largeRanExclusively = true;
+            let activeDeclaredBytes = 0;
+            let peakMultiItemBytes = 0;
+
+            const res = await V.syncVaultFromDrive({
+                accountKey: "primary",
+                filePassword: FILE_PWD_A,
+                configCipher: "cfg-sizes",
+                settingsCipher: C.encryptVerified(JSON.stringify({ offline_max_file_mb: 25 }), FILE_PWD_A),
+                settingsJson: { offline_max_file_mb: 25 },
+                accountEmail: "sizes@enotesmgr.test",
+                entriesList: mixedSpecs.map((s) => ({
+                    id: s.id,
+                    name: s.id,
+                    size: s.size,
+                    modifiedTime: "2026-12-28T01:00:00Z",
+                    md5Checksum: `md5-${s.id}`,
+                })),
+                downloadFn: async (id) => {
+                    const sz = sizeById.get(id);
+                    const isLarge = sz > V.SYNC_LARGE_BYTES;
+                    const isMed = !isLarge && sz > V.SYNC_MEDIUM_BYTES;
+                    activeTotal++;
+                    activeDeclaredBytes += sz;
+                    if (isLarge) {
+                        activeLarge++;
+                        if (activeLarge > peakLarge) peakLarge = activeLarge;
+                        if (activeTotal !== 1) largeRanExclusively = false;
+                    } else if (isMed) {
+                        activeMed++;
+                        if (activeMed > peakMed) peakMed = activeMed;
+                    }
+                    if (activeTotal > 1 && activeDeclaredBytes > peakMultiItemBytes) {
+                        peakMultiItemBytes = activeDeclaredBytes;
+                    }
+                    await sleep(25);
+                    if (isLarge && activeTotal !== 1) largeRanExclusively = false;
+                    activeTotal--;
+                    activeDeclaredBytes -= sz;
+                    if (isLarge) activeLarge--;
+                    else if (isMed) activeMed--;
+                    return tinyCipher;
+                },
+            });
+
+            ok(
+                res.syncedCount === mixedSpecs.length &&
+                    res.downloadedCount === mixedSpecs.length &&
+                    res.partialFailures === 0,
+                "mixed small/medium/6MB/18MB sync completed cleanly without deadlocking on 18MB > 14MB budget"
+            );
+            ok(
+                peakLarge === 1 && largeRanExclusively === true,
+                `large (> 4 MiB) downloads ran strictly exclusively 1 at a time (peakLarge=${peakLarge}, exclusive=${largeRanExclusively})`
+            );
+            ok(
+                peakMed <= V.SYNC_MEDIUM_CONCURRENCY && peakMultiItemBytes <= V.SYNC_MAX_INFLIGHT_BYTES,
+                `medium concurrency <= ${V.SYNC_MEDIUM_CONCURRENCY} (peakMed=${peakMed}) and multi-item in-flight bytes <= 14 MiB (peak=${Math.round(peakMultiItemBytes / 1024)} KB)`
+            );
+        }
+
+        // 14c. Adaptive HTTP 429 + Retry-After concurrency step-down & recovery
+        {
+            const mock = createMockIndexedDB({ forbidEntriesGetAll: true });
+            globalThis.indexedDB = mock.idb;
+
+            const totalNotes = 18;
+            const cipher = C.encryptVerified("<p>Rate-limit test</p>", FILE_PWD_A);
+            let threw429At = 0;
+            let firstPost429DispatchAt = 0;
+            let active = 0;
+            let post429DispatchIdx = 0;
+            let peakDuringThrottle = 0;
+            let peakAfterRecovery = 0;
+
+            const res = await V.syncVaultFromDrive({
+                accountKey: "primary",
+                filePassword: FILE_PWD_A,
+                configCipher: "cfg-429",
+                settingsCipher: C.encryptVerified(JSON.stringify({ offline_cache_ttl_days: 30 }), FILE_PWD_A),
+                settingsJson: { offline_cache_ttl_days: 30 },
+                accountEmail: "rl@enotesmgr.test",
+                entriesList: Array.from({ length: totalNotes }, (_, i) => ({
+                    id: `rl-${i + 1}`,
+                    name: `RL ${i + 1}`,
+                    size: 1024,
+                    modifiedTime: "2026-12-28T02:00:00Z",
+                    md5Checksum: `md5-rl-${i + 1}`,
+                })),
+                downloadFn: async (id) => {
+                    active++;
+                    if (threw429At > 0) {
+                        if (firstPost429DispatchAt === 0) firstPost429DispatchAt = Date.now();
+                        post429DispatchIdx++;
+                        if (post429DispatchIdx <= 5) {
+                            if (active > peakDuringThrottle) peakDuringThrottle = active;
+                        } else if (post429DispatchIdx >= 9) {
+                            if (active > peakAfterRecovery) peakAfterRecovery = active;
+                        }
+                    }
+                    await sleep(30);
+                    if (id === "rl-4" && threw429At === 0) {
+                        active--;
+                        threw429At = Date.now();
+                        const err = new Error("Drive API error 429: rate limit");
+                        err.status = 429;
+                        err.retryAfterMs = 120;
+                        throw err;
+                    }
+                    active--;
+                    return cipher;
+                },
+            });
+
+            const cooldownObservedMs = firstPost429DispatchAt - threw429At;
+            ok(
+                res.syncedCount === totalNotes &&
+                    res.downloadedCount === totalNotes &&
+                    res.partialFailures === 0,
+                "adaptive 429 pool recovered and cached all 18/18 notes"
+            );
+            ok(
+                cooldownObservedMs >= 90 && peakDuringThrottle <= 3 && peakAfterRecovery >= 4,
+                `HTTP 429 stepped concurrency down (throttlePeak=${peakDuringThrottle} <= 3, cooldown=${cooldownObservedMs}ms) and ramped back up (recoveryPeak=${peakAfterRecovery} >= 4)`
+            );
+        }
+
+        // 14d. Batched IDB transactions (15 small notes -> <= 5 vault_entries readwrite txs + openCursor >= 2)
+        {
+            const mock = createMockIndexedDB({ forbidEntriesGetAll: true });
+            globalThis.indexedDB = mock.idb;
+            const cipher = C.encryptVerified("<p>Batched note</p>", FILE_PWD_A);
+
+            await V.syncVaultFromDrive({
+                accountKey: "primary",
+                filePassword: FILE_PWD_A,
+                configCipher: "cfg-batch",
+                settingsCipher: C.encryptVerified(JSON.stringify({ offline_cache_ttl_days: 30 }), FILE_PWD_A),
+                settingsJson: { offline_cache_ttl_days: 30 },
+                accountEmail: "batch@enotesmgr.test",
+                entriesList: Array.from({ length: 15 }, (_, i) => ({
+                    id: `b-${i + 1}`,
+                    name: `Batch ${i + 1}`,
+                    size: 512,
+                    modifiedTime: "2026-12-28T03:00:00Z",
+                    md5Checksum: `md5-b-${i + 1}`,
+                })),
+                downloadFn: async () => {
+                    await sleep(5);
+                    return cipher;
+                },
+            });
+            const stats = await V.getCachedVaultStats("primary");
+            ok(
+                stats.cachedEntryCount === 15 &&
+                    mock.getEntriesWriteTxCalls() <= 5 &&
+                    mock.getEntriesGetAllCalls() === 0 &&
+                    mock.getEntriesCursorCalls() >= 2,
+                `15 small notes used only ${mock.getEntriesWriteTxCalls()} vault_entries readwrite txs (<= 5), 0 getAll(), ${mock.getEntriesCursorCalls()} openCursor() calls`
+            );
+        }
+
+        // 14e. Mid-pool fatal QuotaExceededError with other workers active -> 0 late orphans after rollback!
+        {
+            let failPut = false;
+            let putCalls = 0;
+            const mock = createMockIndexedDB({
+                forbidEntriesGetAll: true,
+                onVaultEntryPut: () => {
+                    if (!failPut) return;
+                    putCalls++;
+                    if (putCalls === 3) {
+                        const err = new Error("Storage quota exceeded");
+                        err.name = "QuotaExceededError";
+                        throw err;
+                    }
+                },
+            });
+            globalThis.indexedDB = mock.idb;
+            const baseCipher = C.encryptVerified("<p>Base survivor</p>", FILE_PWD_A);
+
+            await V.syncVaultFromDrive({
+                accountKey: "primary",
+                filePassword: FILE_PWD_A,
+                configCipher: "cfg-quota",
+                settingsCipher: C.encryptVerified(JSON.stringify({ offline_cache_ttl_days: 30 }), FILE_PWD_A),
+                settingsJson: { offline_cache_ttl_days: 30 },
+                accountEmail: "quota@enotesmgr.test",
+                entriesList: [
+                    { id: "base-1", name: "Base 1", size: 128, modifiedTime: "2026-12-28T04:00:00Z", md5Checksum: "md5-base1" },
+                ],
+                downloadFn: async () => baseCipher,
+            });
+            const keysBefore = Array.from(mock.stores.get("vault_entries").data.keys());
+
+            failPut = true;
+            let quotaErr = null;
+            try {
+                await V.syncVaultFromDrive({
+                    accountKey: "primary",
+                    filePassword: FILE_PWD_A,
+                    configCipher: "cfg-quota",
+                    settingsCipher: C.encryptVerified(JSON.stringify({ offline_cache_ttl_days: 30 }), FILE_PWD_A),
+                    settingsJson: { offline_cache_ttl_days: 30 },
+                    accountEmail: "quota@enotesmgr.test",
+                    batchSize: 5,
+                    entriesList: [
+                        { id: "base-1", name: "Base 1", size: 128, modifiedTime: "2026-12-28T04:00:00Z", md5Checksum: "md5-base1" },
+                        ...Array.from({ length: 10 }, (_, i) => ({
+                            id: `q-${i + 1}`,
+                            name: `Quota ${i + 1}`,
+                            size: 512,
+                            modifiedTime: "2026-12-28T04:05:00Z",
+                            md5Checksum: `md5-q-${i + 1}`,
+                        })),
+                    ],
+                    downloadFn: async (id) => {
+                        const num = Number(id.split("-")[1]) || 1;
+                        await sleep(num * 10);
+                        return C.encryptVerified(`<p>Payload ${id}</p>`, FILE_PWD_A);
+                    },
+                });
+            } catch (err) {
+                quotaErr = err;
+            }
+            // Wait beyond all staggered worker delays to confirm ZERO late writes occur after rollback!
+            await sleep(120);
+            const keysAfter = Array.from(mock.stores.get("vault_entries").data.keys());
+            const manifestAfter = await V.readDecryptedManifest(FILE_PWD_A, "primary");
+
+            ok(
+                Boolean(quotaErr) &&
+                    quotaErr.name === "QuotaExceededError" &&
+                    quotaErr.syncStep === "storeEntry" &&
+                    putCalls === 3 &&
+                    deepEq(keysAfter, keysBefore) &&
+                    manifestAfter &&
+                    manifestAfter.entries.length === 1 &&
+                    manifestAfter.entries[0].id === "base-1",
+                `mid-pool QuotaExceededError stopped at put #${putCalls}, drained active workers, rolled back to 0 orphans, and preserved prior manifest`
+            );
+        }
+
+        // 14f. Out-of-order parallel partial failures deterministically report lowest index (item #2 before #5)
+        {
+            const mock = createMockIndexedDB({ forbidEntriesGetAll: true });
+            globalThis.indexedDB = mock.idb;
+            const okCipher = C.encryptVerified("<p>OK</p>", FILE_PWD_A);
+
+            const res = await V.syncVaultFromDrive({
+                accountKey: "primary",
+                filePassword: FILE_PWD_A,
+                configCipher: "cfg-ooo",
+                settingsCipher: C.encryptVerified(JSON.stringify({ offline_cache_ttl_days: 30 }), FILE_PWD_A),
+                settingsJson: { offline_cache_ttl_days: 30 },
+                accountEmail: "ooo@enotesmgr.test",
+                entriesList: Array.from({ length: 6 }, (_, i) => ({
+                    id: `f${i + 1}`,
+                    name: `FailTest ${i + 1}`,
+                    size: 2048,
+                    modifiedTime: "2026-12-28T05:00:00Z",
+                    md5Checksum: `md5-f${i + 1}`,
+                })),
+                downloadFn: async (id) => {
+                    if (id === "f5") {
+                        await sleep(10); // fails FIRST chronologically!
+                        const err = new TypeError("Failed to fetch");
+                        err.syncPhase = "fetch";
+                        throw err;
+                    }
+                    if (id === "f2") {
+                        await sleep(75); // fails LATER chronologically, but lower index (#2)!
+                        const err = new TypeError("network error");
+                        err.syncPhase = "body";
+                        throw err;
+                    }
+                    await sleep(20);
+                    return okCipher;
+                },
+            });
+
+            ok(
+                res.syncedCount === 4 &&
+                    res.partialFailures === 2 &&
+                    deepEq(res.manifest.entries.map((e) => e.id), ["f1", "f2", "f3", "f4", "f5", "f6"]) &&
+                    typeof res.lastFailureReason === "string" &&
+                    res.lastFailureReason.includes("item 2/6") &&
+                    res.lastFailureReason.includes("phase: body"),
+                `out-of-order parallel partial failures deterministically sorted by index (reported: "${res.lastFailureReason}")`
+            );
+        }
+
+        // 14g. drive.js AbortController TTFB & body-read timeouts, Retry-After preservation & caller abort
+        {
+            ok(
+                D.DRIVE_HEADER_TIMEOUT_MS === 20_000 &&
+                    D.DRIVE_BODY_TIMEOUT_MS === 45_000 &&
+                    D.computeDriveBodyTimeoutMs(null) === 45_000 &&
+                    D.computeDriveBodyTimeoutMs(10 * 1024 * 1024) === 95_000 &&
+                    D.computeDriveBodyTimeoutMs(50 * 1024 * 1024) === 120_000,
+                "drive.js timeout constants and size-scaled computeDriveBodyTimeoutMs match bounds (45s..120s)"
+            );
+            const nowMs = Date.now();
+            const httpDate2s = new Date(nowMs + 2500).toUTCString();
+            ok(
+                D.parseRetryAfterMs(new Headers({ "Retry-After": "1" })) === 1000 &&
+                    D.parseRetryAfterMs(new Headers({ "Retry-After": "0" })) === 250 &&
+                    D.parseRetryAfterMs(new Headers({ "Retry-After": "999" })) === 15_000 &&
+                    D.parseRetryAfterMs(new Headers({ "Retry-After": httpDate2s }), nowMs) >= 1500 &&
+                    D.parseRetryAfterMs(new Headers({ "Retry-After": httpDate2s }), nowMs) <= 3500 &&
+                    D.parseRetryAfterMs(new Headers()) === null,
+                "parseRetryAfterMs parses integer seconds & HTTP-date and clamps cleanly to 250ms..15000ms"
+            );
+
+            const origFetch = globalThis.fetch;
+            const prevToken = S.state.accessToken;
+            S.state.accessToken = "test-timeout-token";
+            D.resetDriveRateLimitGate();
+
+            try {
+                // (i) Hung fetch() recovers cleanly on attempt #2
+                let hdrAttempts = 0;
+                let hdrSignalAborted = false;
+                globalThis.fetch = (_url, opts) => {
+                    hdrAttempts++;
+                    if (hdrAttempts === 1) {
+                        return new Promise((_resolve, reject) => {
+                            opts.signal.addEventListener("abort", () => {
+                                hdrSignalAborted = true;
+                                const e = new Error("aborted");
+                                e.name = "AbortError";
+                                reject(e);
+                            });
+                        });
+                    }
+                    return Promise.resolve({ ok: true, status: 200, headers: new Headers(), text: async () => "HDR_RECOVERED" });
+                };
+                const hdrTxt = await D.downloadText("hang-hdr-ok", { headerTimeoutMs: 60, bodyTimeoutMs: 500 });
+                ok(
+                    hdrTxt === "HDR_RECOVERED" && hdrAttempts === 2 && hdrSignalAborted === true,
+                    "drive.js aborts hung fetch() after headerTimeoutMs and recovers cleanly on attempt #2"
+                );
+
+                // (ii) Hung fetch() on all 4 attempts throws AbortError (isTimeout: true, syncPhase: 'fetch')
+                let allHangAttempts = 0;
+                let allHangAborts = 0;
+                globalThis.fetch = (_url, opts) => {
+                    allHangAttempts++;
+                    return new Promise((_resolve, reject) => {
+                        opts.signal.addEventListener("abort", () => {
+                            allHangAborts++;
+                            const e = new Error("aborted");
+                            e.name = "AbortError";
+                            reject(e);
+                        });
+                    });
+                };
+                let allHangErr = null;
+                try {
+                    await D.downloadText("hang-hdr-fail", { headerTimeoutMs: 40, bodyTimeoutMs: 500 });
+                } catch (e) {
+                    allHangErr = e;
+                }
+                ok(
+                    allHangAttempts === 4 &&
+                        allHangAborts === 4 &&
+                        Boolean(allHangErr) &&
+                        allHangErr.name === "AbortError" &&
+                        allHangErr.isTimeout === true &&
+                        allHangErr.syncPhase === "fetch",
+                    `drive.js retries hung fetch() 3x (4 total attempts) and throws timeout AbortError (phase=${allHangErr?.syncPhase})`
+                );
+
+                // (iii) Hung res.text() body stream aborts controller and recovers on attempt #2
+                let bodyAttempts = 0;
+                let bodySignalAborted = false;
+                globalThis.fetch = (_url, opts) => {
+                    bodyAttempts++;
+                    if (bodyAttempts === 1) {
+                        opts.signal.addEventListener("abort", () => {
+                            bodySignalAborted = true;
+                        });
+                        return Promise.resolve({
+                            ok: true,
+                            status: 200,
+                            headers: new Headers(),
+                            body: { cancel: async () => {} },
+                            text: () => new Promise(() => {}), // hangs forever!
+                        });
+                    }
+                    return Promise.resolve({ ok: true, status: 200, headers: new Headers(), text: async () => "BODY_RECOVERED" });
+                };
+                const bodyTxt = await D.downloadText("hang-body-ok", { headerTimeoutMs: 500, bodyTimeoutMs: 60 });
+                ok(
+                    bodyTxt === "BODY_RECOVERED" && bodyAttempts === 2 && bodySignalAborted === true,
+                    "drive.js aborts frozen res.text() body promise after bodyTimeoutMs and recovers on attempt #2"
+                );
+
+                // (iv) Caller AbortSignal aborts cleanly without retrying
+                let callerAbortAttempts = 0;
+                const callerAc = new AbortController();
+                globalThis.fetch = (_url, opts) => {
+                    callerAbortAttempts++;
+                    return new Promise((_resolve, reject) => {
+                        opts.signal.addEventListener("abort", () => {
+                            const e = new Error("caller aborted");
+                            e.name = "AbortError";
+                            reject(e);
+                        });
+                    });
+                };
+                setTimeout(() => callerAc.abort(), 25);
+                let callerAbortErr = null;
+                try {
+                    await D.downloadText("caller-cancel", { headerTimeoutMs: 5000, signal: callerAc.signal });
+                } catch (e) {
+                    callerAbortErr = e;
+                }
+                ok(
+                    callerAbortAttempts === 1 && Boolean(callerAbortErr) && callerAbortErr.name === "AbortError",
+                    "caller-initiated AbortSignal cancels immediately without transient retries"
+                );
+
+                // (v) HTTP 429 Retry-After: 1 preserved on thrown error & honored on GET retry + onRateLimit callback
+                D.resetDriveRateLimitGate();
+                globalThis.fetch = async () => ({
+                    ok: false,
+                    status: 429,
+                    headers: new Headers({ "Retry-After": "1" }),
+                    text: async () => "Rate Limit Exceeded",
+                });
+                let post429Err = null;
+                try {
+                    await D.createFolder("RateLimitTest", "root");
+                } catch (e) {
+                    post429Err = e;
+                }
+                ok(
+                    Boolean(post429Err) && post429Err.status === 429 && post429Err.retryAfterMs === 1000,
+                    `HTTP 429 preserves parsed Retry-After: 1 as err.retryAfterMs=${post429Err?.retryAfterMs}`
+                );
+
+                D.resetDriveRateLimitGate();
+                let rlGetAttempts = 0;
+                const rateLimitEvents = [];
+                globalThis.fetch = async () => {
+                    rlGetAttempts++;
+                    if (rlGetAttempts === 1) {
+                        return {
+                            ok: false,
+                            status: 429,
+                            headers: new Headers({ "Retry-After": "1" }),
+                            text: async () => "Too Many Requests",
+                        };
+                    }
+                    return { ok: true, status: 200, headers: new Headers(), text: async () => "RL_GET_OK" };
+                };
+                const rlStart = Date.now();
+                const rlTxt = await D.downloadText("rl-retry-after", {
+                    onRateLimit: (ev) => rateLimitEvents.push(ev),
+                });
+                const rlElapsed = Date.now() - rlStart;
+                ok(
+                    rlTxt === "RL_GET_OK" &&
+                        rlGetAttempts === 2 &&
+                        rlElapsed >= 900 &&
+                        rateLimitEvents.length === 1 &&
+                        rateLimitEvents[0].status === 429 &&
+                        rateLimitEvents[0].retryAfterMs === 1000,
+                    `downloadText honors Retry-After: 1 (${rlElapsed}ms), invokes onRateLimit, and recovers on attempt #2`
+                );
+            } finally {
+                D.resetDriveRateLimitGate();
+                S.state.accessToken = prevToken;
+                globalThis.fetch = origFetch;
+            }
+        }
+    } finally {
+        globalThis.indexedDB = syncOrigIndexedDB;
     }
 }
 

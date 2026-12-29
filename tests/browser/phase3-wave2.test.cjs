@@ -297,10 +297,11 @@ function filesInFolder(folder) {
         await unlockInput(page, MASTER_PW);
         await onMain(page);
         await page.waitForFunction(() => true);
-        // Wait briefly for non-blocking autoPurgeExpiredTrash() to finish.
+        // Wait briefly for non-blocking autoPurgeExpiredTrash() to finish both Drive delete and settings.json prune.
         for (let i = 0; i < 40; i++) {
             const { trash } = getDriveFolders();
-            if (!filesInFolder(trash).some((f) => f.name === "ExpiredDraft")) break;
+            const s = readDriveSettings();
+            if (!filesInFolder(trash).some((f) => f.name === "ExpiredDraft") && !s.trashed_notes) break;
             await page.waitForTimeout(100);
         }
         {

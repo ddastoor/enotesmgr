@@ -159,23 +159,27 @@ export async function findFolders() {
     const manager =
         managers.length === 1 ? managers[0].id : (await pickManagerWithData(managers)).id;
 
-    const configFound = await findAllConfirmed(manager, SUBFOLDERS.config, true);
+    const [configFound, entriesFound, recoveryFound] = await Promise.all([
+        findAllConfirmed(manager, SUBFOLDERS.config, true),
+        findAllConfirmed(manager, SUBFOLDERS.entries, true),
+        findChildren(manager, SUBFOLDERS.recovery, true),
+    ]);
     if (!configFound || configFound.length === 0) return null;
-    const config =
-        configFound.length === 1 ? configFound[0].id : (await pickFullestFolder(configFound)).id;
-
-    const entriesFound = await findAllConfirmed(manager, SUBFOLDERS.entries, true);
     if (!entriesFound || entriesFound.length === 0) return null;
-    const entries =
-        entriesFound.length === 1 ? entriesFound[0].id : (await pickFullestFolder(entriesFound)).id;
 
-    const recoveryFound = await findChildren(manager, SUBFOLDERS.recovery, true);
-    let recovery = null;
-    if (recoveryFound && recoveryFound.length === 1) {
-        recovery = recoveryFound[0].id;
-    } else if (recoveryFound && recoveryFound.length > 1) {
-        recovery = (await pickFullestFolder(recoveryFound)).id;
-    }
+    const [config, entries, recovery] = await Promise.all([
+        configFound.length === 1
+            ? Promise.resolve(configFound[0].id)
+            : pickFullestFolder(configFound).then((f) => f.id),
+        entriesFound.length === 1
+            ? Promise.resolve(entriesFound[0].id)
+            : pickFullestFolder(entriesFound).then((f) => f.id),
+        recoveryFound && recoveryFound.length === 1
+            ? Promise.resolve(recoveryFound[0].id)
+            : recoveryFound && recoveryFound.length > 1
+                ? pickFullestFolder(recoveryFound).then((f) => f.id)
+                : Promise.resolve(null),
+    ]);
 
     return { manager, entries, config, recovery };
 }
@@ -380,19 +384,28 @@ export async function reconnectOfflineSession(options = {}) {
         try {
             meta = await getTrustedDeviceMeta(acctKey);
             await withStatus("Verifying vault...", async () => {
-                configFiles = await findChildren(state.folders.config, CONFIG_FILE_NAME);
-                const settingsFile = await findChild(state.folders.config, SETTINGS_FILE_NAME);
-                if (configFiles.length === 1) {
-                    driveConfigCipher = await downloadText(configFiles[0].id);
-                } else if (configFiles.length > 1) {
-                    const ciphers = await Promise.all(configFiles.map((f) => downloadText(f.id)));
-                    driveConfigCipher =
-                        (meta && meta.configCipher && ciphers.find((c) => c === meta.configCipher)) ||
-                        ciphers[0];
-                }
-                if (settingsFile) {
-                    driveSettingsCipher = await downloadText(settingsFile.id);
-                }
+                const [foundConfigs, settingsFile] = await Promise.all([
+                    findChildren(state.folders.config, CONFIG_FILE_NAME),
+                    findChild(state.folders.config, SETTINGS_FILE_NAME),
+                ]);
+                configFiles = foundConfigs;
+                const configDownloadP =
+                    configFiles.length === 1
+                        ? downloadText(configFiles[0].id)
+                        : configFiles.length > 1
+                            ? Promise.all(configFiles.map((f) => downloadText(f.id))).then(
+                                  (ciphers) =>
+                                      (meta && meta.configCipher && ciphers.find((c) => c === meta.configCipher)) ||
+                                      ciphers[0]
+                              )
+                            : Promise.resolve(null);
+                const settingsDownloadP = settingsFile
+                    ? downloadText(settingsFile.id)
+                    : Promise.resolve(null);
+                [driveConfigCipher, driveSettingsCipher] = await Promise.all([
+                    configDownloadP,
+                    settingsDownloadP,
+                ]);
             });
         } catch (err) {
             console.error(err);
@@ -602,7 +615,11 @@ export async function reconnectOfflineSession(options = {}) {
                     username: state.username,
                     fullName: state.fullName,
                     entriesList: remoteEntries,
-                    downloadFn: (id) => downloadText(id),
+                    downloadFn: (id, item) =>
+                        downloadText(id, {
+                            sizeBytes: item?.sizeBytes,
+                            onRateLimit: item?.onRateLimit,
+                        }),
                     onProgress: (progress) => {
                         if (typeof options.onProgress === "function") {
                             options.onProgress(progress);

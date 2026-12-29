@@ -268,16 +268,6 @@ const CORE_FORMAT_CODE = [
             "progressive cooldown persisted across full page.reload()"
         );
 
-        // Persist across logout (#mp-cancel) & re-login (#login-btn)
-        await page.click("#mp-cancel");
-        await page.waitForSelector("#login-btn");
-        await login(page);
-        await page.waitForSelector("#mp-cooldown-banner", { timeout: 5000 });
-        ok(
-            (await page.isVisible("#mp-cooldown-banner")) && (await page.isDisabled("#mp-unlock")),
-            "progressive cooldown persisted across logout (#mp-cancel) and re-login"
-        );
-
         // Advance clock past 2s -> banner disappears & button re-enables
         await waitCooldownDone(page, 3_000);
         ok(
@@ -294,6 +284,16 @@ const CORE_FORMAT_CODE = [
         ok(
             err4.includes("1 attempt remaining") && /Try again in [45]s/.test(cdText4) && (await page.isDisabled("#mp-unlock")),
             `attempt 4: shows 1 attempt remaining and 5s cooldown (${cdText4})`
+        );
+
+        // Persist across logout (#mp-cancel) & re-login (#login-btn)
+        await page.click("#mp-cancel");
+        await page.waitForSelector("#login-btn");
+        await login(page);
+        await page.waitForSelector("#mp-cooldown-banner", { timeout: 5000 });
+        ok(
+            (await page.isVisible("#mp-cooldown-banner")) && (await page.isDisabled("#mp-unlock")),
+            "progressive cooldown persisted across logout (#mp-cancel) and re-login"
         );
         await waitCooldownDone(page, 6_000);
 

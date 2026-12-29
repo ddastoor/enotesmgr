@@ -10,12 +10,69 @@ const FOLDER_MIME = "application/vnd.google-apps.folder";
 const GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps.";
 const TRANSIENT_RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
 const TRANSIENT_RETRY_DELAYS_MS = [500, 1500, 3500];
+export const DRIVE_HEADER_TIMEOUT_MS = 20_000;
+export const DRIVE_BODY_TIMEOUT_MS = 45_000;
+const DRIVE_BODY_TIMEOUT_MAX_MS = 120_000;
+const DRIVE_RETRY_AFTER_MIN_MS = 250;
+const DRIVE_RETRY_AFTER_MAX_MS = 15_000;
 
 let authRefreshHandler = null;
 let inFlightRefresh = null;
+let driveRateLimitUntilMs = 0;
 
 export function setAuthRefreshHandler(fn) {
     authRefreshHandler = typeof fn === "function" ? fn : null;
+}
+
+export function resetDriveRateLimitGate() {
+    driveRateLimitUntilMs = 0;
+}
+
+export function computeDriveBodyTimeoutMs(sizeBytes, baseMs = DRIVE_BODY_TIMEOUT_MS) {
+    const base =
+        typeof baseMs === "number" && Number.isFinite(baseMs) && baseMs > 0
+            ? baseMs
+            : DRIVE_BODY_TIMEOUT_MS;
+    if (typeof sizeBytes !== "number" || !Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+        return base;
+    }
+    return Math.min(
+        DRIVE_BODY_TIMEOUT_MAX_MS,
+        base + Math.ceil(sizeBytes / (1024 * 1024)) * 5_000
+    );
+}
+
+function readHeaderValue(headers, name) {
+    if (!headers) return null;
+    if (typeof headers.get === "function") return headers.get(name);
+    if (typeof headers === "object") {
+        const lower = name.toLowerCase();
+        for (const [k, v] of Object.entries(headers)) {
+            if (k.toLowerCase() === lower) return v == null ? null : String(v);
+        }
+    }
+    return null;
+}
+
+export function parseRetryAfterMs(headers, nowMs = Date.now()) {
+    const raw = readHeaderValue(headers, "Retry-After");
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    let ms = null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const secs = Number(trimmed);
+        if (Number.isFinite(secs) && secs >= 0) {
+            ms = Math.round(secs * 1000);
+        }
+    } else {
+        const parsedDate = Date.parse(trimmed);
+        if (Number.isFinite(parsedDate)) {
+            ms = Math.max(0, parsedDate - nowMs);
+        }
+    }
+    if (ms === null || !Number.isFinite(ms)) return null;
+    return Math.min(DRIVE_RETRY_AFTER_MAX_MS, Math.max(DRIVE_RETRY_AFTER_MIN_MS, ms));
 }
 
 function isIdempotentGet(fetchOptions) {
@@ -36,17 +93,85 @@ function tagSyncPhase(err, phase) {
     return err;
 }
 
+function createTimeoutAbortError(phase, timeoutMs) {
+    const err = new Error(`Drive ${phase} request timed out after ${timeoutMs}ms`);
+    err.name = "AbortError";
+    err.isTimeout = true;
+    err.syncPhase = phase;
+    return err;
+}
+
+function createCallerAbortError(signal) {
+    if (signal && signal.reason instanceof Error) return signal.reason;
+    const err = new Error("Drive request aborted");
+    err.name = "AbortError";
+    return err;
+}
+
 function isTransientNetworkOrStreamError(err) {
     if (!err || typeof err !== "object") return false;
-    return err instanceof TypeError || err.name === "TypeError" || err.name === "AbortError";
+    return (
+        err instanceof TypeError ||
+        err.name === "TypeError" ||
+        err.name === "AbortError" ||
+        err.name === "TimeoutError"
+    );
 }
 
 function jitteredRetryDelay(baseMs) {
     return Math.max(50, Math.round(baseMs * (0.8 + Math.random() * 0.4)));
 }
 
-function sleepMs(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+function sleepWithSignal(ms, signal = null) {
+    if (ms <= 0) return Promise.resolve();
+    if (signal && signal.aborted) {
+        return Promise.reject(createCallerAbortError(signal));
+    }
+    return new Promise((resolve, reject) => {
+        let timer = null;
+        const onAbort = () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            reject(createCallerAbortError(signal));
+        };
+        if (signal && typeof signal.addEventListener === "function") {
+            signal.addEventListener("abort", onAbort, { once: true });
+        }
+        timer = setTimeout(() => {
+            timer = null;
+            if (signal && typeof signal.removeEventListener === "function") {
+                signal.removeEventListener("abort", onAbort);
+            }
+            resolve();
+        }, ms);
+    });
+}
+
+async function waitForDriveRateLimitGate(signal = null) {
+    const waitMs = driveRateLimitUntilMs - Date.now();
+    if (waitMs > 0) {
+        await sleepWithSignal(waitMs, signal);
+    }
+}
+
+function recordDriveRateLimit(status, retryAfterMs, onRateLimit) {
+    const hasExplicit =
+        typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0;
+    const gateMs = hasExplicit
+        ? Math.min(DRIVE_RETRY_AFTER_MAX_MS, Math.max(DRIVE_RETRY_AFTER_MIN_MS, retryAfterMs))
+        : status === 429
+            ? 500
+            : 0;
+    if (gateMs > 0) {
+        driveRateLimitUntilMs = Math.max(driveRateLimitUntilMs, Date.now() + gateMs);
+    }
+    if (typeof onRateLimit === "function" && (status === 429 || status === 503 || hasExplicit)) {
+        try {
+            onRateLimit({ status, retryAfterMs: gateMs });
+        } catch (_) {}
+    }
 }
 
 function authHeaders(extra = {}) {
@@ -75,13 +200,55 @@ async function driveFetch(url, options = {}) {
         _retried = false,
         _transientAttempt = 0,
         _skipTransientRetry = false,
+        _timeoutMs,
+        _headerTimeoutMs,
+        _bodyTimeoutMs,
+        _sizeBytesHint,
+        _controller,
+        _callerSignal,
+        _onRateLimit,
         ...fetchOptions
     } = options;
+    const callerSignal = _callerSignal || fetchOptions.signal || null;
+    if (callerSignal && callerSignal.aborted) {
+        throw tagSyncPhase(createCallerAbortError(callerSignal), "fetch");
+    }
+
     const isGet = isIdempotentGet(fetchOptions);
-    const requestOptions =
-        isGet && fetchOptions.cache === undefined
-            ? { ...fetchOptions, cache: "no-store" }
-            : fetchOptions;
+    if (isGet) {
+        await waitForDriveRateLimitGate(callerSignal);
+    }
+
+    const headerTimeoutMs =
+        typeof _timeoutMs === "number" && Number.isFinite(_timeoutMs) && _timeoutMs > 0
+            ? _timeoutMs
+            : typeof _headerTimeoutMs === "number" &&
+              Number.isFinite(_headerTimeoutMs) &&
+              _headerTimeoutMs > 0
+                ? _headerTimeoutMs
+                : DRIVE_HEADER_TIMEOUT_MS;
+
+    const ownsController = !_controller;
+    const controller = ownsController ? new AbortController() : _controller;
+    let onCallerAbort = null;
+    if (ownsController && callerSignal && typeof callerSignal.addEventListener === "function") {
+        onCallerAbort = () => {
+            try {
+                controller.abort(callerSignal.reason);
+            } catch (_) {}
+        };
+        if (callerSignal.aborted) {
+            onCallerAbort();
+        } else {
+            callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        }
+    }
+
+    const requestOptions = {
+        ...fetchOptions,
+        signal: controller.signal,
+        ...(isGet && fetchOptions.cache === undefined ? { cache: "no-store" } : {}),
+    };
     const canRetryTransient =
         !_skipTransientRetry &&
         isGet &&
@@ -89,19 +256,118 @@ async function driveFetch(url, options = {}) {
 
     let res;
     try {
-        res = await fetch(url, requestOptions);
+        res = await new Promise((resolve, reject) => {
+            if (controller.signal.aborted) {
+                reject(
+                    callerSignal && callerSignal.aborted
+                        ? createCallerAbortError(callerSignal)
+                        : createTimeoutAbortError("fetch", headerTimeoutMs)
+                );
+                return;
+            }
+            let settled = false;
+            let headerTimer = null;
+            let headerTimedOut = false;
+
+            const cleanupListeners = () => {
+                if (headerTimer) {
+                    clearTimeout(headerTimer);
+                    headerTimer = null;
+                }
+                if (callerSignal && typeof callerSignal.removeEventListener === "function") {
+                    callerSignal.removeEventListener("abort", onFetchCallerAbort);
+                }
+            };
+
+            const onFetchCallerAbort = () => {
+                if (settled) return;
+                settled = true;
+                cleanupListeners();
+                try {
+                    controller.abort(callerSignal.reason);
+                } catch (_) {}
+                reject(createCallerAbortError(callerSignal));
+            };
+
+            if (callerSignal && typeof callerSignal.addEventListener === "function") {
+                callerSignal.addEventListener("abort", onFetchCallerAbort, { once: true });
+            }
+
+            if (headerTimeoutMs > 0 && Number.isFinite(headerTimeoutMs)) {
+                headerTimer = setTimeout(() => {
+                    headerTimer = null;
+                    if (settled) return;
+                    settled = true;
+                    headerTimedOut = true;
+                    cleanupListeners();
+                    try {
+                        controller.abort();
+                    } catch (_) {}
+                    reject(createTimeoutAbortError("fetch", headerTimeoutMs));
+                }, headerTimeoutMs);
+            }
+
+            let fetchPromise;
+            try {
+                fetchPromise = Promise.resolve(fetch(url, requestOptions));
+            } catch (syncErr) {
+                settled = true;
+                cleanupListeners();
+                reject(syncErr);
+                return;
+            }
+
+            fetchPromise.then(
+                (response) => {
+                    if (settled) {
+                        if (headerTimedOut) {
+                            try {
+                                if (response && response.body && typeof response.body.cancel === "function") {
+                                    response.body.cancel().catch(() => {});
+                                }
+                            } catch (_) {}
+                        }
+                        return;
+                    }
+                    settled = true;
+                    cleanupListeners();
+                    resolve(response);
+                },
+                (err) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanupListeners();
+                    reject(err);
+                }
+            );
+        });
     } catch (fetchErr) {
         tagSyncPhase(fetchErr, "fetch");
-        if (canRetryTransient && isTransientNetworkOrStreamError(fetchErr)) {
-            await sleepMs(jitteredRetryDelay(TRANSIENT_RETRY_DELAYS_MS[_transientAttempt]));
+        if (onCallerAbort && callerSignal && typeof callerSignal.removeEventListener === "function") {
+            callerSignal.removeEventListener("abort", onCallerAbort);
+            onCallerAbort = null;
+        }
+        const callerAborted = Boolean(callerSignal && callerSignal.aborted);
+        if (!callerAborted && canRetryTransient && isTransientNetworkOrStreamError(fetchErr)) {
+            await sleepWithSignal(
+                jitteredRetryDelay(TRANSIENT_RETRY_DELAYS_MS[_transientAttempt]),
+                callerSignal
+            );
             return driveFetch(url, {
                 ...fetchOptions,
                 _retried,
                 _transientAttempt: _transientAttempt + 1,
                 _skipTransientRetry,
+                _timeoutMs: headerTimeoutMs,
+                _callerSignal: callerSignal,
+                _onRateLimit,
             });
         }
         throw fetchErr;
+    } finally {
+        if (onCallerAbort && callerSignal && typeof callerSignal.removeEventListener === "function") {
+            callerSignal.removeEventListener("abort", onCallerAbort);
+        }
     }
 
     if (
@@ -129,29 +395,49 @@ async function driveFetch(url, options = {}) {
                 _retried: true,
                 _transientAttempt,
                 _skipTransientRetry,
+                _timeoutMs: headerTimeoutMs,
+                _controller: ownsController ? undefined : controller,
+                _callerSignal: callerSignal,
+                _onRateLimit,
             });
         }
     }
 
     if (canRetryTransient && TRANSIENT_RETRY_STATUSES.has(res.status)) {
+        const retryAfterMs = parseRetryAfterMs(res.headers);
+        if (res.status === 429 || res.status === 503) {
+            recordDriveRateLimit(res.status, retryAfterMs, _onRateLimit);
+        }
         try {
             if (res.body && typeof res.body.cancel === "function") {
                 await res.body.cancel();
             }
         } catch (_) {}
-        await sleepMs(jitteredRetryDelay(TRANSIENT_RETRY_DELAYS_MS[_transientAttempt]));
+        const baseDelay = jitteredRetryDelay(TRANSIENT_RETRY_DELAYS_MS[_transientAttempt]);
+        const delayMs = Math.min(DRIVE_RETRY_AFTER_MAX_MS, Math.max(baseDelay, retryAfterMs || 0));
+        await sleepWithSignal(delayMs, callerSignal);
         return driveFetch(url, {
             ...fetchOptions,
             _retried,
             _transientAttempt: _transientAttempt + 1,
             _skipTransientRetry,
+            _timeoutMs: headerTimeoutMs,
+            _callerSignal: callerSignal,
+            _onRateLimit,
         });
     }
 
     if (!res.ok) {
+        const retryAfterMs = parseRetryAfterMs(res.headers);
         const text = await res.text().catch(() => "");
         const err = new Error(`Drive API error ${res.status}: ${text}`);
         err.status = res.status;
+        if (retryAfterMs !== null) {
+            err.retryAfterMs = retryAfterMs;
+        }
+        if (!_skipTransientRetry && (res.status === 429 || res.status === 503)) {
+            recordDriveRateLimit(res.status, retryAfterMs, _onRateLimit);
+        }
         tagSyncPhase(err, "fetch");
         throw err;
     }
@@ -159,15 +445,52 @@ async function driveFetch(url, options = {}) {
 }
 
 // Executes an idempotent GET via driveFetch() AND reads the response body inside
-// the same retry loop so mid-body TCP/QUIC/HTTP2 drops on mobile (where fetch()
-// resolved with HTTP 200 but res.text()/res.json() later rejects with TypeError
-// or AbortError) transparently retry the full request.
+// the same retry loop so mid-body TCP/QUIC/HTTP2 drops or stalled sockets on mobile
+// (where fetch() resolved with HTTP 200 but res.text()/res.json() later rejects or hangs)
+// abort cleanly via a shared AbortController and transparently retry the full request.
 async function driveFetchWithBodyRetry(url, options = {}, readBodyFn) {
     const baseOptions = options && typeof options === "object" ? options : {};
     const canRetry = isIdempotentGet(baseOptions);
+    const callerSignal = baseOptions.signal || null;
+    const onRateLimit = typeof baseOptions._onRateLimit === "function" ? baseOptions._onRateLimit : null;
+    const headerTimeoutMs =
+        typeof baseOptions._headerTimeoutMs === "number" &&
+        Number.isFinite(baseOptions._headerTimeoutMs) &&
+        baseOptions._headerTimeoutMs > 0
+            ? baseOptions._headerTimeoutMs
+            : DRIVE_HEADER_TIMEOUT_MS;
+    const bodyTimeoutMs =
+        typeof baseOptions._bodyTimeoutMs === "number" &&
+        Number.isFinite(baseOptions._bodyTimeoutMs) &&
+        baseOptions._bodyTimeoutMs > 0
+            ? baseOptions._bodyTimeoutMs
+            : computeDriveBodyTimeoutMs(baseOptions._sizeBytesHint);
+
     let attempt = 0;
 
     while (true) {
+        if (callerSignal && callerSignal.aborted) {
+            throw tagSyncPhase(createCallerAbortError(callerSignal), "fetch");
+        }
+
+        const attemptController = new AbortController();
+        let onCallerAbort = null;
+        if (callerSignal && typeof callerSignal.addEventListener === "function") {
+            onCallerAbort = () => {
+                try {
+                    attemptController.abort(callerSignal.reason);
+                } catch (_) {}
+            };
+            callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        }
+
+        const cleanupCallerAbort = () => {
+            if (onCallerAbort && callerSignal && typeof callerSignal.removeEventListener === "function") {
+                callerSignal.removeEventListener("abort", onCallerAbort);
+                onCallerAbort = null;
+            }
+        };
+
         const reqHeaders = baseOptions.headers
             ? cloneHeadersWithAuth(baseOptions.headers, state.accessToken)
             : authHeaders();
@@ -175,15 +498,26 @@ async function driveFetchWithBodyRetry(url, options = {}, readBodyFn) {
             ...baseOptions,
             headers: reqHeaders,
             _skipTransientRetry: canRetry,
+            _timeoutMs: headerTimeoutMs,
+            _controller: attemptController,
+            _callerSignal: callerSignal,
+            _onRateLimit: onRateLimit,
         };
 
         let res;
         try {
             res = await driveFetch(url, fetchOpts);
         } catch (fetchErr) {
+            cleanupCallerAbort();
             tagSyncPhase(fetchErr, "fetch");
+            if (callerSignal && callerSignal.aborted) {
+                throw fetchErr;
+            }
             const status =
                 typeof fetchErr?.status === "number" ? fetchErr.status : null;
+            if (status === 429 || status === 503) {
+                recordDriveRateLimit(status, fetchErr.retryAfterMs ?? null, onRateLimit);
+            }
             const retryableStatus =
                 status !== null && TRANSIENT_RETRY_STATUSES.has(status);
             const retryableNet =
@@ -193,15 +527,102 @@ async function driveFetchWithBodyRetry(url, options = {}, readBodyFn) {
                 attempt < TRANSIENT_RETRY_DELAYS_MS.length &&
                 (retryableStatus || retryableNet)
             ) {
-                await sleepMs(jitteredRetryDelay(TRANSIENT_RETRY_DELAYS_MS[attempt]));
+                const baseDelay = jitteredRetryDelay(TRANSIENT_RETRY_DELAYS_MS[attempt]);
+                const retryAfterMs =
+                    typeof fetchErr?.retryAfterMs === "number" &&
+                    Number.isFinite(fetchErr.retryAfterMs)
+                        ? fetchErr.retryAfterMs
+                        : 0;
+                const delayMs = Math.min(
+                    DRIVE_RETRY_AFTER_MAX_MS,
+                    Math.max(baseDelay, retryAfterMs)
+                );
+                await sleepWithSignal(delayMs, callerSignal);
                 attempt++;
                 continue;
+            }
+            if (canRetry && (retryableStatus || retryableNet) && fetchErr && typeof fetchErr === "object") {
+                try {
+                    fetchErr._driveRetriesExhausted = true;
+                } catch (_) {}
             }
             throw fetchErr;
         }
 
         try {
-            return await readBodyFn(res);
+            return await new Promise((resolve, reject) => {
+                if (callerSignal && callerSignal.aborted) {
+                    try {
+                        attemptController.abort(callerSignal.reason);
+                    } catch (_) {}
+                    reject(createCallerAbortError(callerSignal));
+                    return;
+                }
+                let settled = false;
+                let bodyTimer = null;
+
+                const cleanupBodyListeners = () => {
+                    if (bodyTimer) {
+                        clearTimeout(bodyTimer);
+                        bodyTimer = null;
+                    }
+                    if (callerSignal && typeof callerSignal.removeEventListener === "function") {
+                        callerSignal.removeEventListener("abort", onBodyCallerAbort);
+                    }
+                };
+
+                const onBodyCallerAbort = () => {
+                    if (settled) return;
+                    settled = true;
+                    cleanupBodyListeners();
+                    try {
+                        attemptController.abort(callerSignal.reason);
+                    } catch (_) {}
+                    reject(createCallerAbortError(callerSignal));
+                };
+
+                if (callerSignal && typeof callerSignal.addEventListener === "function") {
+                    callerSignal.addEventListener("abort", onBodyCallerAbort, { once: true });
+                }
+
+                if (bodyTimeoutMs > 0 && Number.isFinite(bodyTimeoutMs)) {
+                    bodyTimer = setTimeout(() => {
+                        bodyTimer = null;
+                        if (settled) return;
+                        settled = true;
+                        cleanupBodyListeners();
+                        try {
+                            attemptController.abort();
+                        } catch (_) {}
+                        reject(createTimeoutAbortError("body", bodyTimeoutMs));
+                    }, bodyTimeoutMs);
+                }
+
+                let bodyPromise;
+                try {
+                    bodyPromise = Promise.resolve(readBodyFn(res));
+                } catch (syncErr) {
+                    settled = true;
+                    cleanupBodyListeners();
+                    reject(syncErr);
+                    return;
+                }
+
+                bodyPromise.then(
+                    (val) => {
+                        if (settled) return;
+                        settled = true;
+                        cleanupBodyListeners();
+                        resolve(val);
+                    },
+                    (err) => {
+                        if (settled) return;
+                        settled = true;
+                        cleanupBodyListeners();
+                        reject(err);
+                    }
+                );
+            });
         } catch (bodyErr) {
             tagSyncPhase(bodyErr, "body");
             try {
@@ -209,16 +630,29 @@ async function driveFetchWithBodyRetry(url, options = {}, readBodyFn) {
                     await res.body.cancel();
                 }
             } catch (_) {}
+            if (callerSignal && callerSignal.aborted) {
+                throw bodyErr;
+            }
             if (
                 canRetry &&
                 attempt < TRANSIENT_RETRY_DELAYS_MS.length &&
                 isTransientNetworkOrStreamError(bodyErr)
             ) {
-                await sleepMs(jitteredRetryDelay(TRANSIENT_RETRY_DELAYS_MS[attempt]));
+                await sleepWithSignal(
+                    jitteredRetryDelay(TRANSIENT_RETRY_DELAYS_MS[attempt]),
+                    callerSignal
+                );
                 attempt++;
                 continue;
             }
+            if (canRetry && isTransientNetworkOrStreamError(bodyErr) && bodyErr && typeof bodyErr === "object") {
+                try {
+                    bodyErr._driveRetriesExhausted = true;
+                } catch (_) {}
+            }
             throw bodyErr;
+        } finally {
+            cleanupCallerAbort();
         }
     }
 }
@@ -321,10 +755,37 @@ export async function createFolder(name, parentId) {
 // handles duplicates safely - see the data-safety rules there.)
 
 // Download a file's text content by id.
-export async function downloadText(fileId) {
+// Optional opts: { sizeBytes, headerTimeoutMs, bodyTimeoutMs, signal, onRateLimit }.
+export async function downloadText(fileId, opts = null) {
+    const reqOpts = {};
+    if (opts && typeof opts === "object") {
+        if (typeof opts.sizeBytes === "number" && Number.isFinite(opts.sizeBytes) && opts.sizeBytes > 0) {
+            reqOpts._sizeBytesHint = opts.sizeBytes;
+        }
+        if (
+            typeof opts.headerTimeoutMs === "number" &&
+            Number.isFinite(opts.headerTimeoutMs) &&
+            opts.headerTimeoutMs > 0
+        ) {
+            reqOpts._headerTimeoutMs = opts.headerTimeoutMs;
+        }
+        if (
+            typeof opts.bodyTimeoutMs === "number" &&
+            Number.isFinite(opts.bodyTimeoutMs) &&
+            opts.bodyTimeoutMs > 0
+        ) {
+            reqOpts._bodyTimeoutMs = opts.bodyTimeoutMs;
+        }
+        if (opts.signal) {
+            reqOpts.signal = opts.signal;
+        }
+        if (typeof opts.onRateLimit === "function") {
+            reqOpts._onRateLimit = opts.onRateLimit;
+        }
+    }
     return driveFetchWithBodyRetry(
         `${API}/files/${encodeURIComponent(fileId)}?alt=media`,
-        {},
+        reqOpts,
         (res) => res.text()
     );
 }

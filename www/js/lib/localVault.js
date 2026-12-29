@@ -40,6 +40,17 @@ export const MAX_FAILED_MASTER_ATTEMPTS = DEFAULT_MAX_FAILED_ATTEMPTS;
 export const MAX_FAILED_TOTP_ATTEMPTS = 5;
 export const GLOBAL_LOCKOUT_SCOPE = "global_online";
 
+export const SYNC_MAX_CONCURRENCY = 6;
+export const SYNC_MEDIUM_CONCURRENCY = 2;
+export const SYNC_LARGE_CONCURRENCY = 1;
+export const SYNC_MEDIUM_BYTES = 1 * 1024 * 1024;
+export const SYNC_LARGE_BYTES = 4 * 1024 * 1024;
+export const SYNC_MAX_INFLIGHT_BYTES = 14 * 1024 * 1024;
+export const SYNC_IDB_BATCH_MAX_COUNT = 5;
+export const SYNC_IDB_BATCH_MAX_BYTES = 1 * 1024 * 1024;
+const SYNC_UNKNOWN_SMALL_ESTIMATE_BYTES = 64 * 1024;
+const SYNC_RAMP_UP_SUCCESSES = 6;
+
 const STORE_META = "device_meta";
 const STORE_MANIFEST = "vault_manifest";
 const STORE_ENTRIES = "vault_entries";
@@ -1018,13 +1029,15 @@ async function getOrCreateDeviceWrapKey(db, accountKey = DEFAULT_ACCOUNT_KEY) {
     }
 }
 
-async function wrapLocalBlob(db, text, accountKey = DEFAULT_ACCOUNT_KEY) {
+async function wrapLocalBlob(db, text, accountKey = DEFAULT_ACCOUNT_KEY, cachedKey = null) {
     if (text == null) return null;
     if (!hasSubtleCrypto() || !db.objectStoreNames.contains(STORE_KEY)) return text;
     if (typeof text !== "string") {
         throw new Error("wrapLocalBlob expects a string");
     }
-    const key = await getOrCreateDeviceWrapKey(db, accountKey);
+    const key = isValidDeviceWrapKey(cachedKey)
+        ? cachedKey
+        : await getOrCreateDeviceWrapKey(db, accountKey);
     const iv = new Uint8Array(12);
     globalThis.crypto.getRandomValues(iv);
     const ctBuf = await globalThis.crypto.subtle.encrypt(
@@ -1075,19 +1088,26 @@ async function readRawDeviceMeta(db, accountKey) {
     return rec || null;
 }
 
-async function wrapMetaBlobs(db, record, accountKey = DEFAULT_ACCOUNT_KEY) {
-    const configCipher =
+async function wrapMetaBlobs(db, record, accountKey = DEFAULT_ACCOUNT_KEY, cachedKey = null) {
+    let wrapKey = isValidDeviceWrapKey(cachedKey) ? cachedKey : null;
+    const needsWrap =
+        typeof record.configCipher === "string" ||
+        typeof record.settingsCipher === "string" ||
+        typeof record.duressCipher === "string";
+    if (!wrapKey && needsWrap && hasSubtleCrypto() && db.objectStoreNames.contains(STORE_KEY)) {
+        wrapKey = await getOrCreateDeviceWrapKey(db, accountKey);
+    }
+    const [configCipher, settingsCipher, duressCipher] = await Promise.all([
         typeof record.configCipher === "string"
-            ? await wrapLocalBlob(db, record.configCipher, accountKey)
-            : record.configCipher ?? null;
-    const settingsCipher =
+            ? wrapLocalBlob(db, record.configCipher, accountKey, wrapKey)
+            : Promise.resolve(record.configCipher ?? null),
         typeof record.settingsCipher === "string"
-            ? await wrapLocalBlob(db, record.settingsCipher, accountKey)
-            : record.settingsCipher ?? null;
-    const duressCipher =
+            ? wrapLocalBlob(db, record.settingsCipher, accountKey, wrapKey)
+            : Promise.resolve(record.settingsCipher ?? null),
         typeof record.duressCipher === "string"
-            ? await wrapLocalBlob(db, record.duressCipher, accountKey)
-            : record.duressCipher ?? null;
+            ? wrapLocalBlob(db, record.duressCipher, accountKey, wrapKey)
+            : Promise.resolve(record.duressCipher ?? null),
+    ]);
     return {
         ...record,
         configCipher,
@@ -1861,30 +1881,22 @@ function normalizeManifest(manifest) {
     };
 }
 
-async function probeStoredManifest(filePassword, accountKey) {
-    if (!isLocalVaultSupported()) {
+async function probeStoredManifestWithDb(db, filePassword, accountKey) {
+    const acctKey = await resolveAccountKey(db, accountKey);
+    const tx = db.transaction(STORE_MANIFEST, "readonly");
+    const done = txDone(tx);
+    const rec = await reqToPromise(tx.objectStore(STORE_MANIFEST).get(acctKey));
+    await done;
+    if (!rec || rec.cipher == null) {
         return { exists: false, manifest: null, decryptFailed: false };
     }
-    const { exists, cipherStr, unwrapFailed } = await withDb(async (db) => {
-        const acctKey = await resolveAccountKey(db, accountKey);
-        const tx = db.transaction(STORE_MANIFEST, "readonly");
-        const done = txDone(tx);
-        const rec = await reqToPromise(tx.objectStore(STORE_MANIFEST).get(acctKey));
-        await done;
-        if (!rec || rec.cipher == null) {
-            return { exists: false, cipherStr: null, unwrapFailed: false };
-        }
-        try {
-            const unwrapped = await unwrapLocalBlob(db, rec.cipher, acctKey);
-            return { exists: true, cipherStr: unwrapped, unwrapFailed: false };
-        } catch (_) {
-            return { exists: true, cipherStr: null, unwrapFailed: true };
-        }
-    });
-    if (!exists) {
-        return { exists: false, manifest: null, decryptFailed: false };
+    let cipherStr = null;
+    try {
+        cipherStr = await unwrapLocalBlob(db, rec.cipher, acctKey);
+    } catch (_) {
+        return { exists: true, manifest: null, decryptFailed: true };
     }
-    if (unwrapFailed || typeof cipherStr !== "string") {
+    if (typeof cipherStr !== "string") {
         return { exists: true, manifest: null, decryptFailed: true };
     }
     try {
@@ -1893,6 +1905,13 @@ async function probeStoredManifest(filePassword, accountKey) {
     } catch (_) {
         return { exists: true, manifest: null, decryptFailed: true };
     }
+}
+
+async function probeStoredManifest(filePassword, accountKey) {
+    if (!isLocalVaultSupported()) {
+        return { exists: false, manifest: null, decryptFailed: false };
+    }
+    return withDb((db) => probeStoredManifestWithDb(db, filePassword, accountKey));
 }
 
 export async function readDecryptedManifest(filePassword, accountKey) {
@@ -1948,36 +1967,18 @@ function isCacheEntryUnchanged(prev, curr) {
     return true;
 }
 
-async function getStoredEntryKeysForAccount(accountKey) {
+async function getStoredEntryKeysForAccountWithDb(db, accountKey) {
     const acctKey = normalizeAccountKey(accountKey);
-    return withDb(async (db) => {
-        const tx = db.transaction(STORE_ENTRIES, "readonly");
-        const done = txDone(tx);
-        const keys = new Set();
-        await forEachEntryCursor(tx.objectStore(STORE_ENTRIES), (rec) => {
-            if (rec && rec.localKey && isEntryOwnedByAccount(rec, acctKey)) {
-                keys.add(rec.localKey);
-            }
-        });
-        await done;
-        return keys;
+    const tx = db.transaction(STORE_ENTRIES, "readonly");
+    const done = txDone(tx);
+    const keys = new Set();
+    await forEachEntryCursor(tx.objectStore(STORE_ENTRIES), (rec) => {
+        if (rec && rec.localKey && isEntryOwnedByAccount(rec, acctKey)) {
+            keys.add(rec.localKey);
+        }
     });
-}
-
-async function putSingleEntry(localKey, cipher, accountKey = DEFAULT_ACCOUNT_KEY, byteLength) {
-    const acctKey = normalizeAccountKey(accountKey);
-    const resolvedBytes =
-        typeof byteLength === "number" && Number.isFinite(byteLength) && byteLength >= 0
-            ? byteLength
-            : fastUtf8ByteLength(cipher);
-    await runTx(STORE_ENTRIES, "readwrite", (tx) => {
-        tx.objectStore(STORE_ENTRIES).put({
-            localKey,
-            cipher,
-            accountKey: acctKey,
-            byteLength: resolvedBytes,
-        });
-    });
+    await done;
+    return keys;
 }
 
 async function rollbackWrittenEntries(localKeys) {
@@ -2013,442 +2014,867 @@ export async function syncVaultFromDrive({
     accountKey,
     precomputedKeyRotated,
     existingManifest,
+    concurrency,
+    maxInFlightBytes,
+    batchSize,
+    batchMaxBytes,
 }) {
-    let acctKey;
-    let existingMeta;
-    try {
-        const res = await withDb(async (db) => {
-            const key = await resolveAccountKey(db, accountKey);
-            return { acctKey: key, existingMeta: await readRawDeviceMeta(db, key) };
-        });
-        acctKey = res.acctKey;
-        existingMeta = res.existingMeta;
-    } catch (err) {
-        throw tagSyncError(err, "openDb");
-    }
-
-    const switchedAccount = Boolean(
-        existingMeta &&
-        existingMeta.accountEmail &&
-        accountEmail &&
-        !sameEmail(existingMeta.accountEmail, accountEmail)
-    );
-    if (switchedAccount) {
-        try {
-            // Only purge this specific accountKey slot; never touch other accounts' vaults.
-            await withDb(async (db) => {
-                await purgeAccountStores(db, acctKey);
-                await deletePrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
-            });
-        } catch (err) {
-            throw tagSyncError(err, "openDb");
+    let syncDb = null;
+    const closeSyncDb = () => {
+        const db = syncDb;
+        syncDb = null;
+        if (db) {
+            try { db.close(); } catch (_) {}
         }
-    }
-
-    let fallbackDuressRaw = null;
-    let fallbackOverrideAuth = false;
-    if (!existingMeta && !switchedAccount) {
+    };
+    const getSyncDb = async () => {
+        if (syncDb) return syncDb;
+        const db = await openDb();
         try {
-            const prefState = await withDb(async (db) => {
-                const dRec = await readPrefRecord(db, PREF_DURESS_PREFIX + acctKey);
-                const oRec = await readPrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
-                return {
-                    duressRaw: dRec && dRec.cipher != null ? dRec.cipher : null,
-                    overrideAuth: Boolean(oRec && oRec.authorized),
-                };
-            });
-            fallbackDuressRaw = prefState.duressRaw;
-            fallbackOverrideAuth = prefState.overrideAuth;
+            db.onversionchange = () => {
+                try { db.close(); } catch (_) {}
+                if (syncDb === db) syncDb = null;
+            };
+        } catch (_) {}
+        syncDb = db;
+        return db;
+    };
+    const withSyncDb = async (fn) => {
+        const db = await getSyncDb();
+        try {
+            return await fn(db);
         } catch (err) {
-            throw tagSyncError(err, "openDb");
-        }
-    }
-
-    const effectiveMaxBytes = resolveEffectiveMaxFileBytes({
-        maxFileBytes,
-        settingsJson,
-        fallbackMaxFileMb: !switchedAccount && existingMeta ? existingMeta.maxFileMb : undefined,
-    });
-
-    let prevManifest = null;
-    let keyRotated = false;
-    if (!switchedAccount) {
-        if (precomputedKeyRotated !== undefined || existingManifest !== undefined) {
-            keyRotated = Boolean(precomputedKeyRotated);
-            prevManifest = !keyRotated && existingManifest ? normalizeManifest(existingManifest) : null;
-        } else {
-            let probe;
-            try {
-                probe = await probeStoredManifest(filePassword, acctKey);
-            } catch (err) {
-                throw tagSyncError(err, "readManifest");
+            if (err && (err.name === "InvalidStateError" || err.name === "AbortError")) {
+                closeSyncDb();
             }
-            if (probe.exists) {
-                if (probe.decryptFailed) {
-                    keyRotated = true;
-                } else {
-                    prevManifest = probe.manifest;
-                }
-            } else if (existingMeta && existingMeta.settingsCipher != null) {
-                // Trusted slot without a manifest yet: probe cached settingsCipher
-                // so a rotated file_password still purges stale passkeys / outbox.
-                try {
-                    const cachedSettingsStr = await withDb((db) =>
-                        unwrapLocalBlob(db, existingMeta.settingsCipher, acctKey)
-                    );
-                    if (typeof cachedSettingsStr === "string") {
-                        decryptData(cachedSettingsStr, filePassword);
-                    }
-                } catch (_) {
-                    keyRotated = true;
-                }
-            }
-        }
-    }
-    if (keyRotated) {
-        try {
-            // file_password rotated (e.g. CLI -m rotate even without a device_epoch bump):
-            // purge stale passkey records (which still wrap the old file_password),
-            // undecryptable offline outbox ops, and edit drafts for this account only.
-            await deleteWebAuthnKeyRecord(acctKey);
-            await clearOfflineOutbox(acctKey);
-            await clearEditDrafts(acctKey);
-        } catch (err) {
-            throw tagSyncError(err, "readManifest");
-        }
-    }
-
-    const prevById = new Map();
-    if (prevManifest && Array.isArray(prevManifest.entries)) {
-        for (const item of prevManifest.entries) {
-            if (item && item.id) prevById.set(item.id, item);
-        }
-    }
-
-    // Only collect localKeys owned by acctKey (untagged v2 entries belong to "primary").
-    let existingKeys;
-    try {
-        existingKeys = await getStoredEntryKeysForAccount(acctKey);
-    } catch (err) {
-        throw tagSyncError(err, "readKeys");
-    }
-
-    // Filter out non-downloadable Google Drive folders and native Google Workspace files.
-    const rawList = Array.isArray(entriesList) ? entriesList : [];
-    const list = rawList.filter((raw) => raw && raw.id && !isNonDownloadableGoogleAppsMime(raw.mimeType));
-    const newEntries = [];
-    const keptLocalKeys = new Set();
-    const writtenLocalKeys = [];
-    const currentIds = new Set();
-    const failedDownloads = [];
-
-    let syncedCount = 0;
-    let downloadedCount = 0;
-    let skippedLargeCount = 0;
-    let skippedScopeCount = 0;
-    let committed = false;
-
-    const notifyProgress = (payload) => {
-        if (typeof onProgress === "function") {
-            try {
-                onProgress(payload);
-            } catch (_) {}
+            throw err;
         }
     };
 
     try {
-        for (let i = 0; i < list.length; i++) {
-            const raw = list[i];
-            const id = raw.id;
-            currentIds.add(id);
+        let acctKey;
+        let existingMeta;
+        try {
+            const res = await withSyncDb(async (db) => {
+                const key = await resolveAccountKey(db, accountKey);
+                return { acctKey: key, existingMeta: await readRawDeviceMeta(db, key) };
+            });
+            acctKey = res.acctKey;
+            existingMeta = res.existingMeta;
+        } catch (err) {
+            throw tagSyncError(err, "openDb");
+        }
 
-            const size =
-                raw.size !== undefined && raw.size !== null && raw.size !== "" && Number.isFinite(Number(raw.size))
-                    ? Number(raw.size)
-                    : null;
-            const normalized = {
-                id,
-                name: raw.name ?? "",
-                appProperties: raw.appProperties ?? null,
-                modifiedTime: raw.modifiedTime ?? null,
-                size,
-                md5Checksum: raw.md5Checksum ?? null,
-            };
-
-            if (!isNoteInOfflineScope(id, settingsJson)) {
-                skippedScopeCount++;
-                newEntries.push({
-                    ...normalized,
-                    cached: false,
-                    skipReason: "scope_excluded",
-                    localKey: null,
-                });
-                notifyProgress({ done: i + 1, total: list.length, entry: normalized });
-                continue;
-            }
-
-            if (exceedsSizeLimit(size, effectiveMaxBytes)) {
-                skippedLargeCount++;
-                newEntries.push({
-                    ...normalized,
-                    cached: false,
-                    skipReason: "too_large",
-                    localKey: null,
-                });
-                notifyProgress({ done: i + 1, total: list.length, entry: normalized });
-                continue;
-            }
-
-            const prev = prevById.get(id);
-            if (prev && isCacheEntryUnchanged(prev, normalized) && existingKeys.has(prev.localKey)) {
-                keptLocalKeys.add(prev.localKey);
-                syncedCount++;
-                newEntries.push({
-                    ...normalized,
-                    cached: true,
-                    skipReason: null,
-                    localKey: prev.localKey,
-                });
-                notifyProgress({ done: i + 1, total: list.length, entry: normalized });
-                continue;
-            }
-
-            if (typeof downloadFn !== "function") {
-                throw tagSyncError(
-                    new Error("syncVaultFromDrive requires downloadFn to fetch uncached entries"),
-                    "download"
-                );
-            }
-            let cipher;
+        const switchedAccount = Boolean(
+            existingMeta &&
+            existingMeta.accountEmail &&
+            accountEmail &&
+            !sameEmail(existingMeta.accountEmail, accountEmail)
+        );
+        if (switchedAccount) {
             try {
-                cipher = await downloadFn(id, raw);
-            } catch (rawErr) {
-                const dlErr = tagSyncError(rawErr, "download");
-                if (dlErr && typeof dlErr === "object") {
+                // Only purge this specific accountKey slot; never touch other accounts' vaults.
+                await withSyncDb(async (db) => {
+                    await purgeAccountStores(db, acctKey);
+                    await deletePrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
+                });
+            } catch (err) {
+                throw tagSyncError(err, "openDb");
+            }
+        }
+
+        let fallbackDuressRaw = null;
+        let fallbackOverrideAuth = false;
+        if (!existingMeta && !switchedAccount) {
+            try {
+                const prefState = await withSyncDb(async (db) => {
+                    const dRec = await readPrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+                    const oRec = await readPrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
+                    return {
+                        duressRaw: dRec && dRec.cipher != null ? dRec.cipher : null,
+                        overrideAuth: Boolean(oRec && oRec.authorized),
+                    };
+                });
+                fallbackDuressRaw = prefState.duressRaw;
+                fallbackOverrideAuth = prefState.overrideAuth;
+            } catch (err) {
+                throw tagSyncError(err, "openDb");
+            }
+        }
+
+        const effectiveMaxBytes = resolveEffectiveMaxFileBytes({
+            maxFileBytes,
+            settingsJson,
+            fallbackMaxFileMb: !switchedAccount && existingMeta ? existingMeta.maxFileMb : undefined,
+        });
+
+        let prevManifest = null;
+        let keyRotated = false;
+        if (!switchedAccount) {
+            if (precomputedKeyRotated !== undefined || existingManifest !== undefined) {
+                keyRotated = Boolean(precomputedKeyRotated);
+                prevManifest = !keyRotated && existingManifest ? normalizeManifest(existingManifest) : null;
+            } else {
+                let probe;
+                try {
+                    probe = await withSyncDb((db) => probeStoredManifestWithDb(db, filePassword, acctKey));
+                } catch (err) {
+                    throw tagSyncError(err, "readManifest");
+                }
+                if (probe.exists) {
+                    if (probe.decryptFailed) {
+                        keyRotated = true;
+                    } else {
+                        prevManifest = probe.manifest;
+                    }
+                } else if (existingMeta && existingMeta.settingsCipher != null) {
+                    // Trusted slot without a manifest yet: probe cached settingsCipher
+                    // so a rotated file_password still purges stale passkeys / outbox.
                     try {
-                        dlErr.syncItemIndex = i + 1;
-                        dlErr.syncItemTotal = list.length;
-                        if (size !== null) {
-                            dlErr.syncSizeBytes = size;
+                        const cachedSettingsStr = await withSyncDb((db) =>
+                            unwrapLocalBlob(db, existingMeta.settingsCipher, acctKey)
+                        );
+                        if (typeof cachedSettingsStr === "string") {
+                            decryptData(cachedSettingsStr, filePassword);
                         }
-                    } catch (_) {}
+                    } catch (_) {
+                        keyRotated = true;
+                    }
                 }
-                if (!isRecoverableEntryDownloadError(dlErr)) {
-                    throw dlErr;
+            }
+        }
+        if (keyRotated) {
+            try {
+                // file_password rotated (e.g. CLI -m rotate even without a device_epoch bump):
+                // purge stale passkey records (which still wrap the old file_password),
+                // undecryptable offline outbox ops, and edit drafts for this account only.
+                await deleteWebAuthnKeyRecord(acctKey);
+                await clearOfflineOutbox(acctKey);
+                await clearEditDrafts(acctKey);
+            } catch (err) {
+                throw tagSyncError(err, "readManifest");
+            }
+        }
+
+        const prevById = new Map();
+        if (prevManifest && Array.isArray(prevManifest.entries)) {
+            for (const item of prevManifest.entries) {
+                if (item && item.id) prevById.set(item.id, item);
+            }
+        }
+
+        // Only collect localKeys owned by acctKey (untagged v2 entries belong to "primary").
+        let existingKeys;
+        try {
+            existingKeys = await withSyncDb((db) => getStoredEntryKeysForAccountWithDb(db, acctKey));
+        } catch (err) {
+            throw tagSyncError(err, "readKeys");
+        }
+
+        // Filter out non-downloadable Google Drive folders and native Google Workspace files.
+        const rawList = Array.isArray(entriesList) ? entriesList : [];
+        const list = rawList.filter((raw) => raw && raw.id && !isNonDownloadableGoogleAppsMime(raw.mimeType));
+        const newEntries = new Array(list.length);
+        const keptLocalKeys = new Set();
+        const writtenLocalKeys = [];
+        const currentIds = new Set();
+        const failedDownloads = [];
+        const downloadQueue = [];
+
+        let syncedCount = 0;
+        let downloadedCount = 0;
+        let skippedLargeCount = 0;
+        let skippedScopeCount = 0;
+        let completedCount = 0;
+        let committed = false;
+
+        const maxConcurrency =
+            typeof concurrency === "number" && Number.isFinite(concurrency) && concurrency >= 1
+                ? Math.floor(concurrency)
+                : SYNC_MAX_CONCURRENCY;
+        const inFlightLimitBytes =
+            typeof maxInFlightBytes === "number" && Number.isFinite(maxInFlightBytes) && maxInFlightBytes > 0
+                ? maxInFlightBytes
+                : SYNC_MAX_INFLIGHT_BYTES;
+        const idbBatchMaxCount =
+            typeof batchSize === "number" && Number.isFinite(batchSize) && batchSize >= 1
+                ? Math.floor(batchSize)
+                : SYNC_IDB_BATCH_MAX_COUNT;
+        const idbBatchMaxBytes =
+            typeof batchMaxBytes === "number" && Number.isFinite(batchMaxBytes) && batchMaxBytes > 0
+                ? batchMaxBytes
+                : SYNC_IDB_BATCH_MAX_BYTES;
+
+        const notifyProgress = (payload) => {
+            if (typeof onProgress === "function") {
+                try {
+                    onProgress(payload);
+                } catch (_) {}
+            }
+        };
+
+        try {
+            // Upfront classification in strict index order 0..list.length-1 so cache hits
+            // and skipped items settle immediately while downloads preserve exact dispatch order.
+            for (let i = 0; i < list.length; i++) {
+                const raw = list[i];
+                const id = raw.id;
+                currentIds.add(id);
+
+                const size =
+                    raw.size !== undefined && raw.size !== null && raw.size !== "" && Number.isFinite(Number(raw.size))
+                        ? Number(raw.size)
+                        : null;
+                const normalized = {
+                    id,
+                    name: raw.name ?? "",
+                    appProperties: raw.appProperties ?? null,
+                    modifiedTime: raw.modifiedTime ?? null,
+                    size,
+                    md5Checksum: raw.md5Checksum ?? null,
+                };
+
+                if (!isNoteInOfflineScope(id, settingsJson)) {
+                    skippedScopeCount++;
+                    newEntries[i] = {
+                        ...normalized,
+                        cached: false,
+                        skipReason: "scope_excluded",
+                        localKey: null,
+                    };
+                    notifyProgress({ done: ++completedCount, total: list.length, entry: normalized });
+                    continue;
                 }
-                failedDownloads.push({ id, error: dlErr });
-                if (!keyRotated && prev && prev.cached && prev.localKey && existingKeys.has(prev.localKey)) {
+
+                if (exceedsSizeLimit(size, effectiveMaxBytes)) {
+                    skippedLargeCount++;
+                    newEntries[i] = {
+                        ...normalized,
+                        cached: false,
+                        skipReason: "too_large",
+                        localKey: null,
+                    };
+                    notifyProgress({ done: ++completedCount, total: list.length, entry: normalized });
+                    continue;
+                }
+
+                const prev = prevById.get(id);
+                if (prev && isCacheEntryUnchanged(prev, normalized) && existingKeys.has(prev.localKey)) {
                     keptLocalKeys.add(prev.localKey);
-                    newEntries.push({
-                        ...prev,
-                        name: normalized.name,
-                        appProperties: normalized.appProperties,
+                    syncedCount++;
+                    newEntries[i] = {
+                        ...normalized,
                         cached: true,
                         skipReason: null,
                         localKey: prev.localKey,
-                    });
-                } else {
-                    newEntries.push({
-                        ...normalized,
-                        cached: false,
-                        skipReason: "download_failed",
-                        localKey: null,
-                    });
+                    };
+                    notifyProgress({ done: ++completedCount, total: list.length, entry: normalized });
+                    continue;
                 }
-                notifyProgress({ done: i + 1, total: list.length, entry: normalized, failed: true });
-                continue;
-            }
-            const cipherBytes = typeof cipher === "string" ? fastUtf8ByteLength(cipher) : 0;
 
-            if (cipherBytes > effectiveMaxBytes) {
-                skippedLargeCount++;
-                newEntries.push({
-                    ...normalized,
-                    size: normalized.size ?? cipherBytes,
-                    cached: false,
-                    skipReason: "too_large",
-                    localKey: null,
+                if (typeof downloadFn !== "function") {
+                    throw tagSyncError(
+                        new Error("syncVaultFromDrive requires downloadFn to fetch uncached entries"),
+                        "download"
+                    );
+                }
+
+                downloadQueue.push({
+                    idx: i,
+                    raw,
+                    normalized,
+                    size,
+                    prev,
+                    rateLimitRetries: 0,
                 });
-                notifyProgress({ done: i + 1, total: list.length, entry: normalized });
-                continue;
             }
 
-            // Write under a fresh localKey before committing the new manifest so an
-            // interrupted sync never corrupts entries referenced by the prior manifest.
-            const localKey = generateLocalKey();
+            // Size-aware bounded concurrent download pool + adaptive 429 throttle + serialized
+            // batched IndexedDB writes with strict RAM cap and clean fatal abort/rollback.
+            if (downloadQueue.length > 0) {
+                let activeWorkers = 0;
+                let activeMediumOrLarge = 0;
+                let activeLarge = 0;
+                let inFlightBytes = 0;
+                let effectiveConcurrency = maxConcurrency;
+                let consecutiveSuccesses = 0;
+                let rateLimitUntilMs = 0;
+                let rateLimitEpoch = 0;
+                let fatalError = null;
+                let activeFlushCount = 0;
+                let pendingWriteBytes = 0;
+                const pendingWrites = [];
+                const activePromises = new Set();
+                let writeChain = Promise.resolve();
+                let wakeResolve = null;
+                let wakePending = false;
+                let rateLimitTimer = null;
+
+                const wake = () => {
+                    if (wakeResolve) {
+                        const fn = wakeResolve;
+                        wakeResolve = null;
+                        wakePending = false;
+                        fn();
+                    } else {
+                        wakePending = true;
+                    }
+                };
+
+                const waitForWake = () => {
+                    if (wakePending) {
+                        wakePending = false;
+                        return Promise.resolve();
+                    }
+                    return new Promise((resolve) => {
+                        wakeResolve = resolve;
+                    });
+                };
+
+                const applyRateLimit = ({ status, retryAfterMs } = {}) => {
+                    const now = Date.now();
+                    const cooldownMs =
+                        typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+                            ? Math.min(15_000, Math.max(50, Math.round(retryAfterMs)))
+                            : status === 429 || status === 503
+                                ? 1000
+                                : 0;
+                    if (cooldownMs <= 0 && status !== 429 && status !== 503) return;
+                    rateLimitEpoch++;
+                    consecutiveSuccesses = 0;
+                    if (now >= rateLimitUntilMs && effectiveConcurrency > 1) {
+                        effectiveConcurrency = Math.max(1, Math.floor(effectiveConcurrency / 2));
+                    }
+                    if (cooldownMs > 0) {
+                        rateLimitUntilMs = Math.max(rateLimitUntilMs, now + cooldownMs);
+                    }
+                    wake();
+                };
+
+                const flushBatch = () => {
+                    if (pendingWrites.length === 0) return;
+                    const batch = pendingWrites.splice(0, pendingWrites.length);
+                    pendingWriteBytes = 0;
+                    activeFlushCount++;
+                    writeChain = writeChain
+                        .then(async () => {
+                            try {
+                                if (fatalError) return;
+                                let lastItem = batch[0];
+                                try {
+                                    await withSyncDb(async (db) => {
+                                        const tx = db.transaction(STORE_ENTRIES, "readwrite");
+                                        const done = txDone(tx);
+                                        const store = tx.objectStore(STORE_ENTRIES);
+                                        try {
+                                            for (const item of batch) {
+                                                lastItem = item;
+                                                writtenLocalKeys.push(item.localKey);
+                                                store.put({
+                                                    localKey: item.localKey,
+                                                    cipher: item.cipher,
+                                                    accountKey: acctKey,
+                                                    byteLength: item.cipherBytes,
+                                                });
+                                            }
+                                        } catch (putErr) {
+                                            done.catch(() => {});
+                                            try {
+                                                if (typeof tx.abort === "function") tx.abort();
+                                            } catch (_) {}
+                                            throw putErr;
+                                        }
+                                        await done;
+                                    });
+                                } catch (rawStoreErr) {
+                                    const storeErr = tagSyncError(rawStoreErr, "storeEntry");
+                                    if (storeErr && typeof storeErr === "object" && lastItem) {
+                                        try {
+                                            storeErr.syncItemIndex = lastItem.idx + 1;
+                                            storeErr.syncItemTotal = list.length;
+                                            storeErr.syncSizeBytes = lastItem.cipherBytes;
+                                        } catch (_) {}
+                                    }
+                                    if (!fatalError) fatalError = storeErr;
+                                    throw storeErr;
+                                }
+
+                                for (const item of batch) {
+                                    keptLocalKeys.add(item.localKey);
+                                    downloadedCount++;
+                                    syncedCount++;
+                                    newEntries[item.idx] = {
+                                        ...item.normalized,
+                                        size: item.normalized.size ?? item.cipherBytes,
+                                        cached: true,
+                                        skipReason: null,
+                                        localKey: item.localKey,
+                                    };
+                                    notifyProgress({
+                                        done: ++completedCount,
+                                        total: list.length,
+                                        entry: item.normalized,
+                                    });
+                                }
+                            } finally {
+                                for (const item of batch) {
+                                    inFlightBytes = Math.max(0, inFlightBytes - item.reservedBytes);
+                                    item.cipher = null;
+                                }
+                                activeFlushCount--;
+                                wake();
+                            }
+                        })
+                        .catch(() => {
+                            /* fatalError is preserved and rethrown once active pool drains */
+                        });
+                };
+
+                const startWorker = (item, { reserveBytes, isMedium, isLarge }) => {
+                    activeWorkers++;
+                    if (isMedium || isLarge) activeMediumOrLarge++;
+                    if (isLarge) activeLarge++;
+                    const workerEpoch = rateLimitEpoch;
+                    let reservedBytes = reserveBytes;
+                    inFlightBytes += reservedBytes;
+
+                    let workerSlotReleased = false;
+                    let ramReleased = false;
+                    const releaseWorkerSlot = () => {
+                        if (workerSlotReleased) return;
+                        workerSlotReleased = true;
+                        activeWorkers--;
+                        if (isMedium || isLarge) activeMediumOrLarge--;
+                        if (isLarge) activeLarge--;
+                    };
+                    const releaseRam = () => {
+                        if (ramReleased) return;
+                        ramReleased = true;
+                        inFlightBytes = Math.max(0, inFlightBytes - reservedBytes);
+                    };
+
+                    const workerPromise = (async () => {
+                        let cipher;
+                        try {
+                            cipher = await downloadFn(item.normalized.id, {
+                                ...item.raw,
+                                sizeBytes: item.normalized.size,
+                                onRateLimit: applyRateLimit,
+                            });
+                        } catch (rawErr) {
+                            releaseWorkerSlot();
+                            releaseRam();
+                            const dlErr = tagSyncError(rawErr, "download");
+                            if (dlErr && typeof dlErr === "object") {
+                                try {
+                                    dlErr.syncItemIndex = item.idx + 1;
+                                    dlErr.syncItemTotal = list.length;
+                                    if (item.size !== null) {
+                                        dlErr.syncSizeBytes = item.size;
+                                    }
+                                } catch (_) {}
+                            }
+                            if (fatalError) {
+                                wake();
+                                return;
+                            }
+                            const isRateLimited =
+                                dlErr &&
+                                (dlErr.status === 429 ||
+                                    dlErr.status === 503 ||
+                                    (typeof dlErr.retryAfterMs === "number" && dlErr.retryAfterMs > 0));
+                            if (isRateLimited) {
+                                applyRateLimit({
+                                    status: dlErr.status,
+                                    retryAfterMs: dlErr.retryAfterMs,
+                                });
+                            }
+                            if (!isRecoverableEntryDownloadError(dlErr)) {
+                                fatalError = dlErr;
+                                wake();
+                                return;
+                            }
+                            if (
+                                dlErr.status === 429 &&
+                                !dlErr._driveRetriesExhausted &&
+                                item.rateLimitRetries < 1
+                            ) {
+                                item.rateLimitRetries++;
+                                downloadQueue.unshift(item);
+                                wake();
+                                return;
+                            }
+                            failedDownloads.push({ idx: item.idx, id: item.normalized.id, error: dlErr });
+                            if (
+                                !keyRotated &&
+                                item.prev &&
+                                item.prev.cached &&
+                                item.prev.localKey &&
+                                existingKeys.has(item.prev.localKey)
+                            ) {
+                                keptLocalKeys.add(item.prev.localKey);
+                                newEntries[item.idx] = {
+                                    ...item.prev,
+                                    name: item.normalized.name,
+                                    appProperties: item.normalized.appProperties,
+                                    cached: true,
+                                    skipReason: null,
+                                    localKey: item.prev.localKey,
+                                };
+                            } else {
+                                newEntries[item.idx] = {
+                                    ...item.normalized,
+                                    cached: false,
+                                    skipReason: "download_failed",
+                                    localKey: null,
+                                };
+                            }
+                            notifyProgress({
+                                done: ++completedCount,
+                                total: list.length,
+                                entry: item.normalized,
+                                failed: true,
+                            });
+                            wake();
+                            return;
+                        }
+
+                        releaseWorkerSlot();
+                        if (fatalError) {
+                            releaseRam();
+                            wake();
+                            return;
+                        }
+
+                        if (effectiveConcurrency < maxConcurrency) {
+                            if (workerEpoch === rateLimitEpoch) {
+                                consecutiveSuccesses++;
+                                if (consecutiveSuccesses >= SYNC_RAMP_UP_SUCCESSES) {
+                                    effectiveConcurrency = Math.min(maxConcurrency, effectiveConcurrency + 1);
+                                    consecutiveSuccesses = 0;
+                                }
+                            }
+                        } else {
+                            consecutiveSuccesses = 0;
+                        }
+
+                        const cipherBytes = typeof cipher === "string" ? fastUtf8ByteLength(cipher) : 0;
+                        if (cipherBytes > effectiveMaxBytes) {
+                            releaseRam();
+                            skippedLargeCount++;
+                            newEntries[item.idx] = {
+                                ...item.normalized,
+                                size: item.normalized.size ?? cipherBytes,
+                                cached: false,
+                                skipReason: "too_large",
+                                localKey: null,
+                            };
+                            notifyProgress({
+                                done: ++completedCount,
+                                total: list.length,
+                                entry: item.normalized,
+                            });
+                            wake();
+                            return;
+                        }
+
+                        // Adjust in-flight RAM accounting from initial hint to actual downloaded bytes.
+                        inFlightBytes = Math.max(0, inFlightBytes + (cipherBytes - reservedBytes));
+                        reservedBytes = cipherBytes;
+                        ramReleased = true; // ownership transferred to pendingWrites / flushBatch
+
+                        // Write under a fresh localKey before committing the new manifest so an
+                        // interrupted sync never corrupts entries referenced by the prior manifest.
+                        const localKey = generateLocalKey();
+                        pendingWrites.push({
+                            idx: item.idx,
+                            normalized: item.normalized,
+                            localKey,
+                            cipher,
+                            cipherBytes,
+                            reservedBytes,
+                        });
+                        pendingWriteBytes += cipherBytes;
+
+                        if (
+                            pendingWrites.length >= idbBatchMaxCount ||
+                            pendingWriteBytes >= idbBatchMaxBytes ||
+                            cipherBytes > SYNC_MEDIUM_BYTES ||
+                            (activeWorkers === 0 && downloadQueue.length === 0)
+                        ) {
+                            flushBatch();
+                        }
+                        wake();
+                    })();
+
+                    activePromises.add(workerPromise);
+                    workerPromise.finally(() => {
+                        activePromises.delete(workerPromise);
+                    });
+                };
+
+                try {
+                    while (true) {
+                        if (fatalError) break;
+
+                        let blockedByTimer = false;
+                        while (!fatalError && downloadQueue.length > 0) {
+                            const next = downloadQueue[0];
+                            const now = Date.now();
+                            if (now < rateLimitUntilMs) {
+                                blockedByTimer = true;
+                                break;
+                            }
+                            if (activeWorkers >= effectiveConcurrency) break;
+
+                            const itemBytes = next.size !== null && next.size > 0 ? next.size : 0;
+                            const reserveBytes =
+                                itemBytes > 0 ? itemBytes : SYNC_UNKNOWN_SMALL_ESTIMATE_BYTES;
+                            const isLarge = itemBytes > SYNC_LARGE_BYTES;
+                            const isMedium = !isLarge && itemBytes > SYNC_MEDIUM_BYTES;
+
+                            if (isLarge) {
+                                if (activeLarge > 0 || activeWorkers > 0 || activeFlushCount > 0) break;
+                                if (pendingWrites.length > 0) {
+                                    flushBatch();
+                                    break;
+                                }
+                            } else if (isMedium) {
+                                if (activeLarge > 0) break;
+                                const maxMed = Math.min(SYNC_MEDIUM_CONCURRENCY, effectiveConcurrency);
+                                if (activeMediumOrLarge >= maxMed) break;
+                                const idleAndClean =
+                                    activeWorkers === 0 &&
+                                    pendingWrites.length === 0 &&
+                                    activeFlushCount === 0;
+                                if (!idleAndClean && inFlightBytes + reserveBytes > inFlightLimitBytes) {
+                                    if (pendingWrites.length > 0 && activeFlushCount === 0) {
+                                        flushBatch();
+                                    }
+                                    break;
+                                }
+                            } else {
+                                if (activeLarge > 0) break;
+                                const idleAndClean =
+                                    activeWorkers === 0 &&
+                                    pendingWrites.length === 0 &&
+                                    activeFlushCount === 0;
+                                if (!idleAndClean && inFlightBytes + reserveBytes > inFlightLimitBytes) {
+                                    if (pendingWrites.length > 0 && activeFlushCount === 0) {
+                                        flushBatch();
+                                    }
+                                    break;
+                                }
+                            }
+
+                            downloadQueue.shift();
+                            startWorker(next, { reserveBytes, isMedium, isLarge });
+                        }
+
+                        if (fatalError) break;
+
+                        if (downloadQueue.length === 0 && activeWorkers === 0) {
+                            if (pendingWrites.length > 0) {
+                                flushBatch();
+                            }
+                            if (activeFlushCount === 0 && pendingWrites.length === 0) {
+                                break;
+                            }
+                        }
+
+                        if (blockedByTimer && !rateLimitTimer) {
+                            const delay = Math.max(1, rateLimitUntilMs - Date.now());
+                            rateLimitTimer = setTimeout(() => {
+                                rateLimitTimer = null;
+                                wake();
+                            }, delay);
+                        }
+
+                        await waitForWake();
+                    }
+                } finally {
+                    if (rateLimitTimer) {
+                        clearTimeout(rateLimitTimer);
+                        rateLimitTimer = null;
+                    }
+                    if (activePromises.size > 0) {
+                        await Promise.allSettled(Array.from(activePromises));
+                    }
+                    if (!fatalError && pendingWrites.length > 0) {
+                        flushBatch();
+                    } else if (fatalError && pendingWrites.length > 0) {
+                        for (const item of pendingWrites) {
+                            inFlightBytes = Math.max(0, inFlightBytes - item.reservedBytes);
+                            item.cipher = null;
+                        }
+                        pendingWrites.length = 0;
+                        pendingWriteBytes = 0;
+                    }
+                    await writeChain.catch(() => {});
+                }
+
+                if (fatalError) {
+                    throw fatalError;
+                }
+            }
+
+            failedDownloads.sort((a, b) => a.idx - b.idx);
+            if (failedDownloads.length > 0 && downloadedCount === 0) {
+                // Zero new downloads succeeded (e.g., network completely unavailable or
+                // the sole uncached file failed persistently): abort, roll back, and fail loudly.
+                throw failedDownloads[0].error;
+            }
+
+            const now = Date.now();
+            const resolvedTotp = resolveTotpEnabled(
+                totpEnabled,
+                settingsJson,
+                !switchedAccount && existingMeta ? existingMeta.totpEnabledHint : false
+            );
+            const ttlDays = resolveTtlDays(settingsJson);
+            const maxFileMb =
+                settingsJson !== undefined
+                    ? resolveMaxOfflineFileMb(settingsJson)
+                    : !switchedAccount && existingMeta && typeof existingMeta.maxFileMb === "number"
+                        ? existingMeta.maxFileMb
+                        : DEFAULT_OFFLINE_MAX_FILE_MB;
+            const maxFailedAttempts =
+                settingsJson !== undefined && settingsJson !== null
+                    ? resolveMaxFailedAttempts(settingsJson)
+                    : !switchedAccount && existingMeta
+                        ? resolveMaxFailedAttempts({ max_failed_attempts: existingMeta.maxFailedAttempts })
+                        : DEFAULT_MAX_FAILED_ATTEMPTS;
+            const deviceEpoch =
+                typeof settingsJson?.device_epoch === "number" ? settingsJson.device_epoch : 0;
+            const offlineOutboxEnabled =
+                settingsJson !== undefined && settingsJson !== null
+                    ? Boolean(settingsJson.offline_edit_outbox)
+                    : !switchedAccount && existingMeta
+                        ? Boolean(existingMeta.offlineOutboxEnabled)
+                        : false;
+            const offlineCacheScope =
+                settingsJson !== undefined && settingsJson !== null
+                    ? resolveOfflineCacheScope(settingsJson)
+                    : !switchedAccount && existingMeta
+                        ? resolveOfflineCacheScope({ offlineCacheScope: existingMeta.offlineCacheScope })
+                        : DEFAULT_OFFLINE_CACHE_SCOPE;
+            const preservedDuressCipher =
+                !switchedAccount && existingMeta
+                    ? existingMeta.duressCipher ?? null
+                    : fallbackDuressRaw;
+            const preservedOverrideAuthorized =
+                !switchedAccount && existingMeta
+                    ? Boolean(existingMeta.overrideAuthorized)
+                    : fallbackOverrideAuth;
+
+            const manifest = normalizeManifest({
+                schemaVersion: 1,
+                syncedAt: now,
+                totpEnabled: resolvedTotp,
+                entries: newEntries,
+            });
+            let manifestCipher;
             try {
-                await putSingleEntry(localKey, cipher, acctKey, cipherBytes);
-            } catch (rawStoreErr) {
-                const storeErr = tagSyncError(rawStoreErr, "storeEntry");
-                if (storeErr && typeof storeErr === "object") {
-                    try {
-                        storeErr.syncItemIndex = i + 1;
-                        storeErr.syncItemTotal = list.length;
-                        storeErr.syncSizeBytes = cipherBytes;
-                    } catch (_) {}
-                }
-                throw storeErr;
+                manifestCipher = encryptVerified(JSON.stringify(manifest), filePassword);
+            } catch (err) {
+                throw tagSyncError(err, "encryptManifest");
             }
-            writtenLocalKeys.push(localKey);
-            keptLocalKeys.add(localKey);
-            downloadedCount++;
-            syncedCount++;
-            newEntries.push({
-                ...normalized,
-                size: normalized.size ?? cipherBytes,
-                cached: true,
-                skipReason: null,
-                localKey,
+
+            const metaRecord = buildDeviceMetaRecord({
+                accountEmail,
+                username,
+                fullName,
+                lastSyncAt: now,
+                ttlDays,
+                maxFileMb,
+                deviceEpoch,
+                maxFailedAttempts,
+                failedMasterAttempts: 0,
+                failedTotpAttempts: 0,
+                totpEnabledHint: resolvedTotp,
+                offlineOutboxEnabled,
+                offlineCacheScope,
+                duressCipher: preservedDuressCipher,
+                overrideAuthorized: preservedOverrideAuthorized,
+                configCipher,
+                settingsCipher: settingsCipher ?? null,
+                updatedAt: now,
             });
 
-            notifyProgress({ done: i + 1, total: list.length, entry: normalized });
-        }
+            // Count deleted notes from prior manifest and remove ONLY unreferenced localKeys owned by acctKey.
+            let removedCount = 0;
+            for (const [prevId] of prevById) {
+                if (!currentIds.has(prevId)) removedCount++;
+            }
 
-        if (failedDownloads.length > 0 && downloadedCount === 0) {
-            // Zero new downloads succeeded (e.g., network completely unavailable or
-            // the sole uncached file failed persistently): abort, roll back, and fail loudly.
-            throw failedDownloads[0].error;
-        }
+            const keysToDelete = [];
+            for (const key of existingKeys) {
+                if (!keptLocalKeys.has(key)) keysToDelete.push(key);
+            }
 
-        const now = Date.now();
-        const resolvedTotp = resolveTotpEnabled(
-            totpEnabled,
-            settingsJson,
-            !switchedAccount && existingMeta ? existingMeta.totpEnabledHint : false
-        );
-        const ttlDays = resolveTtlDays(settingsJson);
-        const maxFileMb =
-            settingsJson !== undefined
-                ? resolveMaxOfflineFileMb(settingsJson)
-                : !switchedAccount && existingMeta && typeof existingMeta.maxFileMb === "number"
-                    ? existingMeta.maxFileMb
-                    : DEFAULT_OFFLINE_MAX_FILE_MB;
-        const maxFailedAttempts =
-            settingsJson !== undefined && settingsJson !== null
-                ? resolveMaxFailedAttempts(settingsJson)
-                : !switchedAccount && existingMeta
-                    ? resolveMaxFailedAttempts({ max_failed_attempts: existingMeta.maxFailedAttempts })
-                    : DEFAULT_MAX_FAILED_ATTEMPTS;
-        const deviceEpoch =
-            typeof settingsJson?.device_epoch === "number" ? settingsJson.device_epoch : 0;
-        const offlineOutboxEnabled =
-            settingsJson !== undefined && settingsJson !== null
-                ? Boolean(settingsJson.offline_edit_outbox)
-                : !switchedAccount && existingMeta
-                    ? Boolean(existingMeta.offlineOutboxEnabled)
-                    : false;
-        const offlineCacheScope =
-            settingsJson !== undefined && settingsJson !== null
-                ? resolveOfflineCacheScope(settingsJson)
-                : !switchedAccount && existingMeta
-                    ? resolveOfflineCacheScope({ offlineCacheScope: existingMeta.offlineCacheScope })
-                    : DEFAULT_OFFLINE_CACHE_SCOPE;
-        const preservedDuressCipher =
-            !switchedAccount && existingMeta
-                ? existingMeta.duressCipher ?? null
-                : fallbackDuressRaw;
-        const preservedOverrideAuthorized =
-            !switchedAccount && existingMeta
-                ? Boolean(existingMeta.overrideAuthorized)
-                : fallbackOverrideAuth;
+            try {
+                await withSyncDb(async (db) => {
+                    // Verify preservedDuressCipher can still be unwrapped BEFORE getOrCreateDeviceWrapKey
+                    // potentially regenerates a corrupted/missing device_key; never carry forward
+                    // an undecryptable wrapped blob under a brand-new wrapping key.
+                    let safeDuressCipher = metaRecord.duressCipher;
+                    if (safeDuressCipher != null && typeof safeDuressCipher !== "string") {
+                        safeDuressCipher = await unwrapLocalBlob(db, safeDuressCipher, acctKey).catch(() => null);
+                    }
+                    const sanitizedMetaRecord =
+                        safeDuressCipher === metaRecord.duressCipher
+                            ? metaRecord
+                            : { ...metaRecord, duressCipher: safeDuressCipher };
 
-        const manifest = normalizeManifest({
-            schemaVersion: 1,
-            syncedAt: now,
-            totpEnabled: resolvedTotp,
-            entries: newEntries,
-        });
-        let manifestCipher;
-        try {
-            manifestCipher = encryptVerified(JSON.stringify(manifest), filePassword);
+                    const wrapKey =
+                        hasSubtleCrypto() && db.objectStoreNames.contains(STORE_KEY)
+                            ? await getOrCreateDeviceWrapKey(db, acctKey)
+                            : null;
+
+                    const [wrappedManifestCipher, storedMeta] = await Promise.all([
+                        wrapLocalBlob(db, manifestCipher, acctKey, wrapKey),
+                        wrapMetaBlobs(db, sanitizedMetaRecord, acctKey, wrapKey),
+                    ]);
+                    const tx = db.transaction([STORE_META, STORE_MANIFEST, STORE_ENTRIES], "readwrite");
+                    const done = txDone(tx);
+                    const entriesStore = tx.objectStore(STORE_ENTRIES);
+                    for (const staleKey of keysToDelete) {
+                        entriesStore.delete(staleKey);
+                    }
+                    tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
+                    tx.objectStore(STORE_META).put(storedMeta, acctKey);
+                    await done;
+                    if (fallbackDuressRaw !== null) {
+                        await deletePrefRecord(db, PREF_DURESS_PREFIX + acctKey);
+                    }
+                    await resetLockoutCounterPreservingEvents(db, acctKey, now);
+                });
+                committed = true;
+            } catch (err) {
+                throw tagSyncError(err, "commit");
+            }
+
+            return {
+                manifest,
+                syncedCount,
+                downloadedCount,
+                skippedLargeCount,
+                skippedScopeCount,
+                removedCount,
+                partialFailures: failedDownloads.length,
+                lastFailureReason: failedDownloads.length > 0 ? formatSafeSyncError(failedDownloads[0].error) : null,
+                accountKey: acctKey,
+                keyRotated,
+            };
         } catch (err) {
-            throw tagSyncError(err, "encryptManifest");
+            closeSyncDb();
+            if (!committed && writtenLocalKeys.length > 0) {
+                await rollbackWrittenEntries(writtenLocalKeys);
+            }
+            throw err;
         }
-
-        const metaRecord = buildDeviceMetaRecord({
-            accountEmail,
-            username,
-            fullName,
-            lastSyncAt: now,
-            ttlDays,
-            maxFileMb,
-            deviceEpoch,
-            maxFailedAttempts,
-            failedMasterAttempts: 0,
-            failedTotpAttempts: 0,
-            totpEnabledHint: resolvedTotp,
-            offlineOutboxEnabled,
-            offlineCacheScope,
-            duressCipher: preservedDuressCipher,
-            overrideAuthorized: preservedOverrideAuthorized,
-            configCipher,
-            settingsCipher: settingsCipher ?? null,
-            updatedAt: now,
-        });
-
-        // Count deleted notes from prior manifest and remove ONLY unreferenced localKeys owned by acctKey.
-        let removedCount = 0;
-        for (const [prevId] of prevById) {
-            if (!currentIds.has(prevId)) removedCount++;
-        }
-
-        const keysToDelete = [];
-        for (const key of existingKeys) {
-            if (!keptLocalKeys.has(key)) keysToDelete.push(key);
-        }
-
-        try {
-            await withDb(async (db) => {
-                // Verify preservedDuressCipher can still be unwrapped BEFORE wrapLocalBlob
-                // potentially regenerates a corrupted/missing device_key; never carry forward
-                // an undecryptable wrapped blob under a brand-new wrapping key.
-                let safeDuressCipher = metaRecord.duressCipher;
-                if (safeDuressCipher != null && typeof safeDuressCipher !== "string") {
-                    safeDuressCipher = await unwrapLocalBlob(db, safeDuressCipher, acctKey).catch(() => null);
-                }
-                const sanitizedMetaRecord =
-                    safeDuressCipher === metaRecord.duressCipher
-                        ? metaRecord
-                        : { ...metaRecord, duressCipher: safeDuressCipher };
-
-                const wrappedManifestCipher = await wrapLocalBlob(db, manifestCipher, acctKey);
-                const storedMeta = await wrapMetaBlobs(db, sanitizedMetaRecord, acctKey);
-                const tx = db.transaction([STORE_META, STORE_MANIFEST, STORE_ENTRIES], "readwrite");
-                const done = txDone(tx);
-                const entriesStore = tx.objectStore(STORE_ENTRIES);
-                for (const staleKey of keysToDelete) {
-                    entriesStore.delete(staleKey);
-                }
-                tx.objectStore(STORE_MANIFEST).put({ cipher: wrappedManifestCipher }, acctKey);
-                tx.objectStore(STORE_META).put(storedMeta, acctKey);
-                await done;
-                if (fallbackDuressRaw !== null) {
-                    await deletePrefRecord(db, PREF_DURESS_PREFIX + acctKey);
-                }
-                await resetLockoutCounterPreservingEvents(db, acctKey, now);
-            });
-            committed = true;
-        } catch (err) {
-            throw tagSyncError(err, "commit");
-        }
-
-        return {
-            manifest,
-            syncedCount,
-            downloadedCount,
-            skippedLargeCount,
-            skippedScopeCount,
-            removedCount,
-            partialFailures: failedDownloads.length,
-            lastFailureReason: failedDownloads.length > 0 ? formatSafeSyncError(failedDownloads[0].error) : null,
-            accountKey: acctKey,
-            keyRotated,
-        };
-    } catch (err) {
-        if (!committed && writtenLocalKeys.length > 0) {
-            await rollbackWrittenEntries(writtenLocalKeys);
-        }
-        throw err;
+    } finally {
+        closeSyncDb();
     }
 }
 

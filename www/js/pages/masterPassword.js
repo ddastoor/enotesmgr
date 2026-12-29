@@ -710,6 +710,8 @@ ${trustOptInHtml}
         lockoutFileExisted: false,
         overrideFile: null,
         overrideCipher: null,
+        configChildren: null,
+        configChildrenFetchedAt: 0,
         driveLockout: null,
         merged: createEmptyLockoutRecord(),
         initialized: false,
@@ -735,6 +737,8 @@ ${trustOptInHtml}
         if (state.folders && state.folders.config) {
             try {
                 const cfgChildren = await listChildren(state.folders.config);
+                onlineLockoutCtx.configChildren = cfgChildren;
+                onlineLockoutCtx.configChildrenFetchedAt = Date.now();
                 const lf = cfgChildren.find((f) => f.name === LOCKOUT_FILE_NAME) || null;
                 const of = cfgChildren.find((f) => f.name === OVERRIDE_FILE_NAME) || null;
                 onlineLockoutCtx.lockoutFile = lf;
@@ -1338,9 +1342,11 @@ async function submitOnline(input, err, trustCb, getTrustState, onlineLockoutCtx
 //   - never delete a copy that doesn't open with this master password, or that
 //     holds a different file password.
 // Returns { configJson, configCipher, otherOpenedKeys }, or throws NO_CONFIG / DECRYPT_FAILED.
-async function loadConfigJson(masterPassword) {
-    const configFiles = (await listChildren(state.folders.config))
-        .filter((f) => f.name === CONFIG_FILE_NAME);
+async function loadConfigJson(masterPassword, cachedConfigChildren = null) {
+    const allConfigChildren = Array.isArray(cachedConfigChildren)
+        ? cachedConfigChildren
+        : await listChildren(state.folders.config);
+    const configFiles = allConfigChildren.filter((f) => f && f.name === CONFIG_FILE_NAME);
 
     if (configFiles.length === 0) throw new Error("NO_CONFIG");
 
@@ -1482,21 +1488,36 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
 
     try {
         await withStatus("Unlocking...", async () => {
-            const loaded = await loadConfigJson(masterPassword);
+            const freshCfgChildren =
+                onlineLockoutCtx &&
+                Array.isArray(onlineLockoutCtx.configChildren) &&
+                Date.now() - (onlineLockoutCtx.configChildrenFetchedAt || 0) < 10_000 &&
+                onlineLockoutCtx.configChildren.some((f) => f && f.name === CONFIG_FILE_NAME)
+                    ? onlineLockoutCtx.configChildren
+                    : null;
+            const cfgChildren = freshCfgChildren || (await listChildren(state.folders.config));
+            const sf = cfgChildren.find((f) => f && f.name === SETTINGS_FILE_NAME) || null;
+            const settingsDownloadP = sf
+                ? downloadText(sf.id).then(
+                      (cipher) => ({ ok: true, cipher }),
+                      (dlErr) => ({ ok: false, error: dlErr })
+                  )
+                : Promise.resolve(null);
+
+            const loaded = await loadConfigJson(masterPassword, cfgChildren);
             cfg = loaded.configJson;
             configCipher = loaded.configCipher;
             const otherOpenedKeys = loaded.otherOpenedKeys;
 
             // Fail-closed settings.json loading: if settings.json exists on Drive,
             // it MUST download and decrypt cleanly so TOTP can never be silently dropped.
-            const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
             if (sf) {
-                try {
-                    settingsCipher = await downloadText(sf.id);
-                } catch (dlErr) {
-                    console.error("Failed to download settings.json", dlErr);
+                const settingsDl = await settingsDownloadP;
+                if (!settingsDl || !settingsDl.ok) {
+                    console.error("Failed to download settings.json", settingsDl && settingsDl.error);
                     throw new Error("SETTINGS_LOAD_FAILED");
                 }
+                settingsCipher = settingsDl.cipher;
                 try {
                     settings = JSON.parse(decryptData(settingsCipher, cfg.file_password));
                 } catch (decErr) {
@@ -1739,14 +1760,21 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
                 let syncResult = null;
                 await withStatus("Syncing offline vault...", async () => {
                     let entriesList;
+                    let entriesFetchedAt = 0;
                     try {
                         entriesList = await listChildrenForSync(state.folders.entries);
+                        entriesFetchedAt = Date.now();
                     } catch (listErr) {
                         if (listErr && typeof listErr === "object" && !listErr.syncStep) {
                             listErr.syncStep = "listEntries";
                         }
                         throw listErr;
                     }
+                    state.prefetchedEntries = {
+                        entries: entriesList,
+                        folderId: state.folders.entries,
+                        fetchedAt: entriesFetchedAt,
+                    };
                     reachedSyncVault = true;
                     syncResult = await syncVaultFromDrive({
                         accountKey: acctKey,
@@ -1758,7 +1786,11 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
                         username: state.username,
                         fullName: state.fullName,
                         entriesList,
-                        downloadFn: (id) => downloadText(id),
+                        downloadFn: (id, item) =>
+                            downloadText(id, {
+                                sizeBytes: item?.sizeBytes,
+                                onRateLimit: item?.onRateLimit,
+                            }),
                         onProgress: ({ done, total }) => {
                             if (total > 0) showStatus(`Syncing offline vault (${done}/${total})...`);
                         },

@@ -28,9 +28,12 @@ const {
   matchDomainToLogin,
   matchTitleBrandToHostname,
   scoreDomainSearchMatch,
+  isLikelyUnlabeledPassword,
+  isLikelyUnlabeledUsername,
   extractAllLoginsFromHtml,
   isAlreadyStructuredLogin,
   buildLoginConversionPlan,
+  createInteractiveLoginMapper,
 } = await imp("www/js/lib/loginParser.js");
 
 const {
@@ -45,6 +48,8 @@ const {
 const { SENSITIVE_PREFIX, wrapSensitive } = await imp("www/js/lib/sensitiveNote.js");
 const { NOTE_TEMPLATES } = await imp("www/js/lib/templates.js");
 const { verifyTotp } = await imp("www/js/lib/totp.js");
+const { rotatePasswordInHtml, detectLoginCombo } = await imp("www/js/lib/smartNote.js");
+const { runLocalPasswordAudit } = await imp("www/js/lib/breachAudit.js");
 const {
   collectRuntimeFiles,
   createDeterministicZipBuffer,
@@ -1051,6 +1056,1195 @@ console.log("\n=== 2. Multi-Login Extractor & Lossless Template Converter ===");
       isAlreadyStructuredLogin("") === false,
     "isAlreadyStructuredLogin returns false for non-login template, sensitive envelope, binary, and empty input"
   );
+
+  // 2G. Multi-Line Label->Value Pairing, Smart Unlabeled Heuristics & Anti-False-Positive Guards
+  console.log("\n=== 2G. Multi-Line Pairing, Smart Unlabeled Heuristics & Modal CSS ===");
+
+  // Direct unit tests for isLikelyUnlabeledPassword
+  const validUnlabeledPasswords = [
+    "Pajuhf187",
+    "MySecret!",
+    "S3cr3t!Pass",
+    "MyPass!99",
+    "S3cr3t#1",
+    "987654!@",
+    "||Pajuhf187||",
+    "||my secret passphrase||",
+    "<P@ss&1!>",
+    "My.Pass1",
+  ];
+  for (const pw of validUnlabeledPasswords) {
+    ok(
+      isLikelyUnlabeledPassword(pw) === true,
+      `isLikelyUnlabeledPassword accepts ${JSON.stringify(pw)}`
+    );
+  }
+
+  const rejectedUnlabeledPasswords = [
+    "Ddastoor",
+    "Apples",
+    "This is a test",
+    "ab123",
+    "a".repeat(60) + "12345",
+    "123456",
+    "2026",
+    "$100",
+    "$100,000",
+    "-$100.50",
+    "INR50000",
+    "99.99%",
+    "2026-12-29",
+    "12/29/2026",
+    "29.12.2026",
+    "2026-12-29T14:30:00Z",
+    "29-Dec-2026",
+    "14:30",
+    "14:30:00",
+    "+91-9876543210",
+    "1800-123-4567",
+    "(555) 123-4567",
+    "(555)123-4567",
+    "+919876543210",
+    "HDFC0001234",
+    "SBIN0000300",
+    "ABCDE1234F",
+    "statement.pdf",
+    "backup.zip",
+    "vault.sensitive",
+    "photo_01.jpg",
+    "hdfcbank.co.in",
+    "https://example.com",
+    "http://localhost:8000",
+    "localhost:8000",
+    "alice@example.com",
+    "\u2022\u2022\u2022\u2022\u2022\u2022",
+    "********",
+    "xxxx1234",
+    "XXXX-5678",
+    "your-password",
+    "||\u2022\u2022\u2022\u2022||",
+    "||your-password||",
+    "#personal",
+    "v1.2.3",
+    "/etc/passwd",
+    "",
+    null,
+    undefined,
+    "Pass12\u0000",
+  ];
+  for (const pw of rejectedUnlabeledPasswords) {
+    ok(
+      isLikelyUnlabeledPassword(pw) === false,
+      `isLikelyUnlabeledPassword rejects ${JSON.stringify(pw)}`
+    );
+  }
+
+  // Direct unit tests for isLikelyUnlabeledUsername
+  const validUnlabeledUsernames = [
+    "Ddastoor",
+    "alice@example.com",
+    "alice@gmail.com",
+    "cust_99",
+    "88224466",
+    "john.doe",
+    "d.dastoor",
+    "octo-dev",
+  ];
+  for (const u of validUnlabeledUsernames) {
+    ok(
+      isLikelyUnlabeledUsername(u) === true,
+      `isLikelyUnlabeledUsername accepts ${JSON.stringify(u)}`
+    );
+  }
+
+  const rejectedUnlabeledUsernames = [
+    "hdfcbank.co.in",
+    "github.com",
+    "https://example.com",
+    "localhost",
+    "statement.pdf",
+    "backup.zip",
+    "HDFC0001234",
+    "ABCDE1234F",
+    "2026-12-29",
+    "12/29/2026",
+    "1800-123-4567",
+    "+91-9876543210",
+    "2026",
+    "99.50",
+    "1.2.3",
+    "the",
+    "and",
+    "test",
+    "note",
+    "notes",
+    "hello",
+    "todo",
+    "list",
+    "milk",
+    "bread",
+    "none",
+    "null",
+    "true",
+    "false",
+    "email@example.com",
+    "username",
+    "password",
+    "This is a test",
+    "ab",
+    "P@ssw0rd",
+    "",
+    null,
+  ];
+  for (const u of rejectedUnlabeledUsernames) {
+    ok(
+      isLikelyUnlabeledUsername(u) === false,
+      `isLikelyUnlabeledUsername rejects ${JSON.stringify(u)}`
+    );
+  }
+
+  // Exact user screenshot note: "<div>This is a test</div><div>Ddastoor</div><div>Pajuhf187</div>"
+  const screenshotNoteHtml = "<div>This is a test</div><div>Ddastoor</div><div>Pajuhf187</div>";
+  const screenshotDefaultExt = extractAllLoginsFromHtml(screenshotNoteHtml, "Test Note");
+  ok(
+    screenshotDefaultExt.hasCredentials === false && screenshotDefaultExt.logins.length === 0,
+    "extractAllLoginsFromHtml default (includeUnlabeled=false) stays conservative on unlabeled note"
+  );
+
+  const screenshotOptIn = extractAllLoginsFromHtml(screenshotNoteHtml, "Test Note", {
+    includeUnlabeled: true,
+  });
+  ok(
+    screenshotOptIn.hasCredentials === true &&
+      screenshotOptIn.logins.length === 1 &&
+      screenshotOptIn.logins[0].username === "Ddastoor" &&
+      screenshotOptIn.logins[0].password === "Pajuhf187" &&
+      screenshotOptIn.logins[0].website === "" &&
+      screenshotOptIn.logins[0].inferred === true &&
+      screenshotOptIn.remainingBlocks.length === 1 &&
+      screenshotOptIn.remainingBlocks[0].includes("This is a test") &&
+      !screenshotOptIn.remainingBlocks.join("\n").includes("Ddastoor") &&
+      !screenshotOptIn.remainingBlocks.join("\n").includes("Pajuhf187"),
+    "extractAllLoginsFromHtml({ includeUnlabeled: true }) extracts screenshot note and preserves 'This is a test' only"
+  );
+
+  const screenshotPlan = buildLoginConversionPlan(screenshotNoteHtml, "Test Note");
+  const screenshotNotesPart = screenshotPlan.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+  ok(
+    screenshotPlan.canConvert === true &&
+      screenshotPlan.hasCredentials === true &&
+      screenshotPlan.logins.length === 1 &&
+      screenshotPlan.logins[0].username === "Ddastoor" &&
+      screenshotPlan.logins[0].password === "Pajuhf187" &&
+      screenshotPlan.logins[0].website === "" &&
+      screenshotPlan.logins[0].inferred === true &&
+      screenshotPlan.remainingBlocks.length === 1 &&
+      screenshotNotesPart.includes("This is a test") &&
+      !screenshotNotesPart.includes("Ddastoor") &&
+      !screenshotNotesPart.includes("Pajuhf187"),
+    "buildLoginConversionPlan auto-extracts exact screenshot note & removes consumed lines from Notes:"
+  );
+
+  // User adds website in modal and applies conversion -> still removes consumed unlabeled lines cleanly
+  const screenshotEditedPlan = buildLoginConversionPlan(screenshotNoteHtml, "Test Note", [
+    { label: "Test Note", website: "hdfcbank.co.in", username: "Ddastoor", password: "Pajuhf187" },
+  ]);
+  const screenshotEditedNotes = screenshotEditedPlan.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+  ok(
+    screenshotEditedPlan.canConvert === true &&
+      screenshotEditedPlan.logins[0].website === "https://hdfcbank.co.in" &&
+      screenshotEditedNotes.includes("This is a test") &&
+      !screenshotEditedNotes.includes("Ddastoor") &&
+      !screenshotEditedNotes.includes("Pajuhf187"),
+    "buildLoginConversionPlan with editedEntries preserves 'This is a test' without duplicating consumed unlabeled lines"
+  );
+
+  // Unlabeled 3-line block with bare domain
+  const unlabeledThreeLine = "hdfcbank.co.in\nDdastoor\nPajuhf187";
+  const threeLinePlan = buildLoginConversionPlan(unlabeledThreeLine, "Bank");
+  ok(
+    threeLinePlan.canConvert === true &&
+      threeLinePlan.logins.length === 1 &&
+      threeLinePlan.logins[0].website === "https://hdfcbank.co.in" &&
+      threeLinePlan.logins[0].domain === "hdfcbank.co.in" &&
+      threeLinePlan.logins[0].username === "Ddastoor" &&
+      threeLinePlan.logins[0].password === "Pajuhf187" &&
+      threeLinePlan.remainingBlocks.length === 0,
+    "unlabeled 3-line block (hdfcbank.co.in / Ddastoor / Pajuhf187) extracts website + username + password"
+  );
+
+  // Unlabeled email + password with preserved prose line
+  const unlabeledEmailNote = "Some note\nalice@example.com\nS3cr3t!Pass";
+  const emailPlan = buildLoginConversionPlan(unlabeledEmailNote, "Email Cred");
+  ok(
+    emailPlan.canConvert === true &&
+      emailPlan.logins.length === 1 &&
+      emailPlan.logins[0].username === "alice@example.com" &&
+      emailPlan.logins[0].password === "S3cr3t!Pass" &&
+      emailPlan.remainingBlocks.length === 1 &&
+      emailPlan.remainingBlocks[0].includes("Some note"),
+    "unlabeled email + password extracts credentials and preserves 'Some note' verbatim"
+  );
+
+  // Standalone .secret-mask and ||...|| unlabeled passwords
+  const maskedUnlabeledHtml =
+    '<div>Memo line</div><div>Ddastoor</div><div><span class="secret-mask">alphaonly</span></div>';
+  const maskedUnlabeledPlan = buildLoginConversionPlan(maskedUnlabeledHtml, "Masked");
+  ok(
+    maskedUnlabeledPlan.canConvert === true &&
+      maskedUnlabeledPlan.logins[0].username === "Ddastoor" &&
+      maskedUnlabeledPlan.logins[0].password === "alphaonly" &&
+      maskedUnlabeledPlan.remainingBlocks.join("\n").includes("Memo line"),
+    "standalone .secret-mask block accepted as unlabeled password even when pure-alpha"
+  );
+
+  const pipeMaskedUnlabeledPlan = buildLoginConversionPlan("Memo line\nDdastoor\n||alphaonly||", "PipeMasked");
+  ok(
+    pipeMaskedUnlabeledPlan.canConvert === true &&
+      pipeMaskedUnlabeledPlan.logins[0].username === "Ddastoor" &&
+      pipeMaskedUnlabeledPlan.logins[0].password === "alphaonly",
+    "standalone ||...|| block accepted as unlabeled password"
+  );
+
+  // Mixed labeled Website/Username + unlabeled password leaves zero orphan labels
+  const mixedWebUnlabeled = buildLoginConversionPlan("Website\nhdfcbank.co.in\nDdastoor\nPajuhf187", "Mixed");
+  ok(
+    mixedWebUnlabeled.canConvert === true &&
+      mixedWebUnlabeled.logins[0].domain === "hdfcbank.co.in" &&
+      mixedWebUnlabeled.logins[0].username === "Ddastoor" &&
+      mixedWebUnlabeled.logins[0].password === "Pajuhf187" &&
+      mixedWebUnlabeled.remainingBlocks.length === 0,
+    "mixed multi-line Website + unlabeled username/password extracts all 3 with zero orphan labels"
+  );
+
+  const mixedUserUnlabeled = buildLoginConversionPlan("Username: Ddastoor\nPajuhf187", "MixedUser");
+  ok(
+    mixedUserUnlabeled.canConvert === true &&
+      mixedUserUnlabeled.logins[0].username === "Ddastoor" &&
+      mixedUserUnlabeled.logins[0].password === "Pajuhf187" &&
+      mixedUserUnlabeled.remainingBlocks.length === 0,
+    "mixed labeled Username + unlabeled password extracts cleanly with zero orphan labels"
+  );
+
+  // Multi-line label -> next-line value pairing (works in BOTH default extractAllLoginsFromHtml AND buildLoginConversionPlan)
+  const multilineNoColon = [
+    "Website",
+    "hdfcbank.co.in",
+    "Username",
+    "Ddastoor",
+    "Password",
+    "Pajuhf187",
+    "Keep this memo",
+  ].join("\n");
+  const mlNoColonExt = extractAllLoginsFromHtml(multilineNoColon, "ML No Colon");
+  const mlNoColonPlan = buildLoginConversionPlan(multilineNoColon, "ML No Colon");
+  ok(
+    mlNoColonExt.hasCredentials === true &&
+      mlNoColonExt.logins.length === 1 &&
+      mlNoColonExt.logins[0].website === "https://hdfcbank.co.in" &&
+      mlNoColonExt.logins[0].domain === "hdfcbank.co.in" &&
+      mlNoColonExt.logins[0].username === "Ddastoor" &&
+      mlNoColonExt.logins[0].password === "Pajuhf187" &&
+      mlNoColonExt.remainingBlocks.join("\n").includes("Keep this memo") &&
+      mlNoColonPlan.canConvert === true &&
+      mlNoColonPlan.logins[0].username === "Ddastoor" &&
+      mlNoColonPlan.logins[0].password === "Pajuhf187" &&
+      isAlreadyStructuredLogin(multilineNoColon) === false,
+    "multi-line label->value without colons extracts cleanly in BOTH extractAllLoginsFromHtml and buildLoginConversionPlan"
+  );
+
+  const multilineWithColon = [
+    "Website:",
+    "hdfcbank.co.in:8443",
+    "Login ID:",
+    "Ddastoor",
+    "Password:",
+    "Pajuhf187",
+    "2FA:",
+    "JBSWY3DPEHPK3PXP",
+  ].join("\n");
+  const mlWithColonExt = extractAllLoginsFromHtml(multilineWithColon, "ML Colon");
+  const mlWithColonPlan = buildLoginConversionPlan(multilineWithColon, "ML Colon");
+  ok(
+    mlWithColonExt.hasCredentials === true &&
+      mlWithColonExt.logins.length === 1 &&
+      mlWithColonExt.logins[0].website === "https://hdfcbank.co.in:8443" &&
+      mlWithColonExt.logins[0].domain === "hdfcbank.co.in" &&
+      mlWithColonExt.logins[0].username === "Ddastoor" &&
+      mlWithColonExt.logins[0].password === "Pajuhf187" &&
+      mlWithColonExt.logins[0].totpSpec?.secret === "JBSWY3DPEHPK3PXP" &&
+      mlWithColonPlan.canConvert === true &&
+      mlWithColonPlan.logins[0].totpSpec?.secret === "JBSWY3DPEHPK3PXP",
+    "multi-line label:->value with host:port, Login ID:, Password:, and 2FA: extracts cleanly in BOTH functions"
+  );
+
+  // Bold standalone label lines + anchor link on next line
+  const multilineBoldHtml = [
+    "<div><strong>Website</strong></div>",
+    '<div><a href="https://github.com/login">GitHub Portal</a></div>',
+    "<div><strong>Username</strong></div>",
+    "<div>Ddastoor</div>",
+    "<div><strong>Password</strong></div>",
+    "<div>Pajuhf187</div>",
+  ].join("\n");
+  const mlBoldExt = extractAllLoginsFromHtml(multilineBoldHtml, "Bold ML");
+  ok(
+    mlBoldExt.hasCredentials === true &&
+      mlBoldExt.logins.length === 1 &&
+      mlBoldExt.logins[0].website === "https://github.com/login" &&
+      mlBoldExt.logins[0].domain === "github.com" &&
+      mlBoldExt.logins[0].username === "Ddastoor" &&
+      mlBoldExt.logins[0].password === "Pajuhf187",
+    "multi-line bold label headings pair cleanly with next-line anchor link and values"
+  );
+
+  // Label followed by another label/divider MUST NOT pair incorrectly
+  const labelThenLabel = "Username:\nPassword:\nPajuhf187";
+  const ltlRes = extractAllLoginsFromHtml(labelThenLabel, "EmptyUser");
+  ok(
+    ltlRes.hasCredentials === true &&
+      ltlRes.logins.length === 1 &&
+      ltlRes.logins[0].username === "" &&
+      ltlRes.logins[0].password === "Pajuhf187",
+    "empty Username: followed by Password: does NOT consume Password: as username"
+  );
+
+  // Incomplete multi-line label block restores BOTH original source lines verbatim (lossless)
+  const incompleteMl = "<div>Username</div><div>Ddastoor</div><div>Just a memo</div>";
+  const incompleteMlRes = extractAllLoginsFromHtml(incompleteMl, "Incomplete");
+  ok(
+    incompleteMlRes.hasCredentials === false &&
+      incompleteMlRes.remainingBlocks.join("\n").includes("Username") &&
+      incompleteMlRes.remainingBlocks.join("\n").includes("Ddastoor") &&
+      incompleteMlRes.remainingBlocks.join("\n").includes("Just a memo"),
+    "incomplete multi-line label block preserves all original source lines verbatim"
+  );
+
+  // Multi-line Website->domain gets rank-3 domain match in scoreDomainSearchMatch
+  const mlSearchHit = scoreDomainSearchMatch("netbanking.hdfcbank.co.in", "My Note", "Website\nhdfcbank.co.in");
+  ok(
+    mlSearchHit.matched === true && mlSearchHit.rank === 3 && mlSearchHit.matchType === "domain",
+    "scoreDomainSearchMatch awards rank 3 domain match to multi-line Website\\nhdfcbank.co.in"
+  );
+
+  // Stray multi-line password appended to structured Login Template flips isAlreadyStructuredLogin to false
+  const strayMlPasswordHtml = plan.html + "\n<div>Password</div>\n<div>StrayNextLine99</div>";
+  ok(
+    isAlreadyStructuredLogin(strayMlPasswordHtml) === false,
+    "isAlreadyStructuredLogin returns false when stray multi-line Password\\nvalue is appended"
+  );
+
+  // Rule B: Same-line 2-token delimited pairs
+  const sameLineCases = [
+    ["Ddastoor / Pajuhf187", "Ddastoor", "Pajuhf187", ""],
+    ["alice@gmail.com | MyPass!99", "alice@gmail.com", "MyPass!99", ""],
+    ["cust_99 - S3cr3t#1", "cust_99", "S3cr3t#1", ""],
+    ["alice@example.com   Pajuhf187", "alice@example.com", "Pajuhf187", ""],
+    ["alice@example.com\tPajuhf187", "alice@example.com", "Pajuhf187", ""],
+    ["<div>alice@example.com&nbsp;&nbsp;Pajuhf187</div>", "alice@example.com", "Pajuhf187", ""],
+    ["hdfcbank.co.in\nDdastoor / Pajuhf187", "Ddastoor", "Pajuhf187", "hdfcbank.co.in"],
+  ];
+  for (const [input, expUser, expPass, expDomain] of sameLineCases) {
+    const p = buildLoginConversionPlan(input, "Pair");
+    ok(
+      p.canConvert === true &&
+        p.logins.length === 1 &&
+        p.logins[0].username === expUser &&
+        p.logins[0].password === expPass &&
+        p.logins[0].domain === expDomain &&
+        p.logins[0].inferred === true,
+      `same-line pair ${JSON.stringify(input)} -> user=${p.logins[0]?.username}, pass=${p.logins[0]?.password}, domain=${p.logins[0]?.domain}`
+    );
+  }
+
+  // Negative same-line pairs (must NOT extract)
+  const negativeSameLineCases = [
+    "12 / 29",
+    "http://example.com/Pajuhf187",
+    "Order ABC12345",
+    "Branch: Mumbai / Pajuhf187",
+    "alice / Milk",
+    "alice | +91-9876543210",
+    "alice - 2026-12-29",
+    "alice | statement.pdf",
+  ];
+  for (const neg of negativeSameLineCases) {
+    const p = buildLoginConversionPlan(neg, "NegPair");
+    ok(
+      p.canConvert === false && p.hasCredentials === false && p.logins.length === 0,
+      `negative same-line input rejected cleanly: ${JSON.stringify(neg)}`
+    );
+  }
+
+  // Strict Negative / Anti-False-Positive Suite on full notes
+  const negativeNoteCases = [
+    ["plain prose memo", "This is a test\nRemember to buy groceries\nPick up laundry"],
+    ["shopping list", "Milk\nEggs\nBread\nApples"],
+    [
+      "bank metadata without password",
+      "Branch: Mumbai\nIFSC: HDFC0001234\nPAN: ABCDE1234F\nPhone: 1800-123-4567",
+    ],
+    [
+      "unlabeled IFSC/PAN/phones",
+      "Mumbai\nHDFC0001234\nABCDE1234F\n1800-123-4567\n+91-9876543210",
+    ],
+    ["dates, times, pure numbers & filenames", "Meeting\n2026-12-29\n14:30\n123456\nstatement.pdf"],
+    ["generic words only", "test\nnotes\nmilk\nbread\ntodo\nlist"],
+  ];
+  for (const [label, body] of negativeNoteCases) {
+    const optInRes = extractAllLoginsFromHtml(body, label, { includeUnlabeled: true });
+    const convPlan = buildLoginConversionPlan(body, label);
+    ok(
+      optInRes.hasCredentials === false &&
+        optInRes.logins.length === 0 &&
+        convPlan.canConvert === false &&
+        convPlan.hasCredentials === false &&
+        convPlan.logins.length === 0,
+      `anti-false-positive note (${label}) yields 0 logins in both extractor and conversion plan`
+    );
+  }
+
+  // Multi-login note with BOTH labeled logins AND extra unlabeled lines -> labeled logins take precedence!
+  const mixedLabeledAndExtra = [
+    "<div>Website: https://hdfcbank.co.in</div>",
+    "<div>Username: real_user</div>",
+    "<div>Password: RealPass!1</div>",
+    "<div>SomeBranch</div>",
+    "<div>Code98765</div>",
+  ].join("\n");
+  const mixedPrecPlan = buildLoginConversionPlan(mixedLabeledAndExtra, "HDFC");
+  const mixedPrecOptIn = extractAllLoginsFromHtml(mixedLabeledAndExtra, "HDFC", {
+    includeUnlabeled: true,
+  });
+  ok(
+    mixedPrecPlan.logins.length === 1 &&
+      mixedPrecPlan.logins[0].username === "real_user" &&
+      mixedPrecPlan.logins[0].password === "RealPass!1" &&
+      mixedPrecPlan.remainingBlocks.join("\n").includes("SomeBranch") &&
+      mixedPrecPlan.remainingBlocks.join("\n").includes("Code98765") &&
+      mixedPrecOptIn.logins.length === 1,
+    "labeled logins take strict precedence while extra unlabeled metadata stays in Notes:"
+  );
+
+  // CSS regression audit for mobile modal footer clipping fix in www/css/styles.css
+  const stylesCss = fs.readFileSync(path.join(ROOT, "www", "css", "styles.css"), "utf8");
+  const lcDialogOpenRule = /dialog\.login-convert-dialog\[open\]\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s;
+  const lcDialogClosedNoDisplay =
+    /dialog\.login-convert-dialog\s*\{(?![^}]*display:)[^}]*max-height:\s*90dvh;[^}]*overflow:\s*hidden;/s;
+  const lcCardScrollRule =
+    /dialog\.login-convert-dialog\s*>\s*\.native-modal-card\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;/s;
+  const lcFooterStickyRule =
+    /dialog\.login-convert-dialog\s+\.modal-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*flex-shrink:\s*0;[^}]*padding:[^;]*max\(0\.75rem,\s*env\(safe-area-inset-bottom\)\)/s;
+  ok(
+    lcDialogClosedNoDisplay.test(stylesCss) &&
+      lcDialogOpenRule.test(stylesCss) &&
+      lcCardScrollRule.test(stylesCss) &&
+      lcFooterStickyRule.test(stylesCss),
+    "styles.css bounds login-convert-dialog to 90dvh flex-column ([open]-scoped) with scrollable card & sticky unclipped .modal-actions footer"
+  );
+
+  // 2H. Interactive Tap/Highlight Field Mapper (buildLoginConversionPlan sourceBlocks + createInteractiveLoginMapper)
+  console.log("\n=== 2H. Interactive Tap/Highlight Field Mapper ===");
+
+  // 2H-1. Exact user screenshot note ("This is a test\nDdastoor\nPajuhf187")
+  const shotHtml = "<div>This is a test</div><div>Ddastoor</div><div>Pajuhf187</div>";
+  const shotPlan = buildLoginConversionPlan(shotHtml, "Test Note");
+  ok(
+    Array.isArray(shotPlan.sourceBlocks) &&
+      shotPlan.sourceBlocks.length === 3 &&
+      shotPlan.sourceBlocks[0].blockIndex === 0 &&
+      shotPlan.sourceBlocks[0].text === "This is a test" &&
+      shotPlan.sourceBlocks[0].assignments.length === 0 &&
+      shotPlan.sourceBlocks[1].text === "Ddastoor" &&
+      shotPlan.sourceBlocks[1].assignments.length === 1 &&
+      shotPlan.sourceBlocks[1].assignments[0].field === "username" &&
+      shotPlan.sourceBlocks[1].assignments[0].entryIndex === 0 &&
+      shotPlan.sourceBlocks[2].text === "Pajuhf187" &&
+      shotPlan.sourceBlocks[2].assignments.length === 1 &&
+      shotPlan.sourceBlocks[2].assignments[0].field === "password",
+    "buildLoginConversionPlan returns accurate sourceBlocks with field assignments on screenshot note"
+  );
+
+  const shotMapper = createInteractiveLoginMapper(shotHtml, "Test Note");
+  const shotInit = shotMapper.getState();
+  ok(
+    shotInit.entries.length === 1 &&
+      shotInit.entries[0].username === "Ddastoor" &&
+      shotInit.entries[0].password === "Pajuhf187" &&
+      shotInit.activeEntryIndex === 0 &&
+      shotInit.assignedCount === 2 &&
+      shotInit.remainingBlocks.length === 1 &&
+      shotInit.remainingBlocks[0].text === "This is a test",
+    "createInteractiveLoginMapper initializes cleanly with auto-detected credentials and unassigned remainingBlocks"
+  );
+
+  // Return block 1 ("Ddastoor") to Notes -> clears Username cleanly and adds back to remainingBlocks
+  const ret1 = shotMapper.returnBlockToNotes(1);
+  const afterRet1 = shotMapper.getState();
+  ok(
+    ret1.ok === true &&
+      ret1.clearedFields.length === 1 &&
+      ret1.clearedFields[0].field === "username" &&
+      afterRet1.entries[0].username === "" &&
+      afterRet1.entries[0].password === "Pajuhf187" &&
+      afterRet1.assignedCount === 1 &&
+      afterRet1.remainingBlocks.map((b) => b.text).join("|") === "This is a test|Ddastoor",
+    "returnBlockToNotes(1) moves Ddastoor back to Notes: and clears Username cleanly"
+  );
+
+  // Assign block 0 ("This is a test") to username, then swap back to block 1 ("Ddastoor")
+  const assign0 = shotMapper.assignWholeBlock(0, 0, "username");
+  const afterAssign0 = shotMapper.getState();
+  ok(
+    assign0.ok === true &&
+      assign0.value === "This is a test" &&
+      afterAssign0.entries[0].username === "This is a test" &&
+      afterAssign0.remainingBlocks.length === 1 &&
+      afterAssign0.remainingBlocks[0].text === "Ddastoor",
+    "assignWholeBlock(0, 0, 'username') assigns block 0 and removes it from remainingBlocks"
+  );
+
+  const swapBack = shotMapper.assignWholeBlock(1, 0, "username");
+  const afterSwapBack = shotMapper.getState();
+  ok(
+    swapBack.ok === true &&
+      swapBack.value === "Ddastoor" &&
+      swapBack.returnedBlockIndices.length === 1 &&
+      swapBack.returnedBlockIndices[0] === 0 &&
+      afterSwapBack.entries[0].username === "Ddastoor" &&
+      afterSwapBack.remainingBlocks.length === 1 &&
+      afterSwapBack.remainingBlocks[0].text === "This is a test",
+    "assignWholeBlock(1, 0, 'username') losslessly returns block 0 to Notes: while reassigning Username"
+  );
+
+  // Clearing a field manually via updateFieldManually("",) returns its block cleanly to Notes:
+  const clearPw = shotMapper.updateFieldManually(0, "password", "   ");
+  const afterClearPw = shotMapper.getState();
+  ok(
+    clearPw.ok === true &&
+      clearPw.returnedBlockIndices.includes(2) &&
+      afterClearPw.remainingBlocks.some((b) => b.blockIndex === 2 && b.text === "Pajuhf187"),
+    "updateFieldManually clearing password returns block 2 back to Notes: cleanly"
+  );
+
+  // Manual non-empty edit does NOT get wiped if original block is later returned to Notes:
+  shotMapper.updateFieldManually(0, "username", "DdastoorEdited");
+  const retEdited = shotMapper.returnBlockToNotes(1);
+  ok(
+    retEdited.ok === true &&
+      retEdited.clearedFields.length === 0 &&
+      shotMapper.getState().entries[0].username === "DdastoorEdited",
+    "returnBlockToNotes preserves user's manual edit when current field value differs from block's original value"
+  );
+
+  // 2H-2. Parser guessed wrong / lossless swap flow
+  // Case A: "Info\nPassLike99\nMyHandle" (0 auto-detected -> manual tap assignment + swap)
+  const swapMapper1 = createInteractiveLoginMapper("Info\nPassLike99\nMyHandle", "SwapNote");
+  const s1Init = swapMapper1.getState();
+  ok(
+    s1Init.entries.length === 1 &&
+      s1Init.entries[0].username === "" &&
+      s1Init.entries[0].password === "" &&
+      s1Init.blocks.length === 3 &&
+      s1Init.remainingBlocks.length === 3,
+    "mapper seeds 1 blank entry when 0 logins auto-detected on 'Info\\nPassLike99\\nMyHandle'"
+  );
+  swapMapper1.assignWholeBlock(1, 0, "username");
+  swapMapper1.assignWholeBlock(2, 0, "password");
+  const s1After = swapMapper1.getState();
+  const s1Final = swapMapper1.buildFinalPlan();
+  const s1Notes = s1Final.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+  ok(
+    s1After.entries[0].username === "PassLike99" &&
+      s1After.entries[0].password === "MyHandle" &&
+      s1After.remainingBlocks.length === 1 &&
+      s1After.remainingBlocks[0].text === "Info" &&
+      s1Final.canConvert === true &&
+      s1Final.logins[0].username === "PassLike99" &&
+      s1Final.logins[0].password === "MyHandle" &&
+      s1Notes.includes("Info") &&
+      !s1Notes.includes("PassLike99") &&
+      !s1Notes.includes("MyHandle"),
+    "tapping line 1->username and line 2->password on 'Info\\nPassLike99\\nMyHandle' builds lossless conversion with zero duplicates"
+  );
+
+  // Case B: Auto-detected swapped guess ("Info\nPassLike99\nMyHandle1") fixed in 2 taps
+  const swapMapper2 = createInteractiveLoginMapper("Info\nPassLike99\nMyHandle1", "SwapGuess");
+  ok(
+    swapMapper2.getState().entries[0].username === "PassLike99" &&
+      swapMapper2.getState().entries[0].password === "MyHandle1",
+    "auto-detector seeds 'Info\\nPassLike99\\nMyHandle1' as username=PassLike99, password=MyHandle1"
+  );
+  // Tap 1: reassign block 1 (PassLike99) from username -> password (releases block 2 back to Notes: and clears old username)
+  const tap1 = swapMapper2.assignWholeBlock(1, 0, "password");
+  const midSwap = swapMapper2.getState();
+  ok(
+    tap1.ok === true &&
+      tap1.returnedBlockIndices.includes(2) &&
+      midSwap.entries[0].password === "PassLike99" &&
+      midSwap.entries[0].username === "" &&
+      midSwap.remainingBlocks.some((b) => b.blockIndex === 2 && b.text === "MyHandle1"),
+    "2-tap swap step 1: moving block 1 to password clears old username and returns block 2 to Notes:"
+  );
+  // Tap 2: assign block 2 (MyHandle1) -> username
+  const tap2 = swapMapper2.assignWholeBlock(2, 0, "username");
+  const doneSwap = swapMapper2.getState();
+  const doneSwapPlan = swapMapper2.buildFinalPlan();
+  const doneSwapNotes = doneSwapPlan.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+  ok(
+    tap2.ok === true &&
+      doneSwap.entries[0].username === "MyHandle1" &&
+      doneSwap.entries[0].password === "PassLike99" &&
+      doneSwap.assignedCount === 2 &&
+      doneSwap.remainingBlocks.length === 1 &&
+      doneSwap.remainingBlocks[0].text === "Info" &&
+      doneSwapPlan.canConvert === true &&
+      doneSwapNotes.includes("Info") &&
+      !doneSwapNotes.includes("PassLike99") &&
+      !doneSwapNotes.includes("MyHandle1"),
+    "2-tap swap step 2: completes lossless username<->password swap with zero duplicates or dropped lines"
+  );
+
+  // 2H-3. Substring highlight inside a longer sentence
+  const sentenceHtml = "<div>My bank login is ddastoor and call 1800-123-4567</div><div>OldHandle</div>";
+  const subMapper = createInteractiveLoginMapper(sentenceHtml, "Sentence Note");
+  // First assign whole block 1 ("OldHandle") to username
+  subMapper.assignWholeBlock(1, 0, "username");
+  ok(
+    subMapper.getState().entries[0].username === "OldHandle" &&
+      subMapper.getState().remainingBlocks.length === 1,
+    "precondition: block 1 assigned as whole-block username before substring override"
+  );
+  // Highlight partial substring "ddastoor" inside block 0 -> releases old block 1 AND keeps block 0 intact in Notes:
+  const subRes = subMapper.assignSubstring(0, "  ddastoor  ", 0, "username");
+  const subState = subMapper.getState();
+  const subFinal = subMapper.buildFinalPlan();
+  const subNotes = subFinal.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+  ok(
+    subRes.ok === true &&
+      subRes.value === "ddastoor" &&
+      subRes.keptInNotes === true &&
+      subRes.returnedBlockIndices.includes(1) &&
+      subState.entries[0].username === "ddastoor" &&
+      subState.remainingBlocks.length === 2 &&
+      subFinal.canConvert === true &&
+      subFinal.logins[0].username === "ddastoor" &&
+      subNotes.includes("My bank login is ddastoor and call 1800-123-4567") &&
+      subNotes.includes("OldHandle"),
+    "assignSubstring extracts 'ddastoor', releases previously assigned whole block, and preserves full sentence in Notes:"
+  );
+
+  // Selecting the ENTIRE block text via assignSubstring delegates to assignWholeBlock (removes from Notes:)
+  const wholeViaSub = subMapper.assignSubstring(
+    0,
+    "My bank login is ddastoor and call 1800-123-4567",
+    0,
+    "username"
+  );
+  ok(
+    wholeViaSub.ok === true &&
+      wholeViaSub.keptInNotes === false &&
+      subMapper.getState().entries[0].username === "My bank login is ddastoor and call 1800-123-4567" &&
+      subMapper.getState().remainingBlocks.length === 1 &&
+      subMapper.getState().remainingBlocks[0].text === "OldHandle",
+    "assignSubstring selecting entire block text delegates to assignWholeBlock and avoids duplicating line in Notes:"
+  );
+
+  // 2H-4. Multi-login assignment, activeEntry clamping, removeEntry lossless return & re-indexing
+  const multiMapper = createInteractiveLoginMapper(
+    "<div>personal_u</div><div>corp_u</div><div>admin_u</div><div>Keep me</div>",
+    "Multi"
+  );
+  const idx1 = multiMapper.addEntry();
+  const idx2 = multiMapper.addEntry();
+  ok(
+    idx1 === 1 &&
+      idx2 === 2 &&
+      multiMapper.getState().entries.length === 3 &&
+      multiMapper.getState().activeEntryIndex === 2 &&
+      multiMapper.setActiveEntry(99) === 2 &&
+      multiMapper.setActiveEntry(-5) === 0 &&
+      multiMapper.setActiveEntry(Number.NaN) === 0,
+    "addEntry appends blank logins and setActiveEntry clamps out-of-range/NaN indices safely"
+  );
+
+  multiMapper.assignWholeBlock(0, 0, "username");
+  multiMapper.assignWholeBlock(1, 1, "username");
+  multiMapper.assignWholeBlock(2, 2, "username");
+  ok(
+    multiMapper.getState().assignedCount === 3 &&
+      multiMapper.getState().remainingBlocks.length === 1,
+    "multi-login mapper tracks assignments across all 3 entries accurately"
+  );
+
+  // Remove middle entry (index 1): block 1 returns to Notes:, block 2 re-indexes entryIndex 2 -> 1!
+  const remMid = multiMapper.removeEntry(1);
+  const afterRemMid = multiMapper.getState();
+  ok(
+    remMid.ok === true &&
+      remMid.returnedBlockIndices.includes(1) &&
+      afterRemMid.entries.length === 2 &&
+      afterRemMid.entries[0].username === "personal_u" &&
+      afterRemMid.entries[1].username === "admin_u" &&
+      afterRemMid.blocks[1].assignments.length === 0 &&
+      afterRemMid.blocks[2].assignments.length === 1 &&
+      afterRemMid.blocks[2].assignments[0].entryIndex === 1 &&
+      afterRemMid.remainingBlocks.map((b) => b.text).join("|") === "corp_u|Keep me",
+    "removeEntry(1) returns Login 2 blocks to Notes: and cleanly re-indexes Login 3 -> Login 2"
+  );
+
+  // Remove down to 1 entry, then removeEntry(0) clears fields instead of leaving 0 cards
+  multiMapper.removeEntry(1);
+  const remLast = multiMapper.removeEntry(0);
+  const afterRemLast = multiMapper.getState();
+  ok(
+    remLast.ok === true &&
+      afterRemLast.entries.length === 1 &&
+      afterRemLast.entries[0].username === "" &&
+      afterRemLast.assignedCount === 0 &&
+      afterRemLast.remainingBlocks.length === 4,
+    "removeEntry on last remaining card clears fields instead of leaving 0 cards and returns all blocks to Notes:"
+  );
+
+  // 2H-5. Same-line pair ("Ddastoor / Pajuhf187"): tracks both field assignments on block 0
+  const pairMapper = createInteractiveLoginMapper("<div>Ddastoor / Pajuhf187</div><div>Keep memo</div>", "Pair");
+  const pairInit = pairMapper.getState();
+  ok(
+    pairInit.blocks.length === 2 &&
+      pairInit.blocks[0].assignments.length === 2 &&
+      pairInit.blocks[0].assignments.some((a) => a.field === "username" && a.value === "Ddastoor") &&
+      pairInit.blocks[0].assignments.some((a) => a.field === "password" && a.value === "Pajuhf187") &&
+      pairInit.remainingBlocks.length === 1 &&
+      pairInit.remainingBlocks[0].text === "Keep memo",
+    "same-line pair ('Ddastoor / Pajuhf187') tracks both username and password assignments on block 0"
+  );
+
+  // Partial clear of password keeps block 0 assigned to username; returning block 0 clears both cleanly!
+  const pairMapperPartial = createInteractiveLoginMapper("<div>Ddastoor / Pajuhf187</div>", "Pair2");
+  pairMapperPartial.updateFieldManually(0, "password", "");
+  ok(
+    pairMapperPartial.getState().blocks[0].assignments.length === 1 &&
+      pairMapperPartial.getState().blocks[0].assignments[0].field === "username" &&
+      pairMapperPartial.getState().remainingBlocks.length === 0,
+    "clearing only one field of a same-line pair keeps block assigned to the remaining field"
+  );
+
+  const pairRet = pairMapper.returnBlockToNotes(0);
+  const pairAfterRet = pairMapper.getState();
+  ok(
+    pairRet.ok === true &&
+      pairRet.clearedFields.length === 2 &&
+      pairAfterRet.entries[0].username === "" &&
+      pairAfterRet.entries[0].password === "" &&
+      pairAfterRet.blocks[0].assignments.length === 0 &&
+      pairAfterRet.remainingBlocks.map((b) => b.text).join("|") === "Ddastoor / Pajuhf187|Keep memo",
+    "returnBlockToNotes(0) on same-line pair clears both username and password and restores original line verbatim"
+  );
+
+  // 2H-6. Label stripping on assignWholeBlock, image/error rejection, options.remainingBlocks & XSS safety
+  const labelStripHtml = [
+    "<div>Website: hdfcbank.co.in</div>",
+    "<div>User ID: alice_clean</div>",
+    "<div>Password = ||PipeSecret!1||</div>",
+    "<div>2FA Secret: ||JBSWY3DPEHPK3PXP||</div>",
+    '<div><a href="https://github.com/login">GitHub Portal</a></div>',
+    `<div class="media-embed" contenteditable="false"><img src="${rasterPngDataUrl}" alt="qr-code"></div>`,
+  ].join("\n");
+  const stripMapper = createInteractiveLoginMapper(labelStripHtml, "LabelStrip");
+  // Return all 4 auto-assigned blocks and re-assign manually via assignWholeBlock to exercise label stripping!
+  stripMapper.returnBlockToNotes(0);
+  stripMapper.returnBlockToNotes(1);
+  stripMapper.returnBlockToNotes(2);
+  stripMapper.returnBlockToNotes(3);
+
+  const rWeb = stripMapper.assignWholeBlock(0, 0, "website");
+  const rUser = stripMapper.assignWholeBlock(1, 0, "username");
+  const rPass = stripMapper.assignWholeBlock(2, 0, "password");
+  const rTotp = stripMapper.assignWholeBlock(3, 0, "totp");
+  ok(
+    rWeb.ok && rWeb.value === "hdfcbank.co.in" &&
+      rUser.ok && rUser.value === "alice_clean" &&
+      rPass.ok && rPass.value === "PipeSecret!1" &&
+      rTotp.ok && rTotp.value === "JBSWY3DPEHPK3PXP" &&
+      stripMapper.getState().entries[0].totpRaw === "JBSWY3DPEHPK3PXP",
+    "assignWholeBlock cleanly strips matching key-value labels and ||...|| wrappers across website/username/password/totp"
+  );
+
+  // Anchor-link block assigned as website extracts href cleanly
+  const rAnchorWeb = stripMapper.assignWholeBlock(4, 0, "website");
+  ok(
+    rAnchorWeb.ok && rAnchorWeb.value === "https://github.com/login",
+    "assignWholeBlock on standalone anchor link extracts safe href for website field"
+  );
+
+  // Image-only block is flagged isImage=true and cleanly rejected by assignWholeBlock & assignSubstring
+  const imgBlock = stripMapper.getState().blocks[5];
+  const rImgWhole = stripMapper.assignWholeBlock(5, 0, "username");
+  const rImgSub = stripMapper.assignSubstring(5, "anything", 0, "username");
+  ok(
+    imgBlock?.isImage === true &&
+      rImgWhole.ok === false && rImgWhole.reason === "image_block" &&
+      rImgSub.ok === false && rImgSub.reason === "image_block",
+    "image-only block has isImage=true and is cleanly rejected with reason 'image_block'"
+  );
+
+  // Empty/whitespace selection, out-of-range block/entry index, and invalid field rejected cleanly
+  ok(
+    stripMapper.assignSubstring(0, "", 0, "username").reason === "empty_selection" &&
+      stripMapper.assignSubstring(0, "   \t ", 0, "username").reason === "empty_selection" &&
+      stripMapper.assignWholeBlock(-1, 0, "username").reason === "invalid_block" &&
+      stripMapper.assignWholeBlock(99, 0, "username").reason === "invalid_block" &&
+      stripMapper.assignWholeBlock(0, -1, "username").reason === "invalid_entry" &&
+      stripMapper.assignWholeBlock(0, 99, "username").reason === "invalid_entry" &&
+      stripMapper.assignWholeBlock(0, 0, "cvv").reason === "invalid_field" &&
+      stripMapper.assignWholeBlock(0, 0, "").reason === "invalid_field" &&
+      stripMapper.returnBlockToNotes(99).reason === "invalid_block" &&
+      stripMapper.removeEntry(99).reason === "invalid_entry" &&
+      stripMapper.updateFieldManually(0, "bogus", "x").reason === "invalid_field",
+    "all invalid indices, invalid fields, and empty selections are rejected cleanly without throwing"
+  );
+
+  // Final plan preserves image block verbatim and sanitizes XSS in fields and remainingBlocks
+  const xssMapper = createInteractiveLoginMapper(
+    `<div>Safe note</div><script>alert(1)</script><div class="media-embed" contenteditable="false"><img src="${rasterPngDataUrl}" alt="safe-qr"></div>`,
+    "XSS Mapper"
+  );
+  xssMapper.updateFieldManually(0, "username", '"><img src=x onerror=alert(2)>');
+  xssMapper.updateFieldManually(0, "password", "<script>pwn()</script>");
+  const xssFinalPlan = xssMapper.buildFinalPlan();
+  const xssFinalLower = xssFinalPlan.html.toLowerCase();
+  ok(
+    xssFinalPlan.canConvert === true &&
+      !xssFinalLower.includes("<script") &&
+      !xssFinalLower.includes("<img src=x") &&
+      !xssFinalLower.includes("alert(1)") &&
+      xssFinalPlan.html.includes("Safe note") &&
+      xssFinalPlan.html.includes(`<img src="${rasterPngDataUrl}" alt="safe-qr">`) &&
+      xssFinalPlan.html.includes("&quot;&gt;&lt;img src=x onerror=alert(2)&gt;") &&
+      xssFinalPlan.html.includes("&lt;script&gt;pwn()&lt;/script&gt;"),
+    "buildFinalPlan() neutralizes XSS payloads while preserving safe notes and raster images verbatim"
+  );
+
+  // Direct buildLoginConversionPlan options.remainingBlocks support (objects, strings, <tr>/<li> grouping, XSS sanitization)
+  const customRemPlan = buildLoginConversionPlan(
+    "<div>Website: https://example.com</div><div>Username: alice</div><div>Password: Secret!1</div><div>AutoNote</div>",
+    "CustomRem",
+    [{ label: "CustomRem", website: "https://example.com", username: "alice", password: "Secret!1" }],
+    {
+      remainingBlocks: [
+        { text: "Custom Note A", html: "<div>Custom Note A<script>evil()</script></div>" },
+        { text: "Bullet 1", html: "<li>Bullet 1</li>" },
+        { text: "Row 1", html: "<tr><td>Branch</td><td>Mumbai</td></tr>" },
+      ],
+    }
+  );
+  const customRemNotes = customRemPlan.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+  ok(
+    customRemPlan.canConvert === true &&
+      customRemNotes.includes("Custom Note A") &&
+      !customRemNotes.toLowerCase().includes("<script") &&
+      !customRemNotes.includes("AutoNote") &&
+      customRemNotes.includes("<ul><li>Bullet 1</li></ul>") &&
+      customRemNotes.includes("<table><tbody><tr><td>Branch</td><td>Mumbai</td></tr></tbody></table>"),
+    "buildLoginConversionPlan respects options.remainingBlocks with sanitization and <ul>/<table> wrapping"
+  );
+
+  // 2I. Rotate Password (#30) <-> Login Parser, Mapper, Breach Audit & Autofill Interop
+  console.log("\n=== 2I. Rotate Password (#30) <-> Login Parser & Mapper Interop ===");
+
+  // 2I-1. Strict .secret-mask preservation inside Notes: (and stripping arbitrary classes on <span>)
+  const maskedNotesInput = [
+    "<div>Website: https://hdfcbank.co.in</div>",
+    "<div>Username: Ddastoor</div>",
+    '<div>Password: <span class="secret-mask">ActivePass#1!</span></div>',
+    '<div><strong>Previous password (2026-12-28):</strong> <span class="secret-mask evil-class" onclick="alert(1)">OldSecret1</span></div>',
+    '<div>Extra: <span class="media-embed arbitrary">kept text</span></div>',
+  ].join("\n");
+  const maskedNotesPlan = buildLoginConversionPlan(maskedNotesInput, "HDFC Masked");
+  const maskedNotesSection = maskedNotesPlan.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+  ok(
+    maskedNotesPlan.canConvert === true &&
+      maskedNotesSection.includes(
+        '<div><strong>Previous password (2026-12-28):</strong> <span class="secret-mask">OldSecret1</span></div>'
+      ) &&
+      !maskedNotesSection.includes("evil-class") &&
+      !maskedNotesSection.includes("onclick") &&
+      !maskedNotesSection.includes('<span class="media-embed') &&
+      !maskedNotesSection.includes("arbitrary") &&
+      maskedNotesSection.includes("<span>kept text</span>"),
+    "2I-1: Notes: strictly allowlists <span class=\"secret-mask\"> ONLY (strips arbitrary classes/events) so archived Previous password stays masked"
+  );
+
+  // Also verify via createInteractiveLoginMapper -> buildFinalPlan()
+  const maskedMapperFinal = createInteractiveLoginMapper(maskedNotesInput, "HDFC Masked").buildFinalPlan();
+  const maskedMapperNotes = maskedMapperFinal.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+  ok(
+    maskedMapperNotes.includes(
+      '<div><strong>Previous password (2026-12-28):</strong> <span class="secret-mask">OldSecret1</span></div>'
+    ),
+    "2I-1: createInteractiveLoginMapper().buildFinalPlan() preserves <span class=\"secret-mask\"> on archived Previous password inside Notes:"
+  );
+
+  // 2I-2. Convert -> Rotate (1x and 2x) -> Re-parse / Batch Wizard / Breach Audit / detectLoginCombo
+  const rawForConvRot = [
+    "<div>Website: hdfcbank.co.in</div>",
+    "<div>Username: Ddastoor</div>",
+    "<div>Password: 123456</div>",
+    "<div>Customer Care: 1800-202-6161</div>",
+  ].join("\n");
+  const convFirst = buildLoginConversionPlan(rawForConvRot, "HDFC Rotate");
+  const auditBeforeRot = await runLocalPasswordAudit([
+    { id: "rot-note-1", name: "HDFC Rotate", text: convFirst.html },
+  ]);
+  const rot1 = rotatePasswordInHtml(convFirst.html, "NewRot#99!", { dateStr: "2026-12-29" });
+  const rot2 = rotatePasswordInHtml(rot1.html, "NewRot#100!", { dateStr: "2026-12-30" });
+
+  ok(
+    rot1.updated === true &&
+      rot1.oldPassword === "123456" &&
+      rot1.archivedOld === true &&
+      rot2.updated === true &&
+      rot2.oldPassword === "NewRot#99!" &&
+      rot2.archivedOld === true &&
+      rot2.html.includes('<strong>Password:</strong> <span class="secret-mask">NewRot#100!</span>') &&
+      rot2.html.includes('Previous password (2026-12-29):</strong> <span class="secret-mask">123456</span>') &&
+      rot2.html.includes('Previous password (2026-12-30):</strong> <span class="secret-mask">NewRot#99!</span>'),
+    "2I-2: Convert -> 1x Rotate -> 2x Rotate succeeds cleanly on Login Template HTML and archives both prior passwords masked"
+  );
+
+  const extRot2Default = extractAllLoginsFromHtml(rot2.html, "HDFC Rotate");
+  const extRot2Unlabeled = extractAllLoginsFromHtml(rot2.html, "HDFC Rotate", { includeUnlabeled: true });
+  ok(
+    extRot2Default.hasCredentials === true &&
+      extRot2Default.logins.length === 1 &&
+      extRot2Default.logins[0].password === "NewRot#100!" &&
+      extRot2Default.logins[0].username === "Ddastoor" &&
+      extRot2Default.logins[0].domain === "hdfcbank.co.in" &&
+      extRot2Unlabeled.logins.length === 1 &&
+      extRot2Unlabeled.logins[0].password === "NewRot#100!" &&
+      extRot2Default.remainingBlocks.join("\n").includes('Previous password (2026-12-29):</strong> <span class="secret-mask">123456</span>') &&
+      extRot2Default.remainingBlocks.join("\n").includes('Previous password (2026-12-30):</strong> <span class="secret-mask">NewRot#99!</span>'),
+    "2I-2: extractAllLoginsFromHtml (default & includeUnlabeled) returns ONLY newest active password and keeps both masked archives in remainingBlocks"
+  );
+
+  ok(
+    isAlreadyStructuredLogin(convFirst.html) === true &&
+      isAlreadyStructuredLogin(rot1.html) === true &&
+      isAlreadyStructuredLogin(rot2.html) === true,
+    "2I-2: isAlreadyStructuredLogin remains true after 1x and 2x rotations (Batch Wizard never re-flags rotated notes)"
+  );
+
+  // Breach audit flags 123456 before rotation, ignores both archived Previous password lines after 2x rotation
+  // (zero archived candidates, zero false reuse matches), and clears weak findings for a >=12-char strong password
+  const auditAfterRot2 = await runLocalPasswordAudit([
+    { id: "rot-note-1", name: "HDFC Rotate", text: rot2.html },
+    { id: "sibling-reuse-probe", name: "Probe", text: "<div>Password: NewRot#99!</div>" },
+  ]);
+  const rotStrong = rotatePasswordInHtml(rot2.html, "NewRot#100!Strong", { dateStr: "2026-12-31" });
+  const auditAfterStrong = await runLocalPasswordAudit([
+    { id: "rot-note-1", name: "HDFC Rotate", text: rotStrong.html },
+  ]);
+  const rotNoteCandidates = auditAfterRot2.candidates.filter((c) => c.noteId === "rot-note-1");
+  ok(
+    auditBeforeRot.weak.length === 1 &&
+      rotNoteCandidates.length === 1 &&
+      rotNoteCandidates[0].value === "NewRot#100!" &&
+      auditAfterRot2.reusedGroups.length === 0 &&
+      auditAfterStrong.candidates.length === 1 &&
+      auditAfterStrong.candidates[0].value === "NewRot#100!Strong" &&
+      auditAfterStrong.weak.length === 0,
+    "2I-2: runLocalPasswordAudit audits ONLY active password, ignores all archived Previous password lines (zero reuse/weak leaks)"
+  );
+
+  // detectLoginCombo ignores both archived Previous password rows (even if ordered before active Password)
+  const comboAfterRot2 = detectLoginCombo([
+    { label: "Website", value: "https://hdfcbank.co.in", isSecret: false },
+    { label: "Username", value: "Ddastoor", isSecret: false },
+    { label: "Previous password (2026-12-29)", value: "123456", isSecret: true },
+    { label: "Previous password (2026-12-30)", value: "NewRot#99!", isSecret: true },
+    { label: "Password", value: "NewRot#100!", isSecret: true },
+  ]);
+  ok(
+    comboAfterRot2 !== null &&
+      comboAfterRot2.url === "https://hdfcbank.co.in/" &&
+      comboAfterRot2.username === "Ddastoor" &&
+      comboAfterRot2.password === "NewRot#100!",
+    "2I-2: detectLoginCombo ignores both archived Previous password rows and selects active NewRot#100!"
+  );
+
+  // 2I-3. Rotate -> Convert (rotatePasswordInHtml FIRST -> buildLoginConversionPlan & createInteractiveLoginMapper SECOND)
+  const messyBeforeRot = [
+    "<div>Website: hdfcbank.co.in</div>",
+    "<div>Username: Ddastoor</div>",
+    "<div>Password: ||OldWeak123||</div>",
+    "<div>Branch: Mumbai</div>",
+  ].join("\n");
+  const rotBeforeConv = rotatePasswordInHtml(messyBeforeRot, "StrongRot#2026!", { dateStr: "2026-12-29" });
+  const convAfterRot = buildLoginConversionPlan(rotBeforeConv.html, "HDFC Messy");
+  const convAfterRotNotes = convAfterRot.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+  const mapperAfterRot = createInteractiveLoginMapper(rotBeforeConv.html, "HDFC Messy");
+  const mapperAfterRotState = mapperAfterRot.getState();
+  const mapperAfterRotFinal = mapperAfterRot.buildFinalPlan();
+  const mapperAfterRotNotes = mapperAfterRotFinal.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+
+  ok(
+    rotBeforeConv.updated === true &&
+      isAlreadyStructuredLogin(rotBeforeConv.html) === false &&
+      convAfterRot.canConvert === true &&
+      convAfterRot.logins.length === 1 &&
+      convAfterRot.logins[0].password === "StrongRot#2026!" &&
+      convAfterRotNotes.includes('<div><strong>Previous password (2026-12-29):</strong> <span class="secret-mask">OldWeak123</span></div>') &&
+      convAfterRotNotes.includes("Branch: Mumbai") &&
+      isAlreadyStructuredLogin(convAfterRot.html) === true &&
+      mapperAfterRotState.entries[0].password === "StrongRot#2026!" &&
+      mapperAfterRotState.remainingBlocks.some((b) =>
+        b.html.includes('<span class="secret-mask">OldWeak123</span>')
+      ) &&
+      mapperAfterRotNotes.includes(
+        '<div><strong>Previous password (2026-12-29):</strong> <span class="secret-mask">OldWeak123</span></div>'
+      ),
+    "2I-3: Rotate -> Convert keeps active rotated password and preserves masked Previous password verbatim in Notes: & mapper"
+  );
+
+  // Negative guard: note with ONLY Previous password (active password deleted) MUST NEVER promote archive into Password:
+  const deletedActiveHtml = [
+    "<div>Ddastoor</div>",
+    '<div><strong>Previous password (2026-12-29):</strong> <span class="secret-mask">OldWeak123</span></div>',
+  ].join("\n");
+  const deletedActiveExt = extractAllLoginsFromHtml(deletedActiveHtml, "DeletedActive", {
+    includeUnlabeled: true,
+  });
+  const deletedActivePlan = buildLoginConversionPlan(deletedActiveHtml, "DeletedActive");
+  ok(
+    deletedActiveExt.hasCredentials === false &&
+      deletedActiveExt.logins.length === 0 &&
+      deletedActivePlan.canConvert === false &&
+      deletedActivePlan.logins.length === 0 &&
+      deletedActivePlan.remainingBlocks.join("\n").includes('<span class="secret-mask">OldWeak123</span>'),
+    "2I-3: unlabeled heuristics NEVER promote archived Previous password into active Password: when active password is removed"
+  );
+
+  // 2I-4. Multi-Login Converted Note + Rotate Password (1st login, 2nd login via targetOccurrence & targetLineIndex)
+  const twoLoginSource = [
+    "<h4>Personal</h4>",
+    "<div>Website: https://personal.hdfcbank.co.in</div>",
+    "<div>Username: pers_user</div>",
+    "<div>Password: PassOne#1</div>",
+    "<hr>",
+    "<h4>Corporate</h4>",
+    "<div>Website: https://corp.hdfcbank.co.in</div>",
+    "<div>Username: corp_user</div>",
+    "<div>Password: PassTwo#2</div>",
+    "<div>Branch: Mumbai</div>",
+  ].join("\n");
+  const twoLoginConv = buildLoginConversionPlan(twoLoginSource, "HDFC Multi");
+  const multiRot1 = rotatePasswordInHtml(twoLoginConv.html, "NewPers#1!", { dateStr: "2026-12-29" });
+  const multiExt1 = extractAllLoginsFromHtml(multiRot1.html, "HDFC Multi");
+  ok(
+    multiRot1.updated === true &&
+      multiRot1.oldPassword === "PassOne#1" &&
+      multiRot1.archivedOld === true &&
+      multiExt1.logins.length === 2 &&
+      multiExt1.logins[0].password === "NewPers#1!" &&
+      multiExt1.logins[1].password === "PassTwo#2" &&
+      multiExt1.remainingBlocks.join("\n").includes('<span class="secret-mask">PassOne#1</span>') &&
+      isAlreadyStructuredLogin(multiRot1.html) === true,
+    "2I-4: rotating 1st login in 2-login converted note updates ONLY Personal, leaves Corporate untouched, and yields exact 2 logins"
+  );
+
+  // Rotate 2nd login via targetOccurrence: 1
+  const multiRot2 = rotatePasswordInHtml(multiRot1.html, "NewCorp#2!", {
+    targetOccurrence: 1,
+    dateStr: "2026-12-30",
+  });
+  const multiExt2 = extractAllLoginsFromHtml(multiRot2.html, "HDFC Multi");
+  ok(
+    multiRot2.updated === true &&
+      multiRot2.oldPassword === "PassTwo#2" &&
+      multiRot2.archivedOld === true &&
+      multiExt2.logins.length === 2 &&
+      multiExt2.logins[0].password === "NewPers#1!" &&
+      multiExt2.logins[1].password === "NewCorp#2!" &&
+      multiExt2.remainingBlocks.join("\n").includes('<span class="secret-mask">PassOne#1</span>') &&
+      multiExt2.remainingBlocks.join("\n").includes('<span class="secret-mask">PassTwo#2</span>') &&
+      isAlreadyStructuredLogin(multiRot2.html) === true,
+    "2I-4: rotating 2nd login via targetOccurrence: 1 updates ONLY Corporate, preserves Personal & both archives, zero phantom 3rd login"
+  );
+
+  // Out-of-range targetOccurrence fails cleanly
+  ok(
+    rotatePasswordInHtml(twoLoginConv.html, "Nope#1!", { targetOccurrence: 5 }).reason === "no_password_line" &&
+      rotatePasswordInHtml(twoLoginConv.html, "Nope#1!", { targetOccurrence: -1 }).reason === "no_password_line",
+    "2I-4: out-of-range or negative targetOccurrence returns no_password_line cleanly"
+  );
+
+  // 2I-5. Multi-Line Password -> next-line value + Rotate Password (smartNote.js <-> loginParser.js)
+  const mlNoColonHtml = "<div>Password</div><div>Pajuhf187</div>";
+  const rotMlNoColon = rotatePasswordInHtml(mlNoColonHtml, "RotMl#1!", { dateStr: "2026-12-29" });
+  const extMlNoColon = extractAllLoginsFromHtml(rotMlNoColon.html, "MLRot");
+  ok(
+    rotMlNoColon.updated === true &&
+      rotMlNoColon.oldPassword === "Pajuhf187" &&
+      rotMlNoColon.archivedOld === true &&
+      rotMlNoColon.html.includes('<div>Password</div><div><span class="secret-mask">RotMl#1!</span></div>') &&
+      rotMlNoColon.html.includes('Previous password (2026-12-29):</strong> <span class="secret-mask">Pajuhf187</span>') &&
+      extMlNoColon.logins.length === 1 &&
+      extMlNoColon.logins[0].password === "RotMl#1!",
+    "2I-5: rotatePasswordInHtml rotates multi-line <div>Password</div><div>Pajuhf187</div> cleanly and round-trips via extractAllLoginsFromHtml"
+  );
+
+  const mlBoldColonHtml = "<div><strong>Password:</strong></div><div>Pajuhf187</div>";
+  const rotMlBoldColon = rotatePasswordInHtml(mlBoldColonHtml, "RotMl#2!", { dateStr: "2026-12-29" });
+  const beforeArchivePart = rotMlBoldColon.html.split("Previous password")[0] || "";
+  ok(
+    rotMlBoldColon.updated === true &&
+      rotMlBoldColon.oldPassword === "Pajuhf187" &&
+      rotMlBoldColon.archivedOld === true &&
+      !beforeArchivePart.includes("Pajuhf187") &&
+      rotMlBoldColon.html.includes('<div><strong>Password:</strong></div><div><span class="secret-mask">RotMl#2!</span></div>') &&
+      rotMlBoldColon.html.includes('Previous password (2026-12-29):</strong> <span class="secret-mask">Pajuhf187</span>'),
+    "2I-5: rotatePasswordInHtml replaces next-line value on <div><strong>Password:</strong></div><div>Pajuhf187</div> with zero stale plaintext left behind"
+  );
+
+  // Full multi-line free-flowing note: Rotate 1x -> Rotate 2x -> Convert
+  const fullMlNote = "Website\nhdfcbank.co.in\nUsername\nDdastoor\nPassword\nPajuhf187";
+  const fullMlRot1 = rotatePasswordInHtml(fullMlNote, "MlFirst#1!", { dateStr: "2026-12-29" });
+  const fullMlRot2 = rotatePasswordInHtml(fullMlRot1.html, "MlSecond#2!", { dateStr: "2026-12-30" });
+  const fullMlConv = buildLoginConversionPlan(fullMlRot2.html, "FullML");
+  const fullMlNotes = fullMlConv.html.split("<div><strong>Notes:</strong></div>")[1] || "";
+  ok(
+    fullMlRot1.updated && fullMlRot1.oldPassword === "Pajuhf187" &&
+      fullMlRot2.updated && fullMlRot2.oldPassword === "MlFirst#1!" &&
+      fullMlConv.canConvert === true &&
+      fullMlConv.logins.length === 1 &&
+      fullMlConv.logins[0].domain === "hdfcbank.co.in" &&
+      fullMlConv.logins[0].username === "Ddastoor" &&
+      fullMlConv.logins[0].password === "MlSecond#2!" &&
+      fullMlNotes.includes('Previous password (2026-12-29):</strong> <span class="secret-mask">Pajuhf187</span>') &&
+      fullMlNotes.includes('Previous password (2026-12-30):</strong> <span class="secret-mask">MlFirst#1!</span>') &&
+      isAlreadyStructuredLogin(fullMlConv.html) === true,
+    "2I-5: full multi-line note survives 1x Rotate -> 2x Rotate -> buildLoginConversionPlan preserving both masked archives"
+  );
+
+  // Multi-line bullet placeholder skipped for archiving; cross-<hr> / Previous password never paired
+  const mlPlaceholderRot = rotatePasswordInHtml("<div>Password:</div><div>••••••</div>", "RealFirst#1!", {
+    dateStr: "2026-12-29",
+  });
+  const mlHrGuard = rotatePasswordInHtml("<div>Password:</div><hr><div>KeepMe</div>", "InlineOnly#1!", {
+    dateStr: "2026-12-29",
+  });
+  const mlPrevOnly = rotatePasswordInHtml("<div>Previous password (2025-01-01):</div><div>OldArch1!</div>", "Nope#1!", {
+    dateStr: "2026-12-29",
+  });
+  ok(
+    mlPlaceholderRot.updated === true &&
+      mlPlaceholderRot.archivedOld === false &&
+      mlHrGuard.updated === true &&
+      mlHrGuard.html.includes("<hr><div>KeepMe</div>") &&
+      mlPrevOnly.updated === false &&
+      mlPrevOnly.reason === "no_password_line",
+    "2I-5: multi-line rotation skips archiving placeholders, never crosses <hr>, and ignores multi-line Previous password"
+  );
 }
 
 // ============================================================================
@@ -1199,6 +2393,41 @@ console.log("\n=== 3. extensionBridge.js Security, Nonce, Origin & Race Conditio
         isUnlocked: false,
         isBinary: true,
       },
+      {
+        id: "note-unlabeled-plain",
+        name: "HDFC Bank Unlabeled",
+        html: "<div>hdfcbank.co.in</div><div>This is a test</div><div>Ddastoor</div><div>Pajuhf187</div>",
+        isSensitive: false,
+        isUnlocked: false,
+        isBinary: false,
+      },
+      {
+        id: "note-multiline-labeled",
+        name: "HDFC Multiline Labeled",
+        html: "<div>Website</div><div>hdfcbank.co.in</div><div>Username</div><div>ml_ddastoor</div><div>Password</div><div>MlPass!99</div>",
+        isSensitive: false,
+        isUnlocked: false,
+        isBinary: false,
+      },
+      {
+        id: "note-rotated-twice",
+        name: "Rotated Bank",
+        html: rotatePasswordInHtml(
+          rotatePasswordInHtml(
+            buildLoginConversionPlan(
+              "<div>Website: https://rotatedbank.example.org</div><div>Username: rot_user</div><div>Password: OldInit#1!</div>",
+              "Rotated Bank"
+            ).html,
+            "MidRot#99!",
+            { dateStr: "2026-12-29" }
+          ).html,
+          "FinalRot#100!",
+          { dateStr: "2026-12-30" }
+        ).html,
+        isSensitive: false,
+        isUnlocked: false,
+        isBinary: false,
+      },
     ];
 
     // 3A. Test default globalThis.window resolution + happy 2-phase handshake + live 6-digit TOTP
@@ -1263,6 +2492,8 @@ console.log("\n=== 3. extensionBridge.js Security, Nonce, Origin & Race Conditio
       (m) => m.noteId === "note-sensitive-locked-flag" || m.noteId === "note-sensitive-raw-envelope"
     );
     const binaryMatch = hdfcMatches.find((m) => m.noteId === "note-binary-upload");
+    const unlabeledPlainMatch = hdfcMatches.find((m) => m.noteId === "note-unlabeled-plain");
+    const multilineLabeledMatch = hdfcMatches.find((m) => m.noteId === "note-multiline-labeled");
 
     ok(
       qResMsg?.targetOrigin === TRUSTED_ORIGIN &&
@@ -1284,12 +2515,25 @@ console.log("\n=== 3. extensionBridge.js Security, Nonce, Origin & Race Conditio
       "QUERY_MATCHES strictly skips locked Sensitive Notes & raw envelopes & binaries, allows explicitly unlocked Sensitive Note"
     );
 
+    // Conservative autofill invariant: unlabeled notes stay excluded until labeled/converted,
+    // while multi-line labeled notes match cleanly!
+    ok(
+      !unlabeledPlainMatch &&
+        Boolean(multilineLabeledMatch) &&
+        multilineLabeledMatch.matchType === "domain" &&
+        multilineLabeledMatch.username === "ml_ddastoor" &&
+        multilineLabeledMatch.hasPassword === true,
+      "extensionBridge excludes unlabeled plain notes (default includeUnlabeled=false) while matching multi-line labeled notes"
+    );
+
     // 3B. Zero-Secret Metadata Invariant on ENTIRE serialized QUERY_MATCHES_RESULT
     const serializedQueryResult = JSON.stringify(qPayload);
     ok(
       !serializedQueryResult.includes(HDFC_PASS) &&
         !serializedQueryResult.includes(UNLOCKED_SENS_PASS) &&
         !serializedQueryResult.includes(LOCKED_SENS_PASS) &&
+        !serializedQueryResult.includes("Pajuhf187") &&
+        !serializedQueryResult.includes("MlPass!99") &&
         !serializedQueryResult.includes(TOTP_SEED) &&
         !serializedQueryResult.includes("otpauth://") &&
         !serializedQueryResult.includes("secret-mask") &&
@@ -1328,6 +2572,48 @@ console.log("\n=== 3. extensionBridge.js Security, Nonce, Origin & Race Conditio
         fPayload?.password === HDFC_PASS &&
         totpValid === true,
       "FETCH_CREDENTIAL returns exact username, password, and RFC 6238 verified live 6-digit TOTP"
+    );
+
+    // Converted + 2x rotated note autofill interop: exact 1 match returning ONLY newest active password
+    mockWin.clearPosted();
+    mockWin.dispatch({
+      channel: BRIDGE_CHANNEL,
+      type: BRIDGE_TYPES.QUERY_MATCHES,
+      requestId: "q-rot-1",
+      nonce: sessionNonce,
+      hostname: "login.rotatedbank.example.org",
+    });
+    await flushMicrotasks();
+    const rotQueryPayload = mockWin.lastPosted()?.payload;
+    const rotMatches = rotQueryPayload?.matches || [];
+    const rotQuerySerialized = JSON.stringify(rotQueryPayload);
+    let rotFetchPayload = null;
+    if (rotMatches.length === 1) {
+      mockWin.clearPosted();
+      const rotFetchP = waitForPosted(
+        mockWin,
+        (m) => m.payload?.type === BRIDGE_TYPES.FETCH_CREDENTIAL_RESULT && m.payload?.requestId === "f-rot-1"
+      );
+      mockWin.dispatch({
+        channel: BRIDGE_CHANNEL,
+        type: BRIDGE_TYPES.FETCH_CREDENTIAL,
+        requestId: "f-rot-1",
+        nonce: sessionNonce,
+        matchId: rotMatches[0].matchId,
+        hostname: "login.rotatedbank.example.org",
+      });
+      rotFetchPayload = (await rotFetchP)?.payload;
+    }
+    ok(
+      rotMatches.length === 1 &&
+        rotMatches[0].noteId === "note-rotated-twice" &&
+        rotMatches[0].username === "rot_user" &&
+        !rotQuerySerialized.includes("OldInit#1!") &&
+        !rotQuerySerialized.includes("MidRot#99!") &&
+        !rotQuerySerialized.includes("FinalRot#100!") &&
+        rotFetchPayload?.ok === true &&
+        rotFetchPayload?.password === "FinalRot#100!",
+      "extensionBridge on converted + 2x rotated note yields exact 1 match & autofills ONLY newest active FinalRot#100!"
     );
 
     // Sibling subdomain on same registrable domain (cards.hdfcbank.co.in) succeeds

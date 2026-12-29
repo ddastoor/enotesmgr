@@ -157,7 +157,11 @@ import {
     DEFAULT_NOTE_SORT_ORDER,
     buildLoginRelaySequence,
 } from "../lib/noteTools.js";
-import { buildLoginConversionPlan } from "../lib/loginParser.js";
+import {
+    buildLoginConversionPlan,
+    createInteractiveLoginMapper,
+    extractAllLoginsFromHtml,
+} from "../lib/loginParser.js";
 import { openMenu } from "./menu.js";
 
 export { DEFAULT_TRASH_DAYS, resolveTrashDays };
@@ -1296,7 +1300,21 @@ async function refreshEntries(selectedName = "") {
             state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(() => 0);
             updateOfflineBar();
         } else {
-            const files = await withStatus("Loading...", () => listChildren(state.folders.entries));
+            let files = null;
+            const prefetched = state.prefetchedEntries;
+            state.prefetchedEntries = null;
+            if (
+                prefetched &&
+                Array.isArray(prefetched.entries) &&
+                prefetched.folderId &&
+                prefetched.folderId === state.folders.entries &&
+                typeof prefetched.fetchedAt === "number" &&
+                Date.now() - prefetched.fetchedAt < 10_000
+            ) {
+                files = prefetched.entries;
+            } else {
+                files = await withStatus("Loading...", () => listChildren(state.folders.entries));
+            }
             entries = files.map((f) => ({ id: f.id, name: f.name, meta: f.appProperties || null }));
         }
         sortEntries();
@@ -3741,6 +3759,13 @@ async function onConnectAndSync() {
             clearStaleMediaViewer();
         }
 
+        if (Array.isArray(res.entries) && state.folders && state.folders.entries) {
+            state.prefetchedEntries = {
+                entries: res.entries,
+                folderId: state.folders.entries,
+                fetchedAt: Date.now(),
+            };
+        }
         await refreshEntries(prevOpenName);
         const stillThere = prevOpenId
             ? entries.find((x) => x.id === prevOpenId) || entries.find((x) => x.name === prevOpenName)
@@ -5505,12 +5530,76 @@ function closeRotatePasswordModal() {
     try { fn(); } catch (_) {}
 }
 
+function formatRotateTargetOptionLabel(index, login, noteTitle) {
+    const prefix = `Login ${index + 1}`;
+    const rawLabel = typeof login?.label === "string" ? login.label.trim() : "";
+    const cleanTitle = typeof noteTitle === "string" ? noteTitle.trim() : "";
+    const isGeneric =
+        !rawLabel ||
+        /^login(?:\s*\/\s*account)?(?:\s+\d+)?$/i.test(rawLabel) ||
+        (cleanTitle && rawLabel === cleanTitle);
+    const displayLabel = !isGeneric ? rawLabel : (typeof login?.domain === "string" ? login.domain.trim() : "");
+    const user = typeof login?.username === "string" ? login.username.trim() : "";
+
+    if (displayLabel && user) return `${prefix} \u2014 ${displayLabel} (${user})`;
+    if (displayLabel) return `${prefix} \u2014 ${displayLabel}`;
+    if (user) return `${prefix} \u2014 (${user})`;
+    return prefix;
+}
+
+function collectRotatePasswordTargets(editorHtml, noteTitle) {
+    const occurrences = [];
+    for (let k = 0; k < 50; k++) {
+        const probe = rotatePasswordInHtml(editorHtml, "__rotate_probe__", { targetOccurrence: k });
+        if (!probe || !probe.updated) break;
+        occurrences.push({ index: k, oldPassword: probe.oldPassword || "" });
+    }
+    if (occurrences.length < 2) {
+        return occurrences.map((occ, i) => ({
+            index: occ.index,
+            label: `Login ${i + 1}`,
+        }));
+    }
+
+    const extracted = extractAllLoginsFromHtml(editorHtml, noteTitle || "");
+    const logins = Array.isArray(extracted?.logins) ? extracted.logins : [];
+    const loginsWithPw = logins.filter((l) => Boolean(l && l.password));
+
+    let pairedLogins;
+    if (logins.length === occurrences.length) {
+        pairedLogins = logins;
+    } else if (loginsWithPw.length === occurrences.length) {
+        pairedLogins = loginsWithPw;
+    } else {
+        const used = new Set();
+        pairedLogins = occurrences.map((occ, idx) => {
+            if (occ.oldPassword) {
+                const matchIdx = logins.findIndex(
+                    (l, li) => !used.has(li) && l && l.password === occ.oldPassword
+                );
+                if (matchIdx !== -1) {
+                    used.add(matchIdx);
+                    return logins[matchIdx];
+                }
+            }
+            return logins[idx] || null;
+        });
+    }
+
+    return occurrences.map((occ, i) => ({
+        index: occ.index,
+        label: formatRotateTargetOptionLabel(i, pairedLogins[i], noteTitle),
+    }));
+}
+
 function onOpenRotatePasswordModal() {
     if (!editMode || !current || isMediaType(current.meta)) return;
     closeRotatePasswordModal();
 
     let closed = false;
     let previewValue = "";
+
+    const rotateTargets = collectRotatePasswordTargets(readEditorContent(), current?.name || "");
 
     const dialog = document.createElement("dialog");
     dialog.id = "rotate-password-modal";
@@ -5529,6 +5618,33 @@ function onOpenRotatePasswordModal() {
     hintEl.className = "muted small rotate-pw-hint";
     hintEl.textContent =
         "Replaces the active Password: line with a strong generated password and archives the previous password masked with today's date.";
+
+    const targetRow = document.createElement("div");
+    targetRow.className = "rotate-pw-target-row";
+
+    const targetLabel = document.createElement("label");
+    targetLabel.className = "field-label";
+    targetLabel.setAttribute("for", "rotate-pw-target");
+    targetLabel.textContent = "Login to rotate";
+
+    const targetSelect = document.createElement("select");
+    targetSelect.id = "rotate-pw-target";
+    targetSelect.className = "text-input rotate-pw-target-select";
+
+    if (rotateTargets.length >= 2) {
+        for (const t of rotateTargets) {
+            const opt = document.createElement("option");
+            opt.value = String(t.index);
+            opt.textContent = t.label;
+            targetSelect.appendChild(opt);
+        }
+        targetRow.hidden = false;
+        targetSelect.hidden = false;
+    } else {
+        targetRow.hidden = true;
+        targetSelect.hidden = true;
+    }
+    targetRow.append(targetLabel, targetSelect);
 
     const previewBox = document.createElement("div");
     previewBox.className = "rotate-pw-preview-box";
@@ -5614,7 +5730,7 @@ function onOpenRotatePasswordModal() {
     applyBtn.setAttribute("autofocus", "");
 
     actions.append(cancelBtn, applyBtn);
-    card.append(titleEl, hintEl, previewBox, lenRow, checksWrap, errEl, actions);
+    card.append(titleEl, hintEl, targetRow, previewBox, lenRow, checksWrap, errEl, actions);
     dialog.appendChild(card);
 
     function setError(msg) {
@@ -5695,8 +5811,10 @@ function onOpenRotatePasswordModal() {
         const editor = document.getElementById("editor");
         if (!editor) return;
 
+        const targetOcc = targetSelect && !targetSelect.hidden ? Number(targetSelect.value) : 0;
         const res = rotatePasswordInHtml(readEditorContent(), previewValue, {
             dateStr: localYYYYMMDD(),
+            targetOccurrence: Number.isInteger(targetOcc) && targetOcc >= 0 ? targetOcc : 0,
         });
         if (!res || !res.updated) {
             setError(
@@ -6874,19 +6992,24 @@ function closeLoginConvertModal() {
     }
 }
 
-function describePreservedBlock(blockHtml) {
-    if (typeof blockHtml !== "string" || !blockHtml.trim()) return "";
-    const doc = new DOMParser().parseFromString(blockHtml, "text/html");
-    const body = doc && doc.body;
-    if (!body) return "";
-    const imgCount = body.querySelectorAll("img").length;
-    const audioCount = body.querySelectorAll("audio").length;
-    const text = (body.textContent || "").replace(/\s+/g, " ").trim();
-    const parts = [];
-    if (text) parts.push(text);
-    if (imgCount > 0) parts.push(imgCount === 1 ? "[Embedded image]" : `[${imgCount} embedded images]`);
-    if (audioCount > 0) parts.push(audioCount === 1 ? "[Embedded audio]" : `[${audioCount} embedded audio clips]`);
-    return parts.join(" ");
+const LC_FIELD_BADGE_LABELS = Object.freeze({
+    website: "Website",
+    username: "Username",
+    password: "Password",
+    totp: "2FA",
+});
+
+const LC_ASSIGN_CHIPS = Object.freeze([
+    { field: "website", label: "\u{1F310} Website" },
+    { field: "username", label: "\u{1F464} Username" },
+    { field: "password", label: "\u{1F511} Password" },
+    { field: "totp", label: "\u{1F510} 2FA" },
+]);
+
+function truncateAssignSnippet(str, maxLen = 36) {
+    const clean = String(str || "").replace(/\s+/g, " ").trim();
+    if (clean.length <= maxLen) return clean;
+    return clean.slice(0, maxLen - 1) + "\u2026";
 }
 
 function buildLoginCopyName(baseName) {
@@ -6903,92 +7026,650 @@ function buildLoginCopyName(baseName) {
     return `${cleanBase} (Login ${n})`;
 }
 
-function createLoginConvertCard(entry, index, onRemove) {
-    const card = document.createElement("div");
-    card.className = "lc-entry-card";
+/**
+ * Shared interactive tap/highlight-to-assign UI controller powering both
+ * `#login-convert-modal` (main.js) and `#batch-convert-modal` (settings.js).
+ * Strictly zero innerHTML sinks; backed by `createInteractiveLoginMapper`.
+ */
+export function createInteractiveLoginMapperController({
+    dialog,
+    entriesListEl,
+    notesLabelEl,
+    notesPreviewEl,
+    assignBarEl,
+    onClearError = null,
+    isBusy = () => false,
+}) {
+    let mapper = null;
+    let selectedBlockIndex = -1;
+    let selectedSubstring = "";
+    let destroyed = false;
+    let busyOverride = false;
+    const pwRevealed = new Set();
 
-    const header = document.createElement("div");
-    header.className = "lc-entry-header";
+    const clearError = () => {
+        if (typeof onClearError === "function") onClearError();
+    };
+    const checkBusy = () => Boolean(busyOverride || destroyed || (typeof isBusy === "function" && isBusy()));
 
-    const title = document.createElement("span");
-    title.className = "lc-entry-title";
-    title.textContent = `Login #${index + 1}`;
+    // Build persistent interactive Note Lines list & Assign-As chip bar scaffolding.
+    notesPreviewEl.textContent = "";
+    const sourceLinesEl = document.createElement("div");
+    sourceLinesEl.className = "lc-source-lines";
+    sourceLinesEl.setAttribute("role", "listbox");
+    sourceLinesEl.setAttribute("aria-label", "Note lines");
+    notesPreviewEl.appendChild(sourceLinesEl);
 
-    const removeBtn = document.createElement("button");
-    removeBtn.type = "button";
-    removeBtn.className = "btn btn-tonal btn-xs lc-remove-entry";
-    removeBtn.textContent = "Remove";
-    removeBtn.addEventListener("click", () => {
-        if (typeof onRemove === "function") onRemove(card);
+    assignBarEl.textContent = "";
+    assignBarEl.className = "lc-assign-bar";
+
+    const assignHeadEl = document.createElement("div");
+    assignHeadEl.className = "lc-assign-bar-head";
+
+    const assignHintEl = document.createElement("span");
+    assignHintEl.className = "lc-assign-hint";
+    assignHintEl.textContent = "Tap a line or highlight text above to assign";
+
+    const assignTargetEl = document.createElement("span");
+    assignTargetEl.className = "lc-assign-target";
+    assignTargetEl.textContent = "Assigning to: Login 1";
+
+    assignHeadEl.append(assignHintEl, assignTargetEl);
+
+    const assignChipsEl = document.createElement("div");
+    assignChipsEl.className = "lc-assign-chips";
+
+    const assignButtons = [];
+    for (const spec of LC_ASSIGN_CHIPS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-tonal btn-xs btn-lc-assign";
+        btn.dataset.assignField = spec.field;
+        btn.textContent = spec.label;
+        btn.disabled = true;
+        // Prevent desktop mouse click from collapsing active text highlight before click runs.
+        btn.addEventListener("mousedown", (ev) => {
+            ev.preventDefault();
+        });
+        btn.addEventListener("click", () => {
+            handleAssignField(spec.field);
+        });
+        assignChipsEl.appendChild(btn);
+        assignButtons.push(btn);
+    }
+
+    const returnNotesBtn = document.createElement("button");
+    returnNotesBtn.type = "button";
+    returnNotesBtn.className = "btn btn-tonal btn-xs btn-lc-return-notes";
+    returnNotesBtn.textContent = "\u21A9 Return to Notes";
+    returnNotesBtn.disabled = true;
+    returnNotesBtn.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
     });
+    returnNotesBtn.addEventListener("click", () => {
+        handleReturnSelectedToNotes();
+    });
+    assignChipsEl.appendChild(returnNotesBtn);
 
-    header.append(title, removeBtn);
+    assignBarEl.append(assignHeadEl, assignChipsEl);
 
-    const grid = document.createElement("div");
-    grid.className = "lc-field-grid";
-
-    const makeField = (labelText, clsName, value, placeholder, opts = {}) => {
-        const wrap = document.createElement("div");
-        wrap.className = "lc-field" + (opts.full ? " lc-field-full" : "");
-        const lbl = document.createElement("label");
-        lbl.textContent = labelText;
-        const input = document.createElement("input");
-        input.type = opts.type || "text";
-        input.className = `text-input ${clsName}`;
-        input.autocomplete = opts.autocomplete || "off";
-        input.spellcheck = false;
-        input.placeholder = placeholder;
-        input.value = typeof value === "string" ? value : "";
-        if (opts.autofocus) input.setAttribute("autofocus", "");
-        wrap.append(lbl, input);
-        return { wrap, input };
+    const getClosestSourceLine = (node) => {
+        if (!node) return null;
+        const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+        if (!el || typeof el.closest !== "function") return null;
+        const line = el.closest(".lc-source-line");
+        return line && sourceLinesEl.contains(line) ? line : null;
     };
 
-    const labelField = makeField("Label", "lc-label", entry?.label || "", "e.g. Personal, Work");
-    const websiteField = makeField("Website", "lc-website", entry?.website || "", "https://example.com", {
-        autofocus: index === 0,
+    const isInsideBadges = (node) => {
+        if (!node) return false;
+        const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+        return Boolean(el && typeof el.closest === "function" && el.closest(".lc-line-badges"));
+    };
+
+    const readLiveSubstringSelection = () => {
+        if (!mapper) return null;
+        const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+        const range = sel.getRangeAt(0);
+        if (!range || range.collapsed) return null;
+
+        const startLine = getClosestSourceLine(range.startContainer);
+        const endLine = getClosestSourceLine(range.endContainer);
+        if (!startLine || !endLine || startLine !== endLine) return null;
+        if (startLine.classList.contains("is-image-block")) return null;
+        if (isInsideBadges(range.startContainer) && isInsideBadges(range.endContainer)) return null;
+
+        const trimmed = String(sel.toString() || "").trim();
+        if (!trimmed) return null;
+
+        const blockIndex = Number(startLine.dataset.blockIndex);
+        if (!Number.isInteger(blockIndex) || blockIndex < 0) return null;
+
+        const st = mapper.getState();
+        const blk = st.blocks[blockIndex];
+        if (!blk || blk.isImage) return null;
+
+        const normFull = blk.text.trim().replace(/\s+/g, " ");
+        const normSel = trimmed.replace(/\s+/g, " ");
+        const isPartial = normSel !== normFull && normFull.includes(normSel);
+        return {
+            blockIndex,
+            substring: isPartial ? trimmed : "",
+        };
+    };
+
+    const updateActiveCardVisuals = () => {
+        if (!mapper) return;
+        const st = mapper.getState();
+        const activeIdx = st.activeEntryIndex;
+        const multi = st.entries.length > 1;
+        const cards = entriesListEl.querySelectorAll(".lc-entry-card");
+        cards.forEach((cardEl, idx) => {
+            const isActive = idx === activeIdx;
+            cardEl.classList.toggle("is-active-target", isActive);
+            if (isActive) {
+                cardEl.setAttribute("aria-current", "true");
+            } else {
+                cardEl.removeAttribute("aria-current");
+            }
+            const pill = cardEl.querySelector(".lc-active-pill");
+            if (pill) {
+                pill.hidden = !(multi && isActive);
+            }
+        });
+        assignTargetEl.textContent = `Assigning to: Login ${activeIdx + 1}`;
+    };
+
+    const updateSelectionVisuals = () => {
+        const rows = sourceLinesEl.querySelectorAll(".lc-source-line");
+        rows.forEach((row) => {
+            const idx = Number(row.dataset.blockIndex);
+            const isSel = !row.classList.contains("is-image-block") && idx === selectedBlockIndex;
+            row.classList.toggle("is-selected", isSel);
+            row.setAttribute("aria-selected", String(isSel));
+        });
+    };
+
+    const updateAssignBar = () => {
+        if (!mapper) return;
+        const st = mapper.getState();
+        const busy = checkBusy();
+        assignTargetEl.textContent = `Assigning to: Login ${st.activeEntryIndex + 1}`;
+
+        const blk =
+            selectedBlockIndex >= 0 && selectedBlockIndex < st.blocks.length
+                ? st.blocks[selectedBlockIndex]
+                : null;
+        const validBlock = Boolean(blk && !blk.isImage);
+
+        if (!validBlock) {
+            assignHintEl.textContent = "Tap a line or highlight text above to assign";
+            for (const btn of assignButtons) btn.disabled = true;
+            returnNotesBtn.disabled = true;
+            return;
+        }
+
+        const hasPartialSub = Boolean(selectedSubstring && selectedSubstring.trim() !== blk.text.trim());
+        if (hasPartialSub) {
+            assignHintEl.textContent =
+                `Selected text: "${truncateAssignSnippet(selectedSubstring)}" (keeps rest of line in Notes:) \u2192 assign to:`;
+        } else {
+            assignHintEl.textContent =
+                `Selected line: "${truncateAssignSnippet(blk.text)}" \u2192 assign to:`;
+        }
+
+        for (const btn of assignButtons) btn.disabled = busy;
+        returnNotesBtn.disabled = busy || blk.assignments.length === 0;
+    };
+
+    const syncMapperToDomInputs = () => {
+        if (!mapper) return;
+        const st = mapper.getState();
+        const cards = entriesListEl.querySelectorAll(".lc-entry-card");
+        if (cards.length !== st.entries.length) {
+            renderEntryCards();
+            return;
+        }
+        st.entries.forEach((entry, idx) => {
+            const cardEl = cards[idx];
+            const setVal = (sel, val) => {
+                const el = cardEl.querySelector(sel);
+                if (el && el.value !== val) el.value = val;
+            };
+            setVal(".lc-label", entry.label || "");
+            setVal(".lc-website", entry.website || "");
+            setVal(".lc-username", entry.username || "");
+            setVal(".lc-password", entry.password || "");
+            setVal(".lc-totp", entry.totpRaw || "");
+        });
+        updateActiveCardVisuals();
+    };
+
+    const syncDomToMapper = () => {
+        if (!mapper) return;
+        const cards = entriesListEl.querySelectorAll(".lc-entry-card");
+        let anyReturned = false;
+        cards.forEach((cardEl, idx) => {
+            const pairs = [
+                [".lc-label", "label"],
+                [".lc-website", "website"],
+                [".lc-username", "username"],
+                [".lc-password", "password"],
+                [".lc-totp", "totp"],
+            ];
+            for (const [sel, field] of pairs) {
+                const el = cardEl.querySelector(sel);
+                if (!el) continue;
+                const res = mapper.updateFieldManually(idx, field, el.value);
+                if (res && Array.isArray(res.returnedBlockIndices) && res.returnedBlockIndices.length > 0) {
+                    anyReturned = true;
+                }
+            }
+        });
+        if (anyReturned) {
+            renderSourceLines();
+            updateAssignBar();
+        }
+    };
+
+    const renderSourceLines = () => {
+        if (!mapper) return;
+        const st = mapper.getState();
+        const keptCount = st.remainingBlocks.length;
+        notesLabelEl.textContent =
+            `Note lines (tap a line or highlight text, then choose a field below) \u2014 ${keptCount} kept under Notes:`;
+
+        sourceLinesEl.textContent = "";
+        if (st.blocks.length === 0) {
+            const emptyEl = document.createElement("div");
+            emptyEl.className = "lc-notes-preview-line muted small";
+            emptyEl.textContent = "No lines in this note.";
+            sourceLinesEl.appendChild(emptyEl);
+            return;
+        }
+
+        const multi = st.entries.length > 1;
+        for (const blk of st.blocks) {
+            const row = document.createElement("div");
+            row.className = "lc-source-line";
+            row.dataset.blockIndex = String(blk.blockIndex);
+            row.tabIndex = 0;
+            row.setAttribute("role", "option");
+
+            const textSpan = document.createElement("span");
+            textSpan.className = "lc-line-text";
+
+            if (blk.isImage) {
+                row.classList.add("is-image-block");
+                row.setAttribute("aria-disabled", "true");
+                row.setAttribute("aria-selected", "false");
+                const isAudioOnly = /<audio\b/i.test(blk.html) && !/<img\b/i.test(blk.html);
+                textSpan.textContent = isAudioOnly
+                    ? "[Embedded audio \u2014 kept in Notes:]"
+                    : "[Embedded image \u2014 kept in Notes:]";
+                row.appendChild(textSpan);
+
+                const rejectImageSelect = () => {
+                    if (checkBusy()) return;
+                    selectedBlockIndex = -1;
+                    selectedSubstring = "";
+                    updateSelectionVisuals();
+                    updateAssignBar();
+                };
+                row.addEventListener("click", rejectImageSelect);
+                row.addEventListener("keydown", (ev) => {
+                    if (ev.key === "Enter" || ev.key === " ") {
+                        ev.preventDefault();
+                        rejectImageSelect();
+                    }
+                });
+            } else {
+                textSpan.textContent = blk.text;
+                row.appendChild(textSpan);
+
+                if (blk.assignments.length > 0) {
+                    row.classList.add("is-assigned");
+                    const badgesWrap = document.createElement("span");
+                    badgesWrap.className = "lc-line-badges";
+                    for (const assign of blk.assignments) {
+                        const badge = document.createElement("span");
+                        badge.className = "lc-line-badge";
+                        const fieldLabel = LC_FIELD_BADGE_LABELS[assign.field] || assign.field;
+                        badge.textContent = multi
+                            ? `Login ${assign.entryIndex + 1} \u00b7 ${fieldLabel}`
+                            : fieldLabel;
+                        badgesWrap.appendChild(badge);
+                    }
+                    row.appendChild(badgesWrap);
+                }
+
+                const isSelected = blk.blockIndex === selectedBlockIndex;
+                row.classList.toggle("is-selected", isSelected);
+                row.setAttribute("aria-selected", String(isSelected));
+
+                row.addEventListener("click", () => {
+                    if (checkBusy()) return;
+                    const liveSel = readLiveSubstringSelection();
+                    if (liveSel && liveSel.blockIndex === blk.blockIndex && liveSel.substring) {
+                        selectedBlockIndex = blk.blockIndex;
+                        selectedSubstring = liveSel.substring;
+                    } else {
+                        selectedBlockIndex = blk.blockIndex;
+                        selectedSubstring = "";
+                    }
+                    updateSelectionVisuals();
+                    updateAssignBar();
+                });
+
+                row.addEventListener("keydown", (ev) => {
+                    if (ev.key === "Enter" || ev.key === " ") {
+                        ev.preventDefault();
+                        if (checkBusy()) return;
+                        if (selectedBlockIndex === blk.blockIndex && !selectedSubstring) {
+                            selectedBlockIndex = -1;
+                        } else {
+                            selectedBlockIndex = blk.blockIndex;
+                        }
+                        selectedSubstring = "";
+                        updateSelectionVisuals();
+                        updateAssignBar();
+                    }
+                });
+            }
+
+            sourceLinesEl.appendChild(row);
+        }
+    };
+
+    const buildEntryCard = (entry, idx, totalCount, activeEntryIndex, initialAutofocus) => {
+        const card = document.createElement("div");
+        card.className = "lc-entry-card" + (idx === activeEntryIndex ? " is-active-target" : "");
+        card.dataset.entryIndex = String(idx);
+        if (idx === activeEntryIndex) card.setAttribute("aria-current", "true");
+
+        const activateThisCard = () => {
+            if (!mapper || checkBusy()) return;
+            if (mapper.getState().activeEntryIndex !== idx) {
+                mapper.setActiveEntry(idx);
+                updateActiveCardVisuals();
+            }
+        };
+        card.addEventListener("click", activateThisCard);
+        card.addEventListener("focusin", activateThisCard);
+
+        const header = document.createElement("div");
+        header.className = "lc-entry-header";
+
+        const titleWrap = document.createElement("div");
+        titleWrap.className = "lc-entry-title-wrap";
+
+        const title = document.createElement("span");
+        title.className = "lc-entry-title";
+        title.textContent = `Login #${idx + 1}`;
+
+        const activePill = document.createElement("span");
+        activePill.className = "lc-active-pill";
+        activePill.textContent = "Target";
+        activePill.hidden = !(totalCount > 1 && idx === activeEntryIndex);
+
+        titleWrap.append(title, activePill);
+
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "btn btn-tonal btn-xs lc-remove-entry";
+        removeBtn.textContent = "Remove";
+        removeBtn.disabled = checkBusy();
+        removeBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (!mapper || checkBusy()) return;
+            syncDomToMapper();
+            const curCount = mapper.getState().entries.length;
+            if (curCount === 1) {
+                pwRevealed.clear();
+            } else {
+                const nextRevealed = new Set();
+                for (const rIdx of pwRevealed) {
+                    if (rIdx < idx) nextRevealed.add(rIdx);
+                    else if (rIdx > idx) nextRevealed.add(rIdx - 1);
+                }
+                pwRevealed.clear();
+                for (const rIdx of nextRevealed) pwRevealed.add(rIdx);
+            }
+            mapper.removeEntry(idx);
+            renderEntryCards();
+            renderSourceLines();
+            updateAssignBar();
+            clearError();
+        });
+
+        header.append(titleWrap, removeBtn);
+
+        const grid = document.createElement("div");
+        grid.className = "lc-field-grid";
+
+        const wireManualInput = (inputEl, fieldName) => {
+            inputEl.addEventListener("input", () => {
+                if (!mapper) return;
+                clearError();
+                const res = mapper.updateFieldManually(idx, fieldName, inputEl.value);
+                if (res && Array.isArray(res.returnedBlockIndices) && res.returnedBlockIndices.length > 0) {
+                    renderSourceLines();
+                    updateAssignBar();
+                }
+            });
+        };
+
+        const makeField = (labelText, clsName, fieldName, value, placeholder, opts = {}) => {
+            const wrap = document.createElement("div");
+            wrap.className = "lc-field" + (opts.full ? " lc-field-full" : "");
+            const lbl = document.createElement("label");
+            lbl.textContent = labelText;
+            const input = document.createElement("input");
+            input.type = opts.type || "text";
+            input.className = `text-input ${clsName}`;
+            input.autocomplete = opts.autocomplete || "off";
+            input.spellcheck = false;
+            input.placeholder = placeholder;
+            input.value = typeof value === "string" ? value : "";
+            if (opts.autofocus) input.setAttribute("autofocus", "");
+            wireManualInput(input, fieldName);
+            wrap.append(lbl, input);
+            return { wrap, input };
+        };
+
+        const labelField = makeField("Label", "lc-label", "label", entry?.label || "", "e.g. Personal, Work");
+        const websiteField = makeField("Website", "lc-website", "website", entry?.website || "", "https://example.com", {
+            autofocus: Boolean(initialAutofocus && idx === 0),
+        });
+        const usernameField = makeField("Username / Email", "lc-username", "username", entry?.username || "", "Username or email");
+
+        const pwWrap = document.createElement("div");
+        pwWrap.className = "lc-field";
+        const pwLabel = document.createElement("label");
+        pwLabel.textContent = "Password";
+        const pwInputRow = document.createElement("div");
+        pwInputRow.className = "lc-pw-wrap";
+        const pwInput = document.createElement("input");
+        const isRevealed = pwRevealed.has(idx);
+        pwInput.type = isRevealed ? "text" : "password";
+        pwInput.className = "text-input lc-password";
+        pwInput.autocomplete = "new-password";
+        pwInput.spellcheck = false;
+        pwInput.placeholder = "Password";
+        pwInput.value = typeof entry?.password === "string" ? entry.password : "";
+        wireManualInput(pwInput, "password");
+
+        const pwToggle = document.createElement("button");
+        pwToggle.type = "button";
+        pwToggle.className = "btn btn-tonal btn-sm lc-pw-toggle";
+        pwToggle.textContent = "\u{1F441}";
+        pwToggle.setAttribute("aria-label", isRevealed ? "Hide password" : "Show password");
+        pwToggle.setAttribute("aria-pressed", String(isRevealed));
+        pwToggle.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const show = pwInput.type === "password";
+            pwInput.type = show ? "text" : "password";
+            if (show) pwRevealed.add(idx);
+            else pwRevealed.delete(idx);
+            pwToggle.setAttribute("aria-pressed", String(show));
+            pwToggle.setAttribute("aria-label", show ? "Hide password" : "Show password");
+        });
+        pwInputRow.append(pwInput, pwToggle);
+        pwWrap.append(pwLabel, pwInputRow);
+
+        const totpField = makeField(
+            "2FA / TOTP (optional)",
+            "lc-totp",
+            "totp",
+            entry?.totpRaw || entry?.totpSpec?.raw || entry?.totpSpec?.secret || "",
+            "Base32 secret or otpauth://totp/...",
+            { full: true }
+        );
+
+        grid.append(labelField.wrap, websiteField.wrap, usernameField.wrap, pwWrap, totpField.wrap);
+        card.append(header, grid);
+        return card;
+    };
+
+    const renderEntryCards = ({ focusEntryIndex = -1, initialAutofocus = false } = {}) => {
+        if (!mapper) return;
+        const st = mapper.getState();
+        entriesListEl.textContent = "";
+        let cardToFocus = null;
+        st.entries.forEach((entry, idx) => {
+            const cardEl = buildEntryCard(entry, idx, st.entries.length, st.activeEntryIndex, initialAutofocus);
+            entriesListEl.appendChild(cardEl);
+            if (idx === focusEntryIndex) cardToFocus = cardEl;
+        });
+        updateActiveCardVisuals();
+        if (cardToFocus) {
+            const focusEl = cardToFocus.querySelector(".lc-website") || cardToFocus.querySelector(".lc-label");
+            if (focusEl) focusEl.focus();
+        }
+    };
+
+    const syncSelectionFromWindow = () => {
+        if (destroyed || !mapper || checkBusy()) return;
+        const liveSel = readLiveSubstringSelection();
+        if (!liveSel) return;
+        selectedBlockIndex = liveSel.blockIndex;
+        selectedSubstring = liveSel.substring;
+        updateSelectionVisuals();
+        updateAssignBar();
+    };
+
+    const onSelectionChange = () => {
+        if (destroyed || !dialog || !dialog.open) return;
+        syncSelectionFromWindow();
+    };
+
+    const handleAssignField = (field) => {
+        if (!mapper || checkBusy()) return;
+        const liveSel = readLiveSubstringSelection();
+        const targetBlockIdx = liveSel ? liveSel.blockIndex : selectedBlockIndex;
+        const targetSub = liveSel ? liveSel.substring : selectedSubstring;
+        if (!Number.isInteger(targetBlockIdx) || targetBlockIdx < 0) return;
+
+        syncDomToMapper();
+        const st = mapper.getState();
+        const blk = st.blocks[targetBlockIdx];
+        if (!blk || blk.isImage) return;
+
+        const cleanSub = typeof targetSub === "string" ? targetSub.trim() : "";
+        let res;
+        if (cleanSub && cleanSub !== blk.text.trim()) {
+            res = mapper.assignSubstring(targetBlockIdx, cleanSub, st.activeEntryIndex, field);
+            selectedSubstring = "";
+            selectedBlockIndex = -1;
+        } else {
+            res = mapper.assignWholeBlock(targetBlockIdx, st.activeEntryIndex, field);
+            selectedSubstring = "";
+            selectedBlockIndex = targetBlockIdx;
+        }
+
+        try {
+            const sel = window.getSelection();
+            if (sel && typeof sel.removeAllRanges === "function") sel.removeAllRanges();
+        } catch (_) {
+            // ignore
+        }
+
+        if (res && res.ok) {
+            clearError();
+            syncMapperToDomInputs();
+            renderSourceLines();
+            updateAssignBar();
+        }
+    };
+
+    const handleReturnSelectedToNotes = () => {
+        if (!mapper || checkBusy()) return;
+        if (!Number.isInteger(selectedBlockIndex) || selectedBlockIndex < 0) return;
+
+        syncDomToMapper();
+        const res = mapper.returnBlockToNotes(selectedBlockIndex);
+        selectedSubstring = "";
+        if (res && res.ok) {
+            clearError();
+            syncMapperToDomInputs();
+            renderSourceLines();
+            updateAssignBar();
+        }
+    };
+
+    sourceLinesEl.addEventListener("mouseup", syncSelectionFromWindow);
+    sourceLinesEl.addEventListener("touchend", () => {
+        setTimeout(syncSelectionFromWindow, 0);
     });
-    const usernameField = makeField("Username / Email", "lc-username", entry?.username || "", "Username or email");
+    document.addEventListener("selectionchange", onSelectionChange);
 
-    const pwWrap = document.createElement("div");
-    pwWrap.className = "lc-field";
-    const pwLabel = document.createElement("label");
-    pwLabel.textContent = "Password";
-    const pwInputRow = document.createElement("div");
-    pwInputRow.className = "lc-pw-wrap";
-    const pwInput = document.createElement("input");
-    pwInput.type = "password";
-    pwInput.className = "text-input lc-password";
-    pwInput.autocomplete = "new-password";
-    pwInput.spellcheck = false;
-    pwInput.placeholder = "Password";
-    pwInput.value = typeof entry?.password === "string" ? entry.password : "";
-    const pwToggle = document.createElement("button");
-    pwToggle.type = "button";
-    pwToggle.className = "btn btn-tonal btn-sm lc-pw-toggle";
-    pwToggle.textContent = "\u{1F441}";
-    pwToggle.setAttribute("aria-label", "Show password");
-    pwToggle.setAttribute("aria-pressed", "false");
-    pwToggle.addEventListener("click", () => {
-        const show = pwInput.type === "password";
-        pwInput.type = show ? "text" : "password";
-        pwToggle.setAttribute("aria-pressed", String(show));
-        pwToggle.setAttribute("aria-label", show ? "Hide password" : "Show password");
-    });
-    pwInputRow.append(pwInput, pwToggle);
-    pwWrap.append(pwLabel, pwInputRow);
-
-    const totpField = makeField(
-        "2FA / TOTP (optional)",
-        "lc-totp",
-        entry?.totpRaw || entry?.totpSpec?.raw || entry?.totpSpec?.secret || "",
-        "Base32 secret or otpauth://totp/...",
-        { full: true }
-    );
-
-    grid.append(labelField.wrap, websiteField.wrap, usernameField.wrap, pwWrap, totpField.wrap);
-    card.append(header, grid);
-    return card;
+    return {
+        load(sourceHtml, noteTitle) {
+            mapper = createInteractiveLoginMapper(sourceHtml, noteTitle || "");
+            selectedBlockIndex = -1;
+            selectedSubstring = "";
+            pwRevealed.clear();
+            renderEntryCards({ initialAutofocus: true });
+            renderSourceLines();
+            updateAssignBar();
+        },
+        getState() {
+            return mapper ? mapper.getState() : null;
+        },
+        addEntry() {
+            if (!mapper || checkBusy()) return;
+            syncDomToMapper();
+            const newIdx = mapper.addEntry();
+            renderEntryCards({ focusEntryIndex: newIdx });
+            renderSourceLines();
+            updateAssignBar();
+            clearError();
+        },
+        syncDomToMapper,
+        buildFinalPlan() {
+            if (!mapper) return { canConvert: false, html: "" };
+            syncDomToMapper();
+            return mapper.buildFinalPlan();
+        },
+        setBusyState(nextBusy) {
+            busyOverride = Boolean(nextBusy);
+            const removeBtns = entriesListEl.querySelectorAll(".lc-remove-entry");
+            removeBtns.forEach((b) => {
+                b.disabled = busyOverride;
+            });
+            updateAssignBar();
+        },
+        destroy() {
+            if (destroyed) return;
+            destroyed = true;
+            document.removeEventListener("selectionchange", onSelectionChange);
+            entriesListEl.textContent = "";
+            notesPreviewEl.textContent = "";
+            assignBarEl.textContent = "";
+            mapper = null;
+        },
+    };
 }
 
 async function openLoginConvertModal(note, rawHtml) {
@@ -6999,7 +7680,7 @@ async function openLoginConvertModal(note, rawHtml) {
     closeLoginConvertModal();
 
     const sourceHtml = typeof rawHtml === "string" ? rawHtml : "";
-    const plan = buildLoginConversionPlan(sourceHtml, note.name || "");
+    const initialPlan = buildLoginConversionPlan(sourceHtml, note.name || "");
 
     const dialog = document.createElement("dialog");
     dialog.id = "login-convert-modal";
@@ -7020,12 +7701,12 @@ async function openLoginConvertModal(note, rawHtml) {
 
     card.append(titleEl, subtitleEl);
 
-    if (plan.logins.length === 0) {
+    if (initialPlan.logins.length === 0) {
         const hint = document.createElement("p");
         hint.className = "muted small";
-        hint.textContent = "No credentials were auto-detected — fill in any login fields below to organize this note.";
+        hint.textContent = "No credentials were auto-detected — tap a line below to assign or fill in any login fields.";
         card.appendChild(hint);
-    } else if (plan.alreadyStructured) {
+    } else if (initialPlan.alreadyStructured) {
         const hint = document.createElement("p");
         hint.className = "muted small";
         hint.textContent = "This note is already structured as a Login Template. Review or edit any fields below.";
@@ -7039,32 +7720,6 @@ async function openLoginConvertModal(note, rawHtml) {
     let saving = false;
     let closed = false;
 
-    const renumberCards = () => {
-        const cards = entriesListEl.querySelectorAll(".lc-entry-card");
-        cards.forEach((c, i) => {
-            const t = c.querySelector(".lc-entry-title");
-            if (t) t.textContent = `Login #${i + 1}`;
-        });
-    };
-
-    const appendCard = (entry) => {
-        const idx = entriesListEl.querySelectorAll(".lc-entry-card").length;
-        const cardEl = createLoginConvertCard(entry, idx, (target) => {
-            if (saving) return;
-            target.remove();
-            renumberCards();
-        });
-        entriesListEl.appendChild(cardEl);
-        return cardEl;
-    };
-
-    const seedLogins = plan.logins.length > 0
-        ? plan.logins
-        : [{ label: note.name || "", website: "", username: "", password: "", totpRaw: "" }];
-    for (const login of seedLogins) {
-        appendCard(login);
-    }
-
     const addRow = document.createElement("div");
     addRow.className = "lc-add-row";
     const addEntryBtn = document.createElement("button");
@@ -7072,16 +7727,10 @@ async function openLoginConvertModal(note, rawHtml) {
     addEntryBtn.type = "button";
     addEntryBtn.className = "btn btn-tonal btn-sm";
     addEntryBtn.textContent = "+ Add another login";
-    addEntryBtn.addEventListener("click", () => {
-        if (saving) return;
-        const newCard = appendCard({ label: "", website: "", username: "", password: "", totpRaw: "" });
-        const focusEl = newCard.querySelector(".lc-website") || newCard.querySelector(".lc-label");
-        if (focusEl) focusEl.focus();
-    });
     addRow.appendChild(addEntryBtn);
     card.appendChild(addRow);
 
-    // Read-only Preserved Notes preview (strictly textContent, zero untrusted innerHTML).
+    // Interactive Note Lines & Assign-As Picker (strictly zero innerHTML).
     const notesWrap = document.createElement("div");
     notesWrap.className = "lc-notes-preview-wrap";
     const notesLabel = document.createElement("div");
@@ -7089,25 +7738,9 @@ async function openLoginConvertModal(note, rawHtml) {
     const notesPreview = document.createElement("div");
     notesPreview.id = "lc-notes-preview";
     notesPreview.className = "lc-notes-preview";
-    const preservedBlocks = Array.isArray(plan.remainingBlocks) ? plan.remainingBlocks : [];
-    if (preservedBlocks.length === 0) {
-        notesLabel.textContent = "Preserved under Notes: (0 extra blocks)";
-        const emptyLine = document.createElement("div");
-        emptyLine.className = "lc-notes-preview-line muted small";
-        emptyLine.textContent = "No extra unconsumed lines or media.";
-        notesPreview.appendChild(emptyLine);
-    } else {
-        notesLabel.textContent = `Preserved under Notes: (${preservedBlocks.length} block${preservedBlocks.length === 1 ? "" : "s"} kept verbatim)`;
-        for (const block of preservedBlocks) {
-            const text = describePreservedBlock(block);
-            if (!text) continue;
-            const lineEl = document.createElement("div");
-            lineEl.className = "lc-notes-preview-line";
-            lineEl.textContent = text;
-            notesPreview.appendChild(lineEl);
-        }
-    }
-    notesWrap.append(notesLabel, notesPreview);
+    const assignBar = document.createElement("div");
+    assignBar.className = "lc-assign-bar";
+    notesWrap.append(notesLabel, notesPreview, assignBar);
     card.appendChild(notesWrap);
 
     const saveCopyLabel = document.createElement("label");
@@ -7157,12 +7790,29 @@ async function openLoginConvertModal(note, rawHtml) {
         errorEl.hidden = false;
     };
 
+    const mapperCtrl = createInteractiveLoginMapperController({
+        dialog,
+        entriesListEl,
+        notesLabelEl: notesLabel,
+        notesPreviewEl: notesPreview,
+        assignBarEl: assignBar,
+        onClearError: () => setError(""),
+        isBusy: () => saving || closed,
+    });
+    mapperCtrl.load(sourceHtml, note.name || "");
+
+    addEntryBtn.addEventListener("click", () => {
+        if (saving || closed) return;
+        mapperCtrl.addEntry();
+    });
+
     const setSaving = (nextSaving) => {
         saving = nextSaving;
         applyBtn.disabled = nextSaving;
         cancelBtn.disabled = nextSaving;
         addEntryBtn.disabled = nextSaving;
         saveCopyCheckbox.disabled = nextSaving;
+        mapperCtrl.setBusyState(nextSaving);
     };
 
     const cleanup = () => {
@@ -7175,8 +7825,7 @@ async function openLoginConvertModal(note, rawHtml) {
         } catch (_) {
             // ignore
         }
-        entriesListEl.textContent = "";
-        notesPreview.textContent = "";
+        mapperCtrl.destroy();
         dialog.remove();
     };
 
@@ -7204,23 +7853,24 @@ async function openLoginConvertModal(note, rawHtml) {
         if (saving || closed) return;
         setError("");
 
-        const editedEntries = Array.from(entriesListEl.querySelectorAll(".lc-entry-card")).map((cardEl) => ({
-            label: (cardEl.querySelector(".lc-label")?.value || "").trim(),
-            website: (cardEl.querySelector(".lc-website")?.value || "").trim(),
-            username: (cardEl.querySelector(".lc-username")?.value || "").trim(),
-            password: (cardEl.querySelector(".lc-password")?.value || "").trim(),
-            totpRaw: (cardEl.querySelector(".lc-totp")?.value || "").trim(),
-        }));
-
-        const hasAnyInput = editedEntries.some(
-            (r) => r.website || r.username || r.password || r.totpRaw
+        mapperCtrl.syncDomToMapper();
+        const snap = mapperCtrl.getState();
+        const hasAnyInput = Boolean(
+            snap &&
+            snap.entries.some(
+                (r) =>
+                    (r.website && r.website.trim()) ||
+                    (r.username && r.username.trim()) ||
+                    (r.password && r.password.trim()) ||
+                    (r.totpRaw && r.totpRaw.trim())
+            )
         );
         if (!hasAnyInput) {
             setError("Enter at least one credential field (website, username, password, or 2FA secret) before applying.");
             return;
         }
 
-        const nextPlan = buildLoginConversionPlan(sourceHtml, note.name || "", editedEntries);
+        const nextPlan = mapperCtrl.buildFinalPlan();
         if (!nextPlan.canConvert || !nextPlan.html) {
             setError("Enter at least one valid website URL, username, password, or 2FA secret.");
             return;
