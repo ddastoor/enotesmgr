@@ -75,7 +75,11 @@ import {
     loadDuressCipher,
     isOverrideAuthorized,
     setOverrideAuthorized,
+    getBrowserDeviceId,
+    isDeviceRevoked,
 } from "../lib/localVault.js";
+import { isDeviceRevokedBySettings } from "../lib/deviceConsole.js";
+import { registerCurrentTrustedDeviceOnDrive } from "../lib/reconnect.js";
 import { isWebAuthnSupported, assertWebAuthnPrf } from "../lib/webauthn.js";
 import { listRecoveryFiles, findRecoveryFile } from "../recovery.js";
 import { maybeShowRecoveryReminder, requireCodesAfterReset } from "../recoveryReminder.js";
@@ -1587,11 +1591,30 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
     }
 
     const trustedForThis = Boolean(existingMeta && existingMeta.configCipher);
-    const revokedRemotely = Boolean(
+    let revokedRemotely = Boolean(
         trustedForThis &&
         typeof settings?.device_epoch === "number" &&
         (existingMeta.deviceEpoch || 0) < settings.device_epoch
     );
+    if (trustedForThis && !revokedRemotely && existingAcctKey) {
+        const revCheck = await isDeviceRevoked(settings, existingAcctKey).catch(() => ({
+            revoked: false,
+            reason: null,
+        }));
+        if (revCheck && revCheck.revoked) {
+            revokedRemotely = true;
+        } else {
+            const browserDevId = await getBrowserDeviceId().catch(() => null);
+            const policyRev = isDeviceRevokedBySettings(settings, {
+                deviceId: existingMeta?.deviceId || null,
+                browserDeviceId: browserDevId,
+                deviceEpoch: existingMeta?.deviceEpoch || 0,
+            });
+            if (policyRev.revoked) {
+                revokedRemotely = true;
+            }
+        }
+    }
 
     // Optional New-Device Local Override Key gate BEFORE granting access on untrusted browsers.
     const emailScope = emailOverrideAuthScope(state.userEmail);
@@ -1604,8 +1627,10 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
             if (onlineLockoutCtx) onlineLockoutCtx.overrideFile = overrideFile;
         }
         if (overrideFile) {
+            // When revokedRemotely is true, force alreadyAuthorized = false so stale
+            // override_auth flags cannot bypass the New-Device Override Key gate.
             let alreadyAuthorized = Boolean(trustedForThis && !revokedRemotely);
-            if (!alreadyAuthorized && isLocalVaultSupported()) {
+            if (!alreadyAuthorized && !revokedRemotely && isLocalVaultSupported()) {
                 alreadyAuthorized =
                     (await isOverrideAuthorized(overrideAuthScope).catch(() => false)) ||
                     (emailScope ? await isOverrideAuthorized(emailScope).catch(() => false) : false);
@@ -1799,12 +1824,27 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
                 });
                 if (overrideAuthorizedNow) {
                     await setOverrideAuthorized(true, acctKey).catch(() => {});
+                    if (emailScope && emailScope !== acctKey) {
+                        await setOverrideAuthorized(true, emailScope).catch(() => {});
+                    }
                 }
                 await setActiveAccountKey(acctKey);
                 state.activeAccountKey = acctKey;
                 state.trustedDevice = true;
                 state.lastSyncAt = Date.now();
                 state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
+
+                if (syncResult && syncResult.deviceId) {
+                    await registerCurrentTrustedDeviceOnDrive({
+                        deviceId: syncResult.deviceId,
+                        label: syncResult.deviceLabel || undefined,
+                        epoch: typeof settings?.device_epoch === "number" ? settings.device_epoch : 0,
+                        accountKey: acctKey,
+                    }).catch((regErr) => {
+                        console.error("Failed to register trusted device on unlock", regErr);
+                    });
+                }
+
                 if (syncResult && syncResult.partialFailures > 0) {
                     const failed = syncResult.partialFailures;
                     const total =
@@ -1843,6 +1883,9 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
                     await forgetDevice(existingAcctKey);
                 } catch (forgetErr) {
                     console.error("Failed to forget device on untrust", forgetErr);
+                }
+                if (overrideAuthorizedNow && emailScope) {
+                    await setOverrideAuthorized(true, emailScope).catch(() => {});
                 }
                 state.trustedDevice = false;
                 state.lastSyncAt = null;

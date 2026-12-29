@@ -37,6 +37,7 @@ import {
     flashStatus,
     showAlert,
     showConfirm,
+    showPrompt,
     showPasswordPrompt,
     showTotpPrompt,
     buildModal,
@@ -56,6 +57,8 @@ import {
     setActiveAccountKey,
     listTrustedAccounts,
     getTrustedDeviceMeta,
+    getBrowserDeviceId,
+    getOrCreateBrowserDeviceId,
     getCachedVaultStats,
     readDecryptedManifest,
     readCachedEntryCipher,
@@ -88,9 +91,24 @@ import {
     resolveMaxFailedAttempts,
     generateOverrideKey,
     buildOverrideKeyFileContent,
+    parseOverrideKeyFileContent,
     createOverrideVerifier,
+    verifyOverrideKey,
     createDuressVerifier,
 } from "../lib/lockout.js";
+import {
+    sanitizeDeviceLabel,
+    isMobilePlatform,
+    canAccessAdminConsole,
+    renameTrustedDevice,
+    designateAdminDevice,
+    removeAdminDevice,
+    revokeSingleDevice,
+    revokeAllOtherDevices,
+    removeOwnDeviceRecord,
+    listConsoleDevices,
+} from "../lib/deviceConsole.js";
+import { listRecoveryFiles, findRecoveryFile } from "../recovery.js";
 import { isWebAuthnSupported, enrollWebAuthnPrf } from "../lib/webauthn.js";
 import {
     buildEncryptedBackupPayload,
@@ -112,7 +130,7 @@ import { buildLoginConversionPlan, isAlreadyStructuredLogin } from "../lib/login
 import { notifyVaultLocked, isExtensionDetected } from "../lib/extensionBridge.js";
 import { computeLineDiff, htmlToDiffLines } from "../lib/diff.js";
 import { normalizeCustomTemplates } from "../lib/templates.js";
-import { reconnectOfflineSession } from "../lib/reconnect.js";
+import { reconnectOfflineSession, registerCurrentTrustedDeviceOnDrive } from "../lib/reconnect.js";
 import { resolveNoteSortOrder, DEFAULT_NOTE_SORT_ORDER } from "../lib/noteTools.js";
 import { flushOfflineOutboxBeforeSync, createInteractiveLoginMapperController } from "./main.js";
 import { openRecoverySheetModal } from "./menu.js";
@@ -134,6 +152,8 @@ let lastAuditCandidates = [];
 let lastDuplicateAuditState = null;
 let activeDupDiffClose = null;
 let activeBatchConvertClose = null;
+let activeAdminEscapeClose = null;
+let adminEscapeHatchVerified = false;
 let bridgeDetectedHandler = null;
 
 function hasOpenOverlay() {
@@ -186,6 +206,7 @@ function formatTimersSummary(settingsObj) {
 }
 
 export function render(container) {
+    adminEscapeHatchVerified = false;
     const isOffline = state.mode === "offline";
     const vaultSupported = isLocalVaultSupported();
 
@@ -347,6 +368,38 @@ export function render(container) {
                         <button id="btn-trust-sync" type="button" class="btn btn-tonal"></button>
                         <button id="btn-forget-device" type="button" class="btn btn-danger" hidden>Forget this device</button>
                     </div>
+
+                    <div id="set-device-console" class="settings-subbox device-console-box">
+                        <div class="device-console-header">
+                            <div class="field-label device-console-title">Trusted Devices Admin Console</div>
+                            <span id="set-admin-status-badge" class="device-console-badge" hidden></span>
+                        </div>
+                        <div id="set-device-console-locked" class="device-console-locked" hidden>
+                            <p id="set-device-console-locked-msg" class="settings-hint"></p>
+                            <div class="settings-btn-row">
+                                <button id="btn-admin-escape-hatch" type="button" class="btn btn-tonal">Lost your Admin PC? Unlock with Recovery Code / Override Key</button>
+                            </div>
+                        </div>
+                        <div id="set-device-console-body" class="device-console-body" hidden>
+                            <p id="set-device-console-hint" class="settings-hint"></p>
+                            <div class="settings-btn-row device-console-admin-actions">
+                                <button id="btn-set-admin-console" type="button" class="btn btn-tonal" hidden>Lock Admin Console to this PC</button>
+                                <button id="btn-remove-admin-console" type="button" class="btn btn-tonal" hidden>Remove this PC as Admin</button>
+                            </div>
+                            <div id="set-trusted-devices-list" class="device-console-list" role="list" aria-label="Trusted offline devices"></div>
+                            <div class="settings-btn-row device-console-danger-row">
+                                <button id="btn-revoke-devices" type="button" class="btn btn-danger" hidden>Lost Phone? Revoke All Trusted Devices</button>
+                            </div>
+                            <div id="set-lost-phone-links" class="device-console-links">
+                                <div class="device-console-links-title">Emergency Google Account Links:</div>
+                                <ul class="device-console-links-list">
+                                    <li><a href="https://myaccount.google.com/device-activity" target="_blank" rel="noopener noreferrer">Sign out lost phone from Google</a></li>
+                                    <li><a href="https://myaccount.google.com/connections" target="_blank" rel="noopener noreferrer">Revoke Google OAuth access</a></li>
+                                    <li><a href="https://www.google.com/android/find" target="_blank" rel="noopener noreferrer">Android Find My Device remote wipe</a></li>
+                                </ul>
+                            </div>
+                        </div>
+                    </div>
                 </div>
 
                 <div id="set-totp-section" class="settings-section">
@@ -378,11 +431,10 @@ export function render(container) {
 
                 <div id="set-account-security-section" class="settings-section">
                     <h2 class="settings-section-title">Account &amp; Lost-Phone Security</h2>
-                    <p class="settings-hint">Change your master password at any time, print an emergency paper recovery sheet, or remotely revoke offline access on lost or stolen devices.</p>
+                    <p class="settings-hint">Change your master password at any time, print an emergency paper recovery sheet, or configure brute-force lockout protection.</p>
                     <div class="settings-btn-row">
                         <button id="btn-change-master-pwd" type="button" class="btn btn-tonal">Change Master Password</button>
                         <button id="btn-paper-recovery-sheet" type="button" class="btn btn-tonal">Emergency Recovery Sheet</button>
-                        <button id="btn-revoke-devices" type="button" class="btn btn-danger">Lost Phone? Revoke All Trusted Devices</button>
                     </div>
 
                     <div class="setting-row settings-subrow">
@@ -505,6 +557,17 @@ export function render(container) {
         trustStatus: container.querySelector("#set-trust-status"),
         trustSyncBtn: container.querySelector("#btn-trust-sync"),
         forgetBtn: container.querySelector("#btn-forget-device"),
+        deviceConsole: container.querySelector("#set-device-console"),
+        adminStatusBadge: container.querySelector("#set-admin-status-badge"),
+        deviceConsoleLocked: container.querySelector("#set-device-console-locked"),
+        deviceConsoleLockedMsg: container.querySelector("#set-device-console-locked-msg"),
+        adminEscapeHatchBtn: container.querySelector("#btn-admin-escape-hatch"),
+        deviceConsoleBody: container.querySelector("#set-device-console-body"),
+        deviceConsoleHint: container.querySelector("#set-device-console-hint"),
+        setAdminConsoleBtn: container.querySelector("#btn-set-admin-console"),
+        removeAdminConsoleBtn: container.querySelector("#btn-remove-admin-console"),
+        trustedDevicesList: container.querySelector("#set-trusted-devices-list"),
+        lostPhoneLinks: container.querySelector("#set-lost-phone-links"),
         totpStatus: container.querySelector("#set-totp-status"),
         totpEnableBtn: container.querySelector("#btn-totp-enable"),
         totpDisableBtn: container.querySelector("#btn-totp-disable"),
@@ -548,6 +611,7 @@ export function render(container) {
 
     let generation = ++loadGeneration;
     const wave5State = { hasOverrideKey: false };
+    const consoleState = { loading: state.mode !== "offline" };
     const selectiveState = {
         selectedIds: new Set(),
         entries: Array.isArray(state.entries) ? state.entries.slice() : [],
@@ -888,12 +952,201 @@ export function render(container) {
         refs.duressRemoveBtn.disabled = !hasDuress;
     };
 
+    const refreshDeviceConsoleUi = async (meta = null) => {
+        if (generation !== loadGeneration || !refs.deviceConsole || !refs.deviceConsole.isConnected) return;
+        const browserDeviceId = vaultSupported ? await getOrCreateBrowserDeviceId().catch(() => null) : null;
+        if (generation !== loadGeneration || !refs.deviceConsole.isConnected) return;
+
+        const isMobile = isMobilePlatform(globalThis);
+        const isOffline = state.mode === "offline";
+        const disableOnline = isOffline || Boolean(consoleState.loading);
+
+        const access = canAccessAdminConsole({
+            settingsJson: state.settingsJson,
+            browserDeviceId,
+            trustedDeviceId: meta?.deviceId || null,
+            isMobileClient: isMobile,
+            escapeHatchVerified: adminEscapeHatchVerified,
+        });
+
+        refs.adminStatusBadge.classList.remove("is-admin", "is-escape", "is-unconfigured", "is-locked");
+
+        if (!access.allowed) {
+            // Fail-closed: strictly hide and clear all sensitive device info and revoke buttons.
+            refs.deviceConsoleBody.hidden = true;
+            refs.trustedDevicesList.replaceChildren();
+            refs.revokeDevicesBtn.hidden = true;
+            refs.revokeDevicesBtn.disabled = true;
+            refs.setAdminConsoleBtn.hidden = true;
+            refs.setAdminConsoleBtn.disabled = true;
+            refs.removeAdminConsoleBtn.hidden = true;
+            refs.removeAdminConsoleBtn.disabled = true;
+
+            refs.deviceConsoleLocked.hidden = false;
+            refs.adminStatusBadge.hidden = false;
+            refs.adminStatusBadge.classList.add("is-locked");
+            refs.adminStatusBadge.textContent = "Restricted to Admin PC";
+            refs.deviceConsoleLockedMsg.textContent =
+                access.mode === "mobile_blocked_unconfigured"
+                    ? "The Trusted Devices Admin Console is restricted to your desktop PC. Open eNotesMgr Settings on your PC to manage or lock Admin access, or unlock temporarily below in an emergency."
+                    : "The Trusted Devices Admin Console is restricted to your designated Admin PC. Use your Admin PC to view or revoke devices, or unlock temporarily below if you lost your Admin PC.";
+            refs.adminEscapeHatchBtn.disabled = disableOnline;
+            return;
+        }
+
+        refs.deviceConsoleLocked.hidden = true;
+        refs.deviceConsoleBody.hidden = false;
+        refs.adminStatusBadge.hidden = false;
+
+        if (access.mode === "admin") {
+            refs.adminStatusBadge.classList.add("is-admin");
+            refs.adminStatusBadge.textContent = "Admin Console active on this PC";
+            refs.deviceConsoleHint.textContent =
+                "Only your designated Admin PC(s) can view this device list or revoke offline vaults.";
+        } else if (access.mode === "escape_hatch") {
+            refs.adminStatusBadge.classList.add("is-escape");
+            refs.adminStatusBadge.textContent = "Escape Hatch unlocked for this session";
+            refs.deviceConsoleHint.textContent =
+                "Temporarily unlocked for this session. Revoke any lost device below or add this PC as a designated Admin.";
+        } else {
+            refs.adminStatusBadge.classList.add("is-unconfigured");
+            refs.adminStatusBadge.textContent =
+                "PC Console Ready — lock to this PC so mobile devices cannot access it";
+            refs.deviceConsoleHint.textContent =
+                "Lock the Admin Console to this PC so mobile browsers and lost phones cannot view or revoke other trusted devices.";
+        }
+
+        refs.setAdminConsoleBtn.hidden = Boolean(access.isDesignatedAdmin);
+        refs.setAdminConsoleBtn.textContent =
+            access.adminCount > 0 ? "Add this PC as Admin" : "Lock Admin Console to this PC";
+        refs.setAdminConsoleBtn.disabled = disableOnline || !browserDeviceId;
+
+        refs.removeAdminConsoleBtn.hidden = !access.isDesignatedAdmin;
+        refs.removeAdminConsoleBtn.disabled = disableOnline || !browserDeviceId;
+
+        refs.revokeDevicesBtn.hidden = false;
+        refs.revokeDevicesBtn.disabled = disableOnline;
+
+        refs.trustedDevicesList.replaceChildren();
+        const devices = listConsoleDevices(state.settingsJson, {
+            localTrustedDeviceId: meta?.deviceId || null,
+            localBrowserDeviceId: browserDeviceId,
+        });
+
+        if (devices.length === 0) {
+            const emptyEl = document.createElement("div");
+            emptyEl.className = "muted small device-console-empty";
+            emptyEl.textContent =
+                "No trusted offline devices registered yet. Trust a device to see it here.";
+            refs.trustedDevicesList.appendChild(emptyEl);
+            return;
+        }
+
+        for (const device of devices) {
+            const row = document.createElement("div");
+            row.className = device.isRevoked
+                ? "device-console-row is-revoked"
+                : "device-console-row";
+            row.setAttribute("role", "listitem");
+            row.dataset.deviceId = device.deviceId;
+
+            const infoCol = document.createElement("div");
+            infoCol.className = "device-console-info";
+
+            const titleRow = document.createElement("div");
+            titleRow.className = "device-console-title-row";
+
+            const nameEl = document.createElement("span");
+            nameEl.className = "device-console-name";
+            nameEl.textContent = device.label;
+            titleRow.appendChild(nameEl);
+
+            const platformPill = document.createElement("span");
+            platformPill.className = "device-pill device-pill-platform";
+            platformPill.textContent = device.isMobile ? "Mobile" : "Desktop";
+            titleRow.appendChild(platformPill);
+
+            if (device.isCurrent) {
+                const curPill = document.createElement("span");
+                curPill.className = "device-pill device-pill-current";
+                curPill.textContent = "This browser";
+                titleRow.appendChild(curPill);
+            }
+            if (device.isAdmin) {
+                const adminPill = document.createElement("span");
+                adminPill.className = "device-pill device-pill-admin";
+                adminPill.textContent = "Admin";
+                titleRow.appendChild(adminPill);
+            }
+            if (device.isRevoked) {
+                const revPill = document.createElement("span");
+                revPill.className = "device-pill device-pill-revoked";
+                revPill.textContent = "Revoked";
+                titleRow.appendChild(revPill);
+            }
+
+            const metaEl = document.createElement("div");
+            metaEl.className = "device-console-meta muted small";
+            const metaParts = [];
+            if (device.platform) metaParts.push(device.platform);
+            if (device.isRevoked && device.revokedAt) {
+                const revStamp = formatSyncTime(device.revokedAt);
+                metaParts.push(revStamp ? `Revoked ${revStamp}` : "Revoked");
+            } else if (device.lastSyncAt) {
+                const syncStamp = formatSyncTime(device.lastSyncAt);
+                metaParts.push(syncStamp ? `Last synced ${syncStamp}` : "Synced");
+            } else if (device.trustedAt) {
+                const trustStamp = formatSyncTime(device.trustedAt);
+                if (trustStamp) metaParts.push(`Trusted ${trustStamp}`);
+            }
+            metaEl.textContent = metaParts.join(" · ");
+
+            infoCol.append(titleRow, metaEl);
+
+            const actionsCol = document.createElement("div");
+            actionsCol.className = "device-console-row-actions";
+
+            if (!device.isRevoked) {
+                const renameBtn = document.createElement("button");
+                renameBtn.type = "button";
+                renameBtn.className = "btn btn-tonal btn-sm btn-rename-device";
+                renameBtn.textContent = "Rename";
+                renameBtn.disabled = disableOnline;
+                renameBtn.addEventListener("click", () =>
+                    onRenameTrustedDevice(device, refreshOfflineUi)
+                );
+                actionsCol.appendChild(renameBtn);
+            }
+
+            if (!device.isCurrent && !device.isRevoked) {
+                const revokeBtn = document.createElement("button");
+                revokeBtn.type = "button";
+                revokeBtn.className = "btn btn-danger btn-sm btn-revoke-single-device";
+                revokeBtn.textContent = "Revoke Device";
+                revokeBtn.disabled = disableOnline;
+                revokeBtn.addEventListener("click", () =>
+                    onRevokeSingleDevice(device, {
+                        localMeta: meta,
+                        browserDeviceId,
+                        refreshOfflineUi,
+                        refreshHygieneUi,
+                    })
+                );
+                actionsCol.appendChild(revokeBtn);
+            }
+
+            row.append(infoCol, actionsCol);
+            refs.trustedDevicesList.appendChild(row);
+        }
+    };
+
     const refreshOfflineUi = async () => {
         if (!vaultSupported) {
             refs.trustStatus.textContent = "Offline storage (IndexedDB) is not available in this browser.";
             refs.trustSyncBtn.textContent = "Trust this device & Sync";
             refs.trustSyncBtn.disabled = true;
             refs.forgetBtn.hidden = true;
+            await refreshDeviceConsoleUi(null);
             await refreshWebAuthnUi(false, state.activeAccountKey);
             await refreshDuressUi(false, state.activeAccountKey);
             await refreshHygieneUi({ trustedForCurrent: false });
@@ -942,6 +1195,7 @@ export function render(container) {
         refs.forgetBtn.hidden = !trustedForCurrent;
         refs.forgetBtn.disabled = false;
         refs.trustSyncBtn.disabled = state.mode === "offline" || !vaultSupported;
+        await refreshDeviceConsoleUi(meta);
         await refreshWebAuthnUi(trustedForCurrent, effectiveAcctKey);
         await refreshDuressUi(trustedForCurrent, effectiveAcctKey);
         await refreshHygieneUi({ trustedForCurrent, accountKey: effectiveAcctKey });
@@ -1003,6 +1257,7 @@ export function render(container) {
                 refreshHygieneUi,
                 refreshOverrideKeyUi,
                 wave5State,
+                consoleState,
                 selectiveState,
                 ensureSelectableEntriesLoaded,
                 renderSelectivePicker,
@@ -1046,6 +1301,7 @@ export function render(container) {
         refreshHygieneUi,
         refreshOverrideKeyUi,
         wave5State,
+        consoleState,
         selectiveState,
         ensureSelectableEntriesLoaded,
         renderSelectivePicker,
@@ -1086,6 +1342,9 @@ export function render(container) {
     refs.saveBtn.addEventListener("click", () => onSave(refs, wave5State, selectiveState));
     refs.trustSyncBtn.addEventListener("click", () => onTrustOrSync(refs, refreshOfflineUi));
     refs.forgetBtn.addEventListener("click", () => onForgetDevice(refreshOfflineUi));
+    refs.setAdminConsoleBtn.addEventListener("click", () => onSetAdminConsole(refreshOfflineUi));
+    refs.removeAdminConsoleBtn.addEventListener("click", () => onRemoveAdminConsole(refreshOfflineUi));
+    refs.adminEscapeHatchBtn.addEventListener("click", () => openAdminEscapeHatchModal(refreshOfflineUi));
     refs.totpEnableBtn.addEventListener("click", () => onEnableTotp(refreshTotpUi, refreshOfflineUi));
     refs.totpDisableBtn.addEventListener("click", () => onDisableTotp(refreshTotpUi, refreshOfflineUi));
     refs.webauthnEnableBtn.addEventListener("click", () => onEnableWebAuthn(refs, refreshOfflineUi));
@@ -1140,8 +1399,13 @@ export function render(container) {
 
 export function teardown() {
     loadGeneration++; // a refresh from Drive still under way belongs to a page that is gone
+    adminEscapeHatchVerified = false;
     lastAuditCandidates = [];
     lastDuplicateAuditState = null;
+    if (activeAdminEscapeClose) {
+        try { activeAdminEscapeClose(); } catch (_) {}
+        activeAdminEscapeClose = null;
+    }
     if (activeDupDiffClose) {
         try { activeDupDiffClose(); } catch (_) {}
         activeDupDiffClose = null;
@@ -1233,11 +1497,13 @@ async function loadSettings(
     refreshHygieneUi,
     refreshOverrideKeyUi,
     wave5State,
+    consoleState,
     selectiveState,
     ensureSelectableEntriesLoaded,
     renderSelectivePicker,
     renderScratchpadSelect
 ) {
+    if (consoleState) consoleState.loading = state.mode !== "offline";
     populateFieldsFromSettings(refs, state.settingsJson, selectiveState);
 
     const onlineControls = [
@@ -1259,6 +1525,9 @@ async function loadSettings(
         refs.offlineOutboxCheckbox,
         refs.saveBtn,
         refs.trustSyncBtn,
+        refs.setAdminConsoleBtn,
+        refs.removeAdminConsoleBtn,
+        refs.adminEscapeHatchBtn,
         refs.totpEnableBtn,
         refs.totpDisableBtn,
         refs.webauthnEnableBtn,
@@ -1298,6 +1567,7 @@ async function loadSettings(
     }
 
     if (state.mode === "offline") {
+        if (consoleState) consoleState.loading = false;
         await refreshOverrideKeyUi({ fetchDrive: false });
         await refreshOfflineUi();
         return;
@@ -1326,12 +1596,17 @@ async function loadSettings(
         console.error(e);
     } finally {
         if (generation === loadGeneration) {
+            if (consoleState) consoleState.loading = false;
             await refreshOfflineUi();
             if (generation !== loadGeneration) return;
             const offlineManaged = new Set([
                 refs.trustSyncBtn,
                 refs.webauthnEnableBtn,
                 refs.webauthnModeSelect,
+                refs.revokeDevicesBtn,
+                refs.setAdminConsoleBtn,
+                refs.removeAdminConsoleBtn,
+                refs.adminEscapeHatchBtn,
             ]);
             for (const c of onlineControls) {
                 if (c && !offlineManaged.has(c)) c.disabled = false;
@@ -1547,6 +1822,18 @@ async function onSave(refs, wave5State, selectiveState) {
         delete nextSettings.custom_templates;
     }
 
+    if (
+        !nextSettings.trusted_devices ||
+        typeof nextSettings.trusted_devices !== "object" ||
+        Array.isArray(nextSettings.trusted_devices) ||
+        Object.keys(nextSettings.trusted_devices).length === 0
+    ) {
+        delete nextSettings.trusted_devices;
+    }
+    if (!Array.isArray(nextSettings.admin_device_ids) || nextSettings.admin_device_ids.length === 0) {
+        delete nextSettings.admin_device_ids;
+    }
+
     const nextMaxMb = resolveMaxOfflineFileMb(nextSettings);
     const maxMbChanged = nextMaxMb !== prevMaxMb;
     const nextSelectedSorted = cleanedSelectedIds.slice().sort();
@@ -1671,6 +1958,107 @@ async function onSave(refs, wave5State, selectiveState) {
 
 // ---- Offline & Trusted Device actions ---------------------------------------
 
+async function resolveCurrentTrustedAccountInfo() {
+    let targetAcctKey = state.activeAccountKey;
+    let meta = null;
+    let isTrusted = Boolean(state.trustedDevice);
+    if (isLocalVaultSupported() && state.userEmail) {
+        try {
+            const accounts = await listTrustedAccounts();
+            const match = accounts.find(
+                (a) => a.accountEmail && a.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
+            );
+            if (match) {
+                targetAcctKey = match.accountKey;
+                meta = await getTrustedDeviceMeta(targetAcctKey);
+                isTrusted = Boolean(meta && meta.configCipher);
+            }
+        } catch (_) {}
+    }
+    return { accountKey: targetAcctKey, meta, isTrusted };
+}
+
+async function verifyMasterPasswordValueAgainstDrive(candidatePwd) {
+    if (!candidatePwd || state.mode === "offline" || !state.folders || !state.folders.config) {
+        return false;
+    }
+    const expectedFp = filePassword();
+    if (!expectedFp) return false;
+    const configFiles = (await listChildren(state.folders.config))
+        .filter((f) => f.name === CONFIG_FILE_NAME);
+    for (const f of configFiles) {
+        try {
+            const parsed = JSON.parse(decryptData(await downloadText(f.id), candidatePwd));
+            if (parsed && parsed.file_password === expectedFp) return true;
+        } catch (_) {}
+    }
+    return false;
+}
+
+async function mutateRemoteSettingsAndCache(mutatorFn, statusText, { skipLocalCache = false } = {}) {
+    if (state.mode === "offline" || !state.folders || !state.folders.config || !filePassword()) {
+        return { ok: false, reason: "offline_or_unready" };
+    }
+    const fp = filePassword();
+    let result = null;
+    await withStatus(statusText, async () => {
+        const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+        let remoteSettings = state.settingsJson ? { ...state.settingsJson } : { ...DEFAULT_SETTINGS };
+        if (sf) {
+            const remoteCipher = await downloadText(sf.id);
+            let parsed;
+            try {
+                parsed = JSON.parse(decryptData(remoteCipher, fp));
+            } catch (_) {
+                throw new Error("SETTINGS_DECRYPT_FAILED");
+            }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                throw new Error("SETTINGS_INVALID");
+            }
+            remoteSettings = parsed;
+        }
+
+        const mutated = mutatorFn(remoteSettings);
+        if (mutated && typeof mutated === "object" && mutated.ok === false) {
+            result = mutated;
+            return;
+        }
+
+        const nextSettings =
+            mutated && typeof mutated === "object" && "settingsJson" in mutated
+                ? mutated.settingsJson
+                : mutated;
+        const nextCipher = encryptVerified(JSON.stringify(nextSettings), fp);
+        await upsertTextFile(
+            SETTINGS_FILE_NAME,
+            nextCipher,
+            state.folders.config,
+            appMetaProps("settings")
+        );
+        state.settingsJson = nextSettings;
+        state.settingsCipher = nextCipher;
+
+        if (!skipLocalCache && state.trustedDevice && isLocalVaultSupported()) {
+            await cacheUpdatedSettings({
+                accountKey: state.activeAccountKey,
+                filePassword: fp,
+                settingsCipher: nextCipher,
+                settingsJson: nextSettings,
+            }).catch((cacheErr) => {
+                console.error("Failed to update local offline settings cache", cacheErr);
+            });
+        }
+
+        result = {
+            ...(mutated && typeof mutated === "object" && "settingsJson" in mutated ? mutated : {}),
+            ok: true,
+            settingsJson: nextSettings,
+            settingsCipher: nextCipher,
+        };
+    });
+    return result;
+}
+
 async function onTrustOrSync(refs, refreshOfflineUi) {
     if (state.mode === "offline" || !isLocalVaultSupported()) return;
 
@@ -1689,6 +2077,7 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
         }
 
         let syncResult = null;
+        let syncedSettings = state.settingsJson || DEFAULT_SETTINGS;
         await withStatus("Syncing offline vault...", async () => {
             let configCipher;
             let settingsCipher;
@@ -1707,6 +2096,16 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
                 configCipher = dlConfigCipher;
                 settingsCipher = dlSettingsCipher;
                 entriesList = listedEntries;
+                if (dlSettingsCipher) {
+                    try {
+                        const parsed = JSON.parse(decryptData(dlSettingsCipher, filePassword()));
+                        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                            syncedSettings = parsed;
+                            state.settingsJson = parsed;
+                            state.settingsCipher = dlSettingsCipher;
+                        }
+                    } catch (_) {}
+                }
             } catch (listErr) {
                 if (listErr && typeof listErr === "object" && !listErr.syncStep) {
                     listErr.syncStep = "listEntries";
@@ -1718,7 +2117,7 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
                 filePassword: filePassword(),
                 configCipher,
                 settingsCipher,
-                settingsJson: state.settingsJson || DEFAULT_SETTINGS,
+                settingsJson: syncedSettings,
                 accountEmail: state.userEmail,
                 username: state.username,
                 fullName: state.fullName,
@@ -1731,7 +2130,7 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
                 onProgress: ({ done, total }) => {
                     if (total > 0) showStatus(`Syncing offline vault (${done}/${total})...`);
                 },
-                totpEnabled: Boolean(state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.enabled),
+                totpEnabled: Boolean(syncedSettings && syncedSettings.totp && syncedSettings.totp.enabled),
             });
         });
 
@@ -1741,6 +2140,21 @@ async function onTrustOrSync(refs, refreshOfflineUi) {
         state.lastSyncAt = Date.now();
         state.offlineOutboxEnabled = Boolean(state.settingsJson && state.settingsJson.offline_edit_outbox);
         state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
+
+        if (syncResult && syncResult.deviceId) {
+            await registerCurrentTrustedDeviceOnDrive({
+                deviceId: syncResult.deviceId,
+                label: syncResult.deviceLabel || undefined,
+                epoch:
+                    typeof state.settingsJson?.device_epoch === "number"
+                        ? state.settingsJson.device_epoch
+                        : 0,
+                accountKey: acctKey,
+            }).catch((regErr) => {
+                console.error("Failed to register trusted device on Drive", regErr);
+            });
+        }
+
         await refreshOfflineUi();
         if (syncResult && syncResult.partialFailures > 0) {
             const failed = syncResult.partialFailures;
@@ -1781,16 +2195,48 @@ async function onForgetDevice(refreshOfflineUi) {
 
     const acctKey = state.activeAccountKey;
     try {
-        await withStatus("Forgetting device...", () => forgetDevice(acctKey));
+        await withStatus("Forgetting device...", async () => {
+            const ownMeta = isLocalVaultSupported()
+                ? await getTrustedDeviceMeta(acctKey).catch(() => null)
+                : null;
+            const ownDeviceId = ownMeta && ownMeta.deviceId ? ownMeta.deviceId : null;
+
+            await forgetDevice(acctKey);
+            state.trustedDevice = false;
+            state.lastSyncAt = null;
+            state.pendingOutboxCount = 0;
+
+            if (state.mode === "online" && ownDeviceId && state.folders?.config && filePassword()) {
+                try {
+                    const fp = filePassword();
+                    const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+                    if (sf) {
+                        const remoteCipher = await downloadText(sf.id);
+                        const remoteSettings = JSON.parse(decryptData(remoteCipher, fp));
+                        const nextSettings = removeOwnDeviceRecord(remoteSettings, ownDeviceId);
+                        if (JSON.stringify(nextSettings) !== JSON.stringify(remoteSettings)) {
+                            const nextCipher = encryptVerified(JSON.stringify(nextSettings), fp);
+                            await upsertTextFile(
+                                SETTINGS_FILE_NAME,
+                                nextCipher,
+                                state.folders.config,
+                                appMetaProps("settings")
+                            );
+                            state.settingsJson = nextSettings;
+                            state.settingsCipher = nextCipher;
+                        }
+                    }
+                } catch (regErr) {
+                    console.error("Failed to remove device record from Drive settings.json", regErr);
+                }
+            }
+        });
     } catch (e) {
         console.error("Failed to forget device", e);
         await showAlert("Could not clear local offline data. Please try again.", "Error");
         return;
     }
 
-    state.trustedDevice = false;
-    state.lastSyncAt = null;
-    state.pendingOutboxCount = 0;
     if (state.mode === "offline") {
         const remaining = await listTrustedAccounts().catch(() => []);
         if (remaining.length > 0) {
@@ -1802,6 +2248,647 @@ async function onForgetDevice(refreshOfflineUi) {
     }
     await refreshOfflineUi();
     await flashStatus("Device forgotten");
+}
+
+// ---- Trusted Devices Admin Console actions ----------------------------------
+
+async function verifyAdminConsoleAccessNow() {
+    const browserDeviceId = isLocalVaultSupported()
+        ? await getOrCreateBrowserDeviceId().catch(() => null)
+        : null;
+    const localInfo = await resolveCurrentTrustedAccountInfo();
+    const access = canAccessAdminConsole({
+        settingsJson: state.settingsJson,
+        browserDeviceId,
+        trustedDeviceId: localInfo.meta?.deviceId || null,
+        isMobileClient: isMobilePlatform(globalThis),
+        escapeHatchVerified: adminEscapeHatchVerified,
+    });
+    return { access, browserDeviceId, localInfo };
+}
+
+async function onSetAdminConsole(refreshOfflineUi) {
+    if (state.mode === "offline") return;
+    const { access, browserDeviceId } = await verifyAdminConsoleAccessNow();
+    if (!access.allowed) {
+        await showAlert(
+            "The Trusted Devices Admin Console is restricted to your designated Admin PC.",
+            "Access restricted"
+        );
+        return;
+    }
+    if (!browserDeviceId) {
+        await showAlert(
+            "This browser does not support IndexedDB device identification.",
+            "Admin Console"
+        );
+        return;
+    }
+
+    const title =
+        access.adminCount > 0 ? "Add this PC as Admin" : "Lock Admin Console to this PC";
+    const confirmed = await showConfirm(
+        "Designate this PC browser as an Admin Console device? Mobile devices and non-admin browsers will not be able to view trusted devices or revoke other devices without a Recovery Code or Local Override Key.",
+        title
+    );
+    if (!confirmed) return;
+
+    const verifiedMaster = await verifyMasterPasswordAgainstDrive(title);
+    if (!verifiedMaster) return;
+
+    try {
+        await mutateRemoteSettingsAndCache(
+            (remoteSettings) => designateAdminDevice(remoteSettings, browserDeviceId),
+            "Updating Admin Console..."
+        );
+        adminEscapeHatchVerified = false;
+    } catch (e) {
+        console.error("Failed to designate Admin Console device", e);
+        await showAlert("Could not update Admin Console settings. Please try again.", "Error");
+        return;
+    }
+
+    await refreshOfflineUi();
+    await flashStatus("Admin Console locked to this PC");
+}
+
+async function onRemoveAdminConsole(refreshOfflineUi) {
+    if (state.mode === "offline") return;
+    const { access, browserDeviceId } = await verifyAdminConsoleAccessNow();
+    if (!access.allowed || !access.isDesignatedAdmin || !browserDeviceId) {
+        return;
+    }
+
+    const msg =
+        access.adminCount === 1
+            ? "This is your only designated Admin PC. Removing it will allow any desktop browser to access the Admin Console until you lock it to a PC again. Continue?"
+            : "Remove this PC browser from your designated Admin Console devices? Your other designated Admin PC(s) will keep Admin Console access.";
+    const confirmed = await showConfirm(msg, "Remove this PC as Admin");
+    if (!confirmed) return;
+
+    const verifiedMaster = await verifyMasterPasswordAgainstDrive("Remove this PC as Admin");
+    if (!verifiedMaster) return;
+
+    try {
+        await mutateRemoteSettingsAndCache(
+            (remoteSettings) => removeAdminDevice(remoteSettings, browserDeviceId),
+            "Updating Admin Console..."
+        );
+    } catch (e) {
+        console.error("Failed to remove Admin Console device", e);
+        await showAlert("Could not update Admin Console settings. Please try again.", "Error");
+        return;
+    }
+
+    await refreshOfflineUi();
+    await flashStatus("Removed this PC as Admin");
+}
+
+async function onRenameTrustedDevice(device, refreshOfflineUi) {
+    if (state.mode === "offline" || !device || !device.deviceId) return;
+    const { access } = await verifyAdminConsoleAccessNow();
+    if (!access.allowed) return;
+
+    const entered = await showPrompt(
+        "Enter a friendly name for this device (up to 48 characters):",
+        {
+            title: "Rename Device",
+            initial: device.label || "",
+            placeholder: "e.g. Home Desktop PC",
+            selectAll: true,
+        }
+    );
+    if (entered === null) return;
+
+    const cleanLabel = sanitizeDeviceLabel(entered);
+    if (!cleanLabel) {
+        await showAlert("Please enter a valid device name.", "Rename Device");
+        return;
+    }
+
+    try {
+        const res = await mutateRemoteSettingsAndCache(
+            (remoteSettings) => renameTrustedDevice(remoteSettings, device.deviceId, cleanLabel),
+            "Renaming device..."
+        );
+        if (!res || !res.ok) {
+            await showAlert(
+                res?.reason === "empty_label"
+                    ? "Device name cannot be blank."
+                    : "Could not rename this device because it is no longer registered.",
+                "Rename Device"
+            );
+            await refreshOfflineUi();
+            return;
+        }
+    } catch (e) {
+        console.error("Failed to rename trusted device", e);
+        await showAlert("Could not rename this device right now. Please try again.", "Error");
+        return;
+    }
+
+    await refreshOfflineUi();
+    await flashStatus("Device renamed");
+}
+
+async function openLostPhoneChecklistModal({
+    mode = "all",
+    deviceLabel = "",
+    refreshOfflineUi,
+    refreshHygieneUi,
+}) {
+    const postBody = document.createElement("div");
+    postBody.className = "modal-text lost-phone-checklist-body";
+
+    const p1 = document.createElement("p");
+    p1.textContent =
+        mode === "single"
+            ? `"${deviceLabel || "Selected device"}" has been revoked. Its local offline vault will be wiped as soon as it reconnects to Google Drive. Your other trusted devices remain active.`
+            : "All other trusted devices have been revoked. Any revoked phone or browser will wipe its local cache as soon as it reconnects to Google Drive.";
+
+    const p2 = document.createElement("p");
+    p2.textContent =
+        "If your phone was lost or stolen, complete these recommended steps in your Google account and consider changing your eNotesMgr master password:";
+
+    const list = document.createElement("ul");
+    list.className = "lost-phone-checklist-links";
+
+    const links = [
+        {
+            href: "https://myaccount.google.com/device-activity",
+            label: "Sign out lost phone from Google (Google Account Device Activity)",
+        },
+        {
+            href: "https://myaccount.google.com/connections",
+            label: "Revoke Google OAuth access (Third-Party Connections)",
+        },
+        {
+            href: "https://www.google.com/android/find",
+            label: "Lock or remotely wipe via Android Find My Device",
+        },
+    ];
+    for (const item of links) {
+        const li = document.createElement("li");
+        const a = document.createElement("a");
+        a.href = item.href;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = item.label;
+        li.appendChild(a);
+        list.appendChild(li);
+    }
+
+    postBody.append(p1, p2, list);
+
+    const postAction = await buildModal({
+        title: mode === "single" ? "Device revoked — Lost-Phone Checklist" : "Trusted devices revoked",
+        body: postBody,
+        buttons: [
+            { label: "Done", value: "done", variant: "btn-tonal", isCancel: true },
+            { label: "Change Master Password Now", value: "change-pwd", primary: true, variant: "btn-filled" },
+        ],
+    });
+    if (postAction === "change-pwd") {
+        await onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi);
+    }
+}
+
+async function onRevokeSingleDevice(device, { localMeta, browserDeviceId, refreshOfflineUi, refreshHygieneUi }) {
+    if (state.mode === "offline" || !device || !device.deviceId) return;
+    const { access, browserDeviceId: freshBrowserId, localInfo } = await verifyAdminConsoleAccessNow();
+    if (!access.allowed) {
+        await showAlert(
+            "The Trusted Devices Admin Console is restricted to your designated Admin PC.",
+            "Access restricted"
+        );
+        return;
+    }
+
+    const confirmed = await showConfirm(
+        `Revoke offline access for "${device.label}"? That device will wipe its encrypted local vault as soon as it reconnects to Google Drive. Your other trusted devices will remain active.`,
+        "Revoke Device"
+    );
+    if (!confirmed) return;
+
+    const verifiedMaster = await verifyMasterPasswordAgainstDrive("Revoke Device");
+    if (!verifiedMaster) return;
+
+    const actorDeviceId = localInfo?.meta?.deviceId || localMeta?.deviceId || null;
+    const actorBrowserDeviceId = freshBrowserId || browserDeviceId || null;
+
+    try {
+        const res = await mutateRemoteSettingsAndCache(
+            (remoteSettings) =>
+                revokeSingleDevice(remoteSettings, device.deviceId, {
+                    actorDeviceId,
+                    actorBrowserDeviceId,
+                    now: Date.now(),
+                }),
+            "Revoking device..."
+        );
+        if (!res || !res.ok) {
+            await showAlert(
+                res?.reason === "cannot_revoke_self"
+                    ? "You cannot revoke the current browser from here. Use 'Forget this device' instead."
+                    : "Could not revoke this device because it is no longer registered.",
+                "Revoke Device"
+            );
+            await refreshOfflineUi();
+            return;
+        }
+    } catch (e) {
+        console.error("Failed to revoke single device", e);
+        await showAlert("Could not revoke this device right now. Please try again.", "Error");
+        return;
+    }
+
+    await refreshOfflineUi();
+    await refreshHygieneUi();
+    await openLostPhoneChecklistModal({
+        mode: "single",
+        deviceLabel: device.label,
+        refreshOfflineUi,
+        refreshHygieneUi,
+    });
+}
+
+function openAdminEscapeHatchModal(refreshOfflineUi) {
+    if (state.mode === "offline") return;
+    if (activeAdminEscapeClose) {
+        try { activeAdminEscapeClose(); } catch (_) {}
+        activeAdminEscapeClose = null;
+    }
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "admin-escape-modal";
+    dialog.className = "modal-dialog admin-escape-dialog";
+    dialog.setAttribute("aria-labelledby", "admin-esc-title");
+
+    const card = document.createElement("div");
+    card.className = "native-modal-card admin-escape-card";
+
+    const titleEl = document.createElement("h1");
+    titleEl.id = "admin-esc-title";
+    titleEl.className = "modal-title";
+    titleEl.textContent = "Unlock Admin Console (Escape Hatch)";
+
+    const descEl = document.createElement("p");
+    descEl.className = "muted small";
+    descEl.textContent =
+        "Lost your designated Admin PC? Verify your Master Password together with either a 16-digit Recovery Code or your 32-character Local Override Key (or .key file) to unlock the Admin Console for this session.";
+
+    const masterGroup = document.createElement("div");
+    masterGroup.className = "admin-esc-field";
+    const masterLabel = document.createElement("label");
+    masterLabel.className = "field-label";
+    masterLabel.htmlFor = "admin-esc-master";
+    masterLabel.textContent = "Master Password (required)";
+    const masterInput = document.createElement("input");
+    masterInput.id = "admin-esc-master";
+    masterInput.type = "password";
+    masterInput.className = "text-input";
+    masterInput.autocomplete = "off";
+    masterInput.spellcheck = false;
+    masterInput.placeholder = "Enter your Master Password";
+    masterInput.setAttribute("autofocus", "");
+    masterGroup.append(masterLabel, masterInput);
+
+    const recoveryGroup = document.createElement("div");
+    recoveryGroup.className = "admin-esc-field";
+    const recoveryLabel = document.createElement("label");
+    recoveryLabel.className = "field-label";
+    recoveryLabel.htmlFor = "admin-esc-recovery";
+    recoveryLabel.textContent = "Option 1: 16-Digit Recovery Code";
+    const recoveryInput = document.createElement("input");
+    recoveryInput.id = "admin-esc-recovery";
+    recoveryInput.type = "text";
+    recoveryInput.inputMode = "numeric";
+    recoveryInput.className = "text-input";
+    recoveryInput.autocomplete = "off";
+    recoveryInput.spellcheck = false;
+    recoveryInput.placeholder = "16-digit Recovery Code";
+    recoveryGroup.append(recoveryLabel, recoveryInput);
+
+    const dividerEl = document.createElement("div");
+    dividerEl.className = "admin-esc-divider muted small";
+    dividerEl.textContent = "— OR —";
+
+    const overrideGroup = document.createElement("div");
+    overrideGroup.className = "admin-esc-field";
+    const overrideLabel = document.createElement("label");
+    overrideLabel.className = "field-label";
+    overrideLabel.htmlFor = "admin-esc-override";
+    overrideLabel.textContent = "Option 2: 32-Char / .key Local Override Key";
+    const overrideInput = document.createElement("input");
+    overrideInput.id = "admin-esc-override";
+    overrideInput.type = "text";
+    overrideInput.className = "text-input";
+    overrideInput.autocomplete = "off";
+    overrideInput.spellcheck = false;
+    overrideInput.placeholder = "32-character Local Override Key";
+
+    const fileRow = document.createElement("div");
+    fileRow.className = "admin-esc-file-row";
+    const loadFileBtn = document.createElement("button");
+    loadFileBtn.id = "btn-admin-esc-load-key";
+    loadFileBtn.type = "button";
+    loadFileBtn.className = "btn btn-tonal btn-sm";
+    loadFileBtn.textContent = "Load .key file";
+    const fileNameSpan = document.createElement("span");
+    fileNameSpan.id = "admin-esc-file-name";
+    fileNameSpan.className = "muted small";
+    const fileInput = document.createElement("input");
+    fileInput.id = "admin-esc-override-file";
+    fileInput.type = "file";
+    fileInput.accept = ".key,.txt";
+    fileInput.hidden = true;
+    fileRow.append(loadFileBtn, fileNameSpan, fileInput);
+
+    overrideGroup.append(overrideLabel, overrideInput, fileRow);
+
+    const errEl = document.createElement("p");
+    errEl.id = "admin-esc-error";
+    errEl.className = "error-msg";
+    errEl.setAttribute("role", "alert");
+    errEl.hidden = true;
+
+    const actions = document.createElement("div");
+    actions.className = "modal-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.id = "btn-admin-esc-cancel";
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-tonal";
+    cancelBtn.textContent = "Cancel";
+    const submitBtn = document.createElement("button");
+    submitBtn.id = "btn-admin-esc-submit";
+    submitBtn.type = "button";
+    submitBtn.className = "btn btn-filled";
+    submitBtn.textContent = "Unlock Admin Console";
+    actions.append(cancelBtn, submitBtn);
+
+    card.append(titleEl, descEl, masterGroup, recoveryGroup, dividerEl, overrideGroup, errEl, actions);
+    dialog.appendChild(card);
+
+    let closed = false;
+    let verifying = false;
+    let loadedKeyFileText = null;
+
+    const setErr = (msg) => {
+        if (!errEl.isConnected) return;
+        errEl.textContent = msg;
+        errEl.hidden = !msg;
+    };
+
+    const setBusy = (busy) => {
+        verifying = busy;
+        masterInput.disabled = busy;
+        recoveryInput.disabled = busy;
+        overrideInput.disabled = busy;
+        loadFileBtn.disabled = busy;
+        cancelBtn.disabled = busy;
+        submitBtn.disabled = busy;
+    };
+
+    const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        masterInput.value = "";
+        recoveryInput.value = "";
+        overrideInput.value = "";
+        loadedKeyFileText = null;
+        dialog.removeEventListener("cancel", onCancel);
+        dialog.removeEventListener("close", cleanup);
+        dialog.returnValue = "";
+        if (dialog.open && typeof dialog.close === "function") {
+            try { dialog.close(); } catch (_) {}
+        }
+        dialog.remove();
+        if (activeAdminEscapeClose === cleanup) activeAdminEscapeClose = null;
+    };
+
+    const onCancel = (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        if (verifying) return;
+        cleanup();
+    };
+
+    dialog.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+            e.stopPropagation();
+        }
+    });
+
+    loadFileBtn.addEventListener("click", () => {
+        if (verifying) return;
+        openSettingsFilePicker(fileInput);
+    });
+
+    fileInput.addEventListener("change", async () => {
+        const file = fileInput.files && fileInput.files[0];
+        fileInput.value = "";
+        if (!file) return;
+        try {
+            const text = await file.text();
+            loadedKeyFileText = text;
+            const parsed = parseOverrideKeyFileContent(text);
+            overrideInput.value = parsed || text.trim();
+            recoveryInput.value = "";
+            fileNameSpan.textContent = file.name;
+            setErr("");
+        } catch (_) {
+            setErr("Could not read the selected .key file.");
+        }
+    });
+
+    overrideInput.addEventListener("input", () => {
+        loadedKeyFileText = null;
+        fileNameSpan.textContent = "";
+    });
+
+    const onSubmit = async () => {
+        if (verifying || closed) return;
+        if (state.mode === "offline") {
+            setErr("Connect & Sync Google before unlocking the Admin Console.");
+            return;
+        }
+        setErr("");
+
+        const masterPwd = masterInput.value;
+        const rawRecovery = recoveryInput.value.trim();
+        const rawOverride = overrideInput.value.trim();
+
+        if (!masterPwd) {
+            setErr("Please enter your Master Password.");
+            masterInput.focus();
+            return;
+        }
+        if (!rawRecovery && !rawOverride && !loadedKeyFileText) {
+            setErr("Enter a 16-digit Recovery Code or a Local Override Key (or load a .key file).");
+            recoveryInput.focus();
+            return;
+        }
+
+        const expectedFp = filePassword();
+        if (!expectedFp || !state.folders || !state.folders.config) {
+            setErr("Vault session is not ready. Please reconnect and try again.");
+            return;
+        }
+
+        setBusy(true);
+        try {
+            // 1. Always verify Master Password against Drive config.json FIRST.
+            let masterOk = false;
+            try {
+                masterOk = await withStatus("Verifying Master Password...", () =>
+                    verifyMasterPasswordValueAgainstDrive(masterPwd)
+                );
+            } catch (e) {
+                console.error("Escape hatch master password verification failed", e);
+                setErr("Could not verify your Master Password against Google Drive. Please try again.");
+                return;
+            }
+            if (closed) return;
+            if (!masterOk) {
+                adminEscapeHatchVerified = false;
+                setErr("Incorrect Master Password.");
+                masterInput.focus();
+                return;
+            }
+
+            // 2. Verify 16-digit Recovery Code if provided.
+            if (rawRecovery) {
+                const cleanCode = rawRecovery.replace(/[\s-]+/g, "");
+                if (!/^\d{16}$/.test(cleanCode)) {
+                    adminEscapeHatchVerified = false;
+                    setErr("Invalid Recovery Code. Please enter a 16-digit Recovery Code.");
+                    recoveryInput.focus();
+                    return;
+                }
+                if (!state.folders.recovery) {
+                    adminEscapeHatchVerified = false;
+                    setErr("No Recovery folder was found in Google Drive for this account.");
+                    return;
+                }
+                let recFiles;
+                try {
+                    recFiles = await withStatus("Checking Recovery Codes...", () => listRecoveryFiles());
+                } catch (e) {
+                    console.error("Failed to list recovery files", e);
+                    setErr("Could not check Recovery Codes on Google Drive. Please try again.");
+                    return;
+                }
+                if (closed) return;
+                if (!recFiles || recFiles.length === 0) {
+                    adminEscapeHatchVerified = false;
+                    setErr("No Recovery Codes were found on this account.");
+                    return;
+                }
+                let found = null;
+                try {
+                    found = await withStatus("Verifying Recovery Code...", () =>
+                        findRecoveryFile(cleanCode, recFiles)
+                    );
+                } catch (e) {
+                    console.error("Failed to verify recovery code", e);
+                    setErr("Could not verify your Recovery Code. Please try again.");
+                    return;
+                }
+                if (closed) return;
+                if (!found || !found.recoveryJson || found.recoveryJson.file_password !== expectedFp) {
+                    adminEscapeHatchVerified = false;
+                    setErr("Invalid Recovery Code.");
+                    recoveryInput.focus();
+                    return;
+                }
+            }
+
+            // 3. Verify Local Override Key / .key file if provided.
+            if (rawOverride || loadedKeyFileText) {
+                let overrideFile = null;
+                try {
+                    overrideFile = await withStatus("Loading Local Override Key...", () =>
+                        findChild(state.folders.config, OVERRIDE_FILE_NAME)
+                    );
+                } catch (e) {
+                    console.error("Failed to locate override.json", e);
+                    setErr("Could not load your Local Override Key from Google Drive. Please try again.");
+                    return;
+                }
+                if (closed) return;
+                if (!overrideFile) {
+                    adminEscapeHatchVerified = false;
+                    setErr(
+                        "No Local Override Key is configured for this account. Enter a 16-digit Recovery Code instead."
+                    );
+                    return;
+                }
+                let overrideCipher = null;
+                try {
+                    overrideCipher = await withStatus("Loading Local Override Key...", () =>
+                        downloadText(overrideFile.id)
+                    );
+                } catch (e) {
+                    console.error("Failed to download override.json", e);
+                    setErr("Could not load your Local Override Key from Google Drive. Please try again.");
+                    return;
+                }
+                if (closed) return;
+                const candidate = loadedKeyFileText || rawOverride;
+                let overrideOk = false;
+                try {
+                    overrideOk = await withStatus("Verifying Local Override Key...", () =>
+                        verifyOverrideKey(overrideCipher, candidate)
+                    );
+                } catch (_) {
+                    overrideOk = false;
+                }
+                if (closed) return;
+                if (!overrideOk) {
+                    adminEscapeHatchVerified = false;
+                    setErr("Invalid Local Override Key.");
+                    overrideInput.focus();
+                    return;
+                }
+            }
+
+            // Success: grant RAM-only session escape-hatch access.
+            adminEscapeHatchVerified = true;
+            cleanup();
+            if (typeof refreshOfflineUi === "function") {
+                await refreshOfflineUi();
+            }
+            await flashStatus("Admin Console unlocked for this session");
+        } finally {
+            if (!closed) setBusy(false);
+        }
+    };
+
+    cancelBtn.addEventListener("click", () => {
+        if (!verifying) cleanup();
+    });
+    submitBtn.addEventListener("click", onSubmit);
+    [masterInput, recoveryInput, overrideInput].forEach((inp) => {
+        inp.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                onSubmit();
+            }
+        });
+    });
+
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("close", cleanup);
+
+    activeAdminEscapeClose = cleanup;
+    document.body.appendChild(dialog);
+    if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+    } else {
+        dialog.setAttribute("open", "");
+    }
+    setTimeout(() => {
+        if (masterInput.isConnected) masterInput.focus();
+    }, 0);
 }
 
 // ---- Account & Lost-Phone Security actions ----------------------------------
@@ -1864,6 +2951,15 @@ async function onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi) {
 async function onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi) {
     if (state.mode === "offline") return;
 
+    const { access, browserDeviceId, localInfo } = await verifyAdminConsoleAccessNow();
+    if (!access.allowed) {
+        await showAlert(
+            "The Trusted Devices Admin Console is restricted to your designated Admin PC.",
+            "Access restricted"
+        );
+        return;
+    }
+
     const confirmed = await showConfirm(
         "Revoke offline access on all other trusted devices? Any revoked phone or browser will wipe its local cache as soon as it reconnects to Google Drive.",
         "Revoke all trusted devices"
@@ -1873,65 +2969,59 @@ async function onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi) {
     const verifiedMaster = await verifyMasterPasswordAgainstDrive("Revoke All Trusted Devices");
     if (!verifiedMaster) return;
 
-    const prevSettings = state.settingsJson || { ...DEFAULT_SETTINGS };
-    const nextEpoch = (typeof prevSettings.device_epoch === "number" ? prevSettings.device_epoch : 0) + 1;
-    const nextSettings = {
-        ...prevSettings,
-        device_epoch: nextEpoch,
-    };
+    const isThisTrusted = Boolean(localInfo.isTrusted && isLocalVaultSupported());
+    const targetAcctKey = localInfo.accountKey;
+    const localDeviceId = localInfo.meta?.deviceId || null;
 
-    let settingsCipher;
+    let keepThis = false;
+    if (isThisTrusted) {
+        keepThis = Boolean(
+            await buildModal({
+                title: "Keep this browser trusted?",
+                body: Object.assign(document.createElement("div"), {
+                    className: "modal-text",
+                    textContent:
+                        "All other trusted devices will be revoked. Do you want to keep THIS browser trusted for offline access, or forget this browser as well?",
+                }),
+                buttons: [
+                    { label: "Forget this device", value: false, variant: "btn-danger" },
+                    { label: "Keep this device trusted", value: true, primary: true, variant: "btn-filled", isCancel: true },
+                ],
+            })
+        );
+    }
+
+    let revRes;
     try {
-        await withStatus("Revoking trusted devices...", async () => {
-            settingsCipher = encryptVerified(JSON.stringify(nextSettings), filePassword());
-            await upsertTextFile(SETTINGS_FILE_NAME, settingsCipher, state.folders.config, appMetaProps("settings"));
-        });
-        state.settingsJson = nextSettings;
+        revRes = await mutateRemoteSettingsAndCache(
+            (remoteSettings) =>
+                revokeAllOtherDevices(remoteSettings, {
+                    actorTrustedDeviceId: localDeviceId,
+                    actorBrowserDeviceId: browserDeviceId,
+                    keepCurrentTrusted: Boolean(isThisTrusted && keepThis),
+                    now: Date.now(),
+                }),
+            "Revoking trusted devices...",
+            { skipLocalCache: true }
+        );
+        if (!revRes || !revRes.ok) {
+            throw new Error("REVOKE_ALL_FAILED");
+        }
     } catch (e) {
         console.error("Failed to revoke trusted devices", e);
         await showAlert("Could not revoke trusted devices right now. Please try again.", "Error");
         return;
     }
 
-    let isThisTrusted = Boolean(state.trustedDevice);
-    let targetAcctKey = state.activeAccountKey;
-    if (isLocalVaultSupported() && state.userEmail) {
-        try {
-            const accounts = await listTrustedAccounts();
-            const match = accounts.find(
-                (a) => a.accountEmail && a.accountEmail.toLowerCase() === state.userEmail.toLowerCase()
-            );
-            if (match) {
-                targetAcctKey = match.accountKey;
-                const meta = await getTrustedDeviceMeta(targetAcctKey);
-                isThisTrusted = Boolean(meta && meta.configCipher);
-            }
-        } catch (_) {}
-    }
-
-    if (isThisTrusted && isLocalVaultSupported()) {
-        // Always delete local WebAuthn passkey on device revocation so stale keys cannot linger.
-        await deleteWebAuthnKeyRecord(targetAcctKey).catch(() => {});
-
-        const keepThis = await buildModal({
-            title: "Keep this browser trusted?",
-            body: Object.assign(document.createElement("div"), {
-                className: "modal-text",
-                textContent:
-                    "All previously trusted devices have been revoked. Do you want to keep THIS browser trusted for offline access, or forget this browser as well?",
-            }),
-            buttons: [
-                { label: "Forget this device", value: false, variant: "btn-danger" },
-                { label: "Keep this device trusted", value: true, primary: true, variant: "btn-filled", isCancel: true },
-            ],
-        });
+    if (isThisTrusted) {
         if (keepThis) {
+            // Preserve PC's WebAuthn passkey when user explicitly chooses to keep this browser trusted.
             try {
                 await cacheUpdatedSettings({
                     accountKey: targetAcctKey,
                     filePassword: filePassword(),
-                    settingsCipher,
-                    settingsJson: nextSettings,
+                    settingsCipher: revRes.settingsCipher,
+                    settingsJson: revRes.settingsJson,
                 });
                 state.activeAccountKey = targetAcctKey;
                 state.trustedDevice = true;
@@ -1940,6 +3030,7 @@ async function onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi) {
                 console.error("Failed to update device epoch in local offline cache", cacheErr);
             }
         } else {
+            await deleteWebAuthnKeyRecord(targetAcctKey).catch(() => {});
             try {
                 await forgetDevice(targetAcctKey);
             } catch (forgetErr) {
@@ -1953,35 +3044,11 @@ async function onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi) {
 
     await refreshOfflineUi();
     await refreshHygieneUi();
-
-    const postBody = document.createElement("div");
-    postBody.className = "modal-text";
-    const p1 = document.createElement("p");
-    p1.textContent =
-        "All other trusted devices have been revoked. Any revoked phone or browser will wipe its local cache as soon as it reconnects to Google Drive.";
-    const p2 = document.createElement("p");
-    p2.textContent =
-        "If your phone was lost or stolen, you should also sign it out of your Google account and change your eNotesMgr master password:";
-    const linkP = document.createElement("p");
-    const link = document.createElement("a");
-    link.href = "https://myaccount.google.com/device-activity";
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    link.textContent = "Google Account Device Activity";
-    linkP.appendChild(link);
-    postBody.append(p1, p2, linkP);
-
-    const postAction = await buildModal({
-        title: "Trusted devices revoked",
-        body: postBody,
-        buttons: [
-            { label: "Done", value: "done", variant: "btn-tonal", isCancel: true },
-            { label: "Change Master Password Now", value: "change-pwd", primary: true, variant: "btn-filled" },
-        ],
+    await openLostPhoneChecklistModal({
+        mode: "all",
+        refreshOfflineUi,
+        refreshHygieneUi,
     });
-    if (postAction === "change-pwd") {
-        await onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi);
-    }
 }
 
 // ---- Wave 5: Local Override Key & Panic / Duress Password actions -----------

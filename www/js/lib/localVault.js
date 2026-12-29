@@ -63,6 +63,7 @@ const STORE_DRAFTS = "edit_drafts";
 const PREFS_KEY = "prefs";
 const PREF_DURESS_PREFIX = "duress_cipher:";
 const PREF_OVERRIDE_AUTH_PREFIX = "override_auth:";
+const PREF_BROWSER_DEVICE_ID = "browser_device_id";
 const OUTBOX_ACCOUNT_INDEX = "by_account";
 const DRAFTS_ACCOUNT_INDEX = "by_account";
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -71,6 +72,7 @@ const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 
 let lastOutboxSeq = 0;
+let browserDeviceIdInit = null; // { idb, promise }
 
 const NON_ASCII_RE = /[^\x00-\x7f]/;
 const OPEN_DB_BLOCKED_TIMEOUT_MS = 1500;
@@ -903,6 +905,14 @@ export async function listTrustedAccounts() {
             if (!value || typeof value !== "object") continue;
             accounts.push({
                 accountKey: key,
+                deviceId:
+                    typeof value.deviceId === "string" && value.deviceId.trim()
+                        ? value.deviceId.trim()
+                        : null,
+                deviceLabel:
+                    typeof value.deviceLabel === "string" && value.deviceLabel.trim()
+                        ? value.deviceLabel.trim()
+                        : null,
                 accountEmail: value.accountEmail ?? null,
                 username: value.username ?? null,
                 fullName: value.fullName ?? null,
@@ -1116,7 +1126,44 @@ async function wrapMetaBlobs(db, record, accountKey = DEFAULT_ACCOUNT_KEY, cache
     };
 }
 
+function normalizeDeviceId(val) {
+    if (typeof val === "string" && val.trim()) {
+        return val.trim();
+    }
+    return `dev-${generateLocalKey()}`;
+}
+
+function normalizeDeviceLabel(val) {
+    if (typeof val === "string" && val.trim()) {
+        return val.trim();
+    }
+    return null;
+}
+
+function extractBrowserDeviceId(rec) {
+    if (typeof rec === "string" && rec.trim()) {
+        return rec.trim();
+    }
+    if (rec && typeof rec === "object" && typeof rec.value === "string" && rec.value.trim()) {
+        return rec.value.trim();
+    }
+    return null;
+}
+
+function hasTruthyRevokedAt(entry) {
+    if (!entry || typeof entry !== "object") return false;
+    if (typeof entry.revokedAt === "number") {
+        return Number.isFinite(entry.revokedAt) && entry.revokedAt > 0;
+    }
+    if (typeof entry.revokedAt === "string") {
+        return entry.revokedAt.trim().length > 0;
+    }
+    return Boolean(entry.revokedAt);
+}
+
 function buildDeviceMetaRecord({
+    deviceId,
+    deviceLabel,
     accountEmail,
     username,
     fullName,
@@ -1138,6 +1185,8 @@ function buildDeviceMetaRecord({
 }) {
     return {
         schemaVersion: 1,
+        deviceId: normalizeDeviceId(deviceId),
+        deviceLabel: normalizeDeviceLabel(deviceLabel),
         accountEmail: accountEmail ?? null,
         username: username ?? null,
         fullName: fullName ?? null,
@@ -1185,6 +1234,55 @@ function sameEmail(a, b) {
     );
 }
 
+async function readBrowserDeviceId(db) {
+    const rec = await readPrefRecord(db, PREF_BROWSER_DEVICE_ID);
+    return extractBrowserDeviceId(rec);
+}
+
+export async function getBrowserDeviceId() {
+    if (!isLocalVaultSupported()) return null;
+    try {
+        return await withDb((db) => readBrowserDeviceId(db));
+    } catch (_) {
+        return null;
+    }
+}
+
+export async function getOrCreateBrowserDeviceId() {
+    if (!isLocalVaultSupported()) return null;
+    const idb = globalThis.indexedDB;
+    if (browserDeviceIdInit && browserDeviceIdInit.idb === idb) {
+        return browserDeviceIdInit.promise;
+    }
+    const p = (async () => {
+        try {
+            return await withDb(async (db) => {
+                if (!db.objectStoreNames.contains(STORE_PREFS)) return null;
+                const existing = await readBrowserDeviceId(db);
+                if (existing) return existing;
+                const id = `brw-${generateLocalKey()}`;
+                await writePrefRecord(db, PREF_BROWSER_DEVICE_ID, {
+                    key: PREF_BROWSER_DEVICE_ID,
+                    value: id,
+                    updatedAt: Date.now(),
+                });
+                return id;
+            });
+        } catch (_) {
+            return null;
+        }
+    })();
+    const entry = { idb, promise: p };
+    browserDeviceIdInit = entry;
+    try {
+        return await p;
+    } finally {
+        if (browserDeviceIdInit === entry) {
+            browserDeviceIdInit = null;
+        }
+    }
+}
+
 export async function getTrustedDeviceMeta(accountKey) {
     if (!isLocalVaultSupported()) return null;
     return withDb(async (db) => {
@@ -1197,6 +1295,14 @@ export async function getTrustedDeviceMeta(accountKey) {
         return {
             ...raw,
             accountKey: acctKey,
+            deviceId:
+                typeof raw.deviceId === "string" && raw.deviceId.trim()
+                    ? raw.deviceId.trim()
+                    : null,
+            deviceLabel:
+                typeof raw.deviceLabel === "string" && raw.deviceLabel.trim()
+                    ? raw.deviceLabel.trim()
+                    : null,
             deviceEpoch: typeof raw.deviceEpoch === "number" ? raw.deviceEpoch : 0,
             maxFileMb:
                 typeof raw.maxFileMb === "number" && Number.isFinite(raw.maxFileMb) && raw.maxFileMb >= 0
@@ -1226,25 +1332,99 @@ export async function hasTrustedVault(accountKey) {
     });
 }
 
+export async function isDeviceRevoked(remoteSettings, accountKey = undefined) {
+    if (!isLocalVaultSupported()) {
+        return { revoked: false, reason: null, deviceId: null };
+    }
+    const remoteEpoch =
+        typeof remoteSettings === "number" && Number.isFinite(remoteSettings) && remoteSettings > 0
+            ? remoteSettings
+            : typeof remoteSettings?.device_epoch === "number" &&
+                Number.isFinite(remoteSettings.device_epoch) &&
+                remoteSettings.device_epoch > 0
+                ? remoteSettings.device_epoch
+                : 0;
+    const trustedDevices =
+        remoteSettings &&
+        typeof remoteSettings === "object" &&
+        !Array.isArray(remoteSettings) &&
+        remoteSettings.trusted_devices &&
+        typeof remoteSettings.trusted_devices === "object" &&
+        !Array.isArray(remoteSettings.trusted_devices)
+            ? remoteSettings.trusted_devices
+            : null;
+
+    return withDb(async (db) => {
+        const acctKey = await resolveAccountKey(db, accountKey);
+        const rec = await readRawDeviceMeta(db, acctKey);
+        if (!rec) {
+            return { revoked: false, reason: null, deviceId: null };
+        }
+        const recDeviceId =
+            typeof rec.deviceId === "string" && rec.deviceId.trim() ? rec.deviceId.trim() : null;
+        const localEpoch =
+            typeof rec.deviceEpoch === "number" && Number.isFinite(rec.deviceEpoch) && rec.deviceEpoch > 0
+                ? rec.deviceEpoch
+                : 0;
+
+        if (remoteEpoch > localEpoch) {
+            return { revoked: true, reason: "epoch", deviceId: recDeviceId };
+        }
+
+        if (
+            trustedDevices &&
+            recDeviceId &&
+            Object.prototype.hasOwnProperty.call(trustedDevices, recDeviceId)
+        ) {
+            const entry = trustedDevices[recDeviceId];
+            if (hasTruthyRevokedAt(entry)) {
+                return {
+                    revoked: true,
+                    reason: "device_revoked",
+                    deviceId: recDeviceId,
+                    revokedAt: entry.revokedAt,
+                };
+            }
+        }
+
+        if (trustedDevices) {
+            const browserDeviceId = await readBrowserDeviceId(db);
+            if (
+                browserDeviceId &&
+                Object.prototype.hasOwnProperty.call(trustedDevices, browserDeviceId)
+            ) {
+                const entry = trustedDevices[browserDeviceId];
+                if (hasTruthyRevokedAt(entry)) {
+                    return {
+                        revoked: true,
+                        reason: "device_revoked",
+                        deviceId: browserDeviceId,
+                        revokedAt: entry.revokedAt,
+                    };
+                }
+            }
+        }
+
+        return { revoked: false, reason: null, deviceId: recDeviceId };
+    });
+}
+
 export async function isDeviceEpochRevoked(remoteEpochOrSettings, accountKey) {
     if (!isLocalVaultSupported()) return false;
-    const remoteEpoch =
-        typeof remoteEpochOrSettings === "number" && Number.isFinite(remoteEpochOrSettings)
-            ? remoteEpochOrSettings
-            : typeof remoteEpochOrSettings?.device_epoch === "number" &&
-                Number.isFinite(remoteEpochOrSettings.device_epoch)
-                ? remoteEpochOrSettings.device_epoch
-                : 0;
-    const raw = await withDb((db) => readRawDeviceMeta(db, accountKey));
-    if (!raw) return false;
-    const localEpoch = typeof raw.deviceEpoch === "number" ? raw.deviceEpoch : 0;
-    return remoteEpoch > localEpoch;
+    const target =
+        typeof remoteEpochOrSettings === "number"
+            ? { device_epoch: Number.isFinite(remoteEpochOrSettings) ? remoteEpochOrSettings : 0 }
+            : remoteEpochOrSettings;
+    const res = await isDeviceRevoked(target, accountKey);
+    return res.revoked;
 }
 
 export async function getCachedVaultStats(accountKey) {
     if (!isLocalVaultSupported()) {
         return {
             trusted: false,
+            deviceId: null,
+            deviceLabel: null,
             lastSyncAt: null,
             ttlDays: DEFAULT_OFFLINE_TTL_DAYS,
             maxFileMb: DEFAULT_OFFLINE_MAX_FILE_MB,
@@ -1277,6 +1457,14 @@ export async function getCachedVaultStats(accountKey) {
         return {
             trusted: Boolean(meta),
             accountKey: acctKey,
+            deviceId:
+                meta && typeof meta.deviceId === "string" && meta.deviceId.trim()
+                    ? meta.deviceId.trim()
+                    : null,
+            deviceLabel:
+                meta && typeof meta.deviceLabel === "string" && meta.deviceLabel.trim()
+                    ? meta.deviceLabel.trim()
+                    : null,
             lastSyncAt: meta && typeof meta.lastSyncAt === "number" ? meta.lastSyncAt : null,
             ttlDays:
                 meta && typeof meta.ttlDays === "number" && Number.isFinite(meta.ttlDays) && meta.ttlDays >= 0
@@ -1411,7 +1599,7 @@ function resolveEffectiveThreshold(explicitThreshold, meta) {
     return DEFAULT_MAX_FAILED_ATTEMPTS;
 }
 
-async function purgeAccountStores(db, acctKey) {
+async function purgeAccountStores(db, acctKey, { preserveOverrideAuth = false } = {}) {
     const hasKeyStore = db.objectStoreNames.contains(STORE_KEY);
     const hasWebAuthnStore = db.objectStoreNames.contains(STORE_WEBAUTHN);
     const hasOutboxStore = db.objectStoreNames.contains(STORE_OUTBOX);
@@ -1421,12 +1609,22 @@ async function purgeAccountStores(db, acctKey) {
     const entryKeysToDelete = [];
     const outboxIdsToDelete = [];
     const draftKeysToDelete = [];
+    let accountEmailToPurge = null;
     {
         const readStores = [STORE_ENTRIES];
+        if (!preserveOverrideAuth && hasPrefsStore) readStores.push(STORE_META);
         if (hasOutboxStore) readStores.push(STORE_OUTBOX);
         if (hasDraftsStore) readStores.push(STORE_DRAFTS);
         const rtx = db.transaction(readStores, "readonly");
         const rdone = txDone(rtx);
+        const metaRead =
+            !preserveOverrideAuth && hasPrefsStore
+                ? reqToPromise(rtx.objectStore(STORE_META).get(acctKey)).then((rec) => {
+                      if (rec && typeof rec.accountEmail === "string" && rec.accountEmail.trim()) {
+                          accountEmailToPurge = rec.accountEmail.trim().toLowerCase();
+                      }
+                  })
+                : Promise.resolve();
         const entriesScan = forEachEntryCursor(rtx.objectStore(STORE_ENTRIES), (rec) => {
             if (rec && rec.localKey && isEntryOwnedByAccount(rec, acctKey)) {
                 entryKeysToDelete.push(rec.localKey);
@@ -1446,7 +1644,7 @@ async function purgeAccountStores(db, acctKey) {
                   }
               })
             : Promise.resolve();
-        await Promise.all([entriesScan, outboxScan, draftsScan]);
+        await Promise.all([metaRead, entriesScan, outboxScan, draftsScan]);
         await rdone;
     }
 
@@ -1470,7 +1668,15 @@ async function purgeAccountStores(db, acctKey) {
         wtx.objectStore(STORE_WEBAUTHN).delete(acctKey);
     }
     if (hasPrefsStore) {
-        wtx.objectStore(STORE_PREFS).delete(PREF_DURESS_PREFIX + acctKey);
+        // Intentionally preserves PREF_BROWSER_DEVICE_ID (stable per-browser identity across accounts).
+        const prefsStore = wtx.objectStore(STORE_PREFS);
+        prefsStore.delete(PREF_DURESS_PREFIX + acctKey);
+        if (!preserveOverrideAuth) {
+            prefsStore.delete(PREF_OVERRIDE_AUTH_PREFIX + acctKey);
+            if (accountEmailToPurge) {
+                prefsStore.delete(`${PREF_OVERRIDE_AUTH_PREFIX}email:${accountEmailToPurge}`);
+            }
+        }
     }
     const entriesStore = wtx.objectStore(STORE_ENTRIES);
     for (const localKey of entryKeysToDelete) {
@@ -1491,13 +1697,13 @@ async function purgeAccountStores(db, acctKey) {
     await wdone;
 }
 
-export async function forgetDevice(accountKey) {
+export async function forgetDevice(accountKey, { preserveOverrideAuth = false } = {}) {
     if (!isLocalVaultSupported()) return;
     await withDb(async (db) => {
         const acctKey = await resolveAccountKey(db, accountKey);
         const activeKey = await readActiveAccountKey(db);
 
-        await purgeAccountStores(db, acctKey);
+        await purgeAccountStores(db, acctKey, { preserveOverrideAuth });
 
         if (db.objectStoreNames.contains(STORE_PREFS) && activeKey === acctKey) {
             const mtx = db.transaction(STORE_META, "readonly");
@@ -1592,7 +1798,7 @@ export async function recordFailedMasterAttempt(
 
     if (attempts >= effectiveThreshold) {
         await withDb((db) => writeRawLockoutRecord(db, acctKey, lockoutRecord));
-        await forgetDevice(acctKey);
+        await forgetDevice(acctKey, { preserveOverrideAuth: true });
         return {
             attempts,
             threshold: effectiveThreshold,
@@ -1708,6 +1914,8 @@ export async function resetFailedAttempts(accountKey) {
 }
 
 export async function saveTrustedConfigAndSettings({
+    deviceId,
+    deviceLabel,
     accountEmail,
     username,
     fullName,
@@ -1792,6 +2000,18 @@ export async function saveTrustedConfigAndSettings({
                     : DEFAULT_OFFLINE_CACHE_SCOPE;
 
     const record = buildDeviceMetaRecord({
+        deviceId:
+            typeof deviceId === "string" && deviceId.trim()
+                ? deviceId.trim()
+                : sameAccount && existing && typeof existing.deviceId === "string" && existing.deviceId.trim()
+                    ? existing.deviceId.trim()
+                    : undefined,
+        deviceLabel:
+            deviceLabel !== undefined
+                ? deviceLabel
+                : sameAccount && existing
+                    ? existing.deviceLabel ?? null
+                    : null,
         accountEmail: accountEmail ?? (sameAccount ? existing.accountEmail : null),
         username: username ?? (sameAccount ? existing.username : null),
         fullName: fullName ?? (sameAccount ? existing.fullName : null),
@@ -1999,6 +2219,8 @@ async function rollbackWrittenEntries(localKeys) {
 }
 
 export async function syncVaultFromDrive({
+    deviceId,
+    deviceLabel,
     filePassword,
     configCipher,
     settingsCipher,
@@ -2076,7 +2298,6 @@ export async function syncVaultFromDrive({
                 // Only purge this specific accountKey slot; never touch other accounts' vaults.
                 await withSyncDb(async (db) => {
                     await purgeAccountStores(db, acctKey);
-                    await deletePrefRecord(db, PREF_OVERRIDE_AUTH_PREFIX + acctKey);
                 });
             } catch (err) {
                 throw tagSyncError(err, "openDb");
@@ -2781,6 +3002,21 @@ export async function syncVaultFromDrive({
             }
 
             const metaRecord = buildDeviceMetaRecord({
+                deviceId:
+                    typeof deviceId === "string" && deviceId.trim()
+                        ? deviceId.trim()
+                        : !switchedAccount &&
+                            existingMeta &&
+                            typeof existingMeta.deviceId === "string" &&
+                            existingMeta.deviceId.trim()
+                            ? existingMeta.deviceId.trim()
+                            : undefined,
+                deviceLabel:
+                    deviceLabel !== undefined
+                        ? deviceLabel
+                        : !switchedAccount && existingMeta
+                            ? existingMeta.deviceLabel ?? null
+                            : null,
                 accountEmail,
                 username,
                 fullName,
@@ -2864,6 +3100,8 @@ export async function syncVaultFromDrive({
                 partialFailures: failedDownloads.length,
                 lastFailureReason: failedDownloads.length > 0 ? formatSafeSyncError(failedDownloads[0].error) : null,
                 accountKey: acctKey,
+                deviceId: metaRecord.deviceId,
+                deviceLabel: metaRecord.deviceLabel,
                 keyRotated,
             };
         } catch (err) {
@@ -3098,6 +3336,7 @@ export async function cacheUpdatedSettings({
     settingsCipher,
     settingsJson,
     totpEnabled,
+    deviceLabel,
     accountKey,
 }) {
     if (!isLocalVaultSupported()) return null;
@@ -3145,6 +3384,8 @@ export async function cacheUpdatedSettings({
 
     const nextMeta = buildDeviceMetaRecord({
         ...meta,
+        deviceId: meta.deviceId,
+        deviceLabel: deviceLabel !== undefined ? deviceLabel : meta.deviceLabel ?? null,
         settingsCipher: settingsCipher !== undefined ? settingsCipher : meta.settingsCipher,
         ttlDays,
         maxFileMb,
@@ -3183,6 +3424,7 @@ export async function cacheUpdatedConfig({
     settingsCipher,
     settingsJson,
     totpEnabled,
+    deviceLabel,
     accountKey,
 }) {
     if (!isLocalVaultSupported()) return null;
@@ -3231,6 +3473,8 @@ export async function cacheUpdatedConfig({
 
     const nextMeta = buildDeviceMetaRecord({
         ...meta,
+        deviceId: meta.deviceId,
+        deviceLabel: deviceLabel !== undefined ? deviceLabel : meta.deviceLabel ?? null,
         configCipher: configCipher !== undefined ? configCipher : meta.configCipher,
         settingsCipher: settingsCipher !== undefined ? settingsCipher : meta.settingsCipher,
         ttlDays,

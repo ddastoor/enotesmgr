@@ -34,10 +34,12 @@ import {
     listChildren,
     listChildrenForSync,
     downloadText,
+    upsertTextFile,
 } from "../drive.js";
 import { DRIVE_ROOT_PARENT } from "./driveConfig.js";
+import { appMetaProps } from "./meta.js";
 import { requestAccessTokenWithHint } from "./google.js";
-import { decryptData } from "../crypto/crypto.js";
+import { decryptData, encryptVerified } from "../crypto/crypto.js";
 import {
     showStatus,
     withStatus,
@@ -47,14 +49,23 @@ import {
 } from "./dialogs.js";
 import {
     getTrustedDeviceMeta,
+    getBrowserDeviceId,
+    getOrCreateBrowserDeviceId,
     forgetDevice,
     syncVaultFromDrive,
     formatSafeSyncError,
-    isDeviceEpochRevoked,
+    isDeviceRevoked,
+    cacheUpdatedSettings,
     recordFailedTotpAttempt,
     resetFailedTotpAttempts,
     countOfflineOutboxOps,
 } from "./localVault.js";
+import {
+    detectDefaultDeviceInfo,
+    isDeviceRevokedBySettings,
+    registerOrTouchTrustedDevice,
+    normalizeTrustedDevicesMap,
+} from "./deviceConsole.js";
 import { verifyTotp } from "./totp.js";
 
 const MANAGER_FOLDER = "eNotes Manager";
@@ -64,10 +75,130 @@ const SUBFOLDERS = Object.freeze({
     recovery: "Recovery",
 });
 const RECHECK_DELAY_MS = 1200;
+const DEVICE_TOUCH_THROTTLE_MS = 5 * 60 * 1000;
 
 let reconnecting = false;
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Best-effort fresh read-merge-write helper that registers or touches the
+ * current trusted device in Drive Config/settings.json without clobbering
+ * concurrent changes or resurrecting a revoked device.
+ *
+ * Strictly a no-op unless the session is online AND this browser is trusted.
+ */
+export async function registerCurrentTrustedDeviceOnDrive({
+    deviceId,
+    label = null,
+    epoch = undefined,
+    accountKey = undefined,
+    force = false,
+} = {}) {
+    if (state.mode !== "online" || !state.trustedDevice) {
+        return { ok: false, skipped: true, reason: "not_online_trusted" };
+    }
+    const fp = filePassword();
+    if (!fp || !state.folders || !state.folders.config) {
+        return { ok: false, skipped: true, reason: "missing_context" };
+    }
+    const cleanDeviceId = typeof deviceId === "string" ? deviceId.trim() : "";
+    if (!cleanDeviceId) {
+        return { ok: false, skipped: true, reason: "missing_device_id" };
+    }
+
+    const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+    if (!sf) {
+        return { ok: false, skipped: true, reason: "settings_missing" };
+    }
+    const remoteCipher = await downloadText(sf.id);
+    let remoteSettings;
+    try {
+        remoteSettings = JSON.parse(decryptData(remoteCipher, fp));
+    } catch (_) {
+        return { ok: false, skipped: true, reason: "settings_decrypt_failed" };
+    }
+    if (!remoteSettings || typeof remoteSettings !== "object" || Array.isArray(remoteSettings)) {
+        return { ok: false, skipped: true, reason: "settings_invalid" };
+    }
+
+    const browserDeviceId = await getOrCreateBrowserDeviceId().catch(() => null);
+    const info = detectDefaultDeviceInfo(globalThis);
+    const effectiveEpoch =
+        typeof epoch === "number" && Number.isFinite(epoch) && epoch >= 0
+            ? Math.floor(epoch)
+            : typeof state.settingsJson?.device_epoch === "number" &&
+                Number.isFinite(state.settingsJson.device_epoch) &&
+                state.settingsJson.device_epoch >= 0
+                ? Math.floor(state.settingsJson.device_epoch)
+                : 0;
+
+    // Anti-tamper invariant: if this deviceId (or its epoch, or a direct browserDeviceId key)
+    // has already been revoked remotely, NEVER overwrite settings.json. Passing browserDeviceId: null
+    // to isDeviceRevokedBySettings allows a legitimately re-trusted browser with a brand-new
+    // dev-* deviceId to register alongside historical tombstones from an earlier trust cycle
+    // (which remain preserved untouched).
+    const trustedMap = normalizeTrustedDevicesMap(remoteSettings.trusted_devices);
+    const revCheck = isDeviceRevokedBySettings(remoteSettings, {
+        deviceId: cleanDeviceId,
+        browserDeviceId: null,
+        deviceEpoch: effectiveEpoch,
+    });
+    const directBrowserRevoked = Boolean(
+        browserDeviceId &&
+        Object.prototype.hasOwnProperty.call(trustedMap, browserDeviceId) &&
+        trustedMap[browserDeviceId].revokedAt
+    );
+    if (revCheck.revoked || directBrowserRevoked) {
+        return { ok: false, revoked: true, reason: revCheck.reason || "device_revoked" };
+    }
+
+    const existing = Object.prototype.hasOwnProperty.call(trustedMap, cleanDeviceId)
+        ? trustedMap[cleanDeviceId]
+        : null;
+    const now = Date.now();
+    const needsWrite = Boolean(
+        force ||
+        !existing ||
+        existing.epoch !== effectiveEpoch ||
+        (browserDeviceId && existing.browserDeviceId !== browserDeviceId) ||
+        !existing.lastSyncAt ||
+        now - existing.lastSyncAt >= DEVICE_TOUCH_THROTTLE_MS
+    );
+
+    if (!needsWrite) {
+        return { ok: true, skipped: true, settingsJson: remoteSettings, settingsCipher: remoteCipher };
+    }
+
+    const nextSettings = registerOrTouchTrustedDevice(remoteSettings, {
+        deviceId: cleanDeviceId,
+        browserDeviceId,
+        label: label || info.label,
+        platform: info.platform,
+        isMobile: info.isMobile,
+        epoch: effectiveEpoch,
+        now,
+    });
+
+    const nextCipher = encryptVerified(JSON.stringify(nextSettings), fp);
+    await upsertTextFile(SETTINGS_FILE_NAME, nextCipher, state.folders.config, appMetaProps("settings"));
+    state.settingsJson = nextSettings;
+    state.settingsCipher = nextCipher;
+
+    await cacheUpdatedSettings({
+        accountKey: accountKey || state.activeAccountKey,
+        filePassword: fp,
+        settingsCipher: nextCipher,
+        settingsJson: nextSettings,
+    }).catch(() => {});
+
+    return {
+        ok: true,
+        updated: true,
+        settingsJson: nextSettings,
+        settingsCipher: nextCipher,
+    };
+}
 
 /**
  * Return true while an offline-to-online reconnect sequence is currently active.
@@ -449,13 +580,22 @@ export async function reconnectOfflineSession(options = {}) {
             }
         }
 
-        // 5b. Remote device-epoch revocation check (both via isDeviceEpochRevoked & local meta).
-        const epochRevoked = await isDeviceEpochRevoked(driveSettings, acctKey).catch(() => false);
+        // 5b. Remote device-epoch & per-device revocation check.
+        const revCheck = await isDeviceRevoked(driveSettings, acctKey).catch(() => ({
+            revoked: false,
+            reason: null,
+        }));
+        const browserDeviceIdForRev = await getBrowserDeviceId().catch(() => null);
         const driveEpoch =
             typeof driveSettings?.device_epoch === "number" ? driveSettings.device_epoch : 0;
         const localEpoch =
             meta && typeof meta.deviceEpoch === "number" ? meta.deviceEpoch : 0;
-        if (epochRevoked || driveEpoch > localEpoch) {
+        const policyRevCheck = isDeviceRevokedBySettings(driveSettings, {
+            deviceId: meta?.deviceId || null,
+            browserDeviceId: browserDeviceIdForRev,
+            deviceEpoch: localEpoch,
+        });
+        if (revCheck?.revoked || policyRevCheck.revoked || driveEpoch > localEpoch) {
             state.accessToken = null;
             await forgetDevice(acctKey).catch(() => {});
             await showAlert(
@@ -664,6 +804,28 @@ export async function reconnectOfflineSession(options = {}) {
         state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
         state.lastSyncAt = Date.now();
 
+        let finalSettings = effectiveSettings;
+        let finalSettingsCipher = driveSettingsCipher;
+        if (syncResult && syncResult.deviceId) {
+            try {
+                const regRes = await registerCurrentTrustedDeviceOnDrive({
+                    deviceId: syncResult.deviceId,
+                    label: syncResult.deviceLabel || undefined,
+                    epoch:
+                        typeof effectiveSettings?.device_epoch === "number"
+                            ? effectiveSettings.device_epoch
+                            : 0,
+                    accountKey: acctKey,
+                });
+                if (regRes && regRes.ok && regRes.updated && regRes.settingsJson) {
+                    finalSettings = regRes.settingsJson;
+                    if (regRes.settingsCipher) finalSettingsCipher = regRes.settingsCipher;
+                }
+            } catch (regErr) {
+                console.error("Failed to register trusted device after reconnect", regErr);
+            }
+        }
+
         if (options.applyUi !== false && typeof document !== "undefined") {
             applyTheme();
             applyNoteFontSize();
@@ -683,9 +845,9 @@ export async function reconnectOfflineSession(options = {}) {
             syncResult,
             entries: remoteEntries || [],
             flushResult,
-            settingsJson: effectiveSettings,
+            settingsJson: finalSettings,
             configCipher: driveConfigCipher,
-            settingsCipher: driveSettingsCipher,
+            settingsCipher: finalSettingsCipher,
         };
     } finally {
         reconnecting = false;

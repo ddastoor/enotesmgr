@@ -6173,5 +6173,315 @@ dialog.login-convert-dialog .modal-actions {
     }
 }
 
+/* ============================================================================
+   Trusted Devices Admin Console & Emergency Escape Hatch Modal
+   ============================================================================ */
+
+.device-console-box {
+    margin-top: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+}
+
+.device-console-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+}
+
+.device-console-title {
+    margin: 0;
+}
+
+.device-console-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 800;
+    line-height: 1.3;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    background: var(--surface);
+    color: var(--on-surface-muted);
+    border: 1px solid var(--outline);
+}
+
+.device-console-badge.is-admin {
+    background: #dcfce7;
+    color: #166534;
+    border-color: rgba(22, 101, 52, 0.35);
+}
+
+:root[data-theme="dark"] .device-console-badge.is-admin {
+    background: #153c25;
+    color: #bbf7d0;
+    border-color: rgba(134, 239, 172, 0.35);
+}
+
+.device-console-badge.is-escape {
+    background: #fef3c7;
+    color: #92400e;
+    border-color: rgba(146, 64, 14, 0.35);
+}
+
+:root[data-theme="dark"] .device-console-badge.is-escape {
+    background: #422b08;
+    color: #fde68a;
+    border-color: rgba(253, 230, 138, 0.35);
+}
+
+.device-console-badge.is-unconfigured {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+    border-color: rgba(124, 95, 208, 0.35);
+}
+
+:root[data-theme="dark"] .device-console-badge.is-unconfigured {
+    background: rgba(124, 95, 208, 0.28);
+    color: #dfd2ff;
+    border-color: rgba(182, 157, 240, 0.38);
+}
+
+.device-console-badge.is-locked {
+    background: var(--surface);
+    color: var(--on-surface-muted);
+    border-color: var(--outline);
+}
+
+.device-console-locked,
+.device-console-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+}
+
+.device-console-locked[hidden],
+.device-console-body[hidden],
+.device-console-badge[hidden] {
+    display: none !important;
+}
+
+.device-console-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+}
+
+.device-console-empty {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px dashed var(--outline);
+}
+
+.device-console-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px solid var(--outline);
+    min-width: 0;
+}
+
+.device-console-row.is-revoked {
+    opacity: 0.76;
+    background: var(--surface-2);
+}
+
+.device-console-info {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1 1 200px;
+    min-width: 0;
+}
+
+.device-console-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+
+.device-console-name {
+    font-weight: 800;
+    font-size: 0.92rem;
+    color: var(--on-surface);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.device-console-meta {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.device-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 800;
+    line-height: 1.3;
+    white-space: nowrap;
+    border: 1px solid var(--outline);
+    background: var(--surface-2);
+    color: var(--on-surface-muted);
+}
+
+.device-pill-current {
+    background: var(--accent-soft);
+    color: var(--accent-deep);
+    border-color: rgba(124, 95, 208, 0.32);
+}
+
+:root[data-theme="dark"] .device-pill-current {
+    background: rgba(124, 95, 208, 0.32);
+    color: #dfd2ff;
+    border-color: rgba(182, 157, 240, 0.38);
+}
+
+.device-pill-admin {
+    background: #dcfce7;
+    color: #166534;
+    border-color: rgba(22, 101, 52, 0.35);
+}
+
+:root[data-theme="dark"] .device-pill-admin {
+    background: #153c25;
+    color: #bbf7d0;
+    border-color: rgba(134, 239, 172, 0.35);
+}
+
+.device-pill-revoked {
+    background: #fee2e2;
+    color: #991b1b;
+    border-color: rgba(153, 27, 27, 0.35);
+}
+
+:root[data-theme="dark"] .device-pill-revoked {
+    background: #451515;
+    color: #fecaca;
+    border-color: rgba(254, 202, 202, 0.35);
+}
+
+.device-console-row-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex: 0 1 auto;
+}
+
+.device-console-links {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px solid var(--outline);
+    font-size: 0.85rem;
+    min-width: 0;
+}
+
+.device-console-links-title {
+    font-weight: 800;
+    margin-bottom: 6px;
+    color: var(--on-surface);
+}
+
+.device-console-links-list,
+.lost-phone-checklist-links {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.device-console-links-list a,
+.lost-phone-checklist-links a {
+    color: var(--accent-deep);
+    text-decoration: underline;
+    overflow-wrap: anywhere;
+}
+
+:root[data-theme="dark"] .device-console-links-list a,
+:root[data-theme="dark"] .lost-phone-checklist-links a {
+    color: #cbb8ff;
+}
+
+.admin-escape-dialog {
+    max-width: min(500px, calc(100vw - 24px));
+}
+
+.admin-escape-card {
+    gap: 12px;
+}
+
+.admin-esc-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.admin-esc-divider {
+    text-align: center;
+    font-weight: 700;
+    margin: -2px 0;
+}
+
+.admin-esc-file-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 2px;
+    min-width: 0;
+}
+
+#admin-esc-error {
+    margin: 0;
+    color: var(--danger);
+    font-size: 0.86rem;
+    font-weight: 700;
+}
+
+#admin-esc-error[hidden] {
+    display: none !important;
+}
+
+@media (max-width: 480px) {
+    .device-console-row {
+        flex-direction: column;
+        align-items: stretch;
+    }
+    .device-console-row-actions {
+        justify-content: flex-start;
+    }
+    .device-console-locked .btn,
+    .device-console-admin-actions .btn,
+    .device-console-danger-row .btn {
+        max-width: 100%;
+        white-space: normal;
+        text-align: center;
+    }
+}
+
+
 
 
