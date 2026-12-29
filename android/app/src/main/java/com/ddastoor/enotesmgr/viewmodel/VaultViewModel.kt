@@ -2,6 +2,7 @@ package com.ddastoor.enotesmgr.viewmodel
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -15,15 +16,30 @@ import com.ddastoor.enotesmgr.core.audit.DuplicateNoteInput
 import com.ddastoor.enotesmgr.core.audit.HibpRangeFetcher
 import com.ddastoor.enotesmgr.core.audit.OkHttpHibpRangeFetcher
 import com.ddastoor.enotesmgr.core.audit.SafeMergePreview
+import com.ddastoor.enotesmgr.core.backup.BackupEntryRecord
+import com.ddastoor.enotesmgr.core.backup.BackupRestoreMode
+import com.ddastoor.enotesmgr.core.backup.CsvImporter
+import com.ddastoor.enotesmgr.core.backup.VaultBackupCodec
+import com.ddastoor.enotesmgr.core.backup.VaultBackupException
 import com.ddastoor.enotesmgr.core.crypto.PasswordRules
 import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
 import com.ddastoor.enotesmgr.core.crypto.decryptData
 import com.ddastoor.enotesmgr.core.crypto.encryptVerified
 import com.ddastoor.enotesmgr.core.deaddrop.DeadDropBuilder
+import com.ddastoor.enotesmgr.core.device.AndroidDeviceDescriptor
+import com.ddastoor.enotesmgr.core.device.DeviceConsolePolicy
+import com.ddastoor.enotesmgr.core.device.EscapeHatchSession
 import com.ddastoor.enotesmgr.core.diff.LineDiff
 import com.ddastoor.enotesmgr.core.expiry.ExpiryRadar
 import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.export.NoteExport
+import com.ddastoor.enotesmgr.core.lockout.LockoutManager
+import com.ddastoor.enotesmgr.core.lockout.LockoutRecord
+import com.ddastoor.enotesmgr.core.login.InteractiveLoginMapper
+import com.ddastoor.enotesmgr.core.login.LoginConfidence
+import com.ddastoor.enotesmgr.core.login.LoginFieldSlot
+import com.ddastoor.enotesmgr.core.login.LoginParser
+import com.ddastoor.enotesmgr.core.login.VaultLoginScanInput
 import com.ddastoor.enotesmgr.core.media.CapturedImageResult
 import com.ddastoor.enotesmgr.core.media.MediaCaptureHelper
 import com.ddastoor.enotesmgr.core.media.VoiceMemoResult
@@ -63,8 +79,12 @@ import com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs
 import com.ddastoor.enotesmgr.data.model.NoteExpiryEntry
 import com.ddastoor.enotesmgr.data.model.NoteExpiryMeta
 import com.ddastoor.enotesmgr.data.model.ONE_RECOVERY_LEFT_MARKER
+import com.ddastoor.enotesmgr.data.model.OVERRIDE_SCHEMA_V1
+import com.ddastoor.enotesmgr.data.model.OfflineOutboxOp
+import com.ddastoor.enotesmgr.data.model.OverrideFileJson
 import com.ddastoor.enotesmgr.data.model.SETTINGS_FILE_NAME
 import com.ddastoor.enotesmgr.data.model.SettingsJson
+import com.ddastoor.enotesmgr.data.model.TRASH_FOLDER_NAME
 import com.ddastoor.enotesmgr.data.model.TotpConfig
 import com.ddastoor.enotesmgr.data.model.TrashedNoteMeta
 import com.ddastoor.enotesmgr.data.model.TrustedDeviceMeta
@@ -142,6 +162,8 @@ class VaultViewModel(
     internal var hibpFetcher: HibpRangeFetcher = OkHttpHibpRangeFetcher()
     internal var characterGridTimeoutSeconds: Int = DEFAULT_CHAR_GRID_TIMEOUT_SECONDS
     internal var draftDebounceMs: Long = DEFAULT_DRAFT_DEBOUNCE_MS
+    internal var clock: () -> Long = System::currentTimeMillis
+    internal var cooldownTickMs: Long = 250L
 
     private val _uiState = MutableStateFlow(VaultUiState())
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
@@ -150,13 +172,21 @@ class VaultViewModel(
 
     private var filePasswordChars: CharArray? = null
     private var currentNotePasswordChars: CharArray? = null
+    private var pendingBackupFilePassword: CharArray? = null
+
+    private var activeAccountKey: String = LocalVaultRepository.PRIMARY_ACCOUNT_KEY
+    private val escapeHatchSession: EscapeHatchSession = EscapeHatchSession(clock = { clock() })
+    private var activeLoginMapper: InteractiveLoginMapper? = null
+    private var cachedOverrideVerifier: String? = null
+    private var cachedLockoutRecord: LockoutRecord = LockoutManager.createEmptyLockoutRecord()
+    private var lockoutFileExistedOnDrive: Boolean = false
 
     private var vaultFolders: VaultFolders? = null
     private var cachedBiometricIvB64: String? = null
     private var pendingAuthForReconnect: Boolean = false
     private var initialized: Boolean = false
 
-    // ---- Editor snapshot, Undo/Redo stacks & Wave 2 background jobs ----------
+    // ---- Editor snapshot, Undo/Redo stacks & background jobs -----------------
 
     private var savedContentHtml: String? = null
     private var savedContentHash: String? = null
@@ -169,6 +199,8 @@ class VaultViewModel(
     private var auditScanJob: Job? = null
     private var expiryScanJob: Job? = null
     private var backlinksJob: Job? = null
+    private var lockoutCooldownJob: Job? = null
+    private var batchLoginJob: Job? = null
 
     private data class RichTextSmartSnapshot(
         val quickCopyLines: List<QuickCopyLine>,
@@ -261,6 +293,7 @@ class VaultViewModel(
                 if (visible) {
                     closeCharacterGrid()
                     cancelSecretRevealTimers()
+                    invalidateEscapeHatchSession()
                 }
                 _uiState.update { cur ->
                     cur.copy(
@@ -334,9 +367,14 @@ class VaultViewModel(
             val assessment = evaluateDeviceIntegrity(localPrefs.blockOnRootTamper)
             val report = assessment.toLegacyIntegrityReport()
             val bioAvailable = BiometricAuthHelper.isStrongBiometricAvailable(appContext)
+            activeAccountKey = runCatching { localVault.getActiveAccountKey() }
+                .getOrDefault(LocalVaultRepository.PRIMARY_ACCOUNT_KEY)
+            val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
 
             _uiState.update {
                 it.copy(
+                    activeAccountKey = activeAccountKey,
+                    trustedAccounts = trustedAccounts,
                     threatAssessment = assessment,
                     integrityReport = report,
                     localSecurityPrefs = localPrefs,
@@ -356,21 +394,30 @@ class VaultViewModel(
                 return@launch
             }
 
-            val meta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+            val localLockout = loadLocalLockoutRecord(activeAccountKey)
+            cachedLockoutRecord = localLockout
+            val hasDuress = !runCatching { localVault.getDuressCipher(activeAccountKey) }.getOrNull().isNullOrBlank()
+            val pendingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
+
+            val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
             if (meta != null && meta.configCipher.isNotBlank()) {
                 if (LocalVaultRepository.isTrustedVaultExpired(meta)) {
                     val ttlDays = meta.ttlDays
-                    runCatching { localVault.forgetDevice() }
+                    runCatching { localVault.forgetDevice(accountKey = activeAccountKey) }
                     cachedBiometricIvB64 = null
+                    val remainingAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                     _uiState.update {
                         it.copy(
                             isInitializing = false,
                             screen = VaultScreen.LOGIN,
                             mode = VaultMode.ONLINE,
-                            hasTrustedDeviceMeta = false,
+                            trustedAccounts = remainingAccounts,
+                            hasTrustedDeviceMeta = remainingAccounts.isNotEmpty(),
                             trustedDevice = false,
-                            trustedAccountEmail = null,
+                            trustedAccountEmail = remainingAccounts.firstOrNull()?.accountEmail,
                             biometricEnrolled = false,
+                            pendingOutboxCount = 0,
+                            lockout = buildLockoutUiState(localLockout, isOnline = false, hasDuress = hasDuress),
                             loginNotice = "Offline access on this device expired after $ttlDays days without Google sign-in. Please sign in with Google.",
                         )
                     }
@@ -379,11 +426,15 @@ class VaultViewModel(
 
                 val hasBio = hasValidBiometricEnrollment(meta)
                 cachedBiometricIvB64 = if (hasBio) meta.biometricIv else null
+                val lockoutUi = buildLockoutUiState(localLockout, isOnline = false, hasDuress = hasDuress)
+                startLockoutCooldownTicker(localLockout, isOnline = false)
                 _uiState.update {
                     it.copy(
                         isInitializing = false,
                         screen = VaultScreen.UNLOCK,
                         mode = VaultMode.OFFLINE,
+                        activeAccountKey = activeAccountKey,
+                        trustedAccounts = trustedAccounts,
                         hasTrustedDeviceMeta = true,
                         trustedDevice = true,
                         trustedAccountEmail = meta.accountEmail,
@@ -393,21 +444,29 @@ class VaultViewModel(
                         lastSyncAt = meta.lastSyncAt,
                         biometricEnrolled = hasBio,
                         defaultTrustDeviceChecked = true,
+                        pendingOutboxCount = pendingOutbox,
+                        lockout = lockoutUi,
                     )
                 }
                 return@launch
             }
 
             cachedBiometricIvB64 = null
+            val lockoutUi = buildLockoutUiState(localLockout, isOnline = true, hasDuress = hasDuress)
+            startLockoutCooldownTicker(localLockout, isOnline = true)
             _uiState.update {
                 it.copy(
                     isInitializing = false,
                     screen = VaultScreen.LOGIN,
                     mode = VaultMode.ONLINE,
-                    hasTrustedDeviceMeta = false,
+                    activeAccountKey = activeAccountKey,
+                    trustedAccounts = trustedAccounts,
+                    hasTrustedDeviceMeta = trustedAccounts.isNotEmpty(),
                     trustedDevice = false,
-                    trustedAccountEmail = null,
+                    trustedAccountEmail = trustedAccounts.firstOrNull()?.accountEmail,
                     biometricEnrolled = false,
+                    pendingOutboxCount = pendingOutbox,
+                    lockout = lockoutUi,
                 )
             }
         }
@@ -523,8 +582,16 @@ class VaultViewModel(
             val folders = driveApi.ensureFolders()
             vaultFolders = folders
 
+            val resolvedExistingKey = runCatching {
+                localVault.resolveAccountKeyByEmail(userInfo.emailAddress)
+            }.getOrNull()
+            if (resolvedExistingKey != null) {
+                activeAccountKey = localVault.setActiveAccountKey(resolvedExistingKey)
+            }
+
             _uiState.update {
                 it.copy(
+                    activeAccountKey = activeAccountKey,
                     userEmail = userInfo.emailAddress,
                     username = userInfo.username,
                     fullName = userInfo.displayName,
@@ -534,20 +601,51 @@ class VaultViewModel(
             val isNew = driveApi.isNewUser(folders.config)
             if (!isNew) {
                 val trustedForAccount = runCatching {
-                    localVault.isDeviceTrustedFor(userInfo.emailAddress)
+                    localVault.isDeviceTrustedFor(userInfo.emailAddress, resolvedExistingKey)
                 }.getOrDefault(false)
-                val meta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+                val meta = if (resolvedExistingKey != null) {
+                    runCatching { localVault.getTrustedDeviceMeta(resolvedExistingKey) }.getOrNull()
+                } else {
+                    null
+                }
                 val bioEnrolled = trustedForAccount && hasValidBiometricEnrollment(meta)
                 cachedBiometricIvB64 = if (bioEnrolled) meta?.biometricIv else null
+
+                // Wave 3 Lockout + Override Key discovery (monotonic merge of local + Drive Config/lockout.json)
+                val lockoutScope = resolvedExistingKey ?: activeAccountKey
+                val localLockout = loadLocalLockoutRecord(lockoutScope)
+                val driveLockoutFile = runCatching { driveApi.readLockoutFile(folders.config) }.getOrNull()
+                lockoutFileExistedOnDrive = driveLockoutFile != null
+                val mergedLockout = LockoutManager.mergeLockoutRecords(
+                    localLockout,
+                    driveLockoutFile?.let { LockoutManager.fromDriveLockoutFile(it) },
+                )
+                cachedLockoutRecord = mergedLockout
+                persistLocalLockoutRecord(mergedLockout, lockoutScope)
+
+                val driveOverride = runCatching { driveApi.readOverrideFile(folders.config) }.getOrNull()
+                cachedOverrideVerifier = driveOverride?.verifier?.trim()?.takeIf { it.isNotEmpty() }
+                val hasDuress = !runCatching { localVault.getDuressCipher(lockoutScope) }.getOrNull().isNullOrBlank()
+                val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+                val lockoutUi = buildLockoutUiState(
+                    record = mergedLockout,
+                    isOnline = true,
+                    hasOverride = cachedOverrideVerifier != null,
+                    hasDuress = hasDuress,
+                )
+                startLockoutCooldownTicker(mergedLockout, isOnline = true)
 
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
                         mode = VaultMode.ONLINE,
                         screen = VaultScreen.UNLOCK,
+                        activeAccountKey = activeAccountKey,
+                        trustedAccounts = trustedAccounts,
                         defaultTrustDeviceChecked = trustedForAccount,
                         biometricEnrolled = bioEnrolled,
-                        inlineError = null,
+                        lockout = lockoutUi,
+                        inlineError = if (mergedLockout.locked) lockoutUi.displayCopy?.body else null,
                     )
                 }
                 return
@@ -622,20 +720,34 @@ class VaultViewModel(
         }
     }
 
-    fun switchToOfflineUnlock() {
+    fun switchToOfflineUnlock(accountKey: String? = null) {
         viewModelScope.launch {
-            val meta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+            val targetKey = if (!accountKey.isNullOrBlank()) {
+                localVault.setActiveAccountKey(accountKey)
+            } else {
+                activeAccountKey
+            }
+            activeAccountKey = targetKey
+            val meta = runCatching { localVault.getTrustedDeviceMeta(targetKey) }.getOrNull()
             if (meta == null || meta.configCipher.isBlank()) {
-                _uiState.update { it.copy(hasTrustedDeviceMeta = false) }
+                val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+                _uiState.update {
+                    it.copy(
+                        trustedAccounts = accounts,
+                        hasTrustedDeviceMeta = accounts.isNotEmpty(),
+                    )
+                }
                 return@launch
             }
             if (LocalVaultRepository.isTrustedVaultExpired(meta)) {
                 val ttl = meta.ttlDays
-                runCatching { localVault.forgetDevice() }
+                runCatching { localVault.forgetDevice(accountKey = targetKey) }
                 cachedBiometricIvB64 = null
+                val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                 _uiState.update {
                     it.copy(
-                        hasTrustedDeviceMeta = false,
+                        trustedAccounts = accounts,
+                        hasTrustedDeviceMeta = accounts.isNotEmpty(),
                         trustedDevice = false,
                         biometricEnrolled = false,
                         screen = VaultScreen.LOGIN,
@@ -646,17 +758,28 @@ class VaultViewModel(
             }
             val bioEnrolled = hasValidBiometricEnrollment(meta)
             cachedBiometricIvB64 = if (bioEnrolled) meta.biometricIv else null
+            val localLockout = loadLocalLockoutRecord(targetKey)
+            cachedLockoutRecord = localLockout
+            val hasDuress = !runCatching { localVault.getDuressCipher(targetKey) }.getOrNull().isNullOrBlank()
+            val pendingOutbox = runCatching { localVault.countOfflineOutboxOps(targetKey) }.getOrDefault(0)
+            val lockoutUi = buildLockoutUiState(localLockout, isOnline = false, hasDuress = hasDuress)
+            startLockoutCooldownTicker(localLockout, isOnline = false)
+            val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
             driveApi.accessToken = null
             _uiState.update {
                 it.copy(
                     mode = VaultMode.OFFLINE,
                     screen = VaultScreen.UNLOCK,
+                    activeAccountKey = targetKey,
+                    trustedAccounts = accounts,
                     userEmail = meta.accountEmail,
                     username = meta.username,
                     fullName = meta.fullName,
                     lastSyncAt = meta.lastSyncAt,
                     biometricEnrolled = bioEnrolled,
-                    inlineError = null,
+                    pendingOutboxCount = pendingOutbox,
+                    lockout = lockoutUi,
+                    inlineError = if (localLockout.locked) lockoutUi.displayCopy?.body else null,
                 )
             }
         }
@@ -707,7 +830,28 @@ class VaultViewModel(
             try {
                 val configObj = ConfigJson(file_password = generatedFilePassword)
                 val configJsonStr = VaultJson.encodeToString(ConfigJson.serializer(), configObj)
-                val initialSettings = SettingsJson()
+                val currentStateBeforeTrust = _uiState.value
+                var initialSettings = SettingsJson()
+                var newDeviceId: String? = null
+                var newDeviceLabel: String? = null
+                if (trustDevice) {
+                    val browserId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
+                    val deviceId = DeviceConsolePolicy.generateTrustedDeviceId()
+                    val deviceInfo = currentAndroidDeviceDescriptor()
+                    newDeviceId = deviceId
+                    newDeviceLabel = deviceInfo.label
+                    initialSettings = DeviceConsolePolicy.registerCurrentAndroidDevice(
+                        settings = initialSettings,
+                        deviceId = deviceId,
+                        browserDeviceId = browserId,
+                        model = androidDeviceModel(),
+                        manufacturer = androidDeviceManufacturer(),
+                        apiLevel = androidDeviceApiLevel(),
+                        epoch = 0,
+                        nowMs = clock(),
+                        freshReTrust = true,
+                    )
+                }
                 val settingsJsonStr = initialSettings.toCanonicalJsonString()
 
                 val (configCipher, settingsCipher) = withContext(Dispatchers.Default) {
@@ -743,18 +887,18 @@ class VaultViewModel(
                     createRecoveryCodesOnDrive(folders.recovery, configJsonStr)
                 }.getOrNull()
 
-                // Initialize offline vault if requested.
+                // Initialize offline vault in an isolated multi-vault slot if requested.
                 var trustedNow = false
                 var syncedAtNow: Long? = null
                 if (trustDevice) {
                     runCatching {
-                        localVault.forgetDevice()
-                        val now = System.currentTimeMillis()
-                        val currentState = _uiState.value
+                        val targetKey = localVault.createAccountKey(currentStateBeforeTrust.userEmail)
+                        activeAccountKey = localVault.setActiveAccountKey(targetKey)
+                        val now = clock()
                         localVault.saveTrustedConfigAndSettings(
-                            accountEmail = currentState.userEmail,
-                            username = currentState.username,
-                            fullName = currentState.fullName,
+                            accountEmail = currentStateBeforeTrust.userEmail,
+                            username = currentStateBeforeTrust.username,
+                            fullName = currentStateBeforeTrust.fullName,
                             configCipher = configCipher,
                             settingsCipher = settingsCipher,
                             ttlDays = LocalVaultRepository.resolveTtlDays(initialSettings),
@@ -762,6 +906,10 @@ class VaultViewModel(
                             deviceEpoch = initialSettings.device_epoch ?: 0,
                             totpEnabled = false,
                             lastSyncAt = now,
+                            accountKey = activeAccountKey,
+                            deviceId = newDeviceId,
+                            deviceLabel = newDeviceLabel,
+                            settingsJson = initialSettings,
                         )
                         localVault.writeEncryptedManifest(
                             manifest = VaultManifest(
@@ -771,27 +919,32 @@ class VaultViewModel(
                                 entries = emptyList(),
                             ),
                             filePassword = requireFilePassword(),
+                            accountKey = activeAccountKey,
                         )
                         trustedNow = true
                         syncedAtNow = now
                     }
                 }
 
+                val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                 val usernameNow = _uiState.value.username
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
                         mode = VaultMode.ONLINE,
+                        activeAccountKey = activeAccountKey,
+                        trustedAccounts = trustedAccounts,
                         settings = initialSettings,
                         trustedDevice = trustedNow,
-                        hasTrustedDeviceMeta = trustedNow || it.hasTrustedDeviceMeta,
-                        trustedAccountEmail = if (trustedNow) it.userEmail else it.trustedAccountEmail,
+                        hasTrustedDeviceMeta = trustedAccounts.isNotEmpty(),
+                        trustedAccountEmail = if (trustedNow) it.userEmail else trustedAccounts.firstOrNull()?.accountEmail,
                         lastSyncAt = syncedAtNow,
                         entries = emptyList(),
                         openNote = null,
                         totpVerified = false,
                     )
                 }
+                refreshDeviceConsoleState()
 
                 if (generatedCodes != null) {
                     pendingRecoveryCommit = PendingRecoveryCommitContext(
@@ -855,13 +1008,52 @@ class VaultViewModel(
             return
         }
 
-        if (PasswordRules.isRecoveryCodeFormat(input)) {
-            startRecoveryCodeUnlock(input, folders)
-            return
-        }
-
         viewModelScope.launch {
             if (!enforceIntegrityBeforeUnlock()) return@launch
+
+            // 1. Check Panic / Duress Master Password FIRST (before lockout/cooldown/failure counts).
+            if (checkAndExecuteDuressIfMatched(input)) {
+                return@launch
+            }
+
+            // 2. Enforce progressive cooldown without incrementing attempts while active.
+            val nowMs = clock()
+            val remainingCooldownMs = LockoutManager.getRemainingCooldownMs(cachedLockoutRecord, nowMs)
+            if (remainingCooldownMs > 0L) {
+                val copy = LockoutManager.buildPrivacySafeMessage(cachedLockoutRecord, isOnline = true, nowMs = nowMs)
+                startLockoutCooldownTicker(cachedLockoutRecord, isOnline = true)
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        lockout = it.lockout.copy(
+                            cooldownRemainingMs = remainingCooldownMs,
+                            displayCopy = copy,
+                        ),
+                        inlineError = copy.cooldownBanner ?: copy.body,
+                    )
+                }
+                return@launch
+            }
+
+            // 3. Recovery codes are allowed even when locked (to clear lockout & reset Master Password).
+            if (PasswordRules.isRecoveryCodeFormat(input)) {
+                startRecoveryCodeUnlock(input, folders)
+                return@launch
+            }
+
+            // 4. If locked out, refuse Master Password unlock with privacy-safe copy.
+            if (cachedLockoutRecord.locked) {
+                val copy = LockoutManager.buildPrivacySafeMessage(cachedLockoutRecord, isOnline = true, nowMs = nowMs)
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        lockout = it.lockout.copy(locked = true, displayCopy = copy),
+                        inlineError = copy.body,
+                    )
+                }
+                return@launch
+            }
+
             _uiState.update { it.copy(busyMessage = "Unlocking...", inlineError = null) }
             val masterChars = input.toCharArray()
             try {
@@ -958,13 +1150,23 @@ class VaultViewModel(
                     totpVerified = false,
                 )
             } catch (e: Exception) {
-                val msg = when (e.message) {
-                    "DECRYPT_FAILED" -> "Decryption failed. Please check your master password."
-                    "NO_CONFIG" -> "Your config file is missing. Enter one of your recovery codes to restore access to your notes."
-                    "SETTINGS_LOAD_FAILED" -> "Could not load your encrypted settings from Google Drive. Please try again."
-                    else -> "Something went wrong. Please try again."
+                if (e.message == "DECRYPT_FAILED") {
+                    val existingMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+                    val threshold = LockoutManager.resolveMaxFailedAttempts(existingMeta?.maxFailedAttempts)
+                    handleMasterPasswordFailure(
+                        isOffline = false,
+                        threshold = threshold,
+                        folders = folders,
+                        source = "online",
+                    )
+                } else {
+                    val msg = when (e.message) {
+                        "NO_CONFIG" -> "Your config file is missing. Enter one of your recovery codes to restore access to your notes."
+                        "SETTINGS_LOAD_FAILED" -> "Could not load your encrypted settings from Google Drive. Please try again."
+                        else -> "Something went wrong. Please try again."
+                    }
+                    _uiState.update { it.copy(busyMessage = null, inlineError = msg) }
                 }
-                _uiState.update { it.copy(busyMessage = null, inlineError = msg) }
             } finally {
                 Arrays.fill(masterChars, '\u0000')
             }
@@ -985,83 +1187,129 @@ class VaultViewModel(
         }
 
         setFilePassword(filePassword)
-        applySettingsToSession(settings)
+        var effectiveSettings = settings
+        var effectiveSettingsCipher = settingsCipher
+        applySettingsToSession(effectiveSettings)
         sessionSecurity.startSession()
 
         val currentState = _uiState.value
-        val existingMeta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+        val resolvedAccountKey = runCatching {
+            localVault.resolveAccountKeyByEmail(currentState.userEmail)
+        }.getOrNull()
+        val targetAccountKey = when {
+            resolvedAccountKey != null -> resolvedAccountKey
+            trustDevice -> runCatching { localVault.createAccountKey(currentState.userEmail) }
+                .getOrDefault(LocalVaultRepository.PRIMARY_ACCOUNT_KEY)
+            else -> activeAccountKey
+        }
+        activeAccountKey = runCatching { localVault.setActiveAccountKey(targetAccountKey) }
+            .getOrDefault(targetAccountKey)
+
+        // Clear active lockout counters while preserving failedEvents for Intrusion Alert Banner!
+        val clearedLockout = clearActiveLockoutPreservingEvents(isOnline = true, folders = folders)
+
+        val existingMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+        val browserDeviceId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
         val trustedForThis = existingMeta != null &&
             existingMeta.configCipher.isNotBlank() &&
             sameEmail(existingMeta.accountEmail, currentState.userEmail)
+        val revocationEval = if (trustedForThis) {
+            DeviceConsolePolicy.evaluateLocalDeviceRevocation(
+                settings = effectiveSettings,
+                localDeviceId = existingMeta?.deviceId,
+                localBrowserDeviceId = browserDeviceId,
+                localDeviceEpoch = existingMeta?.deviceEpoch ?: 0,
+            )
+        } else {
+            null
+        }
         val revokedRemotely = trustedForThis && (
-            LocalVaultRepository.isDeviceEpochRevoked(existingMeta, settings) ||
-                runCatching { localVault.isDeviceRevoked(settings).revoked }.getOrDefault(false)
+            revocationEval?.revoked == true ||
+                LocalVaultRepository.isDeviceEpochRevoked(existingMeta, effectiveSettings) ||
+                runCatching { localVault.isDeviceRevoked(effectiveSettings, activeAccountKey).revoked }.getOrDefault(false)
             )
 
         var trustedNow = false
         var lastSyncNow: Long? = null
         var syncNotice: String? = null
-        var needReplacePrompt: PendingReplaceTrustedAccount? = null
         var syncedEntries: List<DriveFileEntry>? = null
 
         if (trustDevice) {
-            if (
-                existingMeta != null &&
-                existingMeta.accountEmail.isNotBlank() &&
-                !sameEmail(existingMeta.accountEmail, currentState.userEmail)
-            ) {
-                pendingReplaceAccount = PendingReplaceAccountContext(
-                    source = ReplaceAccountSource.UNLOCK,
-                    configCipher = configCipher,
-                    settingsCipher = settingsCipher,
-                    settings = settings,
-                    totpEnabled = settings.totp?.enabled == true,
-                )
-                needReplacePrompt = PendingReplaceTrustedAccount(
-                    existingEmail = existingMeta.accountEmail,
-                    newEmail = currentState.userEmail,
-                    source = ReplaceAccountSource.UNLOCK,
-                )
-            } else {
-                try {
-                    if (revokedRemotely) {
-                        localVault.forgetDevice()
-                        cachedBiometricIvB64 = null
-                    }
-                    _uiState.update { it.copy(busyMessage = "Syncing offline vault...") }
-                    val remoteEntries = driveApi.listChildrenForSync(folders.entries)
-                    val syncResult = localVault.syncVaultFromDrive(
-                        filePassword = requireFilePassword(),
-                        configCipher = configCipher,
-                        settingsCipher = settingsCipher,
-                        settingsJson = settings,
-                        accountEmail = currentState.userEmail,
-                        username = currentState.username,
-                        fullName = currentState.fullName,
-                        entriesList = remoteEntries,
-                        downloadFn = { id, entry -> driveApi.downloadTextWithSizeHint(id, entry.size) },
-                        downloadWithRateLimitFn = { id, entry, onRateLimit ->
-                            driveApi.downloadTextWithSizeHint(id, entry.size, onRateLimit)
-                        },
-                        onProgress = { progress ->
-                            _uiState.update { it.copy(syncProgress = progress) }
-                        },
-                        totpEnabled = settings.totp?.enabled == true,
-                    )
-                    syncedEntries = syncResult.manifest.entries
-                    trustedNow = true
-                    lastSyncNow = System.currentTimeMillis()
-                    if (revokedRemotely) {
-                        syncNotice = "This device was revoked remotely — refreshed offline cache."
-                    }
-                } catch (_: Exception) {
-                    trustedNow = !revokedRemotely && trustedForThis
-                    lastSyncNow = if (trustedNow) existingMeta?.lastSyncAt else null
-                    syncNotice = "Could not finish syncing offline vault right now. Retry from Settings."
+            try {
+                if (revokedRemotely) {
+                    localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false)
+                    cachedBiometricIvB64 = null
                 }
+                val isFreshReTrust = revokedRemotely || !trustedForThis
+                val assignedDeviceId = if (isFreshReTrust) {
+                    DeviceConsolePolicy.generateTrustedDeviceId()
+                } else {
+                    existingMeta?.deviceId?.takeIf { it.isNotBlank() }
+                        ?: DeviceConsolePolicy.generateTrustedDeviceId()
+                }
+                val deviceInfo = currentAndroidDeviceDescriptor()
+
+                // Register/touch this Android device in encrypted Drive settings.json (`isMobile = true`).
+                runCatching {
+                    val (registeredSettings, registeredCipher) = readMergeWriteSettingsOnDrive { remote ->
+                        DeviceConsolePolicy.registerCurrentAndroidDevice(
+                            settings = remote,
+                            deviceId = assignedDeviceId,
+                            browserDeviceId = browserDeviceId,
+                            model = androidDeviceModel(),
+                            manufacturer = androidDeviceManufacturer(),
+                            apiLevel = androidDeviceApiLevel(),
+                            epoch = remote.device_epoch,
+                            nowMs = clock(),
+                            freshReTrust = isFreshReTrust,
+                        )
+                    }
+                    effectiveSettings = registeredSettings
+                    effectiveSettingsCipher = registeredCipher
+                    applySettingsToSession(effectiveSettings)
+                }
+
+                // Replay any pending offline outbox ops before pulling fresh Drive state.
+                if (trustedForThis && !revokedRemotely) {
+                    runCatching { flushOfflineOutboxBeforeSync(folders, requireFilePassword()) }
+                }
+
+                _uiState.update { it.copy(busyMessage = "Syncing offline vault...") }
+                val remoteEntries = driveApi.listChildrenForSync(folders.entries)
+                val syncResult = localVault.syncVaultFromDrive(
+                    filePassword = requireFilePassword(),
+                    configCipher = configCipher,
+                    settingsCipher = effectiveSettingsCipher,
+                    settingsJson = effectiveSettings,
+                    accountEmail = currentState.userEmail,
+                    username = currentState.username,
+                    fullName = currentState.fullName,
+                    entriesList = remoteEntries,
+                    downloadFn = { id, entry -> driveApi.downloadTextWithSizeHint(id, entry.size) },
+                    downloadWithRateLimitFn = { id, entry, onRateLimit ->
+                        driveApi.downloadTextWithSizeHint(id, entry.size, onRateLimit)
+                    },
+                    onProgress = { progress ->
+                        _uiState.update { it.copy(syncProgress = progress) }
+                    },
+                    totpEnabled = effectiveSettings.totp?.enabled == true,
+                    accountKey = activeAccountKey,
+                    deviceId = assignedDeviceId,
+                    deviceLabel = deviceInfo.label,
+                )
+                syncedEntries = syncResult.manifest.entries
+                trustedNow = true
+                lastSyncNow = clock()
+                if (revokedRemotely) {
+                    syncNotice = "This device was revoked remotely — refreshed offline cache."
+                }
+            } catch (_: Exception) {
+                trustedNow = !revokedRemotely && trustedForThis
+                lastSyncNow = if (trustedNow) existingMeta?.lastSyncAt else null
+                syncNotice = "Could not finish syncing offline vault right now. Retry from Settings."
             }
         } else if (revokedRemotely || trustedForThis) {
-            runCatching { localVault.forgetDevice() }
+            runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
             cachedBiometricIvB64 = null
             trustedNow = false
             lastSyncNow = null
@@ -1069,9 +1317,19 @@ class VaultViewModel(
 
         val entries = syncedEntries
             ?: runCatching { driveApi.listChildrenForSync(folders.entries) }.getOrDefault(emptyList())
-        val updatedMeta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+        val updatedMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
         val bioEnrolled = trustedNow && hasValidBiometricEnrollment(updatedMeta)
         cachedBiometricIvB64 = if (bioEnrolled) updatedMeta?.biometricIv else null
+        val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+        val pendingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
+        val hasDuress = !runCatching { localVault.getDuressCipher(activeAccountKey) }.getOrNull().isNullOrBlank()
+        val lockoutUi = buildLockoutUiState(
+            record = clearedLockout,
+            isOnline = true,
+            hasOverride = cachedOverrideVerifier != null,
+            hasDuress = hasDuress,
+            requireOverrideOnNewDevice = effectiveSettings.requireOverrideOnNewDevice,
+        )
 
         _uiState.update {
             it.copy(
@@ -1079,22 +1337,27 @@ class VaultViewModel(
                 syncProgress = null,
                 screen = VaultScreen.MAIN,
                 mode = VaultMode.ONLINE,
-                settings = settings,
-                sortMode = sortOrderToMode(settings.noteSortOrder),
-                shoulderSurfingMode = settings.shoulderSurfingDefault,
+                activeAccountKey = activeAccountKey,
+                trustedAccounts = trustedAccounts,
+                settings = effectiveSettings,
+                sortMode = sortOrderToMode(effectiveSettings.noteSortOrder),
+                shoulderSurfingMode = effectiveSettings.shoulderSurfingDefault,
                 totpVerified = totpVerified,
                 trustedDevice = trustedNow,
-                hasTrustedDeviceMeta = updatedMeta != null && updatedMeta.configCipher.isNotBlank(),
-                trustedAccountEmail = updatedMeta?.accountEmail,
+                hasTrustedDeviceMeta = trustedAccounts.isNotEmpty(),
+                trustedAccountEmail = updatedMeta?.accountEmail ?: trustedAccounts.firstOrNull()?.accountEmail,
                 biometricEnrolled = bioEnrolled,
                 lastSyncAt = lastSyncNow,
                 entries = entries,
+                pendingOutboxCount = pendingOutbox,
                 openNote = null,
                 inlineError = null,
+                lockout = lockoutUi,
                 toastMessage = syncNotice ?: it.toastMessage,
-                pendingReplaceTrustedAccount = needReplacePrompt,
+                pendingReplaceTrustedAccount = null,
             )
         }
+        refreshDeviceConsoleState()
 
         checkMandatoryRecoveryReminder(folders.recovery)
         viewModelScope.launch { autoPurgeExpiredTrash() }
@@ -1111,7 +1374,9 @@ class VaultViewModel(
             val fp = filePasswordChars ?: return@launch
             _uiState.update { it.copy(busyMessage = "Syncing offline vault...", isSyncing = true) }
             try {
-                localVault.forgetDevice()
+                val state = _uiState.value
+                val targetKey = localVault.createAccountKey(state.userEmail)
+                activeAccountKey = localVault.setActiveAccountKey(targetKey)
                 cachedBiometricIvB64 = null
                 val cfgCipher = ctx.configCipher ?: run {
                     val cf = driveApi.findChild(folders.config, CONFIG_FILE_NAME)
@@ -1124,7 +1389,8 @@ class VaultViewModel(
                 }
                 val effectiveSettings = ctx.settings ?: _uiState.value.settings
                 val remoteEntries = driveApi.listChildrenForSync(folders.entries)
-                val state = _uiState.value
+                val deviceId = DeviceConsolePolicy.generateTrustedDeviceId()
+                val deviceInfo = currentAndroidDeviceDescriptor()
                 val syncResult = localVault.syncVaultFromDrive(
                     filePassword = fp,
                     configCipher = cfgCipher,
@@ -1142,13 +1408,19 @@ class VaultViewModel(
                         _uiState.update { it.copy(syncProgress = progress) }
                     },
                     totpEnabled = effectiveSettings.totp?.enabled == true,
+                    accountKey = activeAccountKey,
+                    deviceId = deviceId,
+                    deviceLabel = deviceInfo.label,
                 )
-                val now = System.currentTimeMillis()
+                val now = clock()
+                val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
                         isSyncing = false,
                         syncProgress = null,
+                        activeAccountKey = activeAccountKey,
+                        trustedAccounts = trustedAccounts,
                         trustedDevice = true,
                         hasTrustedDeviceMeta = true,
                         trustedAccountEmail = state.userEmail,
@@ -1158,6 +1430,7 @@ class VaultViewModel(
                         toastMessage = "Offline cache synced",
                     )
                 }
+                refreshDeviceConsoleState()
                 refreshHygieneStats()
             } catch (_: Exception) {
                 _uiState.update {
@@ -1176,38 +1449,80 @@ class VaultViewModel(
     }
 
     private fun unlockOfflineWithMasterPassword(password: String) {
-        if (PasswordRules.isRecoveryCodeFormat(password)) {
-            _uiState.update {
-                it.copy(
-                    inlineError = "Recovery codes require an internet connection. Tap Sign in with Google first.",
-                )
-            }
-            return
-        }
-
         viewModelScope.launch {
             if (!enforceIntegrityBeforeUnlock()) return@launch
+
+            // 1. Check Panic / Duress Master Password FIRST (before lockout/cooldown/recovery check).
+            if (checkAndExecuteDuressIfMatched(password)) {
+                return@launch
+            }
+
+            if (PasswordRules.isRecoveryCodeFormat(password)) {
+                _uiState.update {
+                    it.copy(
+                        inlineError = "Recovery codes require an internet connection. Tap Sign in with Google first.",
+                    )
+                }
+                return@launch
+            }
+
+            // 2. Enforce lockout screen & progressive cooldown.
+            val nowMs = clock()
+            val currentLockout = loadLocalLockoutRecord(activeAccountKey)
+            cachedLockoutRecord = currentLockout
+            if (currentLockout.locked) {
+                val copy = LockoutManager.buildPrivacySafeMessage(currentLockout, isOnline = false, nowMs = nowMs)
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        lockout = it.lockout.copy(locked = true, displayCopy = copy),
+                        inlineError = copy.body,
+                    )
+                }
+                return@launch
+            }
+            val remainingCooldownMs = LockoutManager.getRemainingCooldownMs(currentLockout, nowMs)
+            if (remainingCooldownMs > 0L) {
+                val copy = LockoutManager.buildPrivacySafeMessage(currentLockout, isOnline = false, nowMs = nowMs)
+                startLockoutCooldownTicker(currentLockout, isOnline = false)
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        lockout = it.lockout.copy(
+                            cooldownRemainingMs = remainingCooldownMs,
+                            displayCopy = copy,
+                        ),
+                        inlineError = copy.cooldownBanner ?: copy.body,
+                    )
+                }
+                return@launch
+            }
+
             _uiState.update { it.copy(busyMessage = "Unlocking...", inlineError = null) }
-            val meta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+            val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
             if (meta == null || meta.configCipher.isBlank()) {
+                val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
                         screen = VaultScreen.LOGIN,
-                        hasTrustedDeviceMeta = false,
+                        trustedAccounts = accounts,
+                        hasTrustedDeviceMeta = accounts.isNotEmpty(),
                     )
                 }
                 return@launch
             }
             if (LocalVaultRepository.isTrustedVaultExpired(meta)) {
                 val ttlDays = meta.ttlDays
-                runCatching { localVault.forgetDevice() }
+                runCatching { localVault.forgetDevice(accountKey = activeAccountKey) }
                 cachedBiometricIvB64 = null
+                val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
                         screen = VaultScreen.LOGIN,
-                        hasTrustedDeviceMeta = false,
+                        trustedAccounts = accounts,
+                        hasTrustedDeviceMeta = accounts.isNotEmpty(),
                         trustedDevice = false,
                         biometricEnrolled = false,
                         loginNotice = "Offline access on this device expired after $ttlDays days without Google sign-in. Please sign in with Google.",
@@ -1230,37 +1545,18 @@ class VaultViewModel(
             }
 
             if (decodedConfig == null) {
-                val (attempts, wiped) = localVault.recordFailedMasterAttempt()
-                if (wiped) {
-                    cachedBiometricIvB64 = null
-                    _uiState.update {
-                        it.copy(
-                            busyMessage = null,
-                            screen = VaultScreen.LOGIN,
-                            mode = VaultMode.ONLINE,
-                            hasTrustedDeviceMeta = false,
-                            trustedDevice = false,
-                            biometricEnrolled = false,
-                            loginNotice = "Offline vault cleared after ${LocalVaultRepository.MAX_FAILED_MASTER_ATTEMPTS} failed unlock attempts.",
-                            alertDialog = AlertDialogState(
-                                title = "Offline vault cleared",
-                                message = "Too many failed attempts. Offline data on this device was cleared. Please sign in with Google.",
-                            ),
-                        )
-                    }
-                } else {
-                    val remaining = LocalVaultRepository.MAX_FAILED_MASTER_ATTEMPTS - attempts
-                    val errText = if (attempts >= 7) {
-                        "Wrong master password. $remaining attempts remaining before offline data on this device is cleared."
-                    } else {
-                        "Wrong master password."
-                    }
-                    _uiState.update { it.copy(busyMessage = null, inlineError = errText) }
-                }
+                val threshold = LockoutManager.resolveMaxFailedAttempts(meta.maxFailedAttempts)
+                handleMasterPasswordFailure(
+                    isOffline = true,
+                    threshold = threshold,
+                    folders = null,
+                    source = "offline",
+                )
                 return@launch
             }
 
-            localVault.resetFailedMasterAttempts()
+            runCatching { localVault.resetFailedMasterAttempts(activeAccountKey) }
+            clearActiveLockoutPreservingEvents(isOnline = false, folders = null)
             val fpChars = decodedConfig.file_password.toCharArray()
             continueOfflineUnlockWithFilePassword(meta = meta, filePassword = fpChars)
         }
@@ -1294,7 +1590,7 @@ class VaultViewModel(
 
         // Fail-closed decryption of vault_manifest.
         val manifest = withContext(Dispatchers.Default) {
-            runCatching { localVault.readDecryptedManifest(filePassword) }.getOrNull()
+            runCatching { localVault.readDecryptedManifest(filePassword, activeAccountKey) }.getOrNull()
         }
         if (manifest == null) {
             Arrays.fill(filePassword, '\u0000')
@@ -1367,11 +1663,23 @@ class VaultViewModel(
         val bioEnrolled = hasValidBiometricEnrollment(meta)
         cachedBiometricIvB64 = if (bioEnrolled) meta.biometricIv else null
 
+        val clearedLockout = LockoutManager.clearLockoutPreservingEvents(cachedLockoutRecord, nowMs = clock())
+        cachedLockoutRecord = clearedLockout
+        val hasDuress = !meta.duressCipher.isNullOrBlank()
+        val lockoutUi = buildLockoutUiState(
+            record = clearedLockout,
+            isOnline = false,
+            hasOverride = cachedOverrideVerifier != null,
+            hasDuress = hasDuress,
+            requireOverrideOnNewDevice = settings.requireOverrideOnNewDevice,
+        )
+
         _uiState.update {
             it.copy(
                 busyMessage = null,
                 screen = VaultScreen.MAIN,
                 mode = VaultMode.OFFLINE,
+                activeAccountKey = activeAccountKey,
                 trustedDevice = true,
                 hasTrustedDeviceMeta = true,
                 trustedAccountEmail = meta.accountEmail,
@@ -1387,7 +1695,20 @@ class VaultViewModel(
                 entries = manifest.entries,
                 openNote = null,
                 inlineError = null,
+                lockout = lockoutUi,
             )
+        }
+
+        viewModelScope.launch {
+            val pendingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
+            val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+            _uiState.update {
+                it.copy(
+                    pendingOutboxCount = pendingOutbox,
+                    trustedAccounts = accounts,
+                )
+            }
+            refreshDeviceConsoleState()
         }
 
         if (networkMonitor.isOnline.value) {
@@ -1423,7 +1744,7 @@ class VaultViewModel(
 
             if (valid) {
                 if (challenge.isOffline || challenge.forReconnect) {
-                    runCatching { localVault.resetFailedTotpAttempts() }
+                    runCatching { localVault.resetFailedTotpAttempts(activeAccountKey) }
                 }
                 _uiState.update { it.copy(pendingTotpChallenge = null) }
 
@@ -1464,7 +1785,7 @@ class VaultViewModel(
             val attempts: Int
             val lockedOut: Boolean
             if (challenge.isOffline || challenge.forReconnect) {
-                val (a, l) = localVault.recordFailedTotpAttempt()
+                val (a, l) = localVault.recordFailedTotpAttempt(activeAccountKey)
                 attempts = a
                 lockedOut = l
             } else {
@@ -1686,9 +2007,12 @@ class VaultViewModel(
                     updatedSettingsCipher = nextCipher
                 }
 
+                // Clear active brute-force lockout (preserving intrusion events for Intrusion Alert).
+                runCatching { clearActiveLockoutPreservingEvents(isOnline = true, folders = folders) }
+
                 // Update local trusted cache if this device is trusted for this account.
                 val email = _uiState.value.userEmail
-                if (email.isNotBlank() && runCatching { localVault.isDeviceTrustedFor(email) }.getOrDefault(false)) {
+                if (email.isNotBlank() && runCatching { localVault.isDeviceTrustedFor(email, activeAccountKey) }.getOrDefault(false)) {
                     runCatching {
                         localVault.cacheUpdatedConfig(
                             filePassword = ctx.filePassword,
@@ -1696,6 +2020,7 @@ class VaultViewModel(
                             settingsCipher = if (disableTotp) updatedSettingsCipher else null,
                             settingsJson = if (disableTotp) updatedSettings else null,
                             totpEnabled = if (disableTotp) false else null,
+                            accountKey = activeAccountKey,
                         )
                     }
                 }
@@ -1840,7 +2165,7 @@ class VaultViewModel(
         runCatching { keystore.deleteBiometricKey() }
         cachedBiometricIvB64 = null
         viewModelScope.launch {
-            runCatching { localVault.clearBiometricWrappedFilePassword() }
+            runCatching { localVault.clearBiometricWrappedFilePassword(activeAccountKey) }
         }
         _uiState.update {
             it.copy(
@@ -1856,14 +2181,32 @@ class VaultViewModel(
     ) {
         viewModelScope.launch {
             if (!enforceIntegrityBeforeUnlock()) return@launch
+            if (!masterPasswordInput.isNullOrEmpty() && checkAndExecuteDuressIfMatched(masterPasswordInput)) {
+                return@launch
+            }
+            val currentLockout = loadLocalLockoutRecord(activeAccountKey)
+            cachedLockoutRecord = currentLockout
+            if (currentLockout.locked) {
+                val copy = LockoutManager.buildPrivacySafeMessage(currentLockout, isOnline = false, nowMs = clock())
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        lockout = it.lockout.copy(locked = true, displayCopy = copy),
+                        inlineError = copy.body,
+                    )
+                }
+                return@launch
+            }
             _uiState.update { it.copy(busyMessage = "Unlocking with biometrics...", inlineError = null) }
-            val meta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+            val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
             if (meta == null || meta.configCipher.isBlank()) {
+                val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
                         screen = VaultScreen.LOGIN,
-                        hasTrustedDeviceMeta = false,
+                        trustedAccounts = accounts,
+                        hasTrustedDeviceMeta = accounts.isNotEmpty(),
                         biometricEnrolled = false,
                     )
                 }
@@ -1871,13 +2214,15 @@ class VaultViewModel(
             }
             if (LocalVaultRepository.isTrustedVaultExpired(meta)) {
                 val ttl = meta.ttlDays
-                runCatching { localVault.forgetDevice() }
+                runCatching { localVault.forgetDevice(accountKey = activeAccountKey) }
                 cachedBiometricIvB64 = null
+                val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
                         screen = VaultScreen.LOGIN,
-                        hasTrustedDeviceMeta = false,
+                        trustedAccounts = accounts,
+                        hasTrustedDeviceMeta = accounts.isNotEmpty(),
                         trustedDevice = false,
                         biometricEnrolled = false,
                         loginNotice = "Offline access on this device expired after $ttl days without Google sign-in. Please sign in with Google.",
@@ -1941,30 +2286,17 @@ class VaultViewModel(
                 }
                 if (!matches) {
                     Arrays.fill(fpChars, '\u0000')
-                    val (attempts, wiped) = localVault.recordFailedMasterAttempt()
-                    if (wiped) {
-                        cachedBiometricIvB64 = null
-                        _uiState.update {
-                            it.copy(
-                                busyMessage = null,
-                                screen = VaultScreen.LOGIN,
-                                hasTrustedDeviceMeta = false,
-                                trustedDevice = false,
-                                biometricEnrolled = false,
-                                loginNotice = "Offline vault cleared after ${LocalVaultRepository.MAX_FAILED_MASTER_ATTEMPTS} failed unlock attempts.",
-                            )
-                        }
-                    } else {
-                        _uiState.update {
-                            it.copy(
-                                busyMessage = null,
-                                inlineError = "Wrong master password (${LocalVaultRepository.MAX_FAILED_MASTER_ATTEMPTS - attempts} attempts remaining).",
-                            )
-                        }
-                    }
+                    val threshold = LockoutManager.resolveMaxFailedAttempts(meta.maxFailedAttempts)
+                    handleMasterPasswordFailure(
+                        isOffline = true,
+                        threshold = threshold,
+                        folders = null,
+                        source = "biometric",
+                    )
                     return@launch
                 }
-                localVault.resetFailedMasterAttempts()
+                runCatching { localVault.resetFailedMasterAttempts(activeAccountKey) }
+                clearActiveLockoutPreservingEvents(isOnline = false, folders = null)
             }
 
             continueOfflineUnlockWithFilePassword(meta = meta, filePassword = fpChars)
@@ -1982,7 +2314,7 @@ class VaultViewModel(
                 _uiState.update { it.copy(inlineError = "Unlock your vault first to enable biometrics.") }
                 return@launch
             }
-            val meta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+            val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
             if (meta == null || !sameEmail(meta.accountEmail, _uiState.value.userEmail)) {
                 _uiState.update {
                     it.copy(
@@ -2001,7 +2333,7 @@ class VaultViewModel(
                 val encoder = Base64.getEncoder()
                 val ivB64 = encoder.encodeToString(iv)
                 val wrappedB64 = encoder.encodeToString(ciphertext)
-                val saved = localVault.saveBiometricWrappedFilePassword(wrappedB64, ivB64)
+                val saved = localVault.saveBiometricWrappedFilePassword(wrappedB64, ivB64, activeAccountKey)
                 if (saved) {
                     cachedBiometricIvB64 = ivB64
                     _uiState.update {
@@ -2030,7 +2362,7 @@ class VaultViewModel(
     fun disableBiometricUnlock() {
         viewModelScope.launch {
             runCatching { keystore.deleteBiometricKey() }
-            runCatching { localVault.clearBiometricWrappedFilePassword() }
+            runCatching { localVault.clearBiometricWrappedFilePassword(activeAccountKey) }
             cachedBiometricIvB64 = null
             _uiState.update {
                 it.copy(
@@ -2152,7 +2484,8 @@ class VaultViewModel(
             val folders = driveApi.ensureFolders()
             vaultFolders = folders
 
-            val meta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+            val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+            val browserDeviceId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
             val configFiles = driveApi.findChildren(folders.config, CONFIG_FILE_NAME)
             val settingsFile = driveApi.findChild(folders.config, SETTINGS_FILE_NAME)
 
@@ -2167,7 +2500,7 @@ class VaultViewModel(
             val driveSettingsCipher = settingsFile?.let { driveApi.downloadText(it.id) }
 
             if (driveConfigCipher == null) {
-                runCatching { localVault.forgetDevice() }
+                runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
                 cachedBiometricIvB64 = null
                 _uiState.update {
                     it.copy(
@@ -2194,7 +2527,7 @@ class VaultViewModel(
                     }.getOrNull()
                 }
                 if (driveSettings == null) {
-                    runCatching { localVault.forgetDevice() }
+                    runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
                     cachedBiometricIvB64 = null
                     _uiState.update {
                         it.copy(
@@ -2211,11 +2544,18 @@ class VaultViewModel(
                 }
             }
 
-            // Remote revocation kill switch (device_epoch + per-device revokedAt) — ALWAYS enforced even during silent reconnect!
-            val revokedRemotely = LocalVaultRepository.isDeviceEpochRevoked(meta, driveSettings) ||
-                runCatching { localVault.isDeviceRevoked(driveSettings).revoked }.getOrDefault(false)
+            // Remote revocation kill switch (device_epoch + per-device revokedAt + v18 re-trust tombstone safety)
+            val policyRevocation = DeviceConsolePolicy.evaluateLocalDeviceRevocation(
+                settings = driveSettings,
+                localDeviceId = meta?.deviceId,
+                localBrowserDeviceId = browserDeviceId,
+                localDeviceEpoch = meta?.deviceEpoch ?: 0,
+            )
+            val revokedRemotely = policyRevocation.revoked ||
+                LocalVaultRepository.isDeviceEpochRevoked(meta, driveSettings) ||
+                runCatching { localVault.isDeviceRevoked(driveSettings, activeAccountKey).revoked }.getOrDefault(false)
             if (revokedRemotely) {
-                runCatching { localVault.forgetDevice() }
+                runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
                 cachedBiometricIvB64 = null
                 _uiState.update {
                     it.copy(
@@ -2324,7 +2664,7 @@ class VaultViewModel(
 
             if (!sameKey) {
                 pendingReconnect = null
-                runCatching { localVault.forgetDevice() }
+                runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
                 cachedBiometricIvB64 = null
                 _uiState.update {
                     it.copy(
@@ -2420,15 +2760,45 @@ class VaultViewModel(
     private suspend fun finishOnlineReconnectSync(ctx: PendingReconnectContext) {
         val folders = vaultFolders ?: return
         val fp = filePasswordChars ?: return
-        val effectiveSettings = ctx.driveSettings ?: _uiState.value.settings
+        var effectiveSettings = ctx.driveSettings ?: _uiState.value.settings
+        var effectiveSettingsCipher = ctx.driveSettingsCipher
 
         try {
+            // 1. Replay queued offline edits/creates/deletes in FIFO order BEFORE pulling fresh Drive state!
+            val flushSummary = flushOfflineOutboxBeforeSync(folders, fp)
+
+            // 2. Refresh Drive override.json discovery & touch this Android device's lastSyncAt.
+            val driveOverride = runCatching { driveApi.readOverrideFile(folders.config) }.getOrNull()
+            cachedOverrideVerifier = driveOverride?.verifier?.trim()?.takeIf { it.isNotEmpty() }
+
+            val browserDeviceId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
+            val localDeviceId = ctx.meta?.deviceId?.takeIf { it.isNotBlank() }
+                ?: DeviceConsolePolicy.generateTrustedDeviceId()
+            val deviceInfo = currentAndroidDeviceDescriptor()
+            runCatching {
+                val (registeredSettings, registeredCipher) = readMergeWriteSettingsOnDrive { remote ->
+                    DeviceConsolePolicy.registerCurrentAndroidDevice(
+                        settings = remote,
+                        deviceId = localDeviceId,
+                        browserDeviceId = browserDeviceId,
+                        model = androidDeviceModel(),
+                        manufacturer = androidDeviceManufacturer(),
+                        apiLevel = androidDeviceApiLevel(),
+                        epoch = remote.device_epoch,
+                        nowMs = clock(),
+                        freshReTrust = false,
+                    )
+                }
+                effectiveSettings = registeredSettings
+                effectiveSettingsCipher = registeredCipher
+            }
+
             val remoteEntries = driveApi.listChildrenForSync(folders.entries)
             val state = _uiState.value
             val syncResult = localVault.syncVaultFromDrive(
                 filePassword = fp,
                 configCipher = ctx.driveConfigCipher,
-                settingsCipher = ctx.driveSettingsCipher,
+                settingsCipher = effectiveSettingsCipher,
                 settingsJson = effectiveSettings,
                 accountEmail = state.userEmail,
                 username = state.username,
@@ -2440,12 +2810,25 @@ class VaultViewModel(
                 },
                 onProgress = { progress -> _uiState.update { it.copy(syncProgress = progress) } },
                 totpEnabled = effectiveSettings.totp?.enabled == true,
+                accountKey = activeAccountKey,
+                deviceId = localDeviceId,
+                deviceLabel = deviceInfo.label,
             )
 
             val syncedEntries = syncResult.manifest.entries
             applySettingsToSession(effectiveSettings)
-            val now = System.currentTimeMillis()
+            val now = clock()
             val prevOpen = _uiState.value.openNote
+            val remainingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
+            val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+
+            val syncToast = when {
+                flushSummary.conflictCount > 0 ->
+                    "Synced with ${flushSummary.conflictCount} offline conflict(s) to resolve"
+                flushSummary.flushedCount > 0 ->
+                    "Synced ${flushSummary.flushedCount} offline change(s) with Google Drive"
+                else -> "Synced with Google Drive"
+            }
 
             _uiState.update {
                 it.copy(
@@ -2453,18 +2836,26 @@ class VaultViewModel(
                     isSyncing = false,
                     syncProgress = null,
                     mode = VaultMode.ONLINE,
+                    activeAccountKey = activeAccountKey,
+                    trustedAccounts = trustedAccounts,
                     trustedDevice = true,
                     hasTrustedDeviceMeta = true,
                     trustedAccountEmail = state.userEmail,
                     settings = effectiveSettings,
                     lastSyncAt = now,
                     entries = syncedEntries,
-                    toastMessage = "Synced with Google Drive",
+                    pendingOutboxCount = remainingOutbox,
+                    lockout = it.lockout.copy(
+                        hasOverrideKeyConfigured = cachedOverrideVerifier != null,
+                        requireOverrideOnNewDevice = effectiveSettings.requireOverrideOnNewDevice,
+                    ),
+                    toastMessage = syncToast,
                 )
             }
 
             if (prevOpen != null) {
-                val stillThere = syncedEntries.firstOrNull { it.id == prevOpen.id }
+                val mappedId = flushSummary.tempIdToDriveId[prevOpen.id] ?: prevOpen.id
+                val stillThere = syncedEntries.firstOrNull { it.id == mappedId }
                     ?: syncedEntries.firstOrNull { it.name == prevOpen.name }
                 if (stillThere != null) {
                     refreshOpenNoteAfterReconnect(stillThere, prevOpen)
@@ -2473,6 +2864,7 @@ class VaultViewModel(
                 }
             }
 
+            refreshDeviceConsoleState()
             refreshHygieneStats()
         } catch (_: Exception) {
             driveApi.accessToken = null
@@ -2531,44 +2923,53 @@ class VaultViewModel(
             )
         }
         try {
-            val existingMeta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
-            if (
-                !silentOnly &&
-                existingMeta != null &&
-                existingMeta.accountEmail.isNotBlank() &&
-                !sameEmail(existingMeta.accountEmail, state.userEmail)
-            ) {
-                pendingReplaceAccount = PendingReplaceAccountContext(
-                    source = ReplaceAccountSource.SETTINGS_SYNC,
-                    settings = state.settings,
-                    totpEnabled = state.isTotpEnabled,
-                )
-                _uiState.update {
-                    it.copy(
-                        busyMessage = null,
-                        isSyncing = false,
-                        pendingReplaceTrustedAccount = PendingReplaceTrustedAccount(
-                            existingEmail = existingMeta.accountEmail,
-                            newEmail = state.userEmail,
-                            source = ReplaceAccountSource.SETTINGS_SYNC,
-                        ),
+            val resolvedKey = runCatching { localVault.resolveAccountKeyByEmail(state.userEmail) }.getOrNull()
+                ?: localVault.createAccountKey(state.userEmail)
+            activeAccountKey = localVault.setActiveAccountKey(resolvedKey)
+            val existingMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+
+            // Flush any pending outbox ops for this account first.
+            runCatching { flushOfflineOutboxBeforeSync(folders, fp) }
+
+            val browserDeviceId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
+            val assignedDeviceId = existingMeta?.deviceId?.takeIf { it.isNotBlank() }
+                ?: DeviceConsolePolicy.generateTrustedDeviceId()
+            val deviceInfo = currentAndroidDeviceDescriptor()
+
+            var effectiveSettings = state.settings
+            var effectiveSettingsCipher: String? = null
+            runCatching {
+                val (registered, regCipher) = readMergeWriteSettingsOnDrive { remote ->
+                    DeviceConsolePolicy.registerCurrentAndroidDevice(
+                        settings = remote,
+                        deviceId = assignedDeviceId,
+                        browserDeviceId = browserDeviceId,
+                        model = androidDeviceModel(),
+                        manufacturer = androidDeviceManufacturer(),
+                        apiLevel = androidDeviceApiLevel(),
+                        epoch = remote.device_epoch,
+                        nowMs = clock(),
+                        freshReTrust = existingMeta == null,
                     )
                 }
-                return
+                effectiveSettings = registered
+                effectiveSettingsCipher = regCipher
             }
 
             val cf = driveApi.findChild(folders.config, CONFIG_FILE_NAME)
                 ?: throw IllegalStateException("Missing config.json in Google Drive")
             val configCipher = driveApi.downloadText(cf.id)
-            val sf = driveApi.findChild(folders.config, SETTINGS_FILE_NAME)
-            val settingsCipher = sf?.let { driveApi.downloadText(it.id) }
+            if (effectiveSettingsCipher == null) {
+                val sf = driveApi.findChild(folders.config, SETTINGS_FILE_NAME)
+                effectiveSettingsCipher = sf?.let { driveApi.downloadText(it.id) }
+            }
             val remoteEntries = driveApi.listChildrenForSync(folders.entries)
 
             val syncResult = localVault.syncVaultFromDrive(
                 filePassword = fp,
                 configCipher = configCipher,
-                settingsCipher = settingsCipher,
-                settingsJson = state.settings,
+                settingsCipher = effectiveSettingsCipher,
+                settingsJson = effectiveSettings,
                 accountEmail = state.userEmail,
                 username = state.username,
                 fullName = state.fullName,
@@ -2578,23 +2979,33 @@ class VaultViewModel(
                     driveApi.downloadTextWithSizeHint(id, entry.size, onRateLimit)
                 },
                 onProgress = { progress -> _uiState.update { it.copy(syncProgress = progress) } },
-                totpEnabled = state.isTotpEnabled,
+                totpEnabled = effectiveSettings.totp?.enabled == true,
+                accountKey = activeAccountKey,
+                deviceId = assignedDeviceId,
+                deviceLabel = deviceInfo.label,
             )
 
-            val now = System.currentTimeMillis()
+            val now = clock()
+            val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+            val remainingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
             _uiState.update {
                 it.copy(
                     busyMessage = null,
                     isSyncing = false,
                     syncProgress = null,
+                    activeAccountKey = activeAccountKey,
+                    trustedAccounts = trustedAccounts,
+                    settings = effectiveSettings,
                     trustedDevice = true,
                     hasTrustedDeviceMeta = true,
                     trustedAccountEmail = state.userEmail,
                     lastSyncAt = now,
                     entries = syncResult.manifest.entries,
+                    pendingOutboxCount = remainingOutbox,
                     toastMessage = if (!silentOnly) "Offline cache synced" else it.toastMessage,
                 )
             }
+            refreshDeviceConsoleState()
             refreshHygieneStats()
         } catch (_: Exception) {
             _uiState.update {
@@ -2676,7 +3087,7 @@ class VaultViewModel(
             if (state.mode == VaultMode.OFFLINE) {
                 val localKey = entry.localKey
                 val cachedCipher = if (!localKey.isNullOrBlank()) {
-                    localVault.readCachedEntryCipher(localKey)
+                    localVault.readCachedEntryCipher(localKey, activeAccountKey)
                 } else {
                     null
                 }
@@ -2943,10 +3354,11 @@ class VaultViewModel(
                 val fpSnapshot = filePasswordChars?.copyOf()
                 if (fpSnapshot != null) {
                     val noteId = entry.id
+                    val acctKeySnapshot = activeAccountKey
                     viewModelScope.launch {
                         try {
                             val draft = withContext(Dispatchers.IO) {
-                                runCatching { localVault.loadEditDraft(noteId, fpSnapshot) }.getOrNull()
+                                runCatching { localVault.loadEditDraft(noteId, fpSnapshot, acctKeySnapshot) }.getOrNull()
                             }
                             if (draft != null && draft.contentHtml.isNotBlank()) {
                                 val draftCanon = HtmlCodec.serializeBlocksToHtml(HtmlCodec.parseHtmlToBlocks(draft.contentHtml))
@@ -2969,7 +3381,7 @@ class VaultViewModel(
                                         }
                                     }
                                 } else {
-                                    runCatching { localVault.deleteEditDraft(noteId) }
+                                    runCatching { localVault.deleteEditDraft(noteId, acctKeySnapshot) }
                                 }
                             }
                         } finally {
@@ -2987,8 +3399,11 @@ class VaultViewModel(
         notePassword: String? = null,
     ) {
         onUserActivity()
-        if (_uiState.value.mode == VaultMode.OFFLINE) return
-        val folders = vaultFolders ?: return
+        val stateBefore = _uiState.value
+        val isOfflineCreate = stateBefore.mode == VaultMode.OFFLINE
+        if (isOfflineCreate && !stateBefore.canEditOffline) return
+        val folders = vaultFolders
+        if (!isOfflineCreate && folders == null) return
         val fp = filePasswordChars ?: return
 
         val cleanedName = stripExtension(name.trim())
@@ -2996,7 +3411,7 @@ class VaultViewModel(
             _uiState.update { it.copy(toastMessage = "Please enter a note name.") }
             return
         }
-        if (_uiState.value.entries.any { it.name == cleanedName }) {
+        if (stateBefore.entries.any { it.name == cleanedName }) {
             _uiState.update {
                 it.copy(alertDialog = AlertDialogState("Error", "Filename already exists"))
             }
@@ -3027,24 +3442,66 @@ class VaultViewModel(
                     crypto.encryptData(sealedPlain, fp)
                 }
                 val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
-                val created = driveApi.createTextFile(
-                    name = cleanedName,
-                    content = outerCipher,
-                    parentId = folders.entries,
-                    appProperties = meta,
-                )
-                val baseEntry = created.copy(
-                    name = cleanedName,
-                    appProperties = meta,
-                    size = cipherBytes,
-                    cached = true,
-                )
-                val entry = writeThroughUpsert(baseEntry, outerCipher)
+
+                val entry: DriveFileEntry
+                var pendingOutboxCountNow = _uiState.value.pendingOutboxCount
+                if (isOfflineCreate) {
+                    val tempId = "offline-${UUID.randomUUID()}"
+                    val now = clock()
+                    val baseEntry = DriveFileEntry(
+                        id = tempId,
+                        name = cleanedName,
+                        appProperties = meta,
+                        modifiedTime = Instant.ofEpochMilli(now).toString(),
+                        size = cipherBytes,
+                        cached = true,
+                        pendingOfflineSync = true,
+                    )
+                    entry = localVault.cacheUpsertedNote(
+                        filePassword = fp,
+                        entry = baseEntry,
+                        cipher = outerCipher,
+                        settingsJson = _uiState.value.settings,
+                        accountKey = activeAccountKey,
+                    ) ?: baseEntry
+                    localVault.enqueueOfflineOutboxOp(
+                        op = OfflineOutboxOp(
+                            opId = UUID.randomUUID().toString(),
+                            accountKey = activeAccountKey,
+                            opType = OfflineOutboxOp.OP_CREATE,
+                            noteId = tempId,
+                            noteName = cleanedName,
+                            cipher = outerCipher,
+                            createdAt = now,
+                            updatedAt = now,
+                        ),
+                        filePassword = fp,
+                        accountKey = activeAccountKey,
+                    )
+                    pendingOutboxCountNow = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }
+                        .getOrDefault(pendingOutboxCountNow + 1)
+                } else {
+                    val created = driveApi.createTextFile(
+                        name = cleanedName,
+                        content = outerCipher,
+                        parentId = folders!!.entries,
+                        appProperties = meta,
+                    )
+                    val baseEntry = created.copy(
+                        name = cleanedName,
+                        appProperties = meta,
+                        size = cipherBytes,
+                        cached = true,
+                    )
+                    entry = writeThroughUpsert(baseEntry, outerCipher)
+                }
 
                 _uiState.update { state ->
                     state.copy(
                         busyMessage = null,
                         entries = state.entries + entry,
+                        pendingOutboxCount = pendingOutboxCountNow,
+                        toastMessage = if (isOfflineCreate) "Created offline — will sync when online" else state.toastMessage,
                     )
                 }
 
@@ -3173,7 +3630,7 @@ class VaultViewModel(
         onUserActivity()
         val state = _uiState.value
         val open = state.openNote ?: return
-        if (state.mode == VaultMode.OFFLINE || open.viewMode != NoteViewMode.RICH_TEXT || open.editMode) return
+        if (!state.canEditInCurrentMode || open.viewMode != NoteViewMode.RICH_TEXT || open.editMode) return
 
         val blocks = open.blocks.ifEmpty {
             listOf(NoteBlock.ParagraphBlock(id = newBlockId(), segments = emptyList()))
@@ -3194,7 +3651,7 @@ class VaultViewModel(
         onUserActivity()
         val state = _uiState.value
         val open = state.openNote ?: return
-        if (state.mode == VaultMode.OFFLINE || open.viewMode != NoteViewMode.RICH_TEXT) return
+        if (!state.canEditInCurrentMode || open.viewMode != NoteViewMode.RICH_TEXT) return
 
         if (!open.editMode) {
             enterEditMode()
@@ -3278,7 +3735,8 @@ class VaultViewModel(
         val smart = buildRichTextSmartSnapshot(revertedBlocks, snapshotHtml)
         val openId = _uiState.value.openNote?.id
         if (!openId.isNullOrBlank()) {
-            viewModelScope.launch { runCatching { localVault.deleteEditDraft(openId) } }
+            val acctKeySnapshot = activeAccountKey
+            viewModelScope.launch { runCatching { localVault.deleteEditDraft(openId, acctKeySnapshot) } }
         }
         _uiState.update { state ->
             val open = state.openNote ?: return@update state
@@ -3408,7 +3866,8 @@ class VaultViewModel(
                 draftSaveJob?.cancel()
                 draftSaveJob = null
                 if (!dirty) {
-                    viewModelScope.launch { runCatching { localVault.deleteEditDraft(targetId) } }
+                    val acctKeySnapshot = activeAccountKey
+                    viewModelScope.launch { runCatching { localVault.deleteEditDraft(targetId, acctKeySnapshot) } }
                 }
             }
         }
@@ -3424,7 +3883,8 @@ class VaultViewModel(
     private suspend fun saveCurrentNoteInternal(): Boolean {
         val state = _uiState.value
         val open = state.openNote ?: return false
-        if (state.mode == VaultMode.OFFLINE || !open.editMode || open.viewMode != NoteViewMode.RICH_TEXT) {
+        val isOfflineSave = state.mode == VaultMode.OFFLINE
+        if ((isOfflineSave && !state.canEditOffline) || !open.editMode || open.viewMode != NoteViewMode.RICH_TEXT) {
             return false
         }
         val fp = filePasswordChars ?: return false
@@ -3434,7 +3894,7 @@ class VaultViewModel(
         if (savedContentHash != null && currentHash == savedContentHash) {
             draftSaveJob?.cancel()
             draftSaveJob = null
-            runCatching { localVault.deleteEditDraft(open.id) }
+            runCatching { localVault.deleteEditDraft(open.id, activeAccountKey) }
             _uiState.update {
                 it.copy(
                     openNote = open.copy(isDirty = false, recoverableDraft = null),
@@ -3461,23 +3921,73 @@ class VaultViewModel(
             }
             val updatedMeta = NoteExport.updateNoteMeta(open.meta)
             val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
-            driveApi.updateTextFile(
-                fileId = open.id,
-                content = outerCipher,
-                appProperties = updatedMeta,
-            )
-
             val existingEntry = state.entries.firstOrNull { it.id == open.id }
-            val baseUpdatedEntry = (existingEntry ?: DriveFileEntry(id = open.id, name = open.name)).copy(
-                appProperties = updatedMeta,
-                size = cipherBytes,
-                cached = true,
-            )
-            val updatedEntry = writeThroughUpsert(baseUpdatedEntry, outerCipher)
+
+            val updatedEntry: DriveFileEntry
+            var pendingOutboxCountNow = state.pendingOutboxCount
+            if (isOfflineSave) {
+                val now = clock()
+                val baseUpdatedEntry = (existingEntry ?: DriveFileEntry(id = open.id, name = open.name)).copy(
+                    appProperties = updatedMeta,
+                    size = cipherBytes,
+                    cached = true,
+                    pendingOfflineSync = true,
+                )
+                updatedEntry = localVault.cacheUpsertedNote(
+                    filePassword = fp,
+                    entry = baseUpdatedEntry,
+                    cipher = outerCipher,
+                    settingsJson = state.settings,
+                    accountKey = activeAccountKey,
+                ) ?: baseUpdatedEntry
+                val existingOps = runCatching { localVault.listOfflineOutboxOps(fp, activeAccountKey) }
+                    .getOrDefault(emptyList())
+                val priorOp = existingOps.lastOrNull { it.noteId == open.id }
+                val coalescedOp = if (priorOp != null && priorOp.opType == OfflineOutboxOp.OP_CREATE) {
+                    priorOp.copy(
+                        noteName = open.name,
+                        cipher = outerCipher,
+                        updatedAt = now,
+                    )
+                } else {
+                    OfflineOutboxOp(
+                        opId = priorOp?.opId ?: UUID.randomUUID().toString(),
+                        accountKey = activeAccountKey,
+                        opType = OfflineOutboxOp.OP_UPDATE,
+                        noteId = open.id,
+                        noteName = open.name,
+                        cipher = outerCipher,
+                        baseModifiedTime = priorOp?.baseModifiedTime ?: existingEntry?.modifiedTime,
+                        baseMd5 = priorOp?.baseMd5 ?: existingEntry?.md5Checksum,
+                        createdAt = priorOp?.createdAt ?: now,
+                        updatedAt = now,
+                    )
+                }
+                localVault.enqueueOfflineOutboxOp(
+                    op = coalescedOp,
+                    filePassword = fp,
+                    accountKey = activeAccountKey,
+                )
+                pendingOutboxCountNow = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }
+                    .getOrDefault(pendingOutboxCountNow)
+            } else {
+                driveApi.updateTextFile(
+                    fileId = open.id,
+                    content = outerCipher,
+                    appProperties = updatedMeta,
+                )
+                val baseUpdatedEntry = (existingEntry ?: DriveFileEntry(id = open.id, name = open.name)).copy(
+                    appProperties = updatedMeta,
+                    size = cipherBytes,
+                    cached = true,
+                    pendingOfflineSync = false,
+                )
+                updatedEntry = writeThroughUpsert(baseUpdatedEntry, outerCipher)
+            }
 
             draftSaveJob?.cancel()
             draftSaveJob = null
-            runCatching { localVault.deleteEditDraft(open.id) }
+            runCatching { localVault.deleteEditDraft(open.id, activeAccountKey) }
 
             savedContentHtml = serializedHtml
             savedContentHash = currentHash
@@ -3488,6 +3998,7 @@ class VaultViewModel(
                 cur.copy(
                     busyMessage = null,
                     entries = updatedEntries,
+                    pendingOutboxCount = pendingOutboxCountNow,
                     openNote = cur.openNote?.copy(
                         meta = updatedMeta,
                         cached = updatedEntry.cached,
@@ -3509,7 +4020,7 @@ class VaultViewModel(
                         rotatablePasswords = smart.rotatablePasswords,
                         // Stays in Edit mode after Save (exact web parity).
                     ),
-                    toastMessage = "Saved",
+                    toastMessage = if (isOfflineSave) "Saved offline — will sync when online" else "Saved",
                 )
             }
             true
@@ -3530,7 +4041,8 @@ class VaultViewModel(
         onUserActivity()
         val state = _uiState.value
         val open = state.openNote ?: return
-        if (state.mode == VaultMode.OFFLINE) return
+        val isOfflineRename = state.mode == VaultMode.OFFLINE
+        if (isOfflineRename && !state.canEditOffline) return
         if (!open.isMediaNote && !open.editMode) return
 
         val trimmed = newName.trim()
@@ -3545,18 +4057,50 @@ class VaultViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(busyMessage = "Renaming...") }
             try {
-                driveApi.renameFile(open.id, trimmed)
                 val fp = filePasswordChars
-                if (_uiState.value.trustedDevice && fp != null) {
-                    runCatching { localVault.cacheRenamedNote(fp, open.id, trimmed) }
+                var pendingOutboxNow = state.pendingOutboxCount
+                if (isOfflineRename) {
+                    if (fp == null) throw IllegalStateException("Vault is locked.")
+                    val existingEntry = state.entries.firstOrNull { it.id == open.id }
+                    val now = clock()
+                    localVault.cacheRenamedNote(fp, open.id, trimmed, activeAccountKey)
+                    val existingOps = runCatching { localVault.listOfflineOutboxOps(fp, activeAccountKey) }
+                        .getOrDefault(emptyList())
+                    val priorOp = existingOps.lastOrNull { it.noteId == open.id }
+                    val nextOp = if (priorOp != null && (priorOp.opType == OfflineOutboxOp.OP_CREATE || priorOp.opType == OfflineOutboxOp.OP_UPDATE)) {
+                        priorOp.copy(noteName = trimmed, updatedAt = now)
+                    } else {
+                        OfflineOutboxOp(
+                            opId = priorOp?.opId ?: UUID.randomUUID().toString(),
+                            accountKey = activeAccountKey,
+                            opType = OfflineOutboxOp.OP_RENAME,
+                            noteId = open.id,
+                            noteName = trimmed,
+                            baseModifiedTime = priorOp?.baseModifiedTime ?: existingEntry?.modifiedTime,
+                            baseMd5 = priorOp?.baseMd5 ?: existingEntry?.md5Checksum,
+                            createdAt = priorOp?.createdAt ?: now,
+                            updatedAt = now,
+                        )
+                    }
+                    localVault.enqueueOfflineOutboxOp(nextOp, fp, activeAccountKey)
+                    pendingOutboxNow = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }
+                        .getOrDefault(pendingOutboxNow)
+                } else {
+                    driveApi.renameFile(open.id, trimmed)
+                    if (_uiState.value.trustedDevice && fp != null) {
+                        runCatching { localVault.cacheRenamedNote(fp, open.id, trimmed, activeAccountKey) }
+                    }
                 }
                 _uiState.update { cur ->
                     cur.copy(
                         busyMessage = null,
-                        lastSyncAt = if (cur.trustedDevice) System.currentTimeMillis() else cur.lastSyncAt,
-                        entries = cur.entries.map { if (it.id == open.id) it.copy(name = trimmed) else it },
+                        lastSyncAt = if (!isOfflineRename && cur.trustedDevice) clock() else cur.lastSyncAt,
+                        pendingOutboxCount = pendingOutboxNow,
+                        entries = cur.entries.map {
+                            if (it.id == open.id) it.copy(name = trimmed, pendingOfflineSync = isOfflineRename || it.pendingOfflineSync) else it
+                        },
                         openNote = cur.openNote?.copy(name = trimmed),
-                        toastMessage = "Renamed to \"$trimmed\"",
+                        toastMessage = if (isOfflineRename) "Renamed offline — will sync when online" else "Renamed to \"$trimmed\"",
                     )
                 }
             } catch (_: Exception) {
@@ -3574,9 +4118,11 @@ class VaultViewModel(
         onUserActivity()
         val state = _uiState.value
         val open = state.openNote ?: return
-        if (state.mode == VaultMode.OFFLINE) return
+        val isOfflineDelete = state.mode == VaultMode.OFFLINE
+        if (isOfflineDelete && !state.canEditOffline) return
         if (!open.isMediaNote && !open.editMode) return
-        val folders = vaultFolders ?: return
+        val folders = vaultFolders
+        if (!isOfflineDelete && folders == null) return
 
         viewModelScope.launch {
             val deletedId = open.id
@@ -3587,8 +4133,59 @@ class VaultViewModel(
                 it.copy(busyMessage = if (useTrash) "Moving to Trash..." else "Deleting...")
             }
             try {
+                val fp = filePasswordChars
+                if (isOfflineDelete) {
+                    if (fp == null) throw IllegalStateException("Vault is locked.")
+                    val existingEntry = state.entries.firstOrNull { it.id == deletedId }
+                    val now = clock()
+                    val existingOps = runCatching { localVault.listOfflineOutboxOps(fp, activeAccountKey) }
+                        .getOrDefault(emptyList())
+                    val opsForNote = existingOps.filter { it.noteId == deletedId }
+                    val hadPendingCreate = opsForNote.any { it.opType == OfflineOutboxOp.OP_CREATE }
+                    val origBaseModified = opsForNote.firstNotNullOfOrNull { it.baseModifiedTime } ?: existingEntry?.modifiedTime
+                    val origBaseMd5 = opsForNote.firstNotNullOfOrNull { it.baseMd5 } ?: existingEntry?.md5Checksum
+                    for (op in opsForNote) {
+                        localVault.deleteOfflineOutboxOp(op.opId)
+                    }
+                    if (!hadPendingCreate && !deletedId.startsWith("offline-")) {
+                        localVault.enqueueOfflineOutboxOp(
+                            op = OfflineOutboxOp(
+                                opId = UUID.randomUUID().toString(),
+                                accountKey = activeAccountKey,
+                                opType = OfflineOutboxOp.OP_DELETE,
+                                noteId = deletedId,
+                                noteName = deletedName,
+                                baseModifiedTime = origBaseModified,
+                                baseMd5 = origBaseMd5,
+                                createdAt = now,
+                                updatedAt = now,
+                            ),
+                            filePassword = fp,
+                            accountKey = activeAccountKey,
+                        )
+                    }
+                    runCatching { localVault.cacheDeletedNote(fp, deletedId, activeAccountKey) }
+                    runCatching { localVault.deleteEditDraft(deletedId, activeAccountKey) }
+                    val pendingNow = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
+                    clearOpenNoteState()
+                    _uiState.update { cur ->
+                        cur.copy(
+                            busyMessage = null,
+                            pendingOutboxCount = pendingNow,
+                            entries = cur.entries.filterNot { it.id == deletedId },
+                            recentNoteIds = cur.recentNoteIds.filterNot { it == deletedId },
+                            toastMessage = if (hadPendingCreate) {
+                                "Offline note removed"
+                            } else {
+                                "Deleted offline — will sync when online"
+                            },
+                        )
+                    }
+                    return@launch
+                }
+
                 if (useTrash) {
-                    val trashFolderId = driveApi.ensureTrashFolder(folders.manager)
+                    val trashFolderId = driveApi.ensureTrashFolder(folders!!.manager)
                     driveApi.moveFile(
                         fileId = deletedId,
                         addParentId = trashFolderId,
@@ -3597,16 +4194,15 @@ class VaultViewModel(
                 } else {
                     driveApi.deleteFile(deletedId)
                 }
-                val fp = filePasswordChars
                 if (_uiState.value.trustedDevice && fp != null) {
-                    runCatching { localVault.cacheDeletedNote(fp, deletedId) }
+                    runCatching { localVault.cacheDeletedNote(fp, deletedId, activeAccountKey) }
                 }
-                runCatching { localVault.deleteEditDraft(deletedId) }
+                runCatching { localVault.deleteEditDraft(deletedId, activeAccountKey) }
                 clearOpenNoteState()
                 _uiState.update { cur ->
                     cur.copy(
                         busyMessage = null,
-                        lastSyncAt = if (cur.trustedDevice) System.currentTimeMillis() else cur.lastSyncAt,
+                        lastSyncAt = if (cur.trustedDevice) clock() else cur.lastSyncAt,
                         entries = cur.entries.filterNot { it.id == deletedId },
                         recentNoteIds = cur.recentNoteIds.filterNot { it == deletedId },
                         toastMessage = if (useTrash) {
@@ -4237,14 +4833,14 @@ class VaultViewModel(
 
                 val cipher: String? = if (isOffline) {
                     if (entry.cached && !entry.localKey.isNullOrBlank()) {
-                        runCatching { localVault.readCachedEntryCipher(entry.localKey) }.getOrNull()
+                        runCatching { localVault.readCachedEntryCipher(entry.localKey, activeAccountKey) }.getOrNull()
                     } else {
                         null
                     }
                 } else {
                     val localKey = entry.localKey
                     val cached = if (_uiState.value.trustedDevice && entry.cached && !localKey.isNullOrBlank()) {
-                        runCatching { localVault.readCachedEntryCipher(localKey) }.getOrNull()
+                        runCatching { localVault.readCachedEntryCipher(localKey, activeAccountKey) }.getOrNull()
                     } else {
                         null
                     }
@@ -4434,6 +5030,9 @@ class VaultViewModel(
         stripGalleryExif: Boolean? = null,
         trashDays: Int? = null,
         shoulderSurfingDefault: Boolean? = null,
+        maxFailedAttempts: Int? = null,
+        requireOverrideOnNewDevice: Boolean? = null,
+        offlineEditOutbox: Boolean? = null,
     ) {
         onUserActivity()
         if (
@@ -4499,7 +5098,7 @@ class VaultViewModel(
 
             _uiState.update { it.copy(busyMessage = "Saving settings...") }
             try {
-                persistMergedSettingsToDriveAndCache { remote ->
+                val merged = persistMergedSettingsToDriveAndCache { remote ->
                     // Omit default optional fields when previously unset (exact web settings.js parity).
                     val nextTtl = if (
                         offlineTtlDays == LocalVaultRepository.DEFAULT_OFFLINE_TTL_DAYS &&
@@ -4530,6 +5129,9 @@ class VaultViewModel(
                         blurOnWindowBlur
                     }
 
+                    val nextMaxFailed = maxFailedAttempts?.let { LockoutManager.resolveMaxFailedAttempts(it) }
+                        ?: remote.maxFailedAttempts
+
                     remote.copy(
                         session_timeout_seconds = timeoutSeconds,
                         app_theme = normalizedTheme,
@@ -4545,6 +5147,9 @@ class VaultViewModel(
                         stripGalleryExif = stripGalleryExif ?: remote.stripGalleryExif,
                         trashDays = trashDays?.coerceIn(0, 365) ?: remote.trashDays,
                         shoulderSurfingDefault = shoulderSurfingDefault ?: remote.shoulderSurfingDefault,
+                        maxFailedAttempts = nextMaxFailed,
+                        requireOverrideOnNewDevice = requireOverrideOnNewDevice ?: remote.requireOverrideOnNewDevice,
+                        offlineEditOutbox = offlineEditOutbox ?: remote.offlineEditOutbox,
                     )
                 }
                 _uiState.update {
@@ -4552,6 +5157,9 @@ class VaultViewModel(
                         busyMessage = null,
                         screen = VaultScreen.MAIN,
                         shoulderSurfingMode = shoulderSurfingDefault ?: it.shoulderSurfingMode,
+                        lockout = it.lockout.copy(
+                            requireOverrideOnNewDevice = merged.requireOverrideOnNewDevice,
+                        ),
                         toastMessage = "Settings saved",
                     )
                 }
@@ -4772,6 +5380,7 @@ class VaultViewModel(
                         localVault.cacheUpdatedConfig(
                             filePassword = fp,
                             configCipher = newCipher,
+                            accountKey = activeAccountKey,
                         )
                     }
                 }
@@ -4779,7 +5388,7 @@ class VaultViewModel(
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
-                        lastSyncAt = if (it.trustedDevice) System.currentTimeMillis() else it.lastSyncAt,
+                        lastSyncAt = if (it.trustedDevice) clock() else it.lastSyncAt,
                         toastMessage = "Master password updated",
                     )
                 }
@@ -4823,9 +5432,16 @@ class VaultViewModel(
             }
 
             try {
+                val localMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+                val localBrowserId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
                 val (nextSettings, settingsCipher) = readMergeWriteSettingsOnDrive { remote ->
-                    val nextEpoch = (remote.device_epoch ?: 0) + 1
-                    remote.copy(device_epoch = nextEpoch)
+                    DeviceConsolePolicy.revokeAllOtherDevices(
+                        settings = remote,
+                        keepDeviceId = localMeta?.deviceId,
+                        actorBrowserDeviceId = localBrowserId,
+                        keepCurrentTrusted = keepCurrentDevice,
+                        nowMs = clock(),
+                    ).settings ?: remote.copy(device_epoch = (remote.device_epoch ?: 0) + 1)
                 }
                 applySettingsToSession(nextSettings)
                 _uiState.update { it.copy(settings = nextSettings) }
@@ -4837,17 +5453,20 @@ class VaultViewModel(
                             filePassword = fp,
                             settingsCipher = settingsCipher,
                             settingsJson = nextSettings,
+                            accountKey = activeAccountKey,
                         )
                     }
-                    _uiState.update { it.copy(lastSyncAt = System.currentTimeMillis()) }
+                    _uiState.update { it.copy(lastSyncAt = clock()) }
                 } else if (!keepCurrentDevice) {
-                    runCatching { localVault.forgetDevice() }
+                    runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
                     cachedBiometricIvB64 = null
+                    val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                     _uiState.update {
                         it.copy(
+                            trustedAccounts = accounts,
                             trustedDevice = false,
-                            hasTrustedDeviceMeta = false,
-                            trustedAccountEmail = null,
+                            hasTrustedDeviceMeta = accounts.isNotEmpty(),
+                            trustedAccountEmail = accounts.firstOrNull()?.accountEmail,
                             biometricEnrolled = false,
                             lastSyncAt = null,
                         )
@@ -4864,6 +5483,7 @@ class VaultViewModel(
                         ),
                     )
                 }
+                refreshDeviceConsoleState()
                 refreshHygieneStats()
             } catch (_: Exception) {
                 _uiState.update {
@@ -5041,7 +5661,7 @@ class VaultViewModel(
                 return@launch
             }
 
-            runCatching { localVault.forgetDevice() }
+            runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
             cachedBiometricIvB64 = null
             _uiState.update {
                 it.copy(
@@ -5060,23 +5680,37 @@ class VaultViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(busyMessage = "Forgetting this device...") }
             try {
-                localVault.forgetDevice()
-                cachedBiometricIvB64 = null
+                val localMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
                 val wasOffline = _uiState.value.mode == VaultMode.OFFLINE
+                if (!wasOffline && localMeta?.deviceId != null && vaultFolders != null && filePasswordChars != null) {
+                    runCatching {
+                        val (nextSettings, _) = readMergeWriteSettingsOnDrive { remote ->
+                            DeviceConsolePolicy.removeOwnDeviceRecord(remote, localMeta.deviceId)
+                        }
+                        _uiState.update { it.copy(settings = nextSettings) }
+                    }
+                }
+                localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false)
+                cachedBiometricIvB64 = null
+                val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
+                        trustedAccounts = accounts,
                         trustedDevice = false,
-                        hasTrustedDeviceMeta = false,
-                        trustedAccountEmail = null,
+                        hasTrustedDeviceMeta = accounts.isNotEmpty(),
+                        trustedAccountEmail = accounts.firstOrNull()?.accountEmail,
                         biometricEnrolled = false,
                         lastSyncAt = null,
+                        pendingOutboxCount = 0,
+                        outboxConflicts = emptyList(),
                     )
                 }
                 if (wasOffline) {
                     logout(forceLogin = true, notice = "This device's offline vault has been cleared.")
                 } else {
                     _uiState.update { it.copy(toastMessage = "Device forgotten") }
+                    refreshDeviceConsoleState()
                     refreshHygieneStats()
                 }
             } catch (_: Exception) {
@@ -5113,9 +5747,19 @@ class VaultViewModel(
         expiryScanJob = null
         backlinksJob?.cancel()
         backlinksJob = null
+        lockoutCooldownJob?.cancel()
+        lockoutCooldownJob = null
+        batchLoginJob?.cancel()
+        batchLoginJob = null
         cancelSecretRevealTimers()
         clearEditorHistory()
         clearPendingUnlockContexts()
+        activeLoginMapper = null
+        wipeCharArray(pendingBackupFilePassword)
+        pendingBackupFilePassword = null
+
+        // Immediately invalidate volatile Emergency Escape Hatch session on lock/logout.
+        escapeHatchSession.invalidate()
 
         // Zeroize all RAM-held secrets immediately.
         setFilePassword(null)
@@ -5137,10 +5781,16 @@ class VaultViewModel(
 
         viewModelScope.launch {
             withContext(Dispatchers.IO) { sweepEphemeralFiles() }
-            runCatching { localVault.clearEditDrafts() }
+            runCatching { localVault.clearEditDrafts(activeAccountKey) }
+            val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
             val meta = if (!forceLogin && overrideScreen == null) {
-                runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+                runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
                     ?.takeIf { it.configCipher.isNotBlank() && !LocalVaultRepository.isTrustedVaultExpired(it) }
+                    ?: trustedAccounts.firstOrNull()?.let { acct ->
+                        activeAccountKey = localVault.setActiveAccountKey(acct.accountKey)
+                        runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+                            ?.takeIf { it.configCipher.isNotBlank() && !LocalVaultRepository.isTrustedVaultExpired(it) }
+                    }
             } else {
                 null
             }
@@ -5148,6 +5798,18 @@ class VaultViewModel(
             if (meta != null) {
                 val bioEnrolled = hasValidBiometricEnrollment(meta)
                 cachedBiometricIvB64 = if (bioEnrolled) meta.biometricIv else null
+                val localLockout = loadLocalLockoutRecord(activeAccountKey)
+                cachedLockoutRecord = localLockout
+                val lockoutUi = buildLockoutUiState(
+                    record = localLockout,
+                    isOnline = false,
+                    hasOverride = cachedOverrideVerifier != null,
+                    hasDuress = !meta.duressCipher.isNullOrBlank(),
+                    requireOverrideOnNewDevice = false,
+                )
+                if (LockoutManager.getRemainingCooldownMs(localLockout, clock()) > 0L) {
+                    startLockoutCooldownTicker(localLockout, isOnline = false)
+                }
                 _uiState.update { cur ->
                     VaultUiState(
                         screen = VaultScreen.UNLOCK,
@@ -5156,6 +5818,8 @@ class VaultViewModel(
                         isInitializing = false,
                         loginNotice = notice,
                         alertDialog = cur.alertDialog,
+                        activeAccountKey = activeAccountKey,
+                        trustedAccounts = trustedAccounts,
                         userEmail = meta.accountEmail,
                         username = meta.username,
                         fullName = meta.fullName,
@@ -5172,13 +5836,27 @@ class VaultViewModel(
                         integrityReport = cur.integrityReport,
                         threatAssessment = cur.threatAssessment,
                         integrityBannerDismissed = cur.integrityBannerDismissed,
+                        lockout = lockoutUi,
                     )
                 }
             } else {
-                val stillTrusted = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+                val stillTrusted = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
                     ?.takeIf { it.configCipher.isNotBlank() && !LocalVaultRepository.isTrustedVaultExpired(it) }
+                    ?: trustedAccounts.firstOrNull()?.let { acct ->
+                        runCatching { localVault.getTrustedDeviceMeta(acct.accountKey) }.getOrNull()
+                            ?.takeIf { it.configCipher.isNotBlank() && !LocalVaultRepository.isTrustedVaultExpired(it) }
+                    }
                 val bioEnrolled = hasValidBiometricEnrollment(stillTrusted)
                 cachedBiometricIvB64 = if (bioEnrolled) stillTrusted?.biometricIv else null
+                val localLockout = loadLocalLockoutRecord(activeAccountKey)
+                cachedLockoutRecord = localLockout
+                val lockoutUi = buildLockoutUiState(
+                    record = localLockout,
+                    isOnline = true,
+                    hasOverride = cachedOverrideVerifier != null,
+                    hasDuress = !stillTrusted?.duressCipher.isNullOrBlank(),
+                    requireOverrideOnNewDevice = false,
+                )
                 _uiState.update { cur ->
                     VaultUiState(
                         screen = overrideScreen ?: VaultScreen.LOGIN,
@@ -5187,6 +5865,8 @@ class VaultViewModel(
                         isInitializing = false,
                         loginNotice = notice,
                         alertDialog = cur.alertDialog,
+                        activeAccountKey = activeAccountKey,
+                        trustedAccounts = trustedAccounts,
                         localSecurityPrefs = cur.localSecurityPrefs,
                         hasTrustedDeviceMeta = stillTrusted != null,
                         trustedAccountEmail = stillTrusted?.accountEmail,
@@ -5197,6 +5877,7 @@ class VaultViewModel(
                         integrityReport = cur.integrityReport,
                         threatAssessment = cur.threatAssessment,
                         integrityBannerDismissed = if (overrideScreen == VaultScreen.ROOT_BLOCKED) false else cur.integrityBannerDismissed,
+                        lockout = lockoutUi,
                     )
                 }
             }
@@ -5316,7 +5997,7 @@ class VaultViewModel(
     fun refreshHygieneStats() {
         viewModelScope.launch {
             val state = _uiState.value
-            val cachedStats = runCatching { localVault.getCachedVaultStats() }.getOrNull()
+            val cachedStats = runCatching { localVault.getCachedVaultStats(activeAccountKey) }.getOrNull()
             val keystoreDesc = withContext(Dispatchers.Default) {
                 runCatching { keystore.hardwareBackingDescription() }.getOrDefault("Software Keystore")
             }
@@ -5325,7 +6006,7 @@ class VaultViewModel(
             val assessment = evaluateDeviceIntegrity(localPrefs.blockOnRootTamper)
             val report = assessment.toLegacyIntegrityReport()
             val bioAvailable = BiometricAuthHelper.isStrongBiometricAvailable(appContext)
-            val meta = runCatching { localVault.getTrustedDeviceMeta() }.getOrNull()
+            val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
             val bioEnrolled = hasValidBiometricEnrollment(meta)
             cachedBiometricIvB64 = if (bioEnrolled) meta?.biometricIv else null
 
@@ -5579,13 +6260,14 @@ class VaultViewModel(
 
     fun recoverPendingDraft() {
         onUserActivity()
-        val open = _uiState.value.openNote ?: return
+        val state = _uiState.value
+        val open = state.openNote ?: return
         val draft = open.recoverableDraft ?: return
         if (open.isSensitive) {
             discardPendingDraft()
             return
         }
-        if (_uiState.value.mode == VaultMode.OFFLINE) {
+        if (!state.canEditInCurrentMode) {
             _uiState.update { it.copy(toastMessage = "Connect online to edit and save recovered drafts.") }
             return
         }
@@ -5631,11 +6313,12 @@ class VaultViewModel(
         draftSaveJob?.cancel()
         draftSaveJob = null
         val noteId = open.id
+        val acctKeySnapshot = activeAccountKey
         _uiState.update { cur ->
             cur.copy(openNote = cur.openNote?.copy(recoverableDraft = null))
         }
         viewModelScope.launch {
-            runCatching { localVault.deleteEditDraft(noteId) }
+            runCatching { localVault.deleteEditDraft(noteId, acctKeySnapshot) }
         }
     }
 
@@ -6145,9 +6828,9 @@ class VaultViewModel(
                             )
                         }
                         if (_uiState.value.trustedDevice && fp != null) {
-                            runCatching { localVault.cacheDeletedNote(fp, id) }
+                            runCatching { localVault.cacheDeletedNote(fp, id, activeAccountKey) }
                         }
-                        runCatching { localVault.deleteEditDraft(id) }
+                        runCatching { localVault.deleteEditDraft(id, activeAccountKey) }
                     }
                 }
 
@@ -6777,9 +7460,9 @@ class VaultViewModel(
                             }
                             removedSecondaries.add(secId)
                             if (_uiState.value.trustedDevice) {
-                                runCatching { localVault.cacheDeletedNote(fp, secId) }
+                                runCatching { localVault.cacheDeletedNote(fp, secId, activeAccountKey) }
                             }
-                            runCatching { localVault.deleteEditDraft(secId) }
+                            runCatching { localVault.deleteEditDraft(secId, activeAccountKey) }
                         }
                     }
                     if (removedSecondaries.isNotEmpty()) {
@@ -7605,6 +8288,2561 @@ class VaultViewModel(
         }
     }
 
+    // =========================================================================
+    // Wave 3: Multi-Account Switcher (#20)
+    // =========================================================================
+
+    fun refreshTrustedAccounts() {
+        viewModelScope.launch {
+            val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+            _uiState.update {
+                it.copy(
+                    trustedAccounts = accounts,
+                    hasTrustedDeviceMeta = accounts.isNotEmpty(),
+                    trustedAccountEmail = accounts.firstOrNull { a -> a.accountKey == activeAccountKey }?.accountEmail
+                        ?: accounts.firstOrNull()?.accountEmail,
+                )
+            }
+        }
+    }
+
+    fun switchTrustedAccount(accountKey: String) {
+        val targetKey = accountKey.trim()
+        if (targetKey.isEmpty()) return
+        onUserActivity()
+        viewModelScope.launch {
+            val targetMeta = runCatching { localVault.getTrustedDeviceMeta(targetKey) }.getOrNull()
+            if (targetMeta == null || targetMeta.configCipher.isBlank()) {
+                _uiState.update { it.copy(toastMessage = "Selected offline account is not available.") }
+                refreshTrustedAccounts()
+                return@launch
+            }
+            activeAccountKey = localVault.setActiveAccountKey(targetKey)
+            // Scrub ALL in-RAM keys, plaintext, and Escape Hatch session before switching vaults.
+            logout(forceLogin = false, notice = "Switched to ${targetMeta.accountEmail}. Unlock to open vault.")
+        }
+    }
+
+    fun addAnotherAccount() {
+        onUserActivity()
+        // Scrub ALL in-RAM keys, plaintext, and Escape Hatch session and prompt Google Sign-In.
+        logout(
+            forceLogin = true,
+            notice = "Sign in with Google to open or trust another account.",
+        )
+    }
+
+    fun removeTrustedAccount(accountKey: String) {
+        val targetKey = accountKey.trim()
+        if (targetKey.isEmpty()) return
+        onUserActivity()
+        viewModelScope.launch {
+            val isCurrent = targetKey == activeAccountKey
+            runCatching { localVault.forgetDevice(accountKey = targetKey, preserveOverrideAuth = false) }
+            if (isCurrent) {
+                cachedBiometricIvB64 = null
+            }
+            val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+            if (isCurrent && _uiState.value.mode == VaultMode.OFFLINE) {
+                val fallbackKey = accounts.firstOrNull()?.accountKey ?: LocalVaultRepository.PRIMARY_ACCOUNT_KEY
+                activeAccountKey = localVault.setActiveAccountKey(fallbackKey)
+                logout(forceLogin = accounts.isEmpty(), notice = "Removed offline vault from this device.")
+                return@launch
+            }
+            _uiState.update { cur ->
+                cur.copy(
+                    trustedAccounts = accounts,
+                    trustedDevice = if (isCurrent) false else cur.trustedDevice,
+                    hasTrustedDeviceMeta = accounts.isNotEmpty(),
+                    trustedAccountEmail = accounts.firstOrNull { it.accountKey == activeAccountKey }?.accountEmail
+                        ?: accounts.firstOrNull()?.accountEmail,
+                    biometricEnrolled = if (isCurrent) false else cur.biometricEnrolled,
+                    lastSyncAt = if (isCurrent) null else cur.lastSyncAt,
+                    toastMessage = "Removed offline account from this device",
+                )
+            }
+            refreshHygieneStats()
+        }
+    }
+
+    // =========================================================================
+    // Wave 3: Offline Outbox Replay & Conflict Diff Resolver (Bonus B)
+    // =========================================================================
+
+    private data class OutboxFlushSummary(
+        val flushedCount: Int = 0,
+        val conflictCount: Int = 0,
+        val tempIdToDriveId: Map<String, String> = emptyMap(),
+    )
+
+    private suspend fun flushOfflineOutboxBeforeSync(
+        folders: VaultFolders,
+        fp: CharArray,
+    ): OutboxFlushSummary {
+        val ops = runCatching { localVault.listOfflineOutboxOps(fp, activeAccountKey) }
+            .getOrDefault(emptyList())
+            .sortedBy { it.createdAt }
+        if (ops.isEmpty()) return OutboxFlushSummary()
+
+        val remoteList = runCatching { driveApi.listChildrenForSync(folders.entries) }
+            .getOrDefault(emptyList())
+        val remoteById = remoteList.associateBy { it.id }.toMutableMap()
+        val existingManifest = runCatching { localVault.readDecryptedManifest(fp, activeAccountKey) }.getOrNull()
+        val localEntriesById = existingManifest?.entries?.associateBy { it.id }.orEmpty()
+
+        var flushed = 0
+        val conflicts = mutableListOf<OfflineConflictItem>()
+        val idRemap = mutableMapOf<String, String>()
+
+        for (op in ops) {
+            val effectiveNoteId = idRemap[op.noteId] ?: op.noteId
+            when (op.opType) {
+                OfflineOutboxOp.OP_CREATE -> {
+                    val cipher = op.cipher
+                    if (cipher.isNullOrBlank()) {
+                        localVault.deleteOfflineOutboxOp(op.opId)
+                        continue
+                    }
+                    val localEntry = localEntriesById[op.noteId]
+                    val targetName = resolveUniqueNameForFlush(
+                        desired = op.noteName.ifBlank { localEntry?.name ?: "Offline Note" },
+                        existingNames = remoteById.values.map { it.name }.toSet(),
+                    )
+                    val isSens = localEntry?.appProperties?.get("Sensitive") == "yes" ||
+                        runCatching { SensitiveNote.isSensitiveContent(crypto.decryptData(cipher, fp)) }.getOrDefault(false)
+                    val props = localEntry?.appProperties?.takeIf { it.isNotEmpty() }
+                        ?: NoteExport.newNoteMeta(sensitive = isSens)
+                    val created = driveApi.createTextFile(
+                        name = targetName,
+                        content = cipher,
+                        parentId = folders.entries,
+                        appProperties = props,
+                    )
+                    idRemap[op.noteId] = created.id
+                    remoteById[created.id] = created.copy(name = targetName, appProperties = props)
+                    runCatching { localVault.cacheDeletedNote(fp, op.noteId, activeAccountKey) }
+                    localVault.deleteOfflineOutboxOp(op.opId)
+                    flushed++
+                }
+
+                OfflineOutboxOp.OP_UPDATE -> {
+                    val cipher = op.cipher
+                    if (cipher.isNullOrBlank()) {
+                        localVault.deleteOfflineOutboxOp(op.opId)
+                        continue
+                    }
+                    val remoteEntry = remoteById[effectiveNoteId]
+                    val localEntry = localEntriesById[op.noteId]
+                    val diverged = remoteEntry != null && hasRemoteDiverged(op, remoteEntry)
+                    if (remoteEntry == null) {
+                        // Remote deleted while edited offline -> surface conflict so user never loses work!
+                        conflicts.add(
+                            buildConflictItem(
+                                op = op,
+                                remoteEntry = null,
+                                remoteCipher = null,
+                                localAppProperties = localEntry?.appProperties.orEmpty(),
+                                fp = fp,
+                            ),
+                        )
+                    } else if (diverged) {
+                        val remoteCipher = runCatching { driveApi.downloadText(remoteEntry.id) }.getOrNull()
+                        conflicts.add(
+                            buildConflictItem(
+                                op = op,
+                                remoteEntry = remoteEntry,
+                                remoteCipher = remoteCipher,
+                                localAppProperties = localEntry?.appProperties?.ifEmpty { remoteEntry.appProperties }
+                                    ?: remoteEntry.appProperties,
+                                fp = fp,
+                            ),
+                        )
+                    } else {
+                        val updatedProps = NoteExport.updateNoteMeta(
+                            localEntry?.appProperties?.ifEmpty { remoteEntry.appProperties }
+                                ?: remoteEntry.appProperties,
+                        )
+                        driveApi.updateTextFile(
+                            fileId = effectiveNoteId,
+                            content = cipher,
+                            appProperties = updatedProps,
+                        )
+                        if (op.noteName.isNotBlank() && op.noteName != remoteEntry.name) {
+                            runCatching { driveApi.renameFile(effectiveNoteId, op.noteName) }
+                        }
+                        localVault.deleteOfflineOutboxOp(op.opId)
+                        flushed++
+                    }
+                }
+
+                OfflineOutboxOp.OP_RENAME -> {
+                    val remoteEntry = remoteById[effectiveNoteId]
+                    if (remoteEntry == null) {
+                        localVault.deleteOfflineOutboxOp(op.opId)
+                    } else if (hasRemoteDiverged(op, remoteEntry)) {
+                        val remoteCipher = runCatching { driveApi.downloadText(remoteEntry.id) }.getOrNull()
+                        conflicts.add(
+                            buildConflictItem(
+                                op = op,
+                                remoteEntry = remoteEntry,
+                                remoteCipher = remoteCipher,
+                                localAppProperties = remoteEntry.appProperties,
+                                fp = fp,
+                            ),
+                        )
+                    } else {
+                        if (op.noteName.isNotBlank() && op.noteName != remoteEntry.name) {
+                            driveApi.renameFile(effectiveNoteId, op.noteName)
+                        }
+                        localVault.deleteOfflineOutboxOp(op.opId)
+                        flushed++
+                    }
+                }
+
+                OfflineOutboxOp.OP_DELETE -> {
+                    val remoteEntry = remoteById[effectiveNoteId]
+                    if (remoteEntry == null) {
+                        localVault.deleteOfflineOutboxOp(op.opId)
+                        flushed++
+                    } else if (hasRemoteDiverged(op, remoteEntry)) {
+                        val remoteCipher = runCatching { driveApi.downloadText(remoteEntry.id) }.getOrNull()
+                        conflicts.add(
+                            buildConflictItem(
+                                op = op,
+                                remoteEntry = remoteEntry,
+                                remoteCipher = remoteCipher,
+                                localAppProperties = remoteEntry.appProperties,
+                                fp = fp,
+                            ),
+                        )
+                    } else {
+                        val useTrash = _uiState.value.settings.trashDays > 0
+                        if (useTrash) {
+                            val trashFolderId = driveApi.ensureTrashFolder(folders.manager)
+                            driveApi.moveFile(
+                                fileId = effectiveNoteId,
+                                addParentId = trashFolderId,
+                                removeParentId = folders.entries,
+                            )
+                            runCatching {
+                                readMergeWriteSettingsOnDrive { remote ->
+                                    remote.copy(
+                                        trashedNotes = remote.trashedNotes + (
+                                            effectiveNoteId to TrashedNoteMeta(
+                                                name = remoteEntry.name,
+                                                deletedAt = Instant.ofEpochMilli(clock()).toString(),
+                                                sensitive = remoteEntry.appProperties["Sensitive"] == "yes",
+                                            )
+                                            ),
+                                    )
+                                }
+                            }
+                        } else {
+                            driveApi.deleteFile(effectiveNoteId)
+                        }
+                        remoteById.remove(effectiveNoteId)
+                        localVault.deleteOfflineOutboxOp(op.opId)
+                        flushed++
+                    }
+                }
+            }
+        }
+
+        if (conflicts.isNotEmpty()) {
+            _uiState.update { cur ->
+                val existingByOpId = cur.outboxConflicts.associateBy { it.opId }.toMutableMap()
+                conflicts.forEach { existingByOpId[it.opId] = it }
+                cur.copy(outboxConflicts = existingByOpId.values.toList())
+            }
+        }
+
+        return OutboxFlushSummary(
+            flushedCount = flushed,
+            conflictCount = conflicts.size,
+            tempIdToDriveId = idRemap,
+        )
+    }
+
+    private fun hasRemoteDiverged(op: OfflineOutboxOp, remote: DriveFileEntry): Boolean {
+        val baseMod = op.baseModifiedTime?.trim().orEmpty()
+        val remoteMod = remote.modifiedTime?.trim().orEmpty()
+        if (baseMod.isNotEmpty() && remoteMod.isNotEmpty() && baseMod != remoteMod) {
+            return true
+        }
+        val baseMd5 = op.baseMd5?.trim().orEmpty()
+        val remoteMd5 = remote.md5Checksum?.trim().orEmpty()
+        if (baseMd5.isNotEmpty() && remoteMd5.isNotEmpty() && !baseMd5.equals(remoteMd5, ignoreCase = true)) {
+            return true
+        }
+        return false
+    }
+
+    private suspend fun buildConflictItem(
+        op: OfflineOutboxOp,
+        remoteEntry: DriveFileEntry?,
+        remoteCipher: String?,
+        localAppProperties: Map<String, String>,
+        fp: CharArray,
+    ): OfflineConflictItem {
+        val (localSens, localHtml) = withContext(Dispatchers.Default) {
+            val cipher = op.cipher
+            if (cipher.isNullOrBlank()) {
+                false to null
+            } else {
+                val plain = runCatching { crypto.decryptData(cipher, fp) }.getOrNull()
+                if (plain == null) {
+                    false to null
+                } else if (SensitiveNote.isSensitiveContent(plain)) {
+                    true to null
+                } else {
+                    false to HtmlCodec.parseLegacyNote(plain).second
+                }
+            }
+        }
+        val (remoteSens, remoteHtml) = withContext(Dispatchers.Default) {
+            if (remoteCipher.isNullOrBlank()) {
+                false to null
+            } else {
+                val plain = runCatching { crypto.decryptData(remoteCipher, fp) }.getOrNull()
+                if (plain == null) {
+                    false to null
+                } else if (SensitiveNote.isSensitiveContent(plain)) {
+                    true to null
+                } else {
+                    false to HtmlCodec.parseLegacyNote(plain).second
+                }
+            }
+        }
+        val isSensitive = localSens || remoteSens ||
+            localAppProperties["Sensitive"] == "yes" ||
+            remoteEntry?.appProperties?.get("Sensitive") == "yes"
+        val diff = if (!isSensitive && (localHtml != null || remoteHtml != null)) {
+            LineDiff.computeHtmlDiff(
+                oldHtml = remoteHtml.orEmpty(),
+                newHtml = localHtml.orEmpty(),
+            )
+        } else {
+            null
+        }
+        return OfflineConflictItem(
+            opId = op.opId,
+            noteId = op.noteId,
+            noteName = op.noteName.ifBlank { remoteEntry?.name ?: "Untitled Note" },
+            opType = op.opType,
+            isSensitive = isSensitive,
+            localCipher = op.cipher,
+            localHtml = localHtml,
+            remoteHtml = remoteHtml,
+            remoteModifiedTime = remoteEntry?.modifiedTime,
+            localUpdatedAt = op.updatedAt,
+            diffResult = diff,
+            appProperties = localAppProperties,
+        )
+    }
+
+    fun resolveOfflineConflict(
+        opId: String,
+        choice: ConflictResolutionChoice,
+    ) {
+        onUserActivity()
+        val conflict = _uiState.value.outboxConflicts.firstOrNull { it.opId == opId } ?: return
+        val folders = vaultFolders
+        val fp = filePasswordChars
+        if (folders == null || fp == null || _uiState.value.mode == VaultMode.OFFLINE) {
+            _uiState.update { it.copy(toastMessage = "Connect online to resolve sync conflicts.") }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Resolving conflict...") }
+            try {
+                when (choice) {
+                    ConflictResolutionChoice.KEEP_LOCAL -> {
+                        when (conflict.opType) {
+                            OfflineOutboxOp.OP_DELETE -> {
+                                val useTrash = _uiState.value.settings.trashDays > 0
+                                if (useTrash) {
+                                    val trashFolderId = driveApi.ensureTrashFolder(folders.manager)
+                                    runCatching {
+                                        driveApi.moveFile(conflict.noteId, trashFolderId, folders.entries)
+                                    }
+                                } else {
+                                    runCatching { driveApi.deleteFile(conflict.noteId) }
+                                }
+                                runCatching { localVault.cacheDeletedNote(fp, conflict.noteId, activeAccountKey) }
+                            }
+                            OfflineOutboxOp.OP_RENAME -> {
+                                driveApi.renameFile(conflict.noteId, conflict.noteName)
+                                runCatching { localVault.cacheRenamedNote(fp, conflict.noteId, conflict.noteName, activeAccountKey) }
+                            }
+                            else -> {
+                                val localCipher = conflict.localCipher
+                                    ?: throw IllegalStateException("Local encrypted payload missing.")
+                                val updatedProps = NoteExport.updateNoteMeta(conflict.appProperties)
+                                val remoteExists = runCatching {
+                                    driveApi.listChildrenForSync(folders.entries).any { it.id == conflict.noteId }
+                                }.getOrDefault(false)
+                                val savedEntry = if (remoteExists) {
+                                    driveApi.updateTextFile(conflict.noteId, localCipher, updatedProps)
+                                    val base = (_uiState.value.entries.firstOrNull { it.id == conflict.noteId }
+                                        ?: DriveFileEntry(id = conflict.noteId, name = conflict.noteName)).copy(
+                                        name = conflict.noteName,
+                                        appProperties = updatedProps,
+                                        size = localCipher.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+                                        cached = true,
+                                        pendingOfflineSync = false,
+                                    )
+                                    writeThroughUpsert(base, localCipher)
+                                } else {
+                                    val created = driveApi.createTextFile(
+                                        name = conflict.noteName,
+                                        content = localCipher,
+                                        parentId = folders.entries,
+                                        appProperties = updatedProps,
+                                    )
+                                    val base = created.copy(
+                                        name = conflict.noteName,
+                                        appProperties = updatedProps,
+                                        size = localCipher.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+                                        cached = true,
+                                        pendingOfflineSync = false,
+                                    )
+                                    writeThroughUpsert(base, localCipher)
+                                }
+                                if (_uiState.value.openNote?.id == savedEntry.id) {
+                                    loadNoteInternal(savedEntry)
+                                }
+                            }
+                        }
+                    }
+
+                    ConflictResolutionChoice.KEEP_CLOUD -> {
+                        val remoteList = driveApi.listChildrenForSync(folders.entries)
+                        val remoteEntry = remoteList.firstOrNull { it.id == conflict.noteId }
+                        if (remoteEntry != null) {
+                            val remoteCipher = driveApi.downloadText(remoteEntry.id)
+                            val cached = writeThroughUpsert(
+                                remoteEntry.copy(cached = true, pendingOfflineSync = false),
+                                remoteCipher,
+                            )
+                            if (_uiState.value.openNote?.id == cached.id) {
+                                loadNoteInternal(cached)
+                            }
+                        } else {
+                            runCatching { localVault.cacheDeletedNote(fp, conflict.noteId, activeAccountKey) }
+                            if (_uiState.value.openNote?.id == conflict.noteId) {
+                                clearOpenNoteState()
+                            }
+                        }
+                    }
+
+                    ConflictResolutionChoice.SAVE_BOTH -> {
+                        val localCipher = conflict.localCipher
+                        val remoteList = driveApi.listChildrenForSync(folders.entries)
+                        val remoteEntry = remoteList.firstOrNull { it.id == conflict.noteId }
+                        if (remoteEntry != null) {
+                            val remoteCipher = driveApi.downloadText(remoteEntry.id)
+                            writeThroughUpsert(remoteEntry.copy(cached = true, pendingOfflineSync = false), remoteCipher)
+                        }
+                        if (!localCipher.isNullOrBlank()) {
+                            val copyName = resolveUniqueNameForFlush(
+                                desired = "${conflict.noteName} (Offline Copy)",
+                                existingNames = remoteList.map { it.name }.toSet(),
+                            )
+                            val copyProps = NoteExport.newNoteMeta(sensitive = conflict.isSensitive)
+                            val created = driveApi.createTextFile(
+                                name = copyName,
+                                content = localCipher,
+                                parentId = folders.entries,
+                                appProperties = copyProps,
+                            )
+                            writeThroughUpsert(
+                                created.copy(
+                                    name = copyName,
+                                    appProperties = copyProps,
+                                    size = localCipher.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+                                    cached = true,
+                                    pendingOfflineSync = false,
+                                ),
+                                localCipher,
+                            )
+                        }
+                    }
+                }
+
+                localVault.deleteOfflineOutboxOp(conflict.opId)
+                val freshEntries = runCatching { driveApi.listChildrenForSync(folders.entries) }
+                    .getOrDefault(_uiState.value.entries)
+                val remainingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
+                val label = when (choice) {
+                    ConflictResolutionChoice.KEEP_LOCAL -> "Kept local version"
+                    ConflictResolutionChoice.KEEP_CLOUD -> "Kept cloud version"
+                    ConflictResolutionChoice.SAVE_BOTH -> "Saved both versions"
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        entries = freshEntries,
+                        pendingOutboxCount = remainingOutbox,
+                        outboxConflicts = cur.outboxConflicts.filterNot { it.opId == opId },
+                        toastMessage = label,
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState(
+                            title = "Conflict resolution failed",
+                            message = "Could not apply conflict resolution right now. Please try again.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissOutboxConflicts() {
+        _uiState.update { it.copy(outboxConflicts = emptyList()) }
+    }
+
+    private fun resolveUniqueNameForFlush(desired: String, existingNames: Set<String>): String {
+        val lowerExisting = existingNames.map { it.lowercase() }.toSet()
+        if (desired.lowercase() !in lowerExisting) return desired
+        var n = 2
+        while ("$desired ($n)".lowercase() in lowerExisting) {
+            n++
+        }
+        return "$desired ($n)"
+    }
+
+    // =========================================================================
+    // Wave 3: Encrypted Vault Backup (.enotesmgr-backup.json) & CSV Importer (#6)
+    // =========================================================================
+
+    suspend fun buildEncryptedBackupExport(): Pair<String, String> {
+        val state = _uiState.value
+        val folders = vaultFolders
+        val configCipher: String
+        val settingsCipher: String?
+        val backupEntries: List<BackupEntryRecord>
+        val backupTrash: List<BackupEntryRecord>
+
+        if (state.mode == VaultMode.ONLINE && folders != null) {
+            val cf = driveApi.findChild(folders.config, CONFIG_FILE_NAME)
+                ?: throw VaultBackupException("Encrypted config.json is missing on Google Drive.")
+            configCipher = driveApi.downloadText(cf.id)
+            settingsCipher = driveApi.findChild(folders.config, SETTINGS_FILE_NAME)
+                ?.let { driveApi.downloadText(it.id) }
+            val driveEntries = driveApi.listChildrenForSync(folders.entries)
+            backupEntries = driveEntries.map { entry ->
+                val cipher = driveApi.downloadTextWithSizeHint(entry.id, entry.size)
+                BackupEntryRecord(
+                    name = entry.name,
+                    cipher = cipher,
+                    appProperties = entry.appProperties.takeIf { it.isNotEmpty() },
+                    modifiedTime = entry.modifiedTime,
+                )
+            }
+            val trashFolder = driveApi.findChild(folders.manager, TRASH_FOLDER_NAME)
+            val trashEntries = if (trashFolder != null) {
+                runCatching { driveApi.listTrash(trashFolder.id) }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            backupTrash = trashEntries.map { entry ->
+                val cipher = driveApi.downloadTextWithSizeHint(entry.id, entry.size)
+                BackupEntryRecord(
+                    name = entry.name,
+                    cipher = cipher,
+                    appProperties = entry.appProperties.takeIf { it.isNotEmpty() },
+                    modifiedTime = entry.modifiedTime,
+                )
+            }
+        } else {
+            val meta = localVault.getTrustedDeviceMeta(activeAccountKey)
+                ?: throw VaultBackupException("Offline vault is not synced on this device.")
+            configCipher = meta.configCipher
+            settingsCipher = meta.settingsCipher
+            backupEntries = state.entries.mapNotNull { entry ->
+                val localKey = entry.localKey ?: return@mapNotNull null
+                val cipher = localVault.readCachedEntryCipher(localKey, activeAccountKey) ?: return@mapNotNull null
+                BackupEntryRecord(
+                    name = entry.name,
+                    cipher = cipher,
+                    appProperties = entry.appProperties.takeIf { it.isNotEmpty() },
+                    modifiedTime = entry.modifiedTime,
+                )
+            }
+            backupTrash = emptyList()
+        }
+
+        val nowInstant = Instant.ofEpochMilli(clock())
+        val filename = VaultBackupCodec.buildBackupFilename(nowInstant)
+        val json = withContext(Dispatchers.Default) {
+            VaultBackupCodec.exportBackupJson(
+                configCipher = configCipher,
+                entries = backupEntries,
+                trash = backupTrash,
+                settingsCipher = settingsCipher,
+                accountEmailHint = state.userEmail,
+                exportedAt = nowInstant,
+            )
+        }
+        return filename to json
+    }
+
+    fun exportEncryptedVaultBackup(useShareSheet: Boolean = false) {
+        onUserActivity()
+        if (filePasswordChars == null) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Building encrypted backup...") }
+            try {
+                val (filename, json) = buildEncryptedBackupExport()
+                if (useShareSheet) {
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            pendingShareFileEvent = PendingShareFileEvent(
+                                fileName = filename,
+                                mimeType = "application/json",
+                                content = json,
+                                subject = "eNotesMgr Encrypted Backup ($filename)",
+                            ),
+                            toastMessage = "Encrypted backup ready to share",
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            exportedNoteEvent = ExportedNote(
+                                fileName = filename,
+                                mimeType = "application/json",
+                                bytes = json.toByteArray(StandardCharsets.UTF_8),
+                            ),
+                            toastMessage = "Encrypted backup ready to save",
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState(
+                            title = "Encrypted Backup Failed",
+                            message = e.message ?: "Could not build encrypted backup.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun openBackupRestoreDialog() {
+        onUserActivity()
+        wipeCharArray(pendingBackupFilePassword)
+        pendingBackupFilePassword = null
+        _uiState.update {
+            it.copy(backupRestoreState = BackupRestoreDialogState(isOpen = true))
+        }
+    }
+
+    fun closeBackupRestoreDialog() {
+        wipeCharArray(pendingBackupFilePassword)
+        pendingBackupFilePassword = null
+        _uiState.update { it.copy(backupRestoreState = BackupRestoreDialogState()) }
+    }
+
+    fun loadBackupJsonForRestore(fileName: String, rawJson: String) {
+        onUserActivity()
+        wipeCharArray(pendingBackupFilePassword)
+        pendingBackupFilePassword = null
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    backupRestoreState = BackupRestoreDialogState(
+                        isOpen = true,
+                        fileName = fileName,
+                        isWorking = true,
+                    ),
+                )
+            }
+            try {
+                val parsed = withContext(Dispatchers.Default) {
+                    VaultBackupCodec.parseAndValidateBackupJson(rawJson)
+                }
+                _uiState.update {
+                    it.copy(
+                        backupRestoreState = BackupRestoreDialogState(
+                            isOpen = true,
+                            fileName = fileName,
+                            parsedBackup = parsed,
+                            verified = false,
+                            mode = BackupRestoreMode.MERGE,
+                            plan = null,
+                            isWorking = false,
+                            error = null,
+                        ),
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        backupRestoreState = BackupRestoreDialogState(
+                            isOpen = true,
+                            fileName = fileName,
+                            isWorking = false,
+                            error = e.message ?: "Invalid backup file.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun verifyBackupPasswordAndPlan(
+        backupMasterPassword: String,
+        mode: BackupRestoreMode = _uiState.value.backupRestoreState.mode,
+    ) {
+        onUserActivity()
+        val parsed = _uiState.value.backupRestoreState.parsedBackup ?: return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(backupRestoreState = it.backupRestoreState.copy(isWorking = true, error = null))
+            }
+            try {
+                val verified = withContext(Dispatchers.Default) {
+                    VaultBackupCodec.verifyBackupMasterPassword(parsed, backupMasterPassword, crypto)
+                }
+                wipeCharArray(pendingBackupFilePassword)
+                pendingBackupFilePassword = verified.filePassword.toCharArray()
+                val plan = VaultBackupCodec.planRestore(
+                    parsedBackup = parsed,
+                    existingEntryNames = _uiState.value.entries.map { it.name },
+                    mode = mode,
+                )
+                _uiState.update {
+                    it.copy(
+                        backupRestoreState = it.backupRestoreState.copy(
+                            verified = true,
+                            mode = mode,
+                            plan = plan,
+                            isWorking = false,
+                            error = null,
+                        ),
+                    )
+                }
+            } catch (e: Exception) {
+                wipeCharArray(pendingBackupFilePassword)
+                pendingBackupFilePassword = null
+                _uiState.update {
+                    it.copy(
+                        backupRestoreState = it.backupRestoreState.copy(
+                            verified = false,
+                            plan = null,
+                            isWorking = false,
+                            error = e.message ?: "Incorrect master password for this backup file",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun setBackupRestoreMode(mode: BackupRestoreMode) {
+        val state = _uiState.value.backupRestoreState
+        val parsed = state.parsedBackup ?: return
+        val plan = if (state.verified) {
+            VaultBackupCodec.planRestore(
+                parsedBackup = parsed,
+                existingEntryNames = _uiState.value.entries.map { it.name },
+                mode = mode,
+            )
+        } else {
+            null
+        }
+        _uiState.update {
+            it.copy(backupRestoreState = state.copy(mode = mode, plan = plan))
+        }
+    }
+
+    fun executeBackupRestore() {
+        onUserActivity()
+        val state = _uiState.value
+        val dialog = state.backupRestoreState
+        val plan = dialog.plan ?: return
+        val backupFp = pendingBackupFilePassword ?: return
+        val currentFp = filePasswordChars ?: return
+        val folders = vaultFolders
+        if (state.mode == VaultMode.OFFLINE || folders == null) {
+            _uiState.update {
+                it.copy(
+                    backupRestoreState = dialog.copy(
+                        error = "Connect online to Google Drive before restoring a backup.",
+                    ),
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    busyMessage = "Restoring encrypted backup...",
+                    backupRestoreState = dialog.copy(isWorking = true, error = null),
+                )
+            }
+            try {
+                val sameVaultKey = backupFp.contentEquals(currentFp)
+                val existingByName = state.entries.associateBy { it.name }.toMutableMap()
+                val updatedEntries = state.entries.toMutableList()
+                var restoredCount = 0
+
+                suspend fun prepareCipherForTargetVault(record: BackupEntryRecord): String {
+                    if (sameVaultKey) return record.cipher
+                    // Cross-vault restore: decrypt outer layer with backup file_password and re-encrypt
+                    // with current vault's file_password (preserving inner Sensitive Note envelopes intact!).
+                    return withContext(Dispatchers.Default) {
+                        val innerPayload = crypto.decryptData(record.cipher, backupFp)
+                        crypto.encryptData(innerPayload, currentFp)
+                    }
+                }
+
+                for (rec in plan.toCreate) {
+                    val targetCipher = prepareCipherForTargetVault(rec)
+                    val props = rec.appProperties?.takeIf { it.isNotEmpty() }
+                        ?: NoteExport.newNoteMeta(sensitive = false)
+                    val created = driveApi.createTextFile(
+                        name = rec.name,
+                        content = targetCipher,
+                        parentId = folders.entries,
+                        appProperties = props,
+                    )
+                    val entry = writeThroughUpsert(
+                        created.copy(
+                            name = rec.name,
+                            appProperties = props,
+                            size = targetCipher.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+                            cached = true,
+                        ),
+                        targetCipher,
+                    )
+                    existingByName[entry.name] = entry
+                    updatedEntries.add(entry)
+                    restoredCount++
+                }
+
+                for (rec in plan.toOverwrite) {
+                    val existing = existingByName[rec.name] ?: continue
+                    val targetCipher = prepareCipherForTargetVault(rec)
+                    val props = rec.appProperties?.takeIf { it.isNotEmpty() } ?: existing.appProperties
+                    driveApi.updateTextFile(
+                        fileId = existing.id,
+                        content = targetCipher,
+                        appProperties = props,
+                    )
+                    val entry = writeThroughUpsert(
+                        existing.copy(
+                            appProperties = props,
+                            size = targetCipher.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+                            cached = true,
+                        ),
+                        targetCipher,
+                    )
+                    val idx = updatedEntries.indexOfFirst { it.id == existing.id }
+                    if (idx >= 0) updatedEntries[idx] = entry
+                    restoredCount++
+                }
+
+                wipeCharArray(pendingBackupFilePassword)
+                pendingBackupFilePassword = null
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        entries = updatedEntries,
+                        backupRestoreState = BackupRestoreDialogState(),
+                        toastMessage = "Restored $restoredCount note(s) (${plan.skipped.size} skipped)",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        backupRestoreState = it.backupRestoreState.copy(
+                            isWorking = false,
+                            error = e.message ?: "Could not restore backup.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun openCsvImportDialog() {
+        onUserActivity()
+        _uiState.update { it.copy(csvImportState = CsvImportDialogState(isOpen = true)) }
+    }
+
+    fun closeCsvImportDialog() {
+        _uiState.update { it.copy(csvImportState = CsvImportDialogState()) }
+    }
+
+    fun loadCsvForImport(fileName: String, csvText: String) {
+        onUserActivity()
+        viewModelScope.launch {
+            try {
+                val preview = withContext(Dispatchers.Default) {
+                    CsvImporter.parsePasswordManagerCsv(csvText)
+                }
+                _uiState.update {
+                    it.copy(
+                        csvImportState = CsvImportDialogState(
+                            isOpen = true,
+                            fileName = fileName,
+                            preview = preview,
+                            selectedRecordIds = preview.records.map { r -> r.id }.toSet(),
+                            isImporting = false,
+                            error = null,
+                        ),
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        csvImportState = CsvImportDialogState(
+                            isOpen = true,
+                            fileName = fileName,
+                            preview = null,
+                            selectedRecordIds = emptySet(),
+                            isImporting = false,
+                            error = e.message ?: "Could not parse CSV file.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleCsvRecordSelection(recordId: String) {
+        _uiState.update { cur ->
+            val selected = cur.csvImportState.selectedRecordIds
+            val next = if (recordId in selected) selected - recordId else selected + recordId
+            cur.copy(csvImportState = cur.csvImportState.copy(selectedRecordIds = next))
+        }
+    }
+
+    fun selectAllCsvRecords(selectAll: Boolean) {
+        _uiState.update { cur ->
+            val allIds = if (selectAll) {
+                cur.csvImportState.preview?.records?.map { it.id }?.toSet().orEmpty()
+            } else {
+                emptySet()
+            }
+            cur.copy(csvImportState = cur.csvImportState.copy(selectedRecordIds = allIds))
+        }
+    }
+
+    fun executeCsvImport() {
+        onUserActivity()
+        val state = _uiState.value
+        val dialog = state.csvImportState
+        val preview = dialog.preview ?: return
+        val selectedRecords = preview.records.filter { it.id in dialog.selectedRecordIds }
+        if (selectedRecords.isEmpty()) return
+        val fp = filePasswordChars ?: return
+        val isOfflineImport = state.mode == VaultMode.OFFLINE
+        val folders = vaultFolders
+        if (isOfflineImport && !state.canEditOffline) return
+        if (!isOfflineImport && folders == null) return
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    busyMessage = "Importing ${selectedRecords.size} login(s)...",
+                    csvImportState = dialog.copy(isImporting = true, error = null),
+                )
+            }
+            try {
+                val existingNames = state.entries.map { it.name }.toMutableSet()
+                val createdEntries = mutableListOf<DriveFileEntry>()
+                for (rec in selectedRecords) {
+                    val safeName = resolveUniqueNameForFlush(
+                        desired = stripExtension(rec.title).ifBlank { "Imported Login" },
+                        existingNames = existingNames,
+                    )
+                    existingNames.add(safeName)
+                    val html = CsvImporter.formatRecordAsHtml(rec)
+                    val cipher = withContext(Dispatchers.Default) {
+                        crypto.encryptData(html, fp)
+                    }
+                    val cipherBytes = cipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                    val props = NoteExport.newNoteMeta(sensitive = false)
+                    val entry = if (isOfflineImport) {
+                        val tempId = "offline-${UUID.randomUUID()}"
+                        val now = clock()
+                        val baseCsvEntry = DriveFileEntry(
+                            id = tempId,
+                            name = safeName,
+                            appProperties = props,
+                            modifiedTime = Instant.ofEpochMilli(now).toString(),
+                            size = cipherBytes,
+                            cached = true,
+                            pendingOfflineSync = true,
+                        )
+                        val cached = localVault.cacheUpsertedNote(
+                            filePassword = fp,
+                            entry = baseCsvEntry,
+                            cipher = cipher,
+                            settingsJson = state.settings,
+                            accountKey = activeAccountKey,
+                        )
+                        localVault.enqueueOfflineOutboxOp(
+                            op = OfflineOutboxOp(
+                                opId = UUID.randomUUID().toString(),
+                                accountKey = activeAccountKey,
+                                opType = OfflineOutboxOp.OP_CREATE,
+                                noteId = tempId,
+                                noteName = safeName,
+                                cipher = cipher,
+                                createdAt = now,
+                                updatedAt = now,
+                            ),
+                            filePassword = fp,
+                            accountKey = activeAccountKey,
+                        )
+                        cached ?: baseCsvEntry
+                    } else {
+                        val created = driveApi.createTextFile(
+                            name = safeName,
+                            content = cipher,
+                            parentId = folders!!.entries,
+                            appProperties = props,
+                        )
+                        writeThroughUpsert(
+                            created.copy(
+                                name = safeName,
+                                appProperties = props,
+                                size = cipherBytes,
+                                cached = true,
+                            ),
+                            cipher,
+                        )
+                    }
+                    createdEntries.add(entry)
+                }
+
+                val pendingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        entries = cur.entries + createdEntries,
+                        pendingOutboxCount = pendingOutbox,
+                        csvImportState = CsvImportDialogState(),
+                        toastMessage = "Imported ${createdEntries.size} login note(s) from ${preview.dialect.displayName}",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        csvImportState = it.csvImportState.copy(
+                            isImporting = false,
+                            error = e.message ?: "Could not import CSV entries.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Wave 3: Brute-Force Lockout, Override .key, Intrusion Alert & Panic Duress
+    // =========================================================================
+
+    private suspend fun loadLocalLockoutRecord(accountKey: String): LockoutRecord {
+        val rawJson = runCatching { localVault.getLockoutRecordJson(accountKey) }.getOrNull()
+        val parsed = LockoutManager.parseDriveLockout(rawJson)
+        if (parsed != null) return parsed
+        val localState = runCatching { localVault.getLockoutState(accountKey) }.getOrNull()
+        return if (localState != null) {
+            LockoutManager.fromLocalStateRecord(
+                local = localState,
+                defaultSource = "android",
+                deviceHint = currentAndroidDeviceDescriptor().label,
+            )
+        } else {
+            LockoutManager.createEmptyLockoutRecord()
+        }
+    }
+
+    private suspend fun persistLocalLockoutRecord(record: LockoutRecord, accountKey: String) {
+        val norm = LockoutManager.normalizeLockoutRecord(record)
+        val localState = LockoutManager.toLocalStateRecord(norm, accountKey)
+        val json = LockoutManager.serializeDriveLockout(norm)
+        runCatching { localVault.saveLockoutState(localState) }
+        runCatching { localVault.saveLockoutRecordJson(json, accountKey) }
+    }
+
+    private fun buildLockoutUiState(
+        record: LockoutRecord,
+        isOnline: Boolean,
+        hasOverride: Boolean = cachedOverrideVerifier != null,
+        hasDuress: Boolean = false,
+        requireOverrideOnNewDevice: Boolean = _uiState.value.settings.requireOverrideOnNewDevice,
+        generatedOverrideKey: String? = null,
+    ): LockoutUiState {
+        val nowMs = clock()
+        val remainingMs = LockoutManager.getRemainingCooldownMs(record, nowMs)
+        val copy = LockoutManager.buildPrivacySafeMessage(record, isOnline = isOnline, nowMs = nowMs)
+        return LockoutUiState(
+            failedAttempts = record.failedAttempts,
+            locked = record.locked,
+            lockedAt = record.lockedAt,
+            cooldownUntilMs = record.cooldownUntil,
+            cooldownRemainingMs = remainingMs,
+            displayCopy = copy,
+            hasOverrideKeyConfigured = hasOverride,
+            requireOverrideOnNewDevice = requireOverrideOnNewDevice,
+            hasDuressPasswordConfigured = hasDuress,
+            intrusionEvents = record.failedEvents,
+            generatedOverrideKey = generatedOverrideKey,
+        )
+    }
+
+    private fun startLockoutCooldownTicker(record: LockoutRecord, isOnline: Boolean) {
+        lockoutCooldownJob?.cancel()
+        val remaining = LockoutManager.getRemainingCooldownMs(record, clock())
+        if (remaining <= 0L) return
+        lockoutCooldownJob = viewModelScope.launch {
+            while (true) {
+                val left = LockoutManager.getRemainingCooldownMs(cachedLockoutRecord, clock())
+                val copy = LockoutManager.buildPrivacySafeMessage(cachedLockoutRecord, isOnline = isOnline, nowMs = clock())
+                _uiState.update { cur ->
+                    cur.copy(
+                        lockout = cur.lockout.copy(
+                            cooldownRemainingMs = left,
+                            displayCopy = copy,
+                        ),
+                    )
+                }
+                if (left <= 0L) break
+                delay(cooldownTickMs.coerceAtLeast(10L))
+            }
+        }
+    }
+
+    private suspend fun checkAndExecuteDuressIfMatched(candidate: String): Boolean {
+        if (candidate.isEmpty()) return false
+        val duressCipher = runCatching { localVault.getDuressCipher(activeAccountKey) }.getOrNull()
+        if (duressCipher.isNullOrBlank()) return false
+        val matched = withContext(Dispatchers.Default) {
+            LockoutManager.verifyDuressPassword(duressCipher, candidate, crypto)
+        }
+        if (!matched) return false
+
+        // Panic / Duress matched: silently shred ALL local device state while leaving Google Drive untouched!
+        val result = LockoutManager.executeDuressSilentWipe(
+            wipeLocalVault = {
+                localVault.forgetAllDevices(clearLockout = true)
+                runCatching { keystore.deleteBiometricKey() }
+            },
+            clearLockoutStates = {
+                cachedLockoutRecord = LockoutManager.createEmptyLockoutRecord()
+                cachedOverrideVerifier = null
+            },
+            clearOverrideAuth = {
+                cachedBiometricIvB64 = null
+                escapeHatchSession.invalidate()
+            },
+            clearClipboard = { clipboard.clearOnLock() },
+            wipeEphemeralFiles = { withContext(Dispatchers.IO) { sweepEphemeralFiles() } },
+        )
+        logout(forceLogin = true, notice = result.neutralMessage)
+        return true
+    }
+
+    private suspend fun handleMasterPasswordFailure(
+        isOffline: Boolean,
+        threshold: Int,
+        folders: VaultFolders?,
+        source: String,
+    ) {
+        val nowMs = clock()
+        val localBefore = loadLocalLockoutRecord(activeAccountKey)
+        var base = LockoutManager.mergeLockoutRecords(cachedLockoutRecord, localBefore)
+        if (!isOffline && folders != null) {
+            val remoteFile = runCatching { driveApi.readLockoutFile(folders.config) }.getOrNull()
+            if (remoteFile != null) {
+                lockoutFileExistedOnDrive = true
+                base = LockoutManager.mergeLockoutRecords(base, LockoutManager.fromDriveLockoutFile(remoteFile))
+            }
+        }
+
+        val outcome = LockoutManager.applyFailedAttempt(
+            record = base,
+            source = source,
+            threshold = threshold,
+            nowMs = nowMs,
+            deviceHint = currentAndroidDeviceDescriptor().label,
+        )
+        cachedLockoutRecord = outcome.record
+        persistLocalLockoutRecord(outcome.record, activeAccountKey)
+
+        if (!isOffline && folders != null) {
+            runCatching {
+                driveApi.upsertLockoutFile(
+                    configFolderId = folders.config,
+                    json = LockoutManager.toDriveLockoutFile(
+                        record = outcome.record,
+                        maxAttempts = threshold,
+                        deviceLabel = currentAndroidDeviceDescriptor().label,
+                    ),
+                )
+                lockoutFileExistedOnDrive = true
+            }
+        }
+
+        var localVaultWiped = false
+        if (outcome.shouldWipeLocalVault) {
+            runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
+            cachedBiometricIvB64 = null
+            localVaultWiped = true
+        }
+
+        val copy = LockoutManager.buildPrivacySafeMessage(
+            record = outcome.record,
+            isOnline = !isOffline,
+            nowMs = nowMs,
+        )
+        if (outcome.cooldownMs > 0L && !outcome.record.locked) {
+            startLockoutCooldownTicker(outcome.record, isOnline = !isOffline)
+        }
+        val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+        val hasDuress = !runCatching { localVault.getDuressCipher(activeAccountKey) }.getOrNull().isNullOrBlank()
+        val lockoutUi = buildLockoutUiState(
+            record = outcome.record,
+            isOnline = !isOffline,
+            hasOverride = cachedOverrideVerifier != null,
+            hasDuress = hasDuress,
+            requireOverrideOnNewDevice = _uiState.value.settings.requireOverrideOnNewDevice,
+        )
+
+        val displayErr = when {
+            outcome.record.locked -> copy.body
+            copy.cooldownBanner != null -> "${copy.body} ${copy.cooldownBanner}"
+            else -> copy.body
+        }
+
+        _uiState.update { cur ->
+            cur.copy(
+                busyMessage = null,
+                trustedAccounts = accounts,
+                trustedDevice = if (localVaultWiped) false else cur.trustedDevice,
+                hasTrustedDeviceMeta = accounts.isNotEmpty(),
+                biometricEnrolled = if (localVaultWiped) false else cur.biometricEnrolled,
+                lockout = lockoutUi,
+                inlineError = displayErr,
+            )
+        }
+    }
+
+    private suspend fun clearActiveLockoutPreservingEvents(
+        isOnline: Boolean,
+        folders: VaultFolders?,
+    ): LockoutRecord {
+        lockoutCooldownJob?.cancel()
+        lockoutCooldownJob = null
+        val cleared = LockoutManager.clearLockoutPreservingEvents(cachedLockoutRecord, nowMs = clock())
+        cachedLockoutRecord = cleared
+        persistLocalLockoutRecord(cleared, activeAccountKey)
+        if (isOnline && folders != null) {
+            if (cleared.failedEvents.isNotEmpty()) {
+                runCatching {
+                    driveApi.upsertLockoutFile(
+                        configFolderId = folders.config,
+                        json = LockoutManager.toDriveLockoutFile(
+                            record = cleared,
+                            maxAttempts = LockoutManager.resolveMaxFailedAttempts(_uiState.value.settings),
+                            deviceLabel = currentAndroidDeviceDescriptor().label,
+                        ),
+                    )
+                    lockoutFileExistedOnDrive = true
+                }
+            } else if (lockoutFileExistedOnDrive) {
+                runCatching { driveApi.deleteLockoutFile(folders.config) }
+                lockoutFileExistedOnDrive = false
+            }
+        }
+        return cleared
+    }
+
+    fun dismissIntrusionAlert() {
+        onUserActivity()
+        viewModelScope.launch {
+            val dismissed = LockoutManager.dismissIntrusionEvents(cachedLockoutRecord, nowMs = clock())
+            cachedLockoutRecord = dismissed
+            persistLocalLockoutRecord(dismissed, activeAccountKey)
+            val folders = vaultFolders
+            if (_uiState.value.mode == VaultMode.ONLINE && folders != null && !dismissed.locked) {
+                runCatching { driveApi.deleteLockoutFile(folders.config) }
+                lockoutFileExistedOnDrive = false
+            }
+            _uiState.update { cur ->
+                cur.copy(
+                    lockout = cur.lockout.copy(intrusionEvents = emptyList()),
+                    toastMessage = "Intrusion alert dismissed",
+                )
+            }
+        }
+    }
+
+    fun generateAndSaveOverrideKey() {
+        onUserActivity()
+        val folders = vaultFolders
+        if (_uiState.value.mode == VaultMode.OFFLINE || folders == null) {
+            _uiState.update { it.copy(toastMessage = "Connect online to generate a Local Override .key.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Generating 160-bit Override Key...") }
+            try {
+                val nowMs = clock()
+                val (overrideKey, verifier) = withContext(Dispatchers.Default) {
+                    val key = LockoutManager.generateOverrideKey()
+                    val v = LockoutManager.createOverrideVerifier(key, crypto, nowMs = nowMs)
+                    key to v
+                }
+                val fileObj = OverrideFileJson(
+                    schema = OVERRIDE_SCHEMA_V1,
+                    salt = "",
+                    verifier = verifier,
+                    createdAt = nowMs,
+                    updatedAt = nowMs,
+                )
+                driveApi.upsertOverrideFile(folders.config, fileObj)
+                cachedOverrideVerifier = verifier
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        lockout = cur.lockout.copy(
+                            hasOverrideKeyConfigured = true,
+                            generatedOverrideKey = overrideKey,
+                        ),
+                        toastMessage = "160-bit Local Override Key generated — save your .key file offline",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState(
+                            title = "Override Key Error",
+                            message = "Could not generate and save Local Override Key right now.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearGeneratedOverrideKeyDisplay() {
+        _uiState.update { cur ->
+            cur.copy(lockout = cur.lockout.copy(generatedOverrideKey = null))
+        }
+    }
+
+    fun exportOverrideKeyFile(overrideKey: String) {
+        onUserActivity()
+        val content = runCatching { LockoutManager.buildOverrideKeyFileContent(overrideKey) }.getOrNull() ?: return
+        _uiState.update {
+            it.copy(
+                pendingShareFileEvent = PendingShareFileEvent(
+                    fileName = "enotesmgr-override.key",
+                    mimeType = "text/plain",
+                    content = content,
+                    subject = "eNotesMgr Lockout Override Key",
+                ),
+            )
+        }
+    }
+
+    fun revokeOverrideKey() {
+        onUserActivity()
+        val folders = vaultFolders
+        if (_uiState.value.mode == VaultMode.OFFLINE || folders == null) {
+            _uiState.update { it.copy(toastMessage = "Connect online to revoke your Override Key.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Revoking Override Key...") }
+            try {
+                driveApi.deleteOverrideFile(folders.config)
+                cachedOverrideVerifier = null
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        lockout = cur.lockout.copy(
+                            hasOverrideKeyConfigured = false,
+                            generatedOverrideKey = null,
+                        ),
+                        toastMessage = "Local Override Key revoked",
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Override Key Error", "Could not revoke Override Key."),
+                    )
+                }
+            }
+        }
+    }
+
+    fun unlockLockoutWithOverrideKey(candidateRaw: String) {
+        if (candidateRaw.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Verifying Override Key...", inlineError = null) }
+            val folders = vaultFolders
+            val verifier = if (folders != null) {
+                runCatching { driveApi.readOverrideFile(folders.config)?.verifier }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: cachedOverrideVerifier
+            } else {
+                cachedOverrideVerifier
+            }
+            if (verifier.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = "No Local Override Key is configured for this vault. Sign in with Google and use a Recovery Code.",
+                    )
+                }
+                return@launch
+            }
+            val valid = withContext(Dispatchers.Default) {
+                LockoutManager.verifyOverrideKey(verifier, candidateRaw, crypto)
+            }
+            if (!valid) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = "Invalid Local Override Key.",
+                    )
+                }
+                return@launch
+            }
+
+            cachedOverrideVerifier = verifier
+            val cleared = clearActiveLockoutPreservingEvents(isOnline = folders != null, folders = folders)
+            val acctEmail = _uiState.value.userEmail.ifBlank { _uiState.value.trustedAccountEmail.orEmpty() }
+            if (acctEmail.isNotBlank()) {
+                runCatching {
+                    localVault.setOverrideAuthorized(
+                        authorized = true,
+                        accountKey = activeAccountKey,
+                        email = acctEmail,
+                    )
+                }
+            }
+            val hasDuress = !runCatching { localVault.getDuressCipher(activeAccountKey) }.getOrNull().isNullOrBlank()
+            val lockoutUi = buildLockoutUiState(
+                record = cleared,
+                isOnline = _uiState.value.mode == VaultMode.ONLINE,
+                hasOverride = true,
+                hasDuress = hasDuress,
+                requireOverrideOnNewDevice = _uiState.value.settings.requireOverrideOnNewDevice,
+            )
+            _uiState.update { cur ->
+                cur.copy(
+                    busyMessage = null,
+                    inlineError = null,
+                    lockout = lockoutUi,
+                    toastMessage = "Lockout cleared with Local Override Key — enter your Master Password",
+                )
+            }
+        }
+    }
+
+    fun setDuressPassword(
+        duressPassword: String,
+        currentMasterPassword: String,
+    ) {
+        onUserActivity()
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Verifying Master Password...", inlineError = null) }
+            val masterOk = if (_uiState.value.mode == VaultMode.ONLINE && vaultFolders != null) {
+                verifyMasterPasswordAgainstDrive(currentMasterPassword)
+            } else {
+                val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+                val chars = currentMasterPassword.toCharArray()
+                try {
+                    meta != null && withContext(Dispatchers.Default) {
+                        runCatching { crypto.decryptData(meta.configCipher, chars).isNotBlank() }.getOrDefault(false)
+                    }
+                } finally {
+                    Arrays.fill(chars, '\u0000')
+                }
+            }
+            if (!masterOk) {
+                _uiState.update {
+                    it.copy(busyMessage = null, inlineError = "Incorrect current Master Password.")
+                }
+                return@launch
+            }
+
+            val validationError = LockoutManager.validateDuressPassword(duressPassword, currentMasterPassword)
+            if (validationError != null) {
+                _uiState.update { it.copy(busyMessage = null, inlineError = validationError) }
+                return@launch
+            }
+
+            try {
+                val verifier = withContext(Dispatchers.Default) {
+                    LockoutManager.createDuressVerifier(
+                        duressPassword = duressPassword,
+                        crypto = crypto,
+                        masterPassword = currentMasterPassword,
+                        nowMs = clock(),
+                    )
+                }
+                // Stored STRICTLY locally — NEVER synced to Google Drive!
+                localVault.saveDuressCipher(verifier, activeAccountKey)
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        inlineError = null,
+                        lockout = cur.lockout.copy(hasDuressPasswordConfigured = true),
+                        toastMessage = "Local Panic / Duress password saved on this device",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = e.message ?: "Could not configure Panic / Duress password.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearDuressPassword() {
+        onUserActivity()
+        viewModelScope.launch {
+            runCatching { localVault.saveDuressCipher(null, activeAccountKey) }
+            _uiState.update { cur ->
+                cur.copy(
+                    lockout = cur.lockout.copy(hasDuressPasswordConfigured = false),
+                    toastMessage = "Local Panic / Duress password removed",
+                )
+            }
+        }
+    }
+
+    // =========================================================================
+    // Wave 3: Interactive Login Mapper & Batch Login Converter (#35 / v17)
+    // =========================================================================
+
+    fun openInteractiveLoginConverterForCurrentNote() {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return
+        if (open.viewMode != NoteViewMode.RICH_TEXT) {
+            _uiState.update { it.copy(toastMessage = "Only rich-text notes can be converted to Login Template.") }
+            return
+        }
+        val currentHtml = HtmlCodec.serializeBlocksToHtml(open.blocks)
+        openInteractiveLoginConverterForEntry(
+            entryId = open.id,
+            entryName = open.name,
+            sourceHtml = currentHtml,
+        )
+    }
+
+    fun openInteractiveLoginConverterForEntry(
+        entryId: String,
+        entryName: String,
+        sourceHtml: String,
+    ) {
+        onUserActivity()
+        val mapper = InteractiveLoginMapper(sourceHtml = sourceHtml, noteTitle = entryName)
+        activeLoginMapper = mapper
+        val snap = mapper.getState()
+        val preview = mapper.buildConvertedHtml(preserveVerbatimBlock = true)
+        _uiState.update { cur ->
+            cur.copy(
+                loginConverterState = InteractiveLoginConverterState(
+                    isOpen = true,
+                    noteId = entryId,
+                    noteName = entryName,
+                    mapperState = snap,
+                    previewHtml = preview,
+                    preserveVerbatimOriginal = true,
+                    error = null,
+                ),
+            )
+        }
+    }
+
+    fun closeInteractiveLoginConverter() {
+        activeLoginMapper = null
+        _uiState.update { it.copy(loginConverterState = InteractiveLoginConverterState()) }
+    }
+
+    private fun emitLoginMapperSnapshot(error: String? = null) {
+        val mapper = activeLoginMapper ?: return
+        val preserve = _uiState.value.loginConverterState.preserveVerbatimOriginal
+        val snap = mapper.getState()
+        val preview = mapper.buildConvertedHtml(preserveVerbatimBlock = preserve)
+        _uiState.update { cur ->
+            cur.copy(
+                loginConverterState = cur.loginConverterState.copy(
+                    mapperState = snap,
+                    previewHtml = preview,
+                    error = error,
+                ),
+            )
+        }
+    }
+
+    fun setLoginMapperActiveEntry(index: Int) {
+        val mapper = activeLoginMapper ?: return
+        mapper.setActiveEntry(index)
+        emitLoginMapperSnapshot()
+    }
+
+    fun addLoginMapperEntry() {
+        val mapper = activeLoginMapper ?: return
+        mapper.addEntry()
+        emitLoginMapperSnapshot()
+    }
+
+    fun removeLoginMapperEntry(index: Int) {
+        val mapper = activeLoginMapper ?: return
+        mapper.removeEntry(index)
+        emitLoginMapperSnapshot()
+    }
+
+    fun updateLoginMapperField(entryIndex: Int, field: LoginFieldSlot, value: String) {
+        val mapper = activeLoginMapper ?: return
+        mapper.updateFieldManually(entryIndex, field, value)
+        emitLoginMapperSnapshot()
+    }
+
+    fun assignLoginMapperBlock(blockIndex: Int, field: LoginFieldSlot, entryIndex: Int? = null) {
+        val mapper = activeLoginMapper ?: return
+        val targetEntry = entryIndex ?: mapper.activeEntryIndex
+        val result = mapper.assignWholeBlock(blockIndex = blockIndex, entryIndex = targetEntry, field = field)
+        emitLoginMapperSnapshot(error = if (result.ok) null else "Could not assign selected line.")
+    }
+
+    fun assignLoginMapperSelection(
+        selectedText: String,
+        field: LoginFieldSlot,
+        sourceLineIndex: Int? = null,
+        entryIndex: Int? = null,
+    ) {
+        val mapper = activeLoginMapper ?: return
+        val targetEntry = entryIndex ?: mapper.activeEntryIndex
+        val result = mapper.assignSelectionToField(
+            loginIndex = targetEntry,
+            field = field,
+            selectedText = selectedText,
+            sourceLineIndex = sourceLineIndex,
+        )
+        emitLoginMapperSnapshot(error = if (result.ok) null else "Select non-empty text to assign.")
+    }
+
+    fun returnLoginMapperBlockToNotes(blockIndex: Int) {
+        val mapper = activeLoginMapper ?: return
+        mapper.returnBlockToNotes(blockIndex)
+        emitLoginMapperSnapshot()
+    }
+
+    fun undoLoginMapper() {
+        val mapper = activeLoginMapper ?: return
+        if (mapper.undo()) {
+            emitLoginMapperSnapshot()
+        }
+    }
+
+    fun resetLoginMapperToAutoDetected() {
+        val mapper = activeLoginMapper ?: return
+        mapper.resetToAutoDetected()
+        emitLoginMapperSnapshot()
+    }
+
+    fun setLoginMapperPreserveOriginal(preserve: Boolean) {
+        val mapper = activeLoginMapper ?: return
+        val preview = mapper.buildConvertedHtml(preserveVerbatimBlock = preserve)
+        _uiState.update { cur ->
+            cur.copy(
+                loginConverterState = cur.loginConverterState.copy(
+                    preserveVerbatimOriginal = preserve,
+                    previewHtml = preview,
+                ),
+            )
+        }
+    }
+
+    fun applyInteractiveLoginConversion() {
+        onUserActivity()
+        val mapper = activeLoginMapper ?: return
+        val convState = _uiState.value.loginConverterState
+        val state = _uiState.value
+        val fp = filePasswordChars ?: return
+        if (!state.canEditInCurrentMode) {
+            _uiState.update {
+                it.copy(loginConverterState = convState.copy(error = "Connect online or trust this device to save."))
+            }
+            return
+        }
+
+        val convertedHtml = mapper.buildConvertedHtml(preserveVerbatimBlock = convState.preserveVerbatimOriginal)
+        if (convertedHtml.isBlank()) {
+            _uiState.update {
+                it.copy(loginConverterState = convState.copy(error = "Nothing to convert — assign at least one field."))
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Converting note to Login Template...") }
+            try {
+                val targetId = convState.noteId
+                val targetEntry = state.entries.firstOrNull { it.id == targetId }
+                val isCurrentlyOpen = state.openNote?.id == targetId
+                val isSensitiveTarget = if (isCurrentlyOpen) {
+                    state.openNote?.isSensitive == true
+                } else {
+                    targetEntry?.appProperties?.get("Sensitive") == "yes"
+                }
+
+                val savedEntry = persistConvertedNoteHtml(
+                    noteId = targetId,
+                    noteName = convState.noteName,
+                    convertedHtml = convertedHtml,
+                    existingEntry = targetEntry,
+                    existingMeta = if (isCurrentlyOpen) state.openNote?.meta.orEmpty() else targetEntry?.appProperties.orEmpty(),
+                    isSensitive = isSensitiveTarget,
+                    fp = fp,
+                )
+
+                activeLoginMapper = null
+                val convertedBlocks = HtmlCodec.parseHtmlToBlocks(convertedHtml)
+                val canonicalHtml = HtmlCodec.serializeBlocksToHtml(convertedBlocks)
+                val canonicalHash = crypto.sha256Hex(canonicalHtml)
+                val smart = buildRichTextSmartSnapshot(convertedBlocks, canonicalHtml)
+                val pendingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
+
+                if (isCurrentlyOpen) {
+                    savedContentHtml = canonicalHtml
+                    savedContentHash = canonicalHash
+                    clearEditorHistory()
+                    runCatching { localVault.deleteEditDraft(targetId, activeAccountKey) }
+                }
+
+                _uiState.update { cur ->
+                    val nextEntries = cur.entries.map { if (it.id == targetId) savedEntry else it }
+                    val nextBatchReport = cur.batchLoginState.report?.let { rep ->
+                        rep.copy(candidates = rep.candidates.filterNot { c -> c.entryId == targetId })
+                    }
+                    cur.copy(
+                        busyMessage = null,
+                        entries = nextEntries,
+                        pendingOutboxCount = pendingOutbox,
+                        loginConverterState = InteractiveLoginConverterState(),
+                        batchLoginState = cur.batchLoginState.copy(
+                            report = nextBatchReport,
+                            selectedEntryIds = cur.batchLoginState.selectedEntryIds - targetId,
+                        ),
+                        openNote = if (cur.openNote?.id == targetId) {
+                            cur.openNote.copy(
+                                meta = savedEntry.appProperties,
+                                cached = savedEntry.cached,
+                                localKey = savedEntry.localKey,
+                                approxBytes = savedEntry.size,
+                                blocks = convertedBlocks,
+                                isDirty = false,
+                                canUndo = false,
+                                canRedo = false,
+                                quickCopyLines = smart.quickCopyLines,
+                                quickCopyFields = smart.quickCopyFields,
+                                loginCombo = smart.loginCombo,
+                                loginRelay = smart.loginRelay,
+                                activeRelayStepIndex = 0,
+                                inlineTags = smart.inlineTags,
+                                wikiLinks = smart.wikiLinks,
+                                headings = smart.headings,
+                                wifiBlock = smart.wifiBlock,
+                                invalidLuhnCards = smart.invalidLuhnCards,
+                                embeddedPdfs = smart.embeddedPdfs,
+                                pairedIdImages = smart.pairedIdImages,
+                                rotatablePasswords = smart.rotatablePasswords,
+                                recoverableDraft = null,
+                            )
+                        } else {
+                            cur.openNote
+                        },
+                        toastMessage = "Converted \"${convState.noteName}\" to Login Template",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        loginConverterState = it.loginConverterState.copy(
+                            error = e.message ?: "Could not save converted note.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun openBatchLoginConverter() {
+        onUserActivity()
+        if (filePasswordChars == null) return
+        batchLoginJob?.cancel()
+        batchLoginJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    batchLoginState = BatchLoginConverterState(
+                        isOpen = true,
+                        isScanning = true,
+                    ),
+                )
+            }
+            try {
+                val entriesSnapshot = _uiState.value.entries
+                val trashedIds = _uiState.value.settings.trashedNotes.keys
+                val scanInputs = mutableListOf<VaultLoginScanInput>()
+
+                for (entry in entriesSnapshot) {
+                    val isSensMeta = entry.appProperties["Sensitive"] == "yes"
+                    val fileType = entry.appProperties["FileType"]?.lowercase().orEmpty()
+                    val isBinaryMeta = fileType.isNotEmpty() && fileType != "richtext"
+                    if (isSensMeta) {
+                        // Locked Sensitive Notes are strictly NEVER scanned or decrypted during batch scan!
+                        scanInputs.add(
+                            VaultLoginScanInput(
+                                id = entry.id,
+                                name = entry.name,
+                                content = "",
+                                isSensitive = true,
+                                isSensitiveUnlocked = false,
+                                isBinary = isBinaryMeta,
+                                fileType = fileType.ifEmpty { "richtext" },
+                                isTrashed = entry.id in trashedIds,
+                            ),
+                        )
+                        continue
+                    }
+                    if (isBinaryMeta) {
+                        scanInputs.add(
+                            VaultLoginScanInput(
+                                id = entry.id,
+                                name = entry.name,
+                                content = "",
+                                isSensitive = false,
+                                isBinary = true,
+                                fileType = fileType,
+                                isTrashed = entry.id in trashedIds,
+                            ),
+                        )
+                        continue
+                    }
+                    val decrypted = decryptNormalNoteBody(entry)
+                    if (decrypted == null) continue
+                    val (isSensEnvelope, bodyHtml) = decrypted
+                    if (isSensEnvelope) {
+                        scanInputs.add(
+                            VaultLoginScanInput(
+                                id = entry.id,
+                                name = entry.name,
+                                content = "",
+                                isSensitive = true,
+                                isSensitiveUnlocked = false,
+                                isTrashed = entry.id in trashedIds,
+                            ),
+                        )
+                        continue
+                    }
+                    val inferredBinary = NoteExport.inferNoteType(bodyHtml) != "richtext"
+                    scanInputs.add(
+                        VaultLoginScanInput(
+                            id = entry.id,
+                            name = entry.name,
+                            content = bodyHtml,
+                            isSensitive = false,
+                            isBinary = inferredBinary,
+                            fileType = if (inferredBinary) "file" else "richtext",
+                            isTrashed = entry.id in trashedIds,
+                        ),
+                    )
+                }
+
+                val report = withContext(Dispatchers.Default) {
+                    LoginParser.scanEntriesForLoginConversion(scanInputs)
+                }
+                val defaultSelected = report.candidates
+                    .filter { it.confidence == LoginConfidence.HIGH || it.confidence == LoginConfidence.MEDIUM }
+                    .map { it.entryId }
+                    .toSet()
+
+                _uiState.update {
+                    it.copy(
+                        batchLoginState = BatchLoginConverterState(
+                            isOpen = true,
+                            isScanning = false,
+                            report = report,
+                            selectedEntryIds = defaultSelected,
+                        ),
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        batchLoginState = BatchLoginConverterState(
+                            isOpen = true,
+                            isScanning = false,
+                            error = e.message ?: "Could not scan vault notes.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeBatchLoginConverter() {
+        batchLoginJob?.cancel()
+        batchLoginJob = null
+        _uiState.update { it.copy(batchLoginState = BatchLoginConverterState()) }
+    }
+
+    fun toggleBatchLoginCandidate(entryId: String) {
+        _uiState.update { cur ->
+            val selected = cur.batchLoginState.selectedEntryIds
+            val next = if (entryId in selected) selected - entryId else selected + entryId
+            cur.copy(batchLoginState = cur.batchLoginState.copy(selectedEntryIds = next))
+        }
+    }
+
+    fun selectAllBatchLoginCandidates(selectAll: Boolean) {
+        _uiState.update { cur ->
+            val ids = if (selectAll) {
+                cur.batchLoginState.report?.candidates?.map { it.entryId }?.toSet().orEmpty()
+            } else {
+                emptySet()
+            }
+            cur.copy(batchLoginState = cur.batchLoginState.copy(selectedEntryIds = ids))
+        }
+    }
+
+    fun openBatchCandidateInInteractiveMapper(entryId: String) {
+        val candidate = _uiState.value.batchLoginState.report?.candidates
+            ?.firstOrNull { it.entryId == entryId }
+            ?: return
+        openInteractiveLoginConverterForEntry(
+            entryId = candidate.entryId,
+            entryName = candidate.entryName,
+            sourceHtml = candidate.sourceHtml,
+        )
+    }
+
+    fun executeBatchLoginConversion() {
+        onUserActivity()
+        val state = _uiState.value
+        val batch = state.batchLoginState
+        val report = batch.report ?: return
+        val targets = report.candidates.filter { it.entryId in batch.selectedEntryIds }
+        if (targets.isEmpty()) return
+        val fp = filePasswordChars ?: return
+        if (!state.canEditInCurrentMode) {
+            _uiState.update {
+                it.copy(batchLoginState = batch.copy(error = "Connect online or trust this device to convert notes."))
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    busyMessage = "Converting ${targets.size} note(s)...",
+                    batchLoginState = batch.copy(isConverting = true, error = null),
+                )
+            }
+            try {
+                val updatedMap = mutableMapOf<String, DriveFileEntry>()
+                for (cand in targets) {
+                    val existing = _uiState.value.entries.firstOrNull { it.id == cand.entryId } ?: continue
+                    val convertedHtml = cand.plan.html
+                    val savedEntry = persistConvertedNoteHtml(
+                        noteId = cand.entryId,
+                        noteName = cand.entryName,
+                        convertedHtml = convertedHtml,
+                        existingEntry = existing,
+                        existingMeta = existing.appProperties,
+                        isSensitive = false,
+                        fp = fp,
+                    )
+                    updatedMap[savedEntry.id] = savedEntry
+                    if (_uiState.value.openNote?.id == savedEntry.id) {
+                        val blocks = HtmlCodec.parseHtmlToBlocks(convertedHtml)
+                        val canon = HtmlCodec.serializeBlocksToHtml(blocks)
+                        savedContentHtml = canon
+                        savedContentHash = crypto.sha256Hex(canon)
+                        val smart = buildRichTextSmartSnapshot(blocks, canon)
+                        _uiState.update { cur ->
+                            cur.copy(
+                                openNote = cur.openNote?.copy(
+                                    blocks = blocks,
+                                    isDirty = false,
+                                    quickCopyLines = smart.quickCopyLines,
+                                    quickCopyFields = smart.quickCopyFields,
+                                    loginCombo = smart.loginCombo,
+                                    loginRelay = smart.loginRelay,
+                                    rotatablePasswords = smart.rotatablePasswords,
+                                ),
+                            )
+                        }
+                    }
+                }
+                val pendingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        entries = cur.entries.map { updatedMap[it.id] ?: it },
+                        pendingOutboxCount = pendingOutbox,
+                        batchLoginState = BatchLoginConverterState(),
+                        toastMessage = "Converted ${updatedMap.size} note(s) to Login Template",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        batchLoginState = it.batchLoginState.copy(
+                            isConverting = false,
+                            error = e.message ?: "Batch conversion failed.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun persistConvertedNoteHtml(
+        noteId: String,
+        noteName: String,
+        convertedHtml: String,
+        existingEntry: DriveFileEntry?,
+        existingMeta: Map<String, String>,
+        isSensitive: Boolean,
+        fp: CharArray,
+    ): DriveFileEntry {
+        val sealed = if (isSensitive) {
+            val notePwd = currentNotePasswordChars
+                ?: throw IllegalStateException("Unlock this sensitive note before converting it.")
+            withContext(Dispatchers.Default) {
+                SensitiveNote.wrapSensitive(crypto.encryptVerified(convertedHtml, notePwd))
+            }
+        } else {
+            convertedHtml
+        }
+        val outerCipher = withContext(Dispatchers.Default) {
+            crypto.encryptData(sealed, fp)
+        }
+        val updatedProps = NoteExport.updateNoteMeta(existingMeta)
+        val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+        val isOfflineSave = _uiState.value.mode == VaultMode.OFFLINE
+        val baseEntry = (existingEntry ?: DriveFileEntry(id = noteId, name = noteName)).copy(
+            appProperties = updatedProps,
+            size = cipherBytes,
+            cached = true,
+            pendingOfflineSync = isOfflineSave,
+        )
+
+        return if (isOfflineSave) {
+            val now = clock()
+            val cached = localVault.cacheUpsertedNote(
+                filePassword = fp,
+                entry = baseEntry,
+                cipher = outerCipher,
+                settingsJson = _uiState.value.settings,
+                accountKey = activeAccountKey,
+            )
+            val existingOps = runCatching { localVault.listOfflineOutboxOps(fp, activeAccountKey) }
+                .getOrDefault(emptyList())
+            val priorOp = existingOps.lastOrNull { it.noteId == noteId }
+            val op = if (priorOp != null && priorOp.opType == OfflineOutboxOp.OP_CREATE) {
+                priorOp.copy(noteName = noteName, cipher = outerCipher, updatedAt = now)
+            } else {
+                OfflineOutboxOp(
+                    opId = priorOp?.opId ?: UUID.randomUUID().toString(),
+                    accountKey = activeAccountKey,
+                    opType = OfflineOutboxOp.OP_UPDATE,
+                    noteId = noteId,
+                    noteName = noteName,
+                    cipher = outerCipher,
+                    baseModifiedTime = priorOp?.baseModifiedTime ?: existingEntry?.modifiedTime,
+                    baseMd5 = priorOp?.baseMd5 ?: existingEntry?.md5Checksum,
+                    createdAt = priorOp?.createdAt ?: now,
+                    updatedAt = now,
+                )
+            }
+            localVault.enqueueOfflineOutboxOp(op, fp, activeAccountKey)
+            cached ?: baseEntry
+        } else {
+            driveApi.updateTextFile(
+                fileId = noteId,
+                content = outerCipher,
+                appProperties = updatedProps,
+            )
+            writeThroughUpsert(baseEntry, outerCipher)
+        }
+    }
+
+    // =========================================================================
+    // Wave 3: Strict PC-Only Trusted Devices Admin Console & Escape Hatch (v18)
+    // =========================================================================
+
+    fun invalidateEscapeHatchSession() {
+        escapeHatchSession.invalidate()
+        refreshDeviceConsoleState()
+    }
+
+    fun refreshDeviceConsoleState() {
+        viewModelScope.launch {
+            val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+            val browserId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
+            val settings = _uiState.value.settings
+            // STRICT PC-ONLY INVARIANT: on native Android, ALWAYS pass isAndroidPlatform = true.
+            val access = DeviceConsolePolicy.evaluateAdminAccess(
+                settings = settings,
+                escapeHatchSession = escapeHatchSession,
+                browserDeviceId = browserId,
+                trustedDeviceId = meta?.deviceId,
+                isAndroidPlatform = true,
+                isMobileClient = true,
+            )
+            val devices = DeviceConsolePolicy.listConsoleDevices(
+                settings = settings,
+                localTrustedDeviceId = meta?.deviceId,
+                localBrowserDeviceId = browserId,
+            )
+            _uiState.update { cur ->
+                cur.copy(
+                    deviceConsole = cur.deviceConsole.copy(
+                        access = access,
+                        devices = devices,
+                        currentDeviceId = meta?.deviceId,
+                        currentBrowserDeviceId = browserId,
+                        escapeHatchMethod = escapeHatchSession.activeMethod(),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun openEscapeHatchDialog() {
+        onUserActivity()
+        _uiState.update { cur ->
+            cur.copy(
+                deviceConsole = cur.deviceConsole.copy(
+                    showEscapeHatchDialog = true,
+                    escapeHatchError = null,
+                ),
+            )
+        }
+    }
+
+    fun closeEscapeHatchDialog() {
+        _uiState.update { cur ->
+            cur.copy(
+                deviceConsole = cur.deviceConsole.copy(
+                    showEscapeHatchDialog = false,
+                    escapeHatchError = null,
+                ),
+            )
+        }
+    }
+
+    fun unlockAdminEscapeHatchWithRecoveryCode(recoveryCode: String) {
+        onUserActivity()
+        val folders = vaultFolders
+        val fp = filePasswordChars
+        if (_uiState.value.mode == VaultMode.OFFLINE || folders == null || fp == null) {
+            _uiState.update { cur ->
+                cur.copy(
+                    deviceConsole = cur.deviceConsole.copy(
+                        escapeHatchError = "Connect online to Google Drive to use Emergency Escape Hatch.",
+                    ),
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { cur ->
+                cur.copy(
+                    busyMessage = "Verifying Recovery Code...",
+                    deviceConsole = cur.deviceConsole.copy(escapeHatchError = null),
+                )
+            }
+            try {
+                val recoveryFiles = driveApi.listChildren(folders.recovery)
+                    .filter { it.name != ONE_RECOVERY_LEFT_MARKER }
+                val ciphers = recoveryFiles.map { driveApi.downloadText(it.id) }
+
+                val unlocked = withContext(Dispatchers.Default) {
+                    escapeHatchSession.unlockWithRecoveryCode(
+                        recoveryCodeRaw = recoveryCode,
+                        expectedFilePassword = fp,
+                    ) { cleanedCode ->
+                        val codeChars = cleanedCode.toCharArray()
+                        try {
+                            for (cipher in ciphers) {
+                                val parsed = runCatching {
+                                    val plain = crypto.decryptData(cipher, codeChars)
+                                    VaultJson.decodeFromString(ConfigJson.serializer(), plain)
+                                        .file_password
+                                        .takeIf { it.isNotBlank() }
+                                }.getOrNull()
+                                if (parsed != null) return@unlockWithRecoveryCode parsed
+                            }
+                            null
+                        } finally {
+                            Arrays.fill(codeChars, '\u0000')
+                        }
+                    }
+                }
+
+                if (!unlocked) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            busyMessage = null,
+                            deviceConsole = cur.deviceConsole.copy(
+                                escapeHatchError = "Invalid 16-digit Recovery Code.",
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        deviceConsole = cur.deviceConsole.copy(
+                            showEscapeHatchDialog = false,
+                            escapeHatchError = null,
+                        ),
+                        toastMessage = "Emergency Escape Hatch unlocked for this session only",
+                    )
+                }
+                refreshDeviceConsoleState()
+            } catch (_: Exception) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        deviceConsole = cur.deviceConsole.copy(
+                            escapeHatchError = "Could not verify Recovery Code right now.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun unlockAdminEscapeHatchWithOverrideKey(candidateRaw: String) {
+        onUserActivity()
+        val folders = vaultFolders
+        if (_uiState.value.mode == VaultMode.OFFLINE || folders == null) {
+            _uiState.update { cur ->
+                cur.copy(
+                    deviceConsole = cur.deviceConsole.copy(
+                        escapeHatchError = "Connect online to Google Drive to use Emergency Escape Hatch.",
+                    ),
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { cur ->
+                cur.copy(
+                    busyMessage = "Verifying Local Override Key...",
+                    deviceConsole = cur.deviceConsole.copy(escapeHatchError = null),
+                )
+            }
+            val verifier = runCatching { driveApi.readOverrideFile(folders.config)?.verifier }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: cachedOverrideVerifier
+            if (verifier.isNullOrBlank()) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        deviceConsole = cur.deviceConsole.copy(
+                            escapeHatchError = "No Local Override Key is configured for this vault. Use a Recovery Code instead.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val unlocked = withContext(Dispatchers.Default) {
+                escapeHatchSession.unlockWithOverrideKey(verifier, candidateRaw, crypto)
+            }
+            if (!unlocked) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        deviceConsole = cur.deviceConsole.copy(
+                            escapeHatchError = "Invalid Local Override Key.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+            cachedOverrideVerifier = verifier
+            _uiState.update { cur ->
+                cur.copy(
+                    busyMessage = null,
+                    deviceConsole = cur.deviceConsole.copy(
+                        showEscapeHatchDialog = false,
+                        escapeHatchError = null,
+                    ),
+                    toastMessage = "Emergency Escape Hatch unlocked for this session only",
+                )
+            }
+            refreshDeviceConsoleState()
+        }
+    }
+
+    fun revokeSingleTrustedDevice(targetDeviceId: String) {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        val access = DeviceConsolePolicy.evaluateAdminAccess(
+            settings = _uiState.value.settings,
+            escapeHatchSession = escapeHatchSession,
+            isAndroidPlatform = true,
+            isMobileClient = true,
+        )
+        if (!access.allowed) {
+            _uiState.update {
+                it.copy(
+                    alertDialog = AlertDialogState(
+                        title = "PC Admin Console Required",
+                        message = access.message,
+                    ),
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Revoking device...") }
+            try {
+                val localMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+                val localBrowserId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
+                var mutationError: String? = null
+                persistMergedSettingsToDriveAndCache { remote ->
+                    val res = DeviceConsolePolicy.revokeSingleDevice(
+                        settings = remote,
+                        targetDeviceId = targetDeviceId,
+                        actorDeviceId = localMeta?.deviceId,
+                        actorBrowserDeviceId = localBrowserId,
+                        allowSelfRevocation = false,
+                        nowMs = clock(),
+                    )
+                    if (!res.ok || res.settings == null) {
+                        mutationError = res.reason
+                        remote
+                    } else {
+                        res.settings
+                    }
+                }
+                if (mutationError != null) {
+                    val msg = if (mutationError == "cannot_revoke_self") {
+                        "Use \"Forget this device\" to remove the current device."
+                    } else {
+                        "Could not revoke the selected device."
+                    }
+                    _uiState.update {
+                        it.copy(busyMessage = null, alertDialog = AlertDialogState("Trusted Devices", msg))
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(busyMessage = null, toastMessage = "Device revoked")
+                    }
+                }
+                refreshDeviceConsoleState()
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not revoke device right now."),
+                    )
+                }
+            }
+        }
+    }
+
+    fun renameTrustedDeviceInConsole(targetDeviceId: String, newLabel: String) {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        val access = DeviceConsolePolicy.evaluateAdminAccess(
+            settings = _uiState.value.settings,
+            escapeHatchSession = escapeHatchSession,
+            isAndroidPlatform = true,
+            isMobileClient = true,
+        )
+        if (!access.allowed) {
+            _uiState.update {
+                it.copy(
+                    alertDialog = AlertDialogState(
+                        title = "PC Admin Console Required",
+                        message = access.message,
+                    ),
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Renaming device...") }
+            try {
+                var renameError: String? = null
+                persistMergedSettingsToDriveAndCache { remote ->
+                    val res = DeviceConsolePolicy.renameTrustedDevice(remote, targetDeviceId, newLabel)
+                    if (!res.ok || res.settings == null) {
+                        renameError = res.reason
+                        remote
+                    } else {
+                        res.settings
+                    }
+                }
+                if (renameError != null) {
+                    _uiState.update {
+                        it.copy(busyMessage = null, toastMessage = "Enter a valid device name.")
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(busyMessage = null, toastMessage = "Device renamed")
+                    }
+                }
+                refreshDeviceConsoleState()
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not rename device right now."),
+                    )
+                }
+            }
+        }
+    }
+
+    fun revokeAllOtherDevicesFromConsole(keepCurrentTrusted: Boolean = true) {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        val access = DeviceConsolePolicy.evaluateAdminAccess(
+            settings = _uiState.value.settings,
+            escapeHatchSession = escapeHatchSession,
+            isAndroidPlatform = true,
+            isMobileClient = true,
+        )
+        if (!access.allowed) {
+            _uiState.update {
+                it.copy(
+                    alertDialog = AlertDialogState(
+                        title = "PC Admin Console Required",
+                        message = access.message,
+                    ),
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Revoking all other devices...") }
+            try {
+                val localMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+                val localBrowserId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
+                val (nextSettings, settingsCipher) = readMergeWriteSettingsOnDrive { remote ->
+                    DeviceConsolePolicy.revokeAllOtherDevices(
+                        settings = remote,
+                        keepDeviceId = localMeta?.deviceId,
+                        actorBrowserDeviceId = localBrowserId,
+                        keepCurrentTrusted = keepCurrentTrusted,
+                        nowMs = clock(),
+                    ).settings ?: remote.copy(device_epoch = (remote.device_epoch ?: 0) + 1)
+                }
+                applySettingsToSession(nextSettings)
+                _uiState.update { it.copy(settings = nextSettings) }
+
+                val fp = filePasswordChars
+                if (keepCurrentTrusted && _uiState.value.trustedDevice && fp != null) {
+                    runCatching {
+                        localVault.cacheUpdatedSettings(
+                            filePassword = fp,
+                            settingsCipher = settingsCipher,
+                            settingsJson = nextSettings,
+                            accountKey = activeAccountKey,
+                        )
+                    }
+                    _uiState.update { it.copy(lastSyncAt = clock()) }
+                } else if (!keepCurrentTrusted) {
+                    runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
+                    cachedBiometricIvB64 = null
+                    val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+                    _uiState.update {
+                        it.copy(
+                            trustedAccounts = accounts,
+                            trustedDevice = false,
+                            hasTrustedDeviceMeta = accounts.isNotEmpty(),
+                            trustedAccountEmail = accounts.firstOrNull()?.accountEmail,
+                            biometricEnrolled = false,
+                            lastSyncAt = null,
+                        )
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        toastMessage = "All other trusted devices revoked",
+                    )
+                }
+                refreshDeviceConsoleState()
+                refreshHygieneStats()
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not revoke trusted devices right now."),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun currentAndroidDeviceDescriptor(): AndroidDeviceDescriptor =
+        DeviceConsolePolicy.defaultAndroidDeviceInfo(
+            model = androidDeviceModel(),
+            manufacturer = androidDeviceManufacturer(),
+            apiLevel = androidDeviceApiLevel(),
+        )
+
+    private fun androidDeviceModel(): String? = runCatching { Build.MODEL?.takeIf { it.isNotBlank() } }.getOrNull()
+
+    private fun androidDeviceManufacturer(): String? =
+        runCatching { Build.MANUFACTURER?.takeIf { it.isNotBlank() } }.getOrNull()
+
+    private fun androidDeviceApiLevel(): Int? =
+        runCatching { Build.VERSION.SDK_INT.takeIf { it > 0 } }.getOrNull()
+
+    // ---- Internal Helpers ---------------------------------------------------
+
     private suspend fun persistMergedSettingsToDriveAndCache(
         totpEnabledOverride: Boolean? = null,
         mergeFn: (SettingsJson) -> SettingsJson,
@@ -7619,13 +10857,14 @@ class VaultViewModel(
                     settingsCipher = cipher,
                     settingsJson = mergedSettings,
                     totpEnabled = totpEnabledOverride,
+                    accountKey = activeAccountKey,
                 )
             }
         }
         _uiState.update {
             it.copy(
                 settings = mergedSettings,
-                lastSyncAt = if (it.trustedDevice) System.currentTimeMillis() else it.lastSyncAt,
+                lastSyncAt = if (it.trustedDevice) clock() else it.lastSyncAt,
             )
         }
         return mergedSettings
@@ -7641,10 +10880,11 @@ class VaultViewModel(
                     entry = entry,
                     cipher = cipher,
                     settingsJson = state.settings,
+                    accountKey = activeAccountKey,
                 )
             }.getOrNull()
             if (cachedEntry != null) {
-                _uiState.update { it.copy(lastSyncAt = System.currentTimeMillis()) }
+                _uiState.update { it.copy(lastSyncAt = clock()) }
                 return cachedEntry
             }
         }
@@ -7757,6 +10997,7 @@ class VaultViewModel(
         // Security invariant: Sensitive notes NEVER save drafts to disk!
         if (open.isSensitive || open.id != noteId) return
         val fpSnapshot = filePasswordChars?.copyOf() ?: return
+        val acctKeySnapshot = activeAccountKey
 
         draftSaveJob?.cancel()
         draftSaveJob = viewModelScope.launch {
@@ -7777,6 +11018,7 @@ class VaultViewModel(
                             baseHash = baseHash,
                             isSensitive = false,
                             filePassword = fpSnapshot,
+                            accountKey = acctKeySnapshot,
                         )
                     }
                 }
@@ -7843,14 +11085,14 @@ class VaultViewModel(
         val state = _uiState.value
         val cipher: String? = if (state.mode == VaultMode.OFFLINE) {
             if (entry.cached && !entry.localKey.isNullOrBlank()) {
-                runCatching { localVault.readCachedEntryCipher(entry.localKey) }.getOrNull()
+                runCatching { localVault.readCachedEntryCipher(entry.localKey, activeAccountKey) }.getOrNull()
             } else {
                 null
             }
         } else {
             val localKey = entry.localKey
             val cached = if (state.trustedDevice && entry.cached && !localKey.isNullOrBlank()) {
-                runCatching { localVault.readCachedEntryCipher(localKey) }.getOrNull()
+                runCatching { localVault.readCachedEntryCipher(localKey, activeAccountKey) }.getOrNull()
             } else {
                 null
             }
@@ -7928,8 +11170,14 @@ class VaultViewModel(
         auditScanJob?.cancel()
         expiryScanJob?.cancel()
         backlinksJob?.cancel()
+        lockoutCooldownJob?.cancel()
+        batchLoginJob?.cancel()
         cancelSecretRevealTimers()
         clearPendingUnlockContexts()
+        activeLoginMapper = null
+        wipeCharArray(pendingBackupFilePassword)
+        pendingBackupFilePassword = null
+        escapeHatchSession.invalidate()
         setFilePassword(null)
         setCurrentNotePassword(null)
         screenProtection.revokeTemporaryScreenshots()

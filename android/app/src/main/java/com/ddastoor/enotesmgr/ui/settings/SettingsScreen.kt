@@ -100,6 +100,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.ddastoor.enotesmgr.core.crypto.PasswordRules
+import com.ddastoor.enotesmgr.core.lockout.LockoutManager
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
 import com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs
 import com.ddastoor.enotesmgr.data.model.SettingsJson
@@ -109,8 +110,17 @@ import com.ddastoor.enotesmgr.ui.components.QrCodeCard
 import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
+import com.ddastoor.enotesmgr.ui.tools.AccountSwitcherDialog
+import com.ddastoor.enotesmgr.ui.tools.BatchLoginConverterDialog
+import com.ddastoor.enotesmgr.ui.tools.CsvImportDialog
+import com.ddastoor.enotesmgr.ui.tools.DuressPasswordDialog
+import com.ddastoor.enotesmgr.ui.tools.EncryptedBackupRestoreDialog
+import com.ddastoor.enotesmgr.ui.tools.EscapeHatchDialog
+import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
+import com.ddastoor.enotesmgr.ui.tools.OverrideKeyManagementDialog
 import com.ddastoor.enotesmgr.ui.tools.PrintEmergencySheetDialog
 import com.ddastoor.enotesmgr.ui.tools.SelectiveOfflinePickerDialog
+import com.ddastoor.enotesmgr.ui.tools.TrustedDevicesAdminCard
 import com.ddastoor.enotesmgr.viewmodel.TotpEnrollmentState
 import com.ddastoor.enotesmgr.viewmodel.VaultUiState
 import com.ddastoor.enotesmgr.viewmodel.VaultViewModel
@@ -161,6 +171,12 @@ private val BACKGROUND_LOCK_OPTIONS = listOf(
     DropdownOption<Int?>(60, "60 seconds"),
 )
 
+private val MAX_FAILED_ATTEMPTS_OPTIONS = listOf(
+    DropdownOption(3, "3 failed attempts (strict)"),
+    DropdownOption(5, "5 failed attempts (default)"),
+    DropdownOption(10, "10 failed attempts"),
+)
+
 private class SettingsDraftState(
     settings: SettingsJson,
     isDarkTheme: Boolean,
@@ -180,6 +196,9 @@ private class SettingsDraftState(
         settings.sensitive_relock_seconds ?: SessionSecurityController.DEFAULT_SENSITIVE_RELOCK_SECONDS,
     )
     var backgroundLockSeconds by mutableStateOf(settings.background_lock_seconds)
+    var maxFailedAttempts by mutableIntStateOf(LockoutManager.resolveMaxFailedAttempts(settings))
+    var requireOverrideOnNewDevice by mutableStateOf(settings.requireOverrideOnNewDevice)
+    var offlineEditOutbox by mutableStateOf(settings.offlineEditOutbox)
 }
 
 private class SettingsLocalPrefsDraft(
@@ -199,6 +218,9 @@ private class SettingsModalState {
     var showWipeDataDialog by mutableStateOf(false)
     var showSelectiveOfflineDialog by mutableStateOf(false)
     var showPrintEmergencyDialog by mutableStateOf(false)
+    var showOverrideKeyDialog by mutableStateOf(false)
+    var showDuressDialog by mutableStateOf(false)
+    var showAccountSwitcherDialog by mutableStateOf(false)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -210,6 +232,9 @@ fun SettingsScreen(
     onEnableBiometric: () -> Unit,
     onBack: () -> Unit,
     onConnectSync: (() -> Unit)? = null,
+    onPickBackupFile: () -> Unit = {},
+    onPickCsvFile: () -> Unit = {},
+    onPickEscapeHatchOverrideKeyFile: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val extended = LocalENotesExtendedColors.current
@@ -221,6 +246,11 @@ fun SettingsScreen(
     val blurOnWindowBlur = uiState.settings.blur_on_window_blur ?: false
     val localDraft = remember(uiState.localSecurityPrefs) { SettingsLocalPrefsDraft(uiState.localSecurityPrefs) }
     val modals = remember { SettingsModalState() }
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshDeviceConsoleState()
+        viewModel.refreshTrustedAccounts()
+    }
 
     // Automatically close Disable TOTP dialog when TOTP flips off.
     LaunchedEffect(uiState.isTotpEnabled) {
@@ -269,6 +299,9 @@ fun SettingsScreen(
                 stripGalleryExif = draft.stripGalleryExif,
                 trashDays = draft.trashDays,
                 shoulderSurfingDefault = draft.shoulderSurfingDefault,
+                maxFailedAttempts = draft.maxFailedAttempts,
+                requireOverrideOnNewDevice = draft.requireOverrideOnNewDevice,
+                offlineEditOutbox = draft.offlineEditOutbox,
             )
         }
     }
@@ -890,6 +923,58 @@ fun SettingsScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+                SettingsDropdownField(
+                    label = "Brute-Force Lockout Threshold",
+                    supportingText = "Locks vault & wipes local cache after repeated wrong Master Password attempts (progressive 2s-30s cooldown).",
+                    options = MAX_FAILED_ATTEMPTS_OPTIONS,
+                    selectedValue = draft.maxFailedAttempts,
+                    enabled = !isOffline && !isBusy,
+                    onSelect = { draft.maxFailedAttempts = it },
+                )
+
+                SettingsSwitchRow(
+                    title = "Require Override .key on New Devices",
+                    subtitle = "Require your 160-bit Local Override .key when authorizing a newly trusted device.",
+                    checked = draft.requireOverrideOnNewDevice,
+                    enabled = !isOffline && !isBusy,
+                    onCheckedChange = { draft.requireOverrideOnNewDevice = it },
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { modals.showOverrideKeyDialog = true },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(
+                            text = if (uiState.lockout.hasOverrideKeyConfigured) "Override .key (On)" else "Override .key",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.clearInlineError()
+                            modals.showDuressDialog = true
+                        },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(
+                            text = if (uiState.lockout.hasDuressPasswordConfigured) "Panic Password (On)" else "Panic Password",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 SettingsSwitchRow(
                     title = "Hard-Block Unlock on Root / USB Debugging / Suspicious Overlays",
                     subtitle = "Active tampering (debugger, ptrace, Frida, Xposed) is ALWAYS hard-blocked. Enable this to also refuse unlock on rooted/Magisk/test-keys devices, ADB USB debugging, or third-party screen-reading accessibility services.",
@@ -901,6 +986,72 @@ fun SettingsScreen(
                     },
                 )
             }
+
+            // ---- 5b. Backup, CSV Import & Login Migration -------------------
+            SettingsSectionCard(
+                title = "Backup, Import & Migration",
+                icon = Icons.Rounded.Save,
+            ) {
+                Text(
+                    text = "Export zero-plaintext .enotesmgr-backup.json archives, import password manager CSV exports, or batch-convert free-text login notes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FilledTonalButton(
+                    onClick = { viewModel.openBackupRestoreDialog() },
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Encrypted Vault Backup & Restore")
+                }
+                OutlinedButton(
+                    onClick = { viewModel.openCsvImportDialog() },
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Import Password Manager CSV (4 Dialects)")
+                }
+                OutlinedButton(
+                    onClick = { viewModel.openBatchLoginConverter() },
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Batch Convert Free-Text Logins")
+                }
+            }
+
+            // ---- 5c. Multi-Vault Accounts & Strict PC-Only Admin Console ----
+            SettingsSectionCard(
+                title = "Multi-Vault Accounts",
+                icon = Icons.Rounded.Devices,
+            ) {
+                Text(
+                    text = "Current vault: ${uiState.userEmail.ifBlank { "Signed out" }} · ${uiState.trustedAccounts.size} trusted offline vault(s) on this device.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = { modals.showAccountSwitcherDialog = true },
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Switch Vault Account / Add Google Account")
+                }
+            }
+
+            TrustedDevicesAdminCard(
+                console = uiState.deviceConsole,
+                isOnline = !isOffline,
+                onOpenEscapeHatch = { viewModel.openEscapeHatchDialog() },
+                onLockEscapeHatch = { viewModel.invalidateEscapeHatchSession() },
+                onRevokeDevice = { deviceId -> viewModel.revokeSingleTrustedDevice(deviceId) },
+                onRenameDevice = { deviceId, newLabel -> viewModel.renameTrustedDeviceInConsole(deviceId, newLabel) },
+                onRevokeAllOthers = { keepCurrent -> viewModel.revokeAllOtherDevicesFromConsole(keepCurrent) },
+            )
 
             // ---- 6. Account & Lost-Phone Security ---------------------------
             SettingsSectionCard(
@@ -1148,6 +1299,9 @@ fun SettingsScreen(
         draft = draft,
         modals = modals,
         isBusy = isBusy,
+        onPickBackupFile = onPickBackupFile,
+        onPickCsvFile = onPickCsvFile,
+        onPickEscapeHatchOverrideKeyFile = onPickEscapeHatchOverrideKeyFile,
     )
 }
 
@@ -1158,6 +1312,9 @@ private fun SettingsScreenModals(
     draft: SettingsDraftState,
     modals: SettingsModalState,
     isBusy: Boolean,
+    onPickBackupFile: () -> Unit,
+    onPickCsvFile: () -> Unit,
+    onPickEscapeHatchOverrideKeyFile: () -> Unit,
 ) {
     if (modals.showSelectiveOfflineDialog) {
         SelectiveOfflinePickerDialog(
@@ -1307,6 +1464,114 @@ private fun SettingsScreenModals(
                 viewModel.wipeAllAppData(masterPwd)
             },
             onDismiss = { modals.showWipeDataDialog = false },
+        )
+    }
+
+    if (modals.showOverrideKeyDialog) {
+        OverrideKeyManagementDialog(
+            lockout = uiState.lockout,
+            isOnline = !uiState.isOffline,
+            onGenerateOrRotate = { viewModel.generateAndSaveOverrideKey() },
+            onCopyKey = { key ->
+                viewModel.copySecret(text = key, label = "Local Override Key", seconds = 30)
+            },
+            onShareKeyFile = { key -> viewModel.exportOverrideKeyFile(key) },
+            onRevoke = { viewModel.revokeOverrideKey() },
+            onDismiss = {
+                viewModel.clearGeneratedOverrideKeyDisplay()
+                modals.showOverrideKeyDialog = false
+            },
+        )
+    }
+
+    if (modals.showDuressDialog) {
+        DuressPasswordDialog(
+            hasDuressConfigured = uiState.lockout.hasDuressPasswordConfigured,
+            inlineError = uiState.inlineError,
+            onSaveDuress = { duressPwd, currentMaster ->
+                viewModel.setDuressPassword(duressPwd, currentMaster)
+            },
+            onClearDuress = { viewModel.clearDuressPassword() },
+            onDismiss = {
+                viewModel.clearInlineError()
+                modals.showDuressDialog = false
+            },
+        )
+    }
+
+    if (modals.showAccountSwitcherDialog) {
+        AccountSwitcherDialog(
+            accounts = uiState.trustedAccounts,
+            activeAccountKey = uiState.activeAccountKey,
+            currentEmail = uiState.userEmail,
+            onSwitchAccount = { key -> viewModel.switchTrustedAccount(key) },
+            onRemoveAccount = { key -> viewModel.removeTrustedAccount(key) },
+            onAddAnotherAccount = { viewModel.addAnotherAccount() },
+            onDismiss = { modals.showAccountSwitcherDialog = false },
+        )
+    }
+
+    if (uiState.deviceConsole.showEscapeHatchDialog) {
+        EscapeHatchDialog(
+            error = uiState.deviceConsole.escapeHatchError,
+            onUnlockWithRecoveryCode = { code -> viewModel.unlockAdminEscapeHatchWithRecoveryCode(code) },
+            onUnlockWithOverrideKey = { key -> viewModel.unlockAdminEscapeHatchWithOverrideKey(key) },
+            onPickOverrideKeyFile = onPickEscapeHatchOverrideKeyFile,
+            onDismiss = { viewModel.closeEscapeHatchDialog() },
+        )
+    }
+
+    if (uiState.backupRestoreState.isOpen) {
+        EncryptedBackupRestoreDialog(
+            state = uiState.backupRestoreState,
+            isOnline = !uiState.isOffline,
+            onExportSaveFile = { viewModel.exportEncryptedVaultBackup(useShareSheet = false) },
+            onExportShareSheet = { viewModel.exportEncryptedVaultBackup(useShareSheet = true) },
+            onPickBackupFile = onPickBackupFile,
+            onVerifyPassword = { pwd, mode -> viewModel.verifyBackupPasswordAndPlan(pwd, mode) },
+            onSelectMode = { mode -> viewModel.setBackupRestoreMode(mode) },
+            onExecuteRestore = { viewModel.executeBackupRestore() },
+            onDismiss = { viewModel.closeBackupRestoreDialog() },
+        )
+    }
+
+    if (uiState.csvImportState.isOpen) {
+        CsvImportDialog(
+            state = uiState.csvImportState,
+            onPickCsvFile = onPickCsvFile,
+            onToggleRecord = { id -> viewModel.toggleCsvRecordSelection(id) },
+            onSelectAll = { all -> viewModel.selectAllCsvRecords(all) },
+            onExecuteImport = { viewModel.executeCsvImport() },
+            onDismiss = { viewModel.closeCsvImportDialog() },
+        )
+    }
+
+    if (uiState.batchLoginState.isOpen) {
+        BatchLoginConverterDialog(
+            state = uiState.batchLoginState,
+            onToggleSelect = { id -> viewModel.toggleBatchLoginCandidate(id) },
+            onSelectAll = { all -> viewModel.selectAllBatchLoginCandidates(all) },
+            onCustomizeCandidate = { id -> viewModel.openBatchCandidateInInteractiveMapper(id) },
+            onConvertSelected = { viewModel.executeBatchLoginConversion() },
+            onDismiss = { viewModel.closeBatchLoginConverter() },
+        )
+    }
+
+    if (uiState.loginConverterState.isOpen) {
+        InteractiveLoginConverterDialog(
+            state = uiState.loginConverterState,
+            onSelectEntry = { idx -> viewModel.setLoginMapperActiveEntry(idx) },
+            onAddEntry = { viewModel.addLoginMapperEntry() },
+            onRemoveEntry = { idx -> viewModel.removeLoginMapperEntry(idx) },
+            onUpdateField = { idx, field, value -> viewModel.updateLoginMapperField(idx, field, value) },
+            onAssignBlock = { blockIdx, field -> viewModel.assignLoginMapperBlock(blockIdx, field) },
+            onAssignSelection = { text, field -> viewModel.assignLoginMapperSelection(text, field) },
+            onReturnBlockToNotes = { blockIdx -> viewModel.returnLoginMapperBlockToNotes(blockIdx) },
+            onUndo = { viewModel.undoLoginMapper() },
+            onReset = { viewModel.resetLoginMapperToAutoDetected() },
+            onTogglePreserveOriginal = { preserve -> viewModel.setLoginMapperPreserveOriginal(preserve) },
+            onApply = { viewModel.applyInteractiveLoginConversion() },
+            onDismiss = { viewModel.closeInteractiveLoginConverter() },
         )
     }
 }

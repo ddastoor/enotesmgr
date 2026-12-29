@@ -55,6 +55,7 @@ import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AudioFile
@@ -244,8 +245,14 @@ import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
 import com.ddastoor.enotesmgr.ui.search.SearchDialog
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
+import com.ddastoor.enotesmgr.ui.tools.AccountSwitcherDialog
+import com.ddastoor.enotesmgr.ui.tools.BatchLoginConverterDialog
+import com.ddastoor.enotesmgr.ui.tools.CsvImportDialog
 import com.ddastoor.enotesmgr.ui.tools.DeadDropDialog
+import com.ddastoor.enotesmgr.ui.tools.EncryptedBackupRestoreDialog
 import com.ddastoor.enotesmgr.ui.tools.ExpiryRadarDialog
+import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
+import com.ddastoor.enotesmgr.ui.tools.OfflineConflictResolverDialog
 import com.ddastoor.enotesmgr.ui.tools.PasswordGeneratorDialog
 import com.ddastoor.enotesmgr.ui.tools.PrintEmergencySheetDialog
 import com.ddastoor.enotesmgr.ui.tools.SecurityAuditDialog
@@ -314,6 +321,10 @@ private class MainScreenModalState {
     var activePdfSheet by mutableStateOf<Pair<String, String>?>(null)
     var showIdCardViewer by mutableStateOf(false)
 
+    // Wave 3 modals (strictly volatile RAM-only)
+    var showAccountSwitcherDialog by mutableStateOf(false)
+    var showConflictResolverDialog by mutableStateOf(false)
+
     // Local unsaved-changes guard & pending editor insertion
     var localGuardedPrompt by mutableStateOf<LocalGuardedPrompt?>(null)
     var pendingPostSaveAction by mutableStateOf<(() -> Unit)?>(null)
@@ -327,7 +338,8 @@ private class MainScreenModalState {
             showRotatePasswordDialog || pendingSplitSelection != null || showSaveTemplateDialog ||
             showVoiceRecorderDialog || showWifiQrDialog || showExpiryEditorDialog ||
             showDeadDropDialog || showPrintEmergencyDialog || showBulkTagDialog ||
-            showScanChooserDialog || activePdfSheet != null || showIdCardViewer
+            showScanChooserDialog || activePdfSheet != null || showIdCardViewer ||
+            showAccountSwitcherDialog || showConflictResolverDialog
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -346,6 +358,8 @@ fun MainScreen(
     onSaveExportedNote: (ExportedNote) -> Unit,
     onOpenDecryptSensitive: () -> Unit,
     onConnectSync: () -> Unit,
+    onPickBackupFile: () -> Unit = {},
+    onPickCsvFile: () -> Unit = {},
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -607,6 +621,91 @@ fun MainScreen(
                             )
                         }
 
+                        // Intrusion Alert Banner (Wave 3 Brute-Force Lockout telemetry)
+                        if (uiState.lockout.intrusionEvents.isNotEmpty()) {
+                            val events = uiState.lockout.intrusionEvents
+                            val latestAt = events.lastOrNull()?.at.orEmpty()
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Security Alert: ${events.size} failed unlock attempt(s) recorded",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        if (latestAt.isNotBlank()) {
+                                            Text(
+                                                text = "Latest attempt: $latestAt",
+                                                style = MaterialTheme.typography.bodySmall,
+                                            )
+                                        }
+                                    }
+                                    TextButton(onClick = { viewModel.dismissIntrusionAlert() }) {
+                                        Text("Dismiss")
+                                    }
+                                }
+                            }
+                        }
+
+                        // Offline Outbox Pending / Sync Conflicts Banner (Bonus B)
+                        if (uiState.outboxConflicts.isNotEmpty()) {
+                            Surface(
+                                color = extended.sensitiveContainer,
+                                contentColor = extended.onSensitiveContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "${uiState.outboxConflicts.size} offline sync conflict(s) need review",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = { modals.showConflictResolverDialog = true }) {
+                                        Text("Resolve")
+                                    }
+                                }
+                            }
+                        } else if (uiState.pendingOutboxCount > 0) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "${uiState.pendingOutboxCount} offline change(s) queued to sync",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                    TextButton(onClick = onConnectSync) {
+                                        Text("Sync Now")
+                                    }
+                                }
+                            }
+                        }
+
                         // Note Selector + Search + Refresh + Note Action Toolbar
                         NoteToolbarSection(
                             uiState = uiState,
@@ -701,6 +800,7 @@ fun MainScreen(
                             ReadOnlyActionBar(
                                 openNote = openNote,
                                 isOffline = uiState.isOffline,
+                                canEdit = uiState.canEditInCurrentMode,
                                 onToggleEdit = { viewModel.toggleEditMode() },
                                 onToggleFind = {
                                     if (openNote.findOpen) viewModel.closeInNoteFind() else viewModel.openInNoteFind()
@@ -710,6 +810,7 @@ fun MainScreen(
                                 onOpenIdViewer = { modals.showIdCardViewer = true },
                                 onOpenWifiQr = { modals.showWifiQrDialog = true },
                                 onOpenRotatePassword = { modals.showRotatePasswordDialog = true },
+                                onConvertToLogin = { viewModel.openInteractiveLoginConverterForCurrentNote() },
                                 onOpenInfo = { modals.showInfoSheet = true },
                             )
 
@@ -870,6 +971,8 @@ fun MainScreen(
         onExportCurrentNote = exportCurrentNote,
         onScanDocumentCamera = onScanDocumentCamera,
         onScanDocumentGallery = onScanDocumentGallery,
+        onPickBackupFile = onPickBackupFile,
+        onPickCsvFile = onPickCsvFile,
     )
 }
 
@@ -960,13 +1063,77 @@ private fun MainScreenDrawerContent(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (uiState.isOffline) "Offline Read-Only" else "Connected to Drive",
+                            text = when {
+                                uiState.canEditOffline -> "Offline (Edit & Queue)"
+                                uiState.isOffline -> "Offline Read-Only"
+                                else -> "Connected to Drive"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (uiState.isOffline) extended.onSensitiveContainer else MaterialTheme.colorScheme.onSecondaryContainer,
                         )
                     }
                 }
             }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+            // Wave 3 Multi-Vault & Migration Tools
+            NavigationDrawerItem(
+                label = {
+                    Column {
+                        Text("Switch Vault Account")
+                        if (uiState.trustedAccounts.size > 1) {
+                            Text(
+                                text = "${uiState.trustedAccounts.size} trusted accounts on device",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    onGuardUnsaved("You have unsaved changes. Save before switching vault accounts?") {
+                        modals.showAccountSwitcherDialog = true
+                    }
+                },
+                icon = { Icon(Icons.Rounded.AccountCircle, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Batch Convert Logins") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.openBatchLoginConverter()
+                },
+                icon = { Icon(Icons.Rounded.Key, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Encrypted Backup & Restore") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.openBackupRestoreDialog()
+                },
+                icon = { Icon(Icons.Rounded.Save, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Import Password CSV") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.openCsvImportDialog()
+                },
+                icon = { Icon(Icons.Rounded.UploadFile, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
@@ -1199,6 +1366,8 @@ private fun MainScreenModals(
     onExportCurrentNote: () -> Unit,
     onScanDocumentCamera: () -> Unit,
     onScanDocumentGallery: () -> Unit,
+    onPickBackupFile: () -> Unit,
+    onPickCsvFile: () -> Unit,
 ) {
     if (modals.showSearchDialog) {
         SearchDialog(
@@ -1745,6 +1914,80 @@ private fun MainScreenModals(
             onDismiss = { modals.fullscreenZoomDataUrl = null },
         )
     }
+
+    if (modals.showAccountSwitcherDialog) {
+        AccountSwitcherDialog(
+            accounts = uiState.trustedAccounts,
+            activeAccountKey = uiState.activeAccountKey,
+            currentEmail = uiState.userEmail,
+            onSwitchAccount = { key -> viewModel.switchTrustedAccount(key) },
+            onRemoveAccount = { key -> viewModel.removeTrustedAccount(key) },
+            onAddAnotherAccount = { viewModel.addAnotherAccount() },
+            onDismiss = { modals.showAccountSwitcherDialog = false },
+        )
+    }
+
+    if (modals.showConflictResolverDialog && uiState.outboxConflicts.isNotEmpty()) {
+        OfflineConflictResolverDialog(
+            conflicts = uiState.outboxConflicts,
+            onResolve = { opId, choice -> viewModel.resolveOfflineConflict(opId, choice) },
+            onDismiss = { modals.showConflictResolverDialog = false },
+        )
+    }
+
+    if (uiState.backupRestoreState.isOpen) {
+        EncryptedBackupRestoreDialog(
+            state = uiState.backupRestoreState,
+            isOnline = isOnlineMode,
+            onExportSaveFile = { viewModel.exportEncryptedVaultBackup(useShareSheet = false) },
+            onExportShareSheet = { viewModel.exportEncryptedVaultBackup(useShareSheet = true) },
+            onPickBackupFile = onPickBackupFile,
+            onVerifyPassword = { pwd, mode -> viewModel.verifyBackupPasswordAndPlan(pwd, mode) },
+            onSelectMode = { mode -> viewModel.setBackupRestoreMode(mode) },
+            onExecuteRestore = { viewModel.executeBackupRestore() },
+            onDismiss = { viewModel.closeBackupRestoreDialog() },
+        )
+    }
+
+    if (uiState.csvImportState.isOpen) {
+        CsvImportDialog(
+            state = uiState.csvImportState,
+            onPickCsvFile = onPickCsvFile,
+            onToggleRecord = { id -> viewModel.toggleCsvRecordSelection(id) },
+            onSelectAll = { all -> viewModel.selectAllCsvRecords(all) },
+            onExecuteImport = { viewModel.executeCsvImport() },
+            onDismiss = { viewModel.closeCsvImportDialog() },
+        )
+    }
+
+    if (uiState.batchLoginState.isOpen) {
+        BatchLoginConverterDialog(
+            state = uiState.batchLoginState,
+            onToggleSelect = { id -> viewModel.toggleBatchLoginCandidate(id) },
+            onSelectAll = { all -> viewModel.selectAllBatchLoginCandidates(all) },
+            onCustomizeCandidate = { id -> viewModel.openBatchCandidateInInteractiveMapper(id) },
+            onConvertSelected = { viewModel.executeBatchLoginConversion() },
+            onDismiss = { viewModel.closeBatchLoginConverter() },
+        )
+    }
+
+    if (uiState.loginConverterState.isOpen) {
+        InteractiveLoginConverterDialog(
+            state = uiState.loginConverterState,
+            onSelectEntry = { idx -> viewModel.setLoginMapperActiveEntry(idx) },
+            onAddEntry = { viewModel.addLoginMapperEntry() },
+            onRemoveEntry = { idx -> viewModel.removeLoginMapperEntry(idx) },
+            onUpdateField = { idx, field, value -> viewModel.updateLoginMapperField(idx, field, value) },
+            onAssignBlock = { blockIdx, field -> viewModel.assignLoginMapperBlock(blockIdx, field) },
+            onAssignSelection = { text, field -> viewModel.assignLoginMapperSelection(text, field) },
+            onReturnBlockToNotes = { blockIdx -> viewModel.returnLoginMapperBlockToNotes(blockIdx) },
+            onUndo = { viewModel.undoLoginMapper() },
+            onReset = { viewModel.resetLoginMapperToAutoDetected() },
+            onTogglePreserveOriginal = { preserve -> viewModel.setLoginMapperPreserveOriginal(preserve) },
+            onApply = { viewModel.applyInteractiveLoginConversion() },
+            onDismiss = { viewModel.closeInteractiveLoginConverter() },
+        )
+    }
 }
 
 /**
@@ -2061,12 +2304,13 @@ private fun NoteToolbarSection(
     var dropdownExpanded by remember { mutableStateOf(false) }
 
     val hasNote = openNote != null
+    val canEditHere = uiState.canEditInCurrentMode
     val canDownload = hasNote &&
         (!uiState.isOffline || openNote!!.cached) &&
         openNote!!.viewMode != NoteViewMode.OFFLINE_NOT_CACHED
-    val canSave = isOnlineMode && isRichText && isEditing
-    val canRename = isOnlineMode && hasNote && (isMedia || isEditing)
-    val canDelete = isOnlineMode && hasNote && (isMedia || isEditing)
+    val canSave = canEditHere && isRichText && isEditing
+    val canRename = canEditHere && hasNote && (isMedia || isEditing)
+    val canDelete = canEditHere && hasNote && (isMedia || isEditing)
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -2192,7 +2436,7 @@ private fun NoteToolbarSection(
                 ToolbarActionChip(
                     label = "New",
                     icon = Icons.Rounded.Add,
-                    enabled = isOnlineMode,
+                    enabled = canEditHere,
                     onClick = { onNewNote(false) },
                 )
                 ToolbarActionChip(
@@ -2204,7 +2448,7 @@ private fun NoteToolbarSection(
                 ToolbarActionChip(
                     label = "🔒 New",
                     icon = Icons.Rounded.Lock,
-                    enabled = isOnlineMode,
+                    enabled = canEditHere,
                     accentContainer = extended.sensitiveContainer,
                     accentContent = extended.onSensitiveContainer,
                     onClick = { onNewNote(true) },
@@ -2308,6 +2552,7 @@ private fun ToolbarActionChip(
 private fun ReadOnlyActionBar(
     openNote: OpenNoteState,
     isOffline: Boolean,
+    canEdit: Boolean,
     onToggleEdit: () -> Unit,
     onToggleFind: () -> Unit,
     onToggleQuickCopy: () -> Unit,
@@ -2315,6 +2560,7 @@ private fun ReadOnlyActionBar(
     onOpenIdViewer: () -> Unit,
     onOpenWifiQr: () -> Unit,
     onOpenRotatePassword: () -> Unit,
+    onConvertToLogin: () -> Unit,
     onOpenInfo: () -> Unit,
 ) {
     val extended = LocalENotesExtendedColors.current
@@ -2332,23 +2578,27 @@ private fun ReadOnlyActionBar(
         ) {
             // Mode pill
             val modeLabel = when {
-                isOffline -> "🔒 Read-Only (Offline)"
+                !canEdit -> "🔒 Read-Only (Offline)"
+                openNote.editMode && isOffline -> if (openNote.isDirty) "✏️ Offline Edit • · Done" else "✏️ Offline Edit · Done"
                 openNote.editMode -> if (openNote.isDirty) "✏️ Editing • · Done" else "✏️ Editing · Done"
+                isOffline -> "🔒 Offline · Edit"
                 else -> "🔒 Read-Only · Edit"
             }
             val modeBg = when {
-                isOffline -> extended.sensitiveContainer
+                !canEdit -> extended.sensitiveContainer
                 openNote.editMode -> MaterialTheme.colorScheme.primaryContainer
+                isOffline -> extended.sensitiveContainer
                 else -> MaterialTheme.colorScheme.secondaryContainer
             }
             val modeFg = when {
-                isOffline -> extended.onSensitiveContainer
+                !canEdit -> extended.onSensitiveContainer
                 openNote.editMode -> MaterialTheme.colorScheme.onPrimaryContainer
+                isOffline -> extended.onSensitiveContainer
                 else -> MaterialTheme.colorScheme.onSecondaryContainer
             }
             Surface(
                 onClick = onToggleEdit,
-                enabled = !isOffline,
+                enabled = canEdit,
                 shape = RoundedCornerShape(14.dp),
                 color = modeBg,
                 contentColor = modeFg,
@@ -2447,6 +2697,21 @@ private fun ReadOnlyActionBar(
                         )
                     },
                     label = { Text("Rotate PW") },
+                )
+            }
+
+            // Smart Interactive Login Converter (#35 / v17)
+            if (canEdit) {
+                AssistChip(
+                    onClick = onConvertToLogin,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = { Text("Convert to Login") },
                 )
             }
 

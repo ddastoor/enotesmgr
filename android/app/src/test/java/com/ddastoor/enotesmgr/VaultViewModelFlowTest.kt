@@ -1512,7 +1512,9 @@ class VaultViewModelFlowTest {
                 }
                 vm.unlockWithMasterPassword(midMaster, trustDevice = true)
                 awaitState(harness, description = "old master password rejected") {
-                    it.inlineError?.contains("Decryption failed") == true && it.busyMessage == null
+                    (it.inlineError?.contains("Incorrect Master Password") == true ||
+                        it.inlineError?.contains("Decryption failed") == true) &&
+                        it.busyMessage == null
                 }
 
                 vm.unlockWithMasterPassword(finalMaster, trustDevice = true)
@@ -1610,46 +1612,57 @@ class VaultViewModelFlowTest {
                 assertTrue(openNotePlainText(offlineNote).contains("Boarding code: ZX-990"))
                 assertEquals(downloadsBeforeOffline, drive.downloadCount.get())
 
-                // Part B: Offline 10-Attempt Auto-Wipe -> wipes localVault & destroys BlobProtector keys!
+                // Part B: Offline Brute-Force Lockout Auto-Wipe (Wave 3 LockoutManager: default 5 attempts + progressive cooldowns)
+                // -> wipes localVault & destroys BlobProtector keys, while showing privacy-safe lockout screen!
                 vm.lockNow()
-                awaitState(phoneA, description = "offline UNLOCK before 10-attempt brute force") {
+                awaitState(phoneA, description = "offline UNLOCK before brute force lockout") {
                     it.screen == VaultScreen.UNLOCK && it.mode == VaultMode.OFFLINE
                 }
                 assertNotNull(phoneA.store.getDeviceMeta())
                 assertTrue(phoneABlobDir.listFiles().orEmpty().isNotEmpty())
                 assertFalse(phoneA.blobProtector.isDestroyed)
 
-                for (attempt in 1..9) {
+                var fakeClockMs = System.currentTimeMillis()
+                vm.clock = { fakeClockMs }
+                vm.cooldownTickMs = 10L
+
+                val defaultThreshold = com.ddastoor.enotesmgr.core.lockout.LockoutManager.DEFAULT_MAX_FAILED_ATTEMPTS
+                for (attempt in 1 until defaultThreshold) {
                     vm.clearInlineError()
                     vm.unlockWithMasterPassword("WrongOffline!$attempt")
                     val afterFail = awaitState(phoneA, description = "offline failed attempt #$attempt") {
-                        it.inlineError != null && it.busyMessage == null
+                        it.inlineError != null && it.lockout.failedAttempts == attempt && it.busyMessage == null
                     }
                     assertEquals(VaultScreen.UNLOCK, afterFail.screen)
-                    if (attempt >= 7) {
-                        val remaining = LocalVaultRepository.MAX_FAILED_MASTER_ATTEMPTS - attempt
-                        assertTrue(afterFail.inlineError!!.contains("$remaining attempts remaining"))
-                    }
-                    assertNotNull("Vault must NOT wipe before 10th attempt", phoneA.store.getDeviceMeta())
+                    assertFalse(afterFail.lockout.locked)
+                    assertNotNull("Vault must NOT wipe before threshold attempt", phoneA.store.getDeviceMeta())
+                    // Advance fake clock past any progressive cooldown (up to 35s) before next attempt.
+                    fakeClockMs += 35_000L
                 }
 
-                // 10th failed Master Password -> full auto-wipe + BlobProtector.destroyAllKeys()!
+                // Threshold failed Master Password -> full local auto-wipe + BlobProtector.destroyAllKeys() + privacy-safe lockout!
                 vm.clearInlineError()
-                vm.unlockWithMasterPassword("WrongOffline!10")
-                val wipedState = awaitState(phoneA, description = "auto-wipe to LOGIN on 10th failed attempt") {
-                    it.screen == VaultScreen.LOGIN && it.busyMessage == null
+                vm.unlockWithMasterPassword("WrongOffline!$defaultThreshold")
+                val wipedState = awaitState(phoneA, description = "auto-wipe + lockout on threshold attempt") {
+                    it.lockout.locked && !it.trustedDevice && it.busyMessage == null
                 }
-                assertEquals(VaultMode.ONLINE, wipedState.mode)
                 assertFalse(wipedState.trustedDevice)
                 assertFalse(wipedState.hasTrustedDeviceMeta)
-                assertTrue(wipedState.loginNotice?.contains("10 failed unlock attempts") == true)
-                assertEquals("Offline vault cleared", wipedState.alertDialog?.title)
+                assertTrue(wipedState.lockout.locked)
+                assertTrue(wipedState.inlineError?.contains("Too many failed unlock attempts") == true)
                 assertNull(phoneA.store.getDeviceMeta())
                 assertNull(phoneA.store.getManifest())
                 assertEquals(0, phoneABlobDir.listFiles()?.size ?: 0)
                 assertTrue(phoneA.blobProtector.isDestroyed)
                 assertTrue(phoneA.blobProtector.destroyCalls >= 1)
-                vm.dismissAlert()
+
+                // Clear local lockout state cleanly before Part C re-trust & device_epoch kill-switch verification.
+                phoneA.localVault.resetLockoutState()
+                vm.logout(forceLogin = true)
+                awaitState(phoneA, description = "Phone A back on LOGIN before Part C") {
+                    it.screen == VaultScreen.LOGIN && !it.lockout.locked
+                }
+                vm.clock = System::currentTimeMillis
 
                 // Part C: Lost-Phone device_epoch Kill Switch
                 // Re-trust Phone A online (deviceEpoch = 0), then take Phone A offline & unlock offline.

@@ -6,10 +6,21 @@ import com.ddastoor.enotesmgr.core.audit.HibpBreachReport
 import com.ddastoor.enotesmgr.core.audit.HibpProgress
 import com.ddastoor.enotesmgr.core.audit.LocalPasswordAuditReport
 import com.ddastoor.enotesmgr.core.audit.SafeMergePreview
+import com.ddastoor.enotesmgr.core.backup.BackupRestoreMode
+import com.ddastoor.enotesmgr.core.backup.BackupRestorePlan
+import com.ddastoor.enotesmgr.core.backup.CsvImportPreview
+import com.ddastoor.enotesmgr.core.backup.ParsedVaultBackup
+import com.ddastoor.enotesmgr.core.device.AdminAccessResult
+import com.ddastoor.enotesmgr.core.device.ConsoleDeviceItem
+import com.ddastoor.enotesmgr.core.device.DeviceConsolePolicy
+import com.ddastoor.enotesmgr.core.device.EscapeHatchMethod
 import com.ddastoor.enotesmgr.core.diff.LineDiffResult
 import com.ddastoor.enotesmgr.core.expiry.ExpiryRadar
 import com.ddastoor.enotesmgr.core.expiry.VaultExpiryReport
 import com.ddastoor.enotesmgr.core.export.ExportedNote
+import com.ddastoor.enotesmgr.core.lockout.LockoutDisplayCopy
+import com.ddastoor.enotesmgr.core.login.BatchLoginScanReport
+import com.ddastoor.enotesmgr.core.login.InteractiveMapperState
 import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
 import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
 import com.ddastoor.enotesmgr.core.richtext.FindMatch
@@ -27,12 +38,15 @@ import com.ddastoor.enotesmgr.core.smart.QuickCopyField
 import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
 import com.ddastoor.enotesmgr.core.smart.WifiBlock
 import com.ddastoor.enotesmgr.core.totp.QrMatrix
+import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
 import com.ddastoor.enotesmgr.data.local.VaultSyncProgress
 import com.ddastoor.enotesmgr.data.model.CachedVaultStats
 import com.ddastoor.enotesmgr.data.model.DriveFileEntry
 import com.ddastoor.enotesmgr.data.model.DriveRevision
 import com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs
+import com.ddastoor.enotesmgr.data.model.LockoutIntrusionEvent
 import com.ddastoor.enotesmgr.data.model.SettingsJson
+import com.ddastoor.enotesmgr.data.model.TrustedAccountSummary
 import com.ddastoor.enotesmgr.security.ClipboardCountdown
 import com.ddastoor.enotesmgr.security.GraduatedThreatAssessment
 import com.ddastoor.enotesmgr.security.IntegrityReport
@@ -340,6 +354,96 @@ data class VaultHygieneState(
     val threatAssessment: GraduatedThreatAssessment? = null,
 )
 
+// ---- Wave 3 UI State Models (Strictly zero secrets / zero file_password) ----
+
+enum class ConflictResolutionChoice {
+    KEEP_LOCAL,
+    KEEP_CLOUD,
+    SAVE_BOTH,
+}
+
+data class OfflineConflictItem(
+    val opId: String,
+    val noteId: String,
+    val noteName: String,
+    val opType: String,
+    val isSensitive: Boolean,
+    val localCipher: String?,
+    val localHtml: String?,
+    val remoteHtml: String?,
+    val remoteModifiedTime: String?,
+    val localUpdatedAt: Long,
+    val diffResult: LineDiffResult?,
+    val appProperties: Map<String, String> = emptyMap(),
+)
+
+data class BackupRestoreDialogState(
+    val isOpen: Boolean = false,
+    val fileName: String = "",
+    val parsedBackup: ParsedVaultBackup? = null,
+    val verified: Boolean = false,
+    val mode: BackupRestoreMode = BackupRestoreMode.MERGE,
+    val plan: BackupRestorePlan? = null,
+    val isWorking: Boolean = false,
+    val error: String? = null,
+)
+
+data class CsvImportDialogState(
+    val isOpen: Boolean = false,
+    val fileName: String = "",
+    val preview: CsvImportPreview? = null,
+    val selectedRecordIds: Set<String> = emptySet(),
+    val isImporting: Boolean = false,
+    val error: String? = null,
+)
+
+data class LockoutUiState(
+    val failedAttempts: Int = 0,
+    val locked: Boolean = false,
+    val lockedAt: String? = null,
+    val cooldownUntilMs: Long = 0L,
+    val cooldownRemainingMs: Long = 0L,
+    val displayCopy: LockoutDisplayCopy? = null,
+    val hasOverrideKeyConfigured: Boolean = false,
+    val requireOverrideOnNewDevice: Boolean = false,
+    val hasDuressPasswordConfigured: Boolean = false,
+    val intrusionEvents: List<LockoutIntrusionEvent> = emptyList(),
+    val generatedOverrideKey: String? = null,
+)
+
+data class InteractiveLoginConverterState(
+    val isOpen: Boolean = false,
+    val noteId: String = "",
+    val noteName: String = "",
+    val mapperState: InteractiveMapperState? = null,
+    val previewHtml: String = "",
+    val preserveVerbatimOriginal: Boolean = true,
+    val error: String? = null,
+)
+
+data class BatchLoginConverterState(
+    val isOpen: Boolean = false,
+    val isScanning: Boolean = false,
+    val isConverting: Boolean = false,
+    val report: BatchLoginScanReport? = null,
+    val selectedEntryIds: Set<String> = emptySet(),
+    val error: String? = null,
+)
+
+data class TrustedDevicesConsoleState(
+    val access: AdminAccessResult = DeviceConsolePolicy.evaluateAdminAccess(
+        settings = null,
+        escapeHatchSession = null,
+        isAndroidPlatform = true,
+    ),
+    val devices: List<ConsoleDeviceItem> = emptyList(),
+    val currentDeviceId: String? = null,
+    val currentBrowserDeviceId: String? = null,
+    val escapeHatchMethod: EscapeHatchMethod? = null,
+    val showEscapeHatchDialog: Boolean = false,
+    val escapeHatchError: String? = null,
+)
+
 /**
  * Immutable UI state for the entire eNotesMgr application.
  * Security invariant: NEVER holds `file_password`, Master Passwords, note passwords,
@@ -356,7 +460,9 @@ data class VaultUiState(
     val toastMessage: String? = null,
     val alertDialog: AlertDialogState? = null,
 
-    // Account identity & settings
+    // Account identity, multi-vault & settings
+    val activeAccountKey: String = LocalVaultRepository.PRIMARY_ACCOUNT_KEY,
+    val trustedAccounts: List<TrustedAccountSummary> = emptyList(),
     val userEmail: String = "",
     val username: String = "",
     val fullName: String = "",
@@ -371,8 +477,10 @@ data class VaultUiState(
     val lastSyncAt: Long? = null,
     val totpVerified: Boolean = false,
 
-    // Entries & note workspace
+    // Entries, offline outbox & note workspace
     val entries: List<DriveFileEntry> = emptyList(),
+    val pendingOutboxCount: Int = 0,
+    val outboxConflicts: List<OfflineConflictItem> = emptyList(),
     val recentNoteIds: List<String> = emptyList(),
     val activeTagFilter: String? = null,
     val searchFilterQuery: String = "",
@@ -382,13 +490,15 @@ data class VaultUiState(
     val openNote: OpenNoteState? = null,
     val backlinksState: BacklinksState = BacklinksState(),
 
-    // Security overlays & banners
+    // Security overlays, banners, lockout & PC-only device console
     val isPrivacyCurtainVisible: Boolean = false,
     val screenProtection: ScreenProtectionState = ScreenProtectionState(),
     val clipboardCountdown: ClipboardCountdown? = null,
     val integrityReport: IntegrityReport? = null,
     val threatAssessment: GraduatedThreatAssessment? = null,
     val integrityBannerDismissed: Boolean = false,
+    val lockout: LockoutUiState = LockoutUiState(),
+    val deviceConsole: TrustedDevicesConsoleState = TrustedDevicesConsoleState(),
 
     // One-shot / interactive modal states
     val pendingAuthIntent: PendingIntent? = null,
@@ -409,6 +519,10 @@ data class VaultUiState(
     val expiryRadarState: ExpiryRadarDialogState = ExpiryRadarDialogState(),
     val securityAuditState: SecurityAuditDialogState = SecurityAuditDialogState(),
     val scratchpadState: ScratchpadSheetState = ScratchpadSheetState(),
+    val backupRestoreState: BackupRestoreDialogState = BackupRestoreDialogState(),
+    val csvImportState: CsvImportDialogState = CsvImportDialogState(),
+    val loginConverterState: InteractiveLoginConverterState = InteractiveLoginConverterState(),
+    val batchLoginState: BatchLoginConverterState = BatchLoginConverterState(),
 
     // Sync & hygiene telemetry
     val isSyncing: Boolean = false,
@@ -426,6 +540,12 @@ data class VaultUiState(
 
     val isOffline: Boolean
         get() = mode == VaultMode.OFFLINE
+
+    val canEditOffline: Boolean
+        get() = isOffline && trustedDevice
+
+    val canEditInCurrentMode: Boolean
+        get() = !isOffline || trustedDevice
 
     val isTotpEnabled: Boolean
         get() = settings.totp?.enabled == true

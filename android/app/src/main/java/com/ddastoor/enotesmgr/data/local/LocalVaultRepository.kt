@@ -189,6 +189,7 @@ class RoomVaultMetadataStore(
             manifestDao.deleteById(accountKey)
             outboxDao.deleteByAccount(accountKey)
             editDraftDao.deleteByAccount(accountKey)
+            localPrefsDao.deleteById("${LocalVaultRepository.PREF_DURESS_CIPHER_PREFIX}$accountKey")
             if (!preserveOverrideAuth) {
                 localPrefsDao.deleteById("${LocalVaultRepository.PREF_OVERRIDE_AUTH_PREFIX}$accountKey")
                 if (email.isNotEmpty()) {
@@ -210,7 +211,9 @@ class RoomVaultMetadataStore(
                 if (
                     pref.id == LocalVaultRepository.PREF_BROWSER_DEVICE_ID ||
                     pref.id == LocalVaultRepository.PREF_ACTIVE_ACCOUNT_KEY ||
-                    pref.id.startsWith(LocalVaultRepository.PREF_OVERRIDE_AUTH_PREFIX)
+                    pref.id.startsWith(LocalVaultRepository.PREF_OVERRIDE_AUTH_PREFIX) ||
+                    pref.id.startsWith(LocalVaultRepository.PREF_DURESS_CIPHER_PREFIX) ||
+                    (clearLockout && pref.id.startsWith(LocalVaultRepository.PREF_LOCKOUT_RECORD_PREFIX))
                 ) {
                     localPrefsDao.deleteById(pref.id)
                 }
@@ -355,6 +358,7 @@ class InMemoryVaultMetadataStore : VaultMetadataStore {
             manifests.remove(accountKey)
             outboxOps.entries.removeIf { it.value.accountKey == accountKey }
             editDrafts.entries.removeIf { it.value.accountKey == accountKey }
+            prefs.remove("${LocalVaultRepository.PREF_DURESS_CIPHER_PREFIX}$accountKey")
             if (!preserveOverrideAuth) {
                 prefs.remove("${LocalVaultRepository.PREF_OVERRIDE_AUTH_PREFIX}$accountKey")
                 if (email.isNotEmpty()) {
@@ -373,7 +377,9 @@ class InMemoryVaultMetadataStore : VaultMetadataStore {
             prefs.entries.removeIf { (id, _) ->
                 id == LocalVaultRepository.PREF_BROWSER_DEVICE_ID ||
                     id == LocalVaultRepository.PREF_ACTIVE_ACCOUNT_KEY ||
-                    id.startsWith(LocalVaultRepository.PREF_OVERRIDE_AUTH_PREFIX)
+                    id.startsWith(LocalVaultRepository.PREF_OVERRIDE_AUTH_PREFIX) ||
+                    id.startsWith(LocalVaultRepository.PREF_DURESS_CIPHER_PREFIX) ||
+                    (clearLockout && id.startsWith(LocalVaultRepository.PREF_LOCKOUT_RECORD_PREFIX))
             }
             if (clearLockout) {
                 lockoutStates.clear()
@@ -822,6 +828,68 @@ class LocalVaultRepository(
     suspend fun resetLockoutState(accountKey: String = PRIMARY_ACCOUNT_KEY) {
         val acctKey = normalizeAccountKey(accountKey)
         store.deleteLockoutState(acctKey)
+        store.deletePref("$PREF_LOCKOUT_RECORD_PREFIX$acctKey")
+    }
+
+    suspend fun getLockoutRecordJson(accountKey: String = PRIMARY_ACCOUNT_KEY): String? {
+        val acctKey = normalizeAccountKey(accountKey)
+        return store.getPref("$PREF_LOCKOUT_RECORD_PREFIX$acctKey")?.prefValue?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun saveLockoutRecordJson(
+        json: String?,
+        accountKey: String = PRIMARY_ACCOUNT_KEY,
+    ) {
+        val acctKey = normalizeAccountKey(accountKey)
+        val prefId = "$PREF_LOCKOUT_RECORD_PREFIX$acctKey"
+        if (json.isNullOrBlank()) {
+            store.deletePref(prefId)
+        } else {
+            store.savePref(LocalPrefsEntity(id = prefId, prefValue = json))
+        }
+    }
+
+    /**
+     * Persists (or clears when null) a local-only Libsodium Panic / Duress password verifier.
+     * Stored in [DeviceMetaEntity.duressCipher] (hardware-wrapped via [BlobProtector]) when this
+     * account slot is trusted, plus a hardware-wrapped local pref fallback so Panic wipe works
+     * even on untrusted online sessions. NEVER uploaded to Google Drive.
+     */
+    suspend fun saveDuressCipher(
+        duressCipher: String?,
+        accountKey: String = PRIMARY_ACCOUNT_KEY,
+    ): Boolean {
+        val acctKey = normalizeAccountKey(accountKey)
+        val wrapped = duressCipher?.trim()?.takeIf { it.isNotEmpty() }?.let { blobProtector.wrap(it) }
+        val existingMeta = store.getDeviceMeta(acctKey)
+        if (existingMeta != null) {
+            store.saveDeviceMeta(
+                existingMeta.copy(
+                    duressCipher = wrapped,
+                    updatedAt = clock(),
+                ),
+            )
+        }
+        val prefId = "$PREF_DURESS_CIPHER_PREFIX$acctKey"
+        if (wrapped != null) {
+            store.savePref(LocalPrefsEntity(id = prefId, prefValue = wrapped))
+        } else {
+            store.deletePref(prefId)
+        }
+        return true
+    }
+
+    suspend fun getDuressCipher(accountKey: String = PRIMARY_ACCOUNT_KEY): String? {
+        val acctKey = normalizeAccountKey(accountKey)
+        val metaWrapped = store.getDeviceMeta(acctKey)?.duressCipher
+        if (!metaWrapped.isNullOrBlank()) {
+            return runCatching { blobProtector.unwrap(metaWrapped) }.getOrNull()?.takeIf { it.isNotBlank() }
+        }
+        val prefWrapped = store.getPref("$PREF_DURESS_CIPHER_PREFIX$acctKey")?.prefValue
+        if (!prefWrapped.isNullOrBlank()) {
+            return runCatching { blobProtector.unwrap(prefWrapped) }.getOrNull()?.takeIf { it.isNotBlank() }
+        }
+        return null
     }
 
     /**
@@ -967,7 +1035,7 @@ class LocalVaultRepository(
         }
 
         val resolvedSettingsCipher = settingsCipher ?: existingUnwrappedSettings
-        val resolvedDuressCipher = duressCipher ?: existingUnwrappedDuress
+        val resolvedDuressCipher = duressCipher ?: existingUnwrappedDuress ?: getDuressCipher(acctKey)
         val resolvedTtlDays = when {
             ttlDays != null && ttlDays >= 0 -> ttlDays
             settingsJson != null -> resolveTtlDays(settingsJson)
@@ -1944,6 +2012,7 @@ class LocalVaultRepository(
             cached = !skipCache,
             skipReason = skipReason,
             localKey = newLocalKey,
+            pendingOfflineSync = entry.pendingOfflineSync,
         )
 
         val nextEntries = manifest.entries.toMutableList()
@@ -2575,6 +2644,8 @@ class LocalVaultRepository(
         internal const val PREF_BROWSER_DEVICE_ID: String = "browser_device_id"
         internal const val PREF_ACTIVE_ACCOUNT_KEY: String = "active_account_key"
         internal const val PREF_OVERRIDE_AUTH_PREFIX: String = "override_auth:"
+        internal const val PREF_DURESS_CIPHER_PREFIX: String = "duress_cipher:"
+        internal const val PREF_LOCKOUT_RECORD_PREFIX: String = "lockout_record:"
 
         private const val MS_PER_DAY: Long = 24L * 60L * 60L * 1000L
         private const val BYTES_PER_MB: Long = 1024L * 1024L

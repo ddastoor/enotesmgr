@@ -114,6 +114,10 @@ private enum class OpenDocumentPurpose {
     INLINE_AUDIO,
     ATTACH_PDF,
     DECRYPT_SENSITIVE,
+    IMPORT_BACKUP,
+    IMPORT_CSV,
+    PICK_OVERRIDE_KEY_LOCKOUT,
+    PICK_OVERRIDE_KEY_ESCAPE,
 }
 
 private data class PendingSensitiveUpload(
@@ -294,6 +298,10 @@ class MainActivity : FragmentActivity() {
                                                 onDismissNotice = {
                                                     dismissedLoginNotice = uiState.loginNotice
                                                 },
+                                                onSelectOfflineAccount = { accountKey ->
+                                                    dismissedLoginNotice = null
+                                                    viewModel.switchToOfflineUnlock(accountKey)
+                                                },
                                             )
                                         }
 
@@ -331,6 +339,18 @@ class MainActivity : FragmentActivity() {
                                                 },
                                                 onCancelOnline = {
                                                     viewModel.switchToOnlineLogin()
+                                                },
+                                                onUnlockWithOverrideKey = { candidate ->
+                                                    viewModel.unlockLockoutWithOverrideKey(candidate)
+                                                },
+                                                onPickOverrideKeyFile = {
+                                                    launchOpenDocument(
+                                                        purpose = OpenDocumentPurpose.PICK_OVERRIDE_KEY_LOCKOUT,
+                                                        mimeTypes = arrayOf("*/*"),
+                                                    )
+                                                },
+                                                onSelectOfflineAccount = { accountKey ->
+                                                    viewModel.switchToOfflineUnlock(accountKey)
                                                 },
                                             )
                                         }
@@ -392,6 +412,18 @@ class MainActivity : FragmentActivity() {
                                                         silentOnly = false,
                                                     )
                                                 },
+                                                onPickBackupFile = {
+                                                    launchOpenDocument(
+                                                        purpose = OpenDocumentPurpose.IMPORT_BACKUP,
+                                                        mimeTypes = arrayOf("application/json", "*/*"),
+                                                    )
+                                                },
+                                                onPickCsvFile = {
+                                                    launchOpenDocument(
+                                                        purpose = OpenDocumentPurpose.IMPORT_CSV,
+                                                        mimeTypes = arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*"),
+                                                    )
+                                                },
                                             )
                                         }
 
@@ -408,6 +440,24 @@ class MainActivity : FragmentActivity() {
                                                     )
                                                 },
                                                 onBack = { viewModel.navigateBackToMain() },
+                                                onPickBackupFile = {
+                                                    launchOpenDocument(
+                                                        purpose = OpenDocumentPurpose.IMPORT_BACKUP,
+                                                        mimeTypes = arrayOf("application/json", "*/*"),
+                                                    )
+                                                },
+                                                onPickCsvFile = {
+                                                    launchOpenDocument(
+                                                        purpose = OpenDocumentPurpose.IMPORT_CSV,
+                                                        mimeTypes = arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*"),
+                                                    )
+                                                },
+                                                onPickEscapeHatchOverrideKeyFile = {
+                                                    launchOpenDocument(
+                                                        purpose = OpenDocumentPurpose.PICK_OVERRIDE_KEY_ESCAPE,
+                                                        mimeTypes = arrayOf("*/*"),
+                                                    )
+                                                },
                                             )
                                         }
 
@@ -557,6 +607,9 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        if (!container.sessionSecurity.isSuspended()) {
+            viewModel.invalidateEscapeHatchSession()
+        }
         container.screenProtectionMonitor.detachActivity(this)
         super.onStop()
     }
@@ -920,7 +973,32 @@ class MainActivity : FragmentActivity() {
                     val callback = pendingSensitiveFileCallback
                     pendingSensitiveFileCallback = null
                     val rawText = String(bytes, StandardCharsets.UTF_8)
+                    Arrays.fill(bytes, 0.toByte())
                     callback?.invoke(rawText)
+                }
+
+                OpenDocumentPurpose.IMPORT_BACKUP -> {
+                    val rawJson = String(bytes, StandardCharsets.UTF_8)
+                    Arrays.fill(bytes, 0.toByte())
+                    viewModel.loadBackupJsonForRestore(fileName = fileName, rawJson = rawJson)
+                }
+
+                OpenDocumentPurpose.IMPORT_CSV -> {
+                    val rawCsv = String(bytes, StandardCharsets.UTF_8)
+                    Arrays.fill(bytes, 0.toByte())
+                    viewModel.loadCsvForImport(fileName = fileName, csvText = rawCsv)
+                }
+
+                OpenDocumentPurpose.PICK_OVERRIDE_KEY_LOCKOUT -> {
+                    val rawKey = String(bytes, StandardCharsets.UTF_8)
+                    Arrays.fill(bytes, 0.toByte())
+                    viewModel.unlockLockoutWithOverrideKey(rawKey)
+                }
+
+                OpenDocumentPurpose.PICK_OVERRIDE_KEY_ESCAPE -> {
+                    val rawKey = String(bytes, StandardCharsets.UTF_8)
+                    Arrays.fill(bytes, 0.toByte())
+                    viewModel.unlockAdminEscapeHatchWithOverrideKey(rawKey)
                 }
             }
         }

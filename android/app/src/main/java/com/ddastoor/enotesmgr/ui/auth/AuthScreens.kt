@@ -81,7 +81,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material3.FilterChip
 import com.ddastoor.enotesmgr.core.crypto.PasswordRules
+import com.ddastoor.enotesmgr.core.lockout.LockoutManager
 import com.ddastoor.enotesmgr.security.GraduatedThreatAssessment
 import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
@@ -98,12 +103,14 @@ import com.ddastoor.enotesmgr.viewmodel.VaultViewModel
 import java.text.DateFormat
 import java.util.Date
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LoginScreen(
     uiState: VaultUiState,
     onSignInWithGoogle: () -> Unit,
     onUnlockOffline: () -> Unit,
     onDismissNotice: () -> Unit,
+    onSelectOfflineAccount: (String) -> Unit = {},
 ) {
     val isBusy = uiState.busyMessage != null || uiState.isInitializing
 
@@ -182,16 +189,39 @@ fun LoginScreen(
                     style = MaterialTheme.typography.labelLarge,
                 )
             }
-            val trustedEmail = uiState.trustedAccountEmail?.takeIf { it.isNotBlank() }
-            if (trustedEmail != null) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "Cached offline vault for $trustedEmail",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
+            if (uiState.trustedAccounts.size > 1) {
+                Spacer(modifier = Modifier.height(8.dp))
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                )
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    uiState.trustedAccounts.forEach { acct ->
+                        FilterChip(
+                            selected = acct.accountKey == uiState.activeAccountKey,
+                            onClick = { onSelectOfflineAccount(acct.accountKey) },
+                            label = {
+                                Text(
+                                    text = acct.accountEmail,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
+                    }
+                }
+            } else {
+                val trustedEmail = uiState.trustedAccountEmail?.takeIf { it.isNotBlank() }
+                if (trustedEmail != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Cached offline vault for $trustedEmail",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
 
@@ -344,6 +374,15 @@ fun SetupScreen(
     }
 }
 
+private class UnlockScreenInputHolder(defaultTrust: Boolean) {
+    var passwordInput by mutableStateOf("")
+    var overrideKeyInput by mutableStateOf("")
+    var showPassword by mutableStateOf(false)
+    var trustDevice by mutableStateOf(defaultTrust)
+    var showForgetConfirm by mutableStateOf(false)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun UnlockScreen(
     uiState: VaultUiState,
@@ -353,34 +392,40 @@ fun UnlockScreen(
     onSignInWithGoogle: () -> Unit,
     onForgetDevice: () -> Unit,
     onCancelOnline: () -> Unit,
+    onUnlockWithOverrideKey: (String) -> Unit = {},
+    onPickOverrideKeyFile: () -> Unit = {},
+    onSelectOfflineAccount: (String) -> Unit = {},
 ) {
     val focusManager = LocalFocusManager.current
     val extended = LocalENotesExtendedColors.current
     val isBusy = uiState.busyMessage != null
     val isOffline = uiState.isOffline
+    val lockout = uiState.lockout
+    val isLockedOut = lockout.locked
+    val cooldownActive = !isLockedOut && lockout.cooldownRemainingMs > 0L
 
-    // Secret password kept strictly in ephemeral remember state.
-    var passwordInput by remember { mutableStateOf("") }
-    var showPassword by remember { mutableStateOf(false) }
-    var trustDevice by remember(uiState.defaultTrustDeviceChecked, uiState.userEmail) {
-        mutableStateOf(uiState.defaultTrustDeviceChecked)
+    // Secrets kept strictly in ephemeral volatile remember holder (never rememberSaveable).
+    val inputs = remember(uiState.defaultTrustDeviceChecked, uiState.userEmail, uiState.activeAccountKey) {
+        UnlockScreenInputHolder(uiState.defaultTrustDeviceChecked)
     }
-    var showForgetConfirm by remember { mutableStateOf(false) }
 
-    val showBiometricButton = biometricAvailable && uiState.biometricEnrolled
+    val showBiometricButton = !isLockedOut && !cooldownActive && biometricAvailable && uiState.biometricEnrolled
     val requireBoth = uiState.localSecurityPrefs.requireMasterWithBiometrics
 
     val submit: () -> Unit = {
-        if (!isBusy && passwordInput.isNotEmpty()) {
+        if (!isBusy && !cooldownActive && inputs.passwordInput.isNotEmpty()) {
             focusManager.clearFocus()
-            onUnlockPassword(passwordInput, trustDevice)
+            onUnlockPassword(inputs.passwordInput, inputs.trustDevice)
         }
     }
 
     AuthCardScaffold {
+        // Privacy-safe lockout invariant: when locked, NEVER disclose account email or display name!
         BrandHeader(
-            title = "Unlock eNotesMgr",
-            subtitle = if (uiState.fullName.isNotBlank()) {
+            title = if (isLockedOut) (lockout.displayCopy?.title ?: "Vault Locked") else "Unlock eNotesMgr",
+            subtitle = if (isLockedOut) {
+                null
+            } else if (uiState.fullName.isNotBlank()) {
                 "Welcome back, ${uiState.fullName}"
             } else {
                 null
@@ -389,7 +434,7 @@ fun UnlockScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        if (isOffline) {
+        if (!isLockedOut && isOffline) {
             Surface(
                 shape = CircleShape,
                 color = extended.sensitiveContainer,
@@ -416,11 +461,34 @@ fun UnlockScreen(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        if (uiState.userEmail.isNotBlank()) {
+        if (!isLockedOut && uiState.userEmail.isNotBlank()) {
             AccountEmailPill(email = uiState.userEmail)
         }
 
-        if (isOffline && uiState.lastSyncAt != null) {
+        if (!isLockedOut && isOffline && uiState.trustedAccounts.size > 1) {
+            Spacer(modifier = Modifier.height(8.dp))
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                uiState.trustedAccounts.forEach { acct ->
+                    FilterChip(
+                        selected = acct.accountKey == uiState.activeAccountKey,
+                        onClick = { onSelectOfflineAccount(acct.accountKey) },
+                        label = {
+                            Text(
+                                text = acct.accountEmail,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                    )
+                }
+            }
+        }
+
+        if (!isLockedOut && isOffline && uiState.lastSyncAt != null) {
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "Last synced ${formatAuthTimestamp(uiState.lastSyncAt)}",
@@ -437,76 +505,165 @@ fun UnlockScreen(
             Spacer(modifier = Modifier.height(12.dp))
         }
 
-        if (!uiState.inlineError.isNullOrBlank()) {
+        if (cooldownActive) {
+            AuthErrorCard(
+                message = "Too many failed attempts. Try again in ${LockoutManager.formatCooldown(lockout.cooldownRemainingMs)}.",
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+        } else if (!uiState.inlineError.isNullOrBlank()) {
             AuthErrorCard(message = uiState.inlineError)
+            Spacer(modifier = Modifier.height(12.dp))
+        } else if (isLockedOut) {
+            AuthErrorCard(
+                message = lockout.displayCopy?.body
+                    ?: "Too many failed unlock attempts. Enter a Recovery Code or your Local Override Key to unlock.",
+            )
             Spacer(modifier = Modifier.height(12.dp))
         }
 
-        SecureOutlinedTextField(
-            value = passwordInput,
-            onValueChange = { passwordInput = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = {
-                Text(
-                    if (isOffline) "Master Password" else "Master Password or 16-digit Recovery Code",
+        if (isLockedOut) {
+            // Privacy-safe Lockout recovery inputs: 16-digit Recovery Code OR 160-bit Override .key
+            if (!isOffline) {
+                SecureOutlinedTextField(
+                    value = inputs.passwordInput,
+                    onValueChange = { inputs.passwordInput = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("16-Digit Recovery Code") },
+                    supportingText = { Text("Resets your Master Password and clears the lockout.") },
+                    leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
+                    enabled = !isBusy,
+                    imeAction = ImeAction.Done,
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
                 )
-            },
-            supportingText = {
-                Text(
-                    if (isOffline) {
-                        "Read-only offline access. Connect with Google anytime to edit and sync."
-                    } else {
-                        "Enter your Master Password, or a 16-digit recovery code to reset it."
-                    },
-                )
-            },
-            leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
-            isPassword = true,
-            passwordVisible = showPassword,
-            onTogglePasswordVisibility = { showPassword = !showPassword },
-            isError = !uiState.inlineError.isNullOrBlank(),
-            enabled = !isBusy,
-            imeAction = ImeAction.Done,
-            keyboardActions = KeyboardActions(onDone = { submit() }),
-        )
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = submit,
+                    enabled = !isBusy && inputs.passwordInput.isNotBlank(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Unlock with Recovery Code")
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(14.dp))
+            }
 
-        if (!isOffline) {
-            Spacer(modifier = Modifier.height(8.dp))
-            TrustDeviceCheckboxRow(
-                checked = trustDevice,
+            SecureOutlinedTextField(
+                value = inputs.overrideKeyInput,
+                onValueChange = { inputs.overrideKeyInput = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Local Override Key (32-char Base32)") },
+                supportingText = { Text("Paste your Override Key or load your saved .key file.") },
+                leadingIcon = { Icon(Icons.Rounded.Shield, contentDescription = null) },
                 enabled = !isBusy,
-                label = "Trust this device (skip Google sign-in & enable offline read-only access)",
-                onCheckedChange = { trustDevice = it },
+                imeAction = ImeAction.Done,
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        if (inputs.overrideKeyInput.isNotBlank()) {
+                            onUnlockWithOverrideKey(inputs.overrideKeyInput)
+                        }
+                    },
+                ),
             )
-        }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onPickOverrideKeyFile,
+                    enabled = !isBusy,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Load .key")
+                }
+                FilledTonalButton(
+                    onClick = { onUnlockWithOverrideKey(inputs.overrideKeyInput) },
+                    enabled = !isBusy && inputs.overrideKeyInput.isNotBlank(),
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Clear Lockout")
+                }
+            }
+        } else {
+            SecureOutlinedTextField(
+                value = inputs.passwordInput,
+                onValueChange = { inputs.passwordInput = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = {
+                    Text(
+                        if (isOffline) "Master Password" else "Master Password or 16-digit Recovery Code",
+                    )
+                },
+                supportingText = {
+                    Text(
+                        if (isOffline) {
+                            "Offline access — edits queue locally and sync automatically when online."
+                        } else {
+                            "Enter your Master Password, or a 16-digit recovery code to reset it."
+                        },
+                    )
+                },
+                leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                isPassword = true,
+                passwordVisible = inputs.showPassword,
+                onTogglePasswordVisibility = { inputs.showPassword = !inputs.showPassword },
+                isError = !uiState.inlineError.isNullOrBlank(),
+                enabled = !isBusy && !cooldownActive,
+                imeAction = ImeAction.Done,
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+            )
 
-        Spacer(modifier = Modifier.height(16.dp))
+            if (!isOffline) {
+                Spacer(modifier = Modifier.height(8.dp))
+                TrustDeviceCheckboxRow(
+                    checked = inputs.trustDevice,
+                    enabled = !isBusy,
+                    label = "Trust this device (skip Google sign-in & enable offline vault access)",
+                    onCheckedChange = { inputs.trustDevice = it },
+                )
+            }
 
-        Button(
-            onClick = submit,
-            enabled = !isBusy && passwordInput.isNotEmpty(),
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 52.dp),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            if (isBusy) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.onPrimary,
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = uiState.busyMessage ?: "Unlocking...",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            } else {
-                Text(
-                    text = "Unlock",
-                    style = MaterialTheme.typography.labelLarge,
-                )
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Button(
+                onClick = submit,
+                enabled = !isBusy && !cooldownActive && inputs.passwordInput.isNotEmpty(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp),
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = uiState.busyMessage ?: "Unlocking...",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (cooldownActive) {
+                    Text(
+                        text = "Wait ${LockoutManager.formatCooldown(lockout.cooldownRemainingMs)}",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                } else {
+                    Text(
+                        text = "Unlock",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
             }
         }
 
@@ -582,7 +739,7 @@ fun UnlockScreen(
             Spacer(modifier = Modifier.height(6.dp))
 
             TextButton(
-                onClick = { showForgetConfirm = true },
+                onClick = { inputs.showForgetConfirm = true },
                 enabled = !isBusy,
                 colors = ButtonDefaults.textButtonColors(
                     contentColor = MaterialTheme.colorScheme.error,
@@ -608,9 +765,9 @@ fun UnlockScreen(
         }
     }
 
-    if (showForgetConfirm) {
+    if (inputs.showForgetConfirm) {
         AlertDialog(
-            onDismissRequest = { showForgetConfirm = false },
+            onDismissRequest = { inputs.showForgetConfirm = false },
             icon = {
                 Icon(
                     imageVector = Icons.Rounded.DeleteForever,
@@ -628,7 +785,7 @@ fun UnlockScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        showForgetConfirm = false
+                        inputs.showForgetConfirm = false
                         onForgetDevice()
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -640,7 +797,7 @@ fun UnlockScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showForgetConfirm = false }) {
+                TextButton(onClick = { inputs.showForgetConfirm = false }) {
                     Text("Cancel")
                 }
             },
