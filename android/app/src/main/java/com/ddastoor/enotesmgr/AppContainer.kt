@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Application-scoped dependency container holding long-lived singletons for crypto,
@@ -32,7 +33,9 @@ class AppContainer(context: Context) {
 
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    val cryptoEngine: SodiumCryptoEngine = SodiumCryptoEngine(LazySodiumAndroid(SodiumAndroid()))
+    val cryptoEngine: SodiumCryptoEngine = SodiumCryptoEngine.lazy {
+        LazySodiumAndroid(SodiumAndroid())
+    }
 
     val keystoreManager: AndroidKeystoreManager = AndroidKeystoreManager()
 
@@ -56,7 +59,7 @@ class AppContainer(context: Context) {
         scope = appScope,
     )
 
-    val networkMonitor: NetworkMonitor = NetworkMonitor(appContext)
+    val networkMonitor: NetworkMonitor = NetworkMonitor(appContext, autoStart = false)
 
     val integrityChecker: IntegrityChecker = IntegrityChecker
 
@@ -69,6 +72,10 @@ class AppContainer(context: Context) {
 
     @Volatile
     private var onRelockSensitiveNoteCallback: (() -> Unit)? = null
+
+    private val screenProtectionStarted: AtomicBoolean = AtomicBoolean(false)
+
+    private val uiRuntimeStarted: AtomicBoolean = AtomicBoolean(false)
 
     val sessionSecurity: SessionSecurityController = SessionSecurityController(
         scope = appScope,
@@ -83,7 +90,27 @@ class AppContainer(context: Context) {
         screenProtectionMonitor.setOnCaptureStateChanged { captured ->
             sessionSecurity.setExternalScreenCaptureActive(captured)
         }
-        screenProtectionMonitor.startDisplayMonitoring()
+    }
+
+    /**
+     * Lazily starts display / cast monitoring once for UI Activities without blocking cold-start
+     * AutofillService binding on main-thread system service IPC.
+     */
+    fun ensureScreenProtectionStarted() {
+        if (screenProtectionStarted.compareAndSet(false, true)) {
+            screenProtectionMonitor.startDisplayMonitoring()
+        }
+    }
+
+    /**
+     * Lazily starts UI-facing runtime monitors (display protection and network connectivity)
+     * once when an interactive UI Activity starts.
+     */
+    fun ensureUiRuntimeStarted() {
+        ensureScreenProtectionStarted()
+        if (uiRuntimeStarted.compareAndSet(false, true)) {
+            networkMonitor.startMonitoring()
+        }
     }
 
     fun setSessionCallbacks(

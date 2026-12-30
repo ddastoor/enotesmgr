@@ -220,6 +220,7 @@ class VaultViewModel(
     private var queuedShortcutAction: LauncherShortcutAction? = null
     private var queuedIncomingShare: IncomingSharePayload? = null
     private var autofillHydrateJob: Job? = null
+    private var autofillSaveMatchJob: Job? = null
 
     private var vaultFolders: VaultFolders? = null
     private var cachedBiometricIvB64: String? = null
@@ -415,6 +416,7 @@ class VaultViewModel(
 
             var localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
                 .getOrDefault(LocalSecurityPrefs())
+            autofillBridge.setCachedSavePromptEnabled(localPrefs.autofillSavePromptEnabled)
             screenProtection.setBlockScreenshots(localPrefs.blockScreenshots)
             val assessment = evaluateDeviceIntegrity(localPrefs.blockOnRootTamper)
             val report = assessment.toLegacyIntegrityReport()
@@ -5889,6 +5891,7 @@ class VaultViewModel(
                 unlockMode = resolvedUnlockMode,
             )
             runCatching { localVault.saveLocalSecurityPrefs(newLocalPrefs) }
+            autofillBridge.setCachedSavePromptEnabled(newLocalPrefs.autofillSavePromptEnabled)
             val assessment = evaluateDeviceIntegrity(blockOnRootTamper)
             val report = assessment.toLegacyIntegrityReport()
             if (assessment.hardBlockFindings.isNotEmpty()) {
@@ -6606,6 +6609,8 @@ class VaultViewModel(
         batchLoginJob = null
         autofillHydrateJob?.cancel()
         autofillHydrateJob = null
+        autofillSaveMatchJob?.cancel()
+        autofillSaveMatchJob = null
         cancelSecretRevealTimers()
         clearEditorHistory()
         clearPendingUnlockContexts()
@@ -6918,6 +6923,7 @@ class VaultViewModel(
 
             val localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
                 .getOrDefault(_uiState.value.localSecurityPrefs)
+            autofillBridge.setCachedSavePromptEnabled(localPrefs.autofillSavePromptEnabled)
             val assessment = evaluateDeviceIntegrity(localPrefs.blockOnRootTamper)
             val report = assessment.toLegacyIntegrityReport()
             val bioAvailable = biometricAvailabilityChecker()
@@ -9068,6 +9074,7 @@ class VaultViewModel(
     private suspend fun enforceIntegrityBeforeUnlock(): Boolean {
         val localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
             .getOrDefault(_uiState.value.localSecurityPrefs)
+        autofillBridge.setCachedSavePromptEnabled(localPrefs.autofillSavePromptEnabled)
         val assessment = evaluateDeviceIntegrity(localPrefs.blockOnRootTamper)
         val report = assessment.toLegacyIntegrityReport()
         _uiState.update {
@@ -11958,6 +11965,7 @@ class VaultViewModel(
         sessionSecurity.backgroundLockSeconds = settings.background_lock_seconds
         sessionSecurity.sensitiveRelockSeconds =
             settings.sensitive_relock_seconds ?: SessionSecurityController.DEFAULT_SENSITIVE_RELOCK_SECONDS
+        autofillBridge.updateSessionTimeoutSeconds(settings.session_timeout_seconds)
     }
 
     private fun recordRecentNote(noteId: String) {
@@ -12213,6 +12221,7 @@ class VaultViewModel(
 
     fun setAutofillSavePromptEnabled(enabled: Boolean) {
         onUserActivity()
+        autofillBridge.setCachedSavePromptEnabled(enabled)
         viewModelScope.launch {
             val currentPrefs = runCatching { localVault.getLocalSecurityPrefs() }
                 .getOrDefault(_uiState.value.localSecurityPrefs)
@@ -12243,6 +12252,8 @@ class VaultViewModel(
             queuedShortcutAction = null
             queuedIncomingShare?.wipeSensitiveBytes()
             queuedIncomingShare = null
+            autofillSaveMatchJob?.cancel()
+            autofillSaveMatchJob = null
             autofillBridge.clearSession(clearPendingSave = false)
             _uiState.update {
                 it.copy(
@@ -12492,31 +12503,57 @@ class VaultViewModel(
     fun checkPendingAutofillSavePrompt() {
         if (!isVaultUnlocked()) return
         val candidate = autofillBridge.peekPendingSave() ?: return
-        val matching = AutofillCandidateMatcher.findExistingNoteForSave(
-            candidate = candidate,
-            entries = autofillBridge.snapshotEntries(),
-        )
-        _uiState.update {
-            it.copy(
+        _uiState.update { cur ->
+            val existing = cur.pendingAutofillSavePrompt?.takeIf {
+                it.websiteDisplay == candidate.websiteDisplay &&
+                    it.username == candidate.username
+            }
+            cur.copy(
                 pendingAutofillSavePrompt = AutofillSavePromptState(
                     websiteDisplay = candidate.websiteDisplay,
                     username = candidate.username,
                     suggestedTitle = candidate.suggestedTitle,
                     passwordLength = candidate.password.length,
-                    matchingNoteId = matching?.entryId,
-                    matchingNoteName = matching?.entryName,
+                    matchingNoteId = existing?.matchingNoteId,
+                    matchingNoteName = existing?.matchingNoteName,
                 ),
             )
+        }
+        autofillSaveMatchJob?.cancel()
+        autofillSaveMatchJob = viewModelScope.launch {
+            val matching = withContext(Dispatchers.Default) {
+                autofillBridge.findExistingNoteForSave(candidate)
+            }
+            if (!isVaultUnlocked() || autofillBridge.peekPendingSave() != candidate) return@launch
+            _uiState.update { cur ->
+                val prompt = cur.pendingAutofillSavePrompt ?: return@update cur
+                if (
+                    prompt.websiteDisplay != candidate.websiteDisplay ||
+                    prompt.username != candidate.username
+                ) {
+                    return@update cur
+                }
+                cur.copy(
+                    pendingAutofillSavePrompt = prompt.copy(
+                        matchingNoteId = matching?.entryId,
+                        matchingNoteName = matching?.entryName,
+                    ),
+                )
+            }
         }
     }
 
     fun dismissAutofillSavePrompt() {
+        autofillSaveMatchJob?.cancel()
+        autofillSaveMatchJob = null
         autofillBridge.consumePendingSave()
         _uiState.update { it.copy(pendingAutofillSavePrompt = null) }
     }
 
     fun confirmAutofillSaveAsNewNote(rawTitle: String) {
         onUserActivity()
+        autofillSaveMatchJob?.cancel()
+        autofillSaveMatchJob = null
         val candidate = autofillBridge.consumePendingSave() ?: run {
             _uiState.update { it.copy(pendingAutofillSavePrompt = null) }
             return
@@ -12577,6 +12614,8 @@ class VaultViewModel(
 
     fun confirmAutofillUpdateExistingNote(noteId: String) {
         onUserActivity()
+        autofillSaveMatchJob?.cancel()
+        autofillSaveMatchJob = null
         val candidate = autofillBridge.consumePendingSave() ?: run {
             _uiState.update { it.copy(pendingAutofillSavePrompt = null) }
             return
@@ -13025,58 +13064,39 @@ class VaultViewModel(
         val accountNow = activeAccountKey
         val entriesSnapshot = _uiState.value.entries
         val trashedIds = _uiState.value.settings.trashedNotes.keys
+        val timeoutSeconds = _uiState.value.settings.session_timeout_seconds
 
         autofillHydrateJob?.cancel()
-        autofillHydrateJob = viewModelScope.launch {
-            try {
-                val eligible = withContext(Dispatchers.IO) {
-                    buildList {
-                        for (entry in entriesSnapshot) {
-                            if (entry.id in trashedIds) continue
-                            if (entry.appProperties["Sensitive"] == "yes") continue
-                            val ft = entry.appProperties["FileType"]?.lowercase().orEmpty()
-                            if (ft.isNotEmpty() && ft != "richtext") continue
-                            val localKey = entry.localKey?.takeIf { it.isNotBlank() } ?: continue
-                            if (!entry.cached) continue
+        autofillHydrateJob = null
 
-                            val cipher = runCatching {
-                                localVault.readCachedEntryCipher(localKey, accountNow)
-                            }.getOrNull() ?: continue
-
-                            val plain = runCatching {
-                                crypto.decryptData(cipher, fpCopy)
-                            }.getOrNull() ?: continue
-
-                            if (SensitiveNote.isSensitiveContent(plain)) continue
-                            val (_, body) = HtmlCodec.parseLegacyNote(plain)
-                            if (NoteExport.inferNoteType(body) != "richtext") continue
-
-                            add(
-                                AutofillVaultEntry(
-                                    entryId = entry.id,
-                                    entryName = entry.name,
-                                    plaintextContent = body,
-                                    isSensitive = false,
-                                    isTrashed = false,
-                                    isBinary = false,
-                                    fileType = "richtext",
-                                ),
-                            )
-                        }
-                    }
-                }
-                if (filePasswordChars != null && activeAccountKey == accountNow) {
-                    autofillBridge.updateUnlockedSession(
-                        accountKey = accountNow,
-                        entries = eligible,
-                    )
-                    if (autofillBridge.peekPendingSave() != null) {
+        val handle = try {
+            autofillBridge.markSessionUnlocked(accountNow, timeoutSeconds)
+            autofillBridge.startOrJoinHydration(
+                scope = viewModelScope,
+                accountKey = accountNow,
+                entries = entriesSnapshot,
+                trashedIds = trashedIds,
+                targetRequest = null,
+                sessionTimeoutSeconds = timeoutSeconds,
+                filePassword = fpCopy,
+                readCipher = { localKey, acct -> localVault.readCachedEntryCipher(localKey, acct) },
+                decryptCipher = { cipher, pw -> crypto.decryptData(cipher, pw) },
+                maxParallelism = 2,
+                onAllComplete = {
+                    if (
+                        filePasswordChars != null &&
+                        activeAccountKey == accountNow &&
+                        autofillBridge.peekPendingSave() != null
+                    ) {
                         checkPendingAutofillSavePrompt()
                     }
-                }
-            } finally {
-                Arrays.fill(fpCopy, '\u0000')
-            }
+                },
+            )
+        } finally {
+            Arrays.fill(fpCopy, '\u0000')
+        }
+        autofillHydrateJob = viewModelScope.launch {
+            handle.allCompleted.await()
         }
     }
 
@@ -13140,6 +13160,7 @@ class VaultViewModel(
         lockoutCooldownJob?.cancel()
         batchLoginJob?.cancel()
         autofillHydrateJob?.cancel()
+        autofillSaveMatchJob?.cancel()
         cancelSecretRevealTimers()
         clearPendingUnlockContexts()
         activeLoginMapper = null

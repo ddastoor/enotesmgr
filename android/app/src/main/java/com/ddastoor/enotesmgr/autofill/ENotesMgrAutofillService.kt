@@ -2,8 +2,10 @@ package com.ddastoor.enotesmgr.autofill
 
 import android.annotation.SuppressLint
 import android.app.PendingIntent
+import android.app.assist.AssistStructure
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.CancellationSignal
@@ -24,24 +26,85 @@ import android.view.inputmethod.InlineSuggestionsRequest
 import android.widget.RemoteViews
 import androidx.annotation.RequiresApi
 import androidx.autofill.inline.v1.InlineSuggestionUi
+import com.ddastoor.enotesmgr.AppContainer
 import com.ddastoor.enotesmgr.ENotesMgrApp
 import com.ddastoor.enotesmgr.MainActivity
 import com.ddastoor.enotesmgr.R
 import com.ddastoor.enotesmgr.core.share.ShareIntentParser
+import com.ddastoor.enotesmgr.security.GraduatedThreatAssessment
 import com.ddastoor.enotesmgr.security.IntegrityChecker
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Native Android [AutofillService] for eNotesMgr supporting:
+ * - Fully asynchronous, non-blocking [onFillRequest] & [onSaveRequest] execution with strict
+ *   bounded deadlines, cooperative [CancellationSignal] aborts, and lifecycle cleanup.
  * - Android 11+ Inline Keyboard Chips (`InlinePresentation` via `InlineSuggestionUi`) + classic dropdown fallback.
  * - Locked-vault `Unlock eNotesMgr` auth dataset launching [AutofillAuthActivity].
  * - Unlocked anti-phishing ranked credential datasets (up to 5 matches, strictly excluding Sensitive Notes).
  * - Automatic live 2FA copy (30s `EXTRA_IS_SENSITIVE`) via [AutofillAuthActivity] trampoline when candidate has TOTP.
- * - Optional `SaveInfo` ("Save / Update Login") routed safely to [MainActivity] confirmation dialog via volatile RAM.
+ * - Optional `SaveInfo` ("Save / Update Login") routed safely to [MainActivity] confirmation dialog via
+ *   volatile RAM and API 28+ BAL-safe [IntentSender].
  */
 class ENotesMgrAutofillService : AutofillService() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    internal var workerDispatcher: CoroutineDispatcher = Dispatchers.Default
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var fillDeadlineMs: Long = FILL_DEADLINE_MS
+    internal var saveDeadlineMs: Long = SAVE_DEADLINE_MS
+    internal var sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT }
+    internal var tamperChecker: (Context) -> GraduatedThreatAssessment = {
+        IntegrityChecker.assessHardTamperFast(it)
+    }
+    internal var containerProvider: () -> AppContainer? = {
+        (application as? ENotesMgrApp)?.container
+    }
+    internal var structureParser: (AssistStructure, String, () -> Boolean) -> LiveAutofillParseResult =
+        { structure, pkg, cancelled ->
+            AutofillStructureParser.parseAssistStructure(structure, pkg, cancelled)
+        }
+    internal var savePromptLoader: suspend (AppContainer) -> Boolean? = { container ->
+        runCatching { container.localVaultRepository.isAutofillSavePromptEnabled() }.getOrNull()
+    }
+    internal var saveIntentSenderFactory: (Context, Intent) -> IntentSender? = { ctx, intent ->
+        runCatching {
+            PendingIntent.getActivity(
+                ctx,
+                REQ_CODE_SAVE_PROMPT,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            ).intentSender
+        }.getOrNull()
+    }
+    internal var fallbackActivityStarter: (Intent) -> Unit = { intent ->
+        runCatching { startActivity(intent) }
+    }
+
+    override fun onDisconnected() {
+        super.onDisconnected()
+        serviceScope.coroutineContext[Job]?.cancelChildren()
+    }
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
+    }
 
     override fun onFillRequest(
         request: FillRequest,
@@ -49,56 +112,288 @@ class ENotesMgrAutofillService : AutofillService() {
         callback: FillCallback,
     ) {
         if (cancellationSignal.isCanceled) {
-            callback.onSuccess(null)
+            runCatching { callback.onSuccess(null) }
             return
         }
 
-        val container = (application as? ENotesMgrApp)?.container
-        if (container == null) {
-            callback.onSuccess(null)
+        val completed = AtomicBoolean(false)
+        fun completeSuccess(response: FillResponse?) {
+            if (completed.compareAndSet(false, true)) {
+                runCatching { callback.onSuccess(response) }
+            }
+        }
+
+        if (!serviceScope.isActive) {
+            completeSuccess(null)
             return
         }
 
-        // Unconditional anti-tampering guard (Frida, Xposed, active debugger, TracerPid).
-        val tamperAssessment = IntegrityChecker.assessGraduated(this, hardBlockRootAndUsb = false)
-        if (tamperAssessment.hardBlockFindings.isNotEmpty()) {
-            callback.onSuccess(null)
+        val cancelled = AtomicBoolean(false)
+        val isCancelledCheck: () -> Boolean = { cancelled.get() || cancellationSignal.isCanceled }
+        val ownPackage = resolveOwnPackageName()
+
+        val job = serviceScope.launch(workerDispatcher, start = CoroutineStart.LAZY) {
+            var response: FillResponse? = null
+            try {
+                response = withTimeoutOrNull(fillDeadlineMs) {
+                    val workerCancelledCheck: () -> Boolean = {
+                        isCancelledCheck() || !coroutineContext.isActive
+                    }
+                    val container = containerProvider() ?: return@withTimeoutOrNull null
+                    if (workerCancelledCheck()) return@withTimeoutOrNull null
+
+                    // Unconditional fast binder-free anti-tampering guard (Frida, Xposed, debugger, TracerPid).
+                    if (tamperChecker(this@ENotesMgrAutofillService).hardBlockFindings.isNotEmpty()) {
+                        return@withTimeoutOrNull null
+                    }
+                    if (workerCancelledCheck()) return@withTimeoutOrNull null
+
+                    val structure = request.fillContexts.lastOrNull()?.structure
+                        ?: return@withTimeoutOrNull null
+
+                    val liveParse = structureParser(structure, ownPackage, workerCancelledCheck)
+                    val parsed = liveParse.parsed
+                    if (workerCancelledCheck() || !parsed.isSupported || parsed.formType == AutofillFormType.NONE) {
+                        return@withTimeoutOrNull null
+                    }
+
+                    val usernameId = parsed.usernameField?.idKey?.let { liveParse.idMap[it] }
+                    val passwordId = parsed.passwordField?.idKey?.let { liveParse.idMap[it] }
+                    val otpId = parsed.otpField?.idKey?.let { liveParse.idMap[it] }
+                    if (usernameId == null && passwordId == null && otpId == null) {
+                        return@withTimeoutOrNull null
+                    }
+
+                    val bridge = container.autofillSessionBridge
+                    if (bridge.isUnlocked && bridge.isSessionExpired()) {
+                        bridge.clearSession(clearPendingSave = false)
+                    }
+
+                    val savePromptEnabled = resolveSavePromptEnabled(container, bridge)
+                    if (workerCancelledCheck()) return@withTimeoutOrNull null
+
+                    val inlineRequest: InlineSuggestionsRequest? =
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && sdkIntProvider() >= Build.VERSION_CODES.R) {
+                            request.inlineSuggestionsRequest
+                        } else {
+                            null
+                        }
+
+                    buildFillResponse(
+                        parsed = parsed,
+                        usernameId = usernameId,
+                        passwordId = passwordId,
+                        otpId = otpId,
+                        inlineRequest = inlineRequest,
+                        bridge = bridge,
+                        savePromptEnabled = savePromptEnabled,
+                        isCancelledCheck = workerCancelledCheck,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                response = null
+            } finally {
+                val finalResponse = if (isCancelledCheck() || !coroutineContext.isActive) null else response
+                completeSuccess(finalResponse)
+            }
+        }
+
+        val deadlineJob = serviceScope.launch(workerDispatcher, start = CoroutineStart.LAZY) {
+            delay(fillDeadlineMs)
+            cancelled.set(true)
+            job.cancel()
+            completeSuccess(null)
+        }
+
+        job.invokeOnCompletion {
+            deadlineJob.cancel()
+            completeSuccess(null)
+        }
+
+        cancellationSignal.setOnCancelListener {
+            cancelled.set(true)
+            deadlineJob.cancel()
+            job.cancel()
+            completeSuccess(null)
+        }
+        if (cancellationSignal.isCanceled) {
+            cancelled.set(true)
+            deadlineJob.cancel()
+            job.cancel()
+            completeSuccess(null)
             return
         }
 
-        val structure = request.fillContexts.lastOrNull()?.structure
-        if (structure == null) {
-            callback.onSuccess(null)
+        deadlineJob.start()
+        job.start()
+    }
+
+    override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
+        val completed = AtomicBoolean(false)
+
+        fun completeSaveSuccess(intentSender: IntentSender? = null) {
+            if (completed.compareAndSet(false, true)) {
+                runCatching {
+                    if (intentSender != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        callback.onSuccess(intentSender)
+                    } else {
+                        callback.onSuccess()
+                    }
+                }
+            }
+        }
+
+        fun completeSaveFailure(message: String) {
+            if (completed.compareAndSet(false, true)) {
+                runCatching { callback.onFailure(message) }
+            }
+        }
+
+        if (!serviceScope.isActive) {
+            completeSaveSuccess(null)
             return
         }
 
-        val liveParse = AutofillStructureParser.parseAssistStructure(structure, packageName)
-        val parsed = liveParse.parsed
-        if (!parsed.isSupported || parsed.formType == AutofillFormType.NONE) {
-            callback.onSuccess(null)
-            return
+        val timedOut = AtomicBoolean(false)
+        val ownPackage = resolveOwnPackageName()
+
+        val job = serviceScope.launch(workerDispatcher, start = CoroutineStart.LAZY) {
+            try {
+                withTimeoutOrNull(saveDeadlineMs) {
+                    val workerCancelledCheck: () -> Boolean = {
+                        timedOut.get() || !coroutineContext.isActive
+                    }
+                    val container = containerProvider()
+                    if (container == null) {
+                        completeSaveSuccess(null)
+                        return@withTimeoutOrNull
+                    }
+
+                    val tamperAssessment = tamperChecker(this@ENotesMgrAutofillService)
+                    if (tamperAssessment.hardBlockFindings.isNotEmpty()) {
+                        completeSaveFailure("Blocked for device security.")
+                        return@withTimeoutOrNull
+                    }
+
+                    val bridge = container.autofillSessionBridge
+                    val savePromptEnabled = resolveSavePromptEnabled(container, bridge)
+                    if (!savePromptEnabled) {
+                        completeSaveSuccess(null)
+                        return@withTimeoutOrNull
+                    }
+
+                    val structure = request.fillContexts.lastOrNull()?.structure
+                    if (structure == null) {
+                        completeSaveSuccess(null)
+                        return@withTimeoutOrNull
+                    }
+
+                    val liveParse = structureParser(structure, ownPackage, workerCancelledCheck)
+                    val parsed = liveParse.parsed
+                    if (workerCancelledCheck() || !parsed.isSupported) {
+                        completeSaveSuccess(null)
+                        return@withTimeoutOrNull
+                    }
+
+                    val saveCandidate = AutofillCandidateMatcher.buildSaveCandidate(
+                        parsed = parsed,
+                        usernameValue = parsed.usernameField?.currentText,
+                        passwordValue = parsed.passwordField?.currentText,
+                    )
+                    if (saveCandidate == null) {
+                        completeSaveSuccess(null)
+                        return@withTimeoutOrNull
+                    }
+
+                    // Stage strictly in volatile RAM — never pass raw password in Intent extras.
+                    bridge.setPendingSave(saveCandidate)
+
+                    val launchIntent = Intent(this@ENotesMgrAutofillService, MainActivity::class.java).apply {
+                        action = ShareIntentParser.ACTION_AUTOFILL_SAVE_PROMPT
+                        addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                        )
+                    }
+
+                    if (sdkIntProvider() >= Build.VERSION_CODES.P) {
+                        val intentSender = saveIntentSenderFactory(this@ENotesMgrAutofillService, launchIntent)
+                        completeSaveSuccess(intentSender)
+                    } else {
+                        fallbackActivityStarter(launchIntent)
+                        completeSaveSuccess(null)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Fail closed below in finally
+            } finally {
+                completeSaveSuccess(null)
+            }
         }
 
-        val usernameId = parsed.usernameField?.idKey?.let { liveParse.idMap[it] }
-        val passwordId = parsed.passwordField?.idKey?.let { liveParse.idMap[it] }
-        val otpId = parsed.otpField?.idKey?.let { liveParse.idMap[it] }
-        if (usernameId == null && passwordId == null && otpId == null) {
-            callback.onSuccess(null)
-            return
+        val deadlineJob = serviceScope.launch(workerDispatcher, start = CoroutineStart.LAZY) {
+            delay(saveDeadlineMs)
+            timedOut.set(true)
+            job.cancel()
+            completeSaveSuccess(null)
         }
 
-        val inlineRequest: InlineSuggestionsRequest? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            request.inlineSuggestionsRequest
-        } else {
-            null
+        job.invokeOnCompletion {
+            deadlineJob.cancel()
+            completeSaveSuccess(null)
         }
 
-        val savePromptEnabled = runCatching {
-            runBlocking(Dispatchers.IO) { container.localVaultRepository.isAutofillSavePromptEnabled() }
-        }.getOrDefault(true)
+        deadlineJob.start()
+        job.start()
+    }
 
+    private fun resolveOwnPackageName(): String =
+        runCatching { packageName }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: AutofillStructureParser.OWN_PACKAGE_NAME
+
+    private suspend fun resolveSavePromptEnabled(
+        container: AppContainer,
+        bridge: AutofillSessionBridge,
+    ): Boolean {
+        val cached = bridge.getCachedSavePromptEnabled()
+        if (bridge.hasSavePromptPrefInitialized()) {
+            return cached
+        }
+        val loaded = withTimeoutOrNull(SAVE_PROMPT_PREF_LOAD_TIMEOUT_MS) {
+            withContext(ioDispatcher) {
+                try {
+                    savePromptLoader(container)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+        }
+        if (loaded != null) {
+            bridge.setCachedSavePromptEnabled(loaded)
+            return loaded
+        }
+        return cached
+    }
+
+    private fun buildFillResponse(
+        parsed: ParsedAutofillRequest,
+        usernameId: AutofillId?,
+        passwordId: AutofillId?,
+        otpId: AutofillId?,
+        inlineRequest: InlineSuggestionsRequest?,
+        bridge: AutofillSessionBridge,
+        savePromptEnabled: Boolean,
+        isCancelledCheck: () -> Boolean,
+    ): FillResponse? {
         val responseBuilder = FillResponse.Builder()
-        val bridge = container.autofillSessionBridge
 
         if (!bridge.isUnlocked) {
             val unlockDataset = buildAuthDataset(
@@ -121,6 +416,7 @@ class ENotesMgrAutofillService : AutofillService() {
             var inlineSlot = 0
 
             for ((idx, candidate) in candidates.withIndex()) {
+                if (isCancelledCheck()) return null
                 val dataset = if (candidate.totpSpec != null || candidate.requiresOriginVerification) {
                     // Route via instant AutofillAuthActivity trampoline for live TOTP auto-copy or origin check.
                     buildAuthDataset(
@@ -158,7 +454,7 @@ class ENotesMgrAutofillService : AutofillService() {
                 }
             }
 
-            if (candidates.isEmpty()) {
+            if (inlineSlot == 0) {
                 val searchDataset = buildAuthDataset(
                     context = this,
                     title = "Search eNotesMgr",
@@ -183,81 +479,28 @@ class ENotesMgrAutofillService : AutofillService() {
             }
         }
 
-        if (cancellationSignal.isCanceled) {
-            callback.onSuccess(null)
-            return
+        return if (isCancelledCheck()) {
+            null
+        } else {
+            runCatching { responseBuilder.build() }.getOrNull()
         }
-
-        runCatching { callback.onSuccess(responseBuilder.build()) }
-            .onFailure { callback.onSuccess(null) }
-    }
-
-    override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
-        val container = (application as? ENotesMgrApp)?.container
-        if (container == null) {
-            callback.onSuccess()
-            return
-        }
-
-        val tamperAssessment = IntegrityChecker.assessGraduated(this, hardBlockRootAndUsb = false)
-        if (tamperAssessment.hardBlockFindings.isNotEmpty()) {
-            callback.onFailure("Blocked for device security.")
-            return
-        }
-
-        val savePromptEnabled = runCatching {
-            runBlocking(Dispatchers.IO) { container.localVaultRepository.isAutofillSavePromptEnabled() }
-        }.getOrDefault(true)
-        if (!savePromptEnabled) {
-            callback.onSuccess()
-            return
-        }
-
-        val structure = request.fillContexts.lastOrNull()?.structure
-        if (structure == null) {
-            callback.onSuccess()
-            return
-        }
-
-        val liveParse = AutofillStructureParser.parseAssistStructure(structure, packageName)
-        val parsed = liveParse.parsed
-        if (!parsed.isSupported) {
-            callback.onSuccess()
-            return
-        }
-
-        val saveCandidate = AutofillCandidateMatcher.buildSaveCandidate(
-            parsed = parsed,
-            usernameValue = parsed.usernameField?.currentText,
-            passwordValue = parsed.passwordField?.currentText,
-        )
-        if (saveCandidate == null) {
-            callback.onSuccess()
-            return
-        }
-
-        // Stage strictly in volatile RAM — never pass raw password in Intent extras.
-        container.autofillSessionBridge.setPendingSave(saveCandidate)
-
-        runCatching {
-            val launchIntent = Intent(this, MainActivity::class.java).apply {
-                action = ShareIntentParser.ACTION_AUTOFILL_SAVE_PROMPT
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP,
-                )
-            }
-            startActivity(launchIntent)
-        }
-        callback.onSuccess()
     }
 
     companion object {
-        private const val MAX_DATASETS: Int = 5
-        private val pendingIntentCounter = AtomicInteger(1000)
+        internal const val MAX_DATASETS: Int = 5
+        internal const val FILL_DEADLINE_MS: Long = 2_400L
+        internal const val SAVE_DEADLINE_MS: Long = 2_400L
+        internal const val SAVE_PROMPT_PREF_LOAD_TIMEOUT_MS: Long = 300L
 
-        internal fun nextRequestCode(): Int = pendingIntentCounter.incrementAndGet()
+        internal const val REQ_CODE_AUTH_BASE: Int = 2000
+        internal const val REQ_CODE_INLINE_ATTRIB_BASE: Int = 2100
+        internal const val REQ_CODE_SAVE_PROMPT: Int = 2200
+
+        internal fun authRequestCodeForSlot(slotIndex: Int): Int =
+            REQ_CODE_AUTH_BASE + slotIndex.coerceIn(0, MAX_DATASETS)
+
+        internal fun inlineAttribRequestCodeForSlot(slotIndex: Int): Int =
+            REQ_CODE_INLINE_ATTRIB_BASE + slotIndex.coerceIn(0, MAX_DATASETS)
 
         internal fun createDropdownRemoteViews(
             context: Context,
@@ -286,7 +529,7 @@ class ENotesMgrAutofillService : AutofillService() {
 
             val attributionIntent = PendingIntent.getActivity(
                 context,
-                nextRequestCode(),
+                inlineAttribRequestCodeForSlot(slotIndex),
                 Intent(context, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 },
@@ -395,7 +638,7 @@ class ENotesMgrAutofillService : AutofillService() {
             return if (hasField) builder.build() else null
         }
 
-        private fun buildAuthDataset(
+        internal fun buildAuthDataset(
             context: Context,
             title: String,
             subtitle: String,
@@ -441,13 +684,13 @@ class ENotesMgrAutofillService : AutofillService() {
             }
 
             val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_CANCEL_CURRENT
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             } else {
-                PendingIntent.FLAG_CANCEL_CURRENT
+                PendingIntent.FLAG_UPDATE_CURRENT
             }
             val pendingIntent = PendingIntent.getActivity(
                 context,
-                nextRequestCode(),
+                authRequestCodeForSlot(inlineIndex),
                 authIntent,
                 pendingFlags,
             )
@@ -483,7 +726,7 @@ class ENotesMgrAutofillService : AutofillService() {
             return builder.build()
         }
 
-        private fun buildSaveInfo(
+        internal fun buildSaveInfo(
             usernameId: AutofillId?,
             passwordId: AutofillId?,
         ): SaveInfo? {

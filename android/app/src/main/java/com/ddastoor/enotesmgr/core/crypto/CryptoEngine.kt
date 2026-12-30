@@ -64,9 +64,15 @@ fun VaultCrypto.decryptData(base64Cipher: String, password: String): String {
  * `www/js/crypto/crypto.wasm`:
  * `Base64(salt[16] || nonce[24] || crypto_secretbox_easy(msg, nonce, argon2id(pw, salt)))`.
  */
-class SodiumCryptoEngine(
-    private val sodium: LazySodium,
+class SodiumCryptoEngine private constructor(
+    private val sodiumProvider: () -> LazySodium,
 ) : VaultCrypto {
+
+    constructor(sodium: LazySodium) : this({ sodium })
+
+    private val sodium: LazySodium by kotlin.lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        sodiumProvider()
+    }
 
     companion object {
         val ARGON2ID_ALG: PwHash.Alg = PwHash.Alg.PWHASH_ALG_ARGON2ID13
@@ -79,6 +85,8 @@ class SodiumCryptoEngine(
         const val HEADER_OVERHEAD: Int = SALT_LEN + NONCE_LEN + MAC_LEN
 
         private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+        fun lazy(provider: () -> LazySodium): SodiumCryptoEngine = SodiumCryptoEngine(provider)
     }
 
     override fun encryptData(plaintext: String, password: CharArray): String {

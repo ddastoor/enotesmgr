@@ -124,7 +124,7 @@ class DriveApiClient(
     private val apiBase: String = baseUrl.trimEnd('/')
     private val uploadBase: String = uploadBaseUrl.trimEnd('/')
 
-    private val client: OkHttpClient = run {
+    private val client: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         val connectionSpecs = if (apiBase.startsWith("http://") || uploadBase.startsWith("http://")) {
             listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT)
         } else {

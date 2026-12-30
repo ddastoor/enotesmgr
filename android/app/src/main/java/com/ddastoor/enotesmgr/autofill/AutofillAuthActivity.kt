@@ -18,14 +18,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -67,12 +66,8 @@ import androidx.lifecycle.lifecycleScope
 import com.ddastoor.enotesmgr.AppContainer
 import com.ddastoor.enotesmgr.ENotesMgrApp
 import com.ddastoor.enotesmgr.MainActivity
-import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
-import com.ddastoor.enotesmgr.core.crypto.decryptData
-import com.ddastoor.enotesmgr.core.export.NoteExport
 import com.ddastoor.enotesmgr.core.lockout.LockoutManager
 import com.ddastoor.enotesmgr.core.lockout.LockoutRecord
-import com.ddastoor.enotesmgr.core.richtext.HtmlCodec
 import com.ddastoor.enotesmgr.core.totp.TotpEngine
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
 import com.ddastoor.enotesmgr.data.model.ConfigJson
@@ -85,16 +80,21 @@ import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
 import com.ddastoor.enotesmgr.security.BiometricAuthHelper
 import com.ddastoor.enotesmgr.security.BiometricResult
 import com.ddastoor.enotesmgr.security.IntegrityChecker
+import com.ddastoor.enotesmgr.security.SessionSecurityController
 import com.ddastoor.enotesmgr.ui.components.IncognitoKeyboardHost
 import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
 import com.ddastoor.enotesmgr.ui.theme.ENotesMgrTheme
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import java.nio.ByteBuffer
-import java.nio.CharBuffer
 import java.nio.charset.StandardCharsets
 import java.util.Arrays
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.crypto.Cipher
@@ -180,7 +180,7 @@ internal object AutofillUnlockPolicy {
     }
 }
 
-private enum class AutofillAuthStage {
+internal enum class AutofillAuthStage {
     LOADING,
     TAMPER_BLOCKED,
     NO_TRUSTED_VAULT,
@@ -190,7 +190,7 @@ private enum class AutofillAuthStage {
 }
 
 @Stable
-private class AutofillAuthHolder {
+internal class AutofillAuthHolder {
     var stage by mutableStateOf(AutofillAuthStage.LOADING)
     var targetLabel by mutableStateOf("")
     var accountEmail by mutableStateOf("")
@@ -205,6 +205,8 @@ private class AutofillAuthHolder {
     var errorMessage by mutableStateOf<String?>(null)
     var matchedCandidates by mutableStateOf<List<AutofillMatchCandidate>>(emptyList())
     var allLogins by mutableStateOf<List<AutofillMatchCandidate>>(emptyList())
+    var isHydratingRemaining by mutableStateOf(false)
+    var hydrationStatusText by mutableStateOf<String?>(null)
 }
 
 /**
@@ -235,9 +237,15 @@ class AutofillAuthActivity : FragmentActivity() {
     private var lockoutRecord: LockoutRecord = LockoutManager.createEmptyLockoutRecord()
     private var pendingTotpConfig: TotpConfig? = null
     private var pendingFilePasswordChars: CharArray? = null
+    private var activeSessionTimeoutSeconds: Int = SessionSecurityController.DEFAULT_SESSION_TIMEOUT_SECONDS
+    private var activeTrashedIds: Set<String> = emptySet()
+    private val biometricPromptInFlight = AtomicBoolean(false)
+    private var hydrationObserverJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        container.ensureScreenProtectionStarted()
 
         // OS-level screen privacy, anti-tapjacking, and self-autofill exclusion hardening
         container.screenProtectionMonitor.applyWindowFlagSecure(
@@ -260,13 +268,6 @@ class AutofillAuthActivity : FragmentActivity() {
         if (!parsedRequest.isSupported) {
             finishCancelled()
             return
-        }
-
-        // Fast-path: already unlocked + tapped a 2FA candidate -> copy live TOTP & fill immediately!
-        if (mode == MODE_FILL_AND_COPY_TOTP && container.autofillSessionBridge.isUnlocked) {
-            if (tryInstantFillWithTotp()) {
-                return
-            }
         }
 
         setContent {
@@ -308,6 +309,8 @@ class AutofillAuthActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        hydrationObserverJob?.cancel()
+        hydrationObserverJob = null
         clearPendingFilePassword()
         super.onDestroy()
     }
@@ -356,40 +359,68 @@ class AutofillAuthActivity : FragmentActivity() {
             intent.getParcelableExtra(key)
         }
 
-    private fun tryInstantFillWithTotp(): Boolean {
-        val tamper = IntegrityChecker.assessGraduated(this, hardBlockRootAndUsb = false)
-        if (tamper.hardBlockFindings.isNotEmpty()) return false
-
-        val entryId = intent.getStringExtra(EXTRA_CANDIDATE_ENTRY_ID).orEmpty()
-        val idx = intent.getIntExtra(EXTRA_CANDIDATE_INDEX, -1)
-        val candidates = container.autofillSessionBridge.matchForRequest(parsedRequest)
-        val matched = candidates.getOrNull(idx)?.takeIf { it.entryId == entryId }
-            ?: candidates.firstOrNull { it.entryId == entryId }
-            ?: return false
-
-        deliverCandidateResult(matched)
-        return true
-    }
-
     private fun bootstrapSession() {
         lifecycleScope.launch {
+            // Cold-start inactivity auto-lock check FIRST.
+            val bridge = container.autofillSessionBridge
+            if (bridge.isUnlocked && bridge.isSessionExpired()) {
+                bridge.clearSession(clearPendingSave = false)
+            }
+
+            // Fast-path: already unlocked + tapped a 2FA candidate -> verify tamper & match off-Main-Thread.
+            if (mode == MODE_FILL_AND_COPY_TOTP && bridge.isUnlocked) {
+                val fastTamper = withContext(Dispatchers.Default) {
+                    IntegrityChecker.assessHardTamperFast(this@AutofillAuthActivity)
+                }
+                if (fastTamper.hardBlockFindings.isNotEmpty()) {
+                    holder.errorMessage = fastTamper.summary
+                        ?: "eNotesMgr Autofill is blocked on this device for security."
+                    holder.stage = AutofillAuthStage.TAMPER_BLOCKED
+                    return@launch
+                }
+
+                val entryId = intent.getStringExtra(EXTRA_CANDIDATE_ENTRY_ID).orEmpty()
+                val idx = intent.getIntExtra(EXTRA_CANDIDATE_INDEX, -1)
+                val matched = withContext(Dispatchers.Default) {
+                    val candidates = bridge.matchForRequest(parsedRequest)
+                    candidates.getOrNull(idx)?.takeIf { it.entryId == entryId }
+                        ?: candidates.firstOrNull { it.entryId == entryId }
+                }
+                if (matched != null) {
+                    deliverCandidateResult(matched)
+                    return@launch
+                }
+            }
+
             val localPrefs = withContext(Dispatchers.IO) {
                 runCatching { container.localVaultRepository.getLocalSecurityPrefs() }
                     .getOrDefault(LocalSecurityPrefs())
             }
             container.screenProtectionMonitor.setBlockScreenshots(localPrefs.blockScreenshots)
-            val assessment = IntegrityChecker.assessGraduated(
-                context = this@AutofillAuthActivity,
-                hardBlockRootAndUsb = localPrefs.blockOnRootTamper,
-            )
+
+            val assessment = withContext(Dispatchers.Default) {
+                IntegrityChecker.assessGraduated(
+                    context = this@AutofillAuthActivity,
+                    hardBlockRootAndUsb = localPrefs.blockOnRootTamper,
+                )
+            }
             if (assessment.isHardBlocked) {
-                holder.errorMessage = assessment.summary ?: "eNotesMgr Autofill is blocked on this device for security."
+                holder.errorMessage = assessment.summary
+                    ?: "eNotesMgr Autofill is blocked on this device for security."
                 holder.stage = AutofillAuthStage.TAMPER_BLOCKED
                 return@launch
             }
 
-            if (container.autofillSessionBridge.isUnlocked) {
-                populatePickerFromBridge(autoFillSingleExact = false)
+            if (bridge.isUnlocked && bridge.isSessionExpired()) {
+                bridge.clearSession(clearPendingSave = false)
+            }
+            if (bridge.isUnlocked && !bridge.isSessionExpired()) {
+                val activeAcct = bridge.activeAccountKey.orEmpty()
+                if (activeAcct.isNotEmpty() && bridge.isHydratingAccount(activeAcct)) {
+                    bridge.requestPriorityTarget(parsedRequest)
+                    startObservingHydrationProgress()
+                }
+                populatePickerFromBridgeSuspend(autoFillSingleExact = false)
                 return@launch
             }
 
@@ -404,7 +435,8 @@ class AutofillAuthActivity : FragmentActivity() {
                 if (primaryMeta != null) {
                     acct to primaryMeta
                 } else {
-                    val accounts = runCatching { container.localVaultRepository.listTrustedAccounts() }.getOrDefault(emptyList())
+                    val accounts = runCatching { container.localVaultRepository.listTrustedAccounts() }
+                        .getOrDefault(emptyList())
                     val firstValid = accounts.firstNotNullOfOrNull { summary ->
                         val m = runCatching { container.localVaultRepository.getTrustedDeviceMeta(summary.accountKey) }
                             .getOrNull()
@@ -424,9 +456,18 @@ class AutofillAuthActivity : FragmentActivity() {
             trustedMeta = loaded.second
             holder.accountEmail = loaded.second.accountEmail
 
-            lockoutRecord = withContext(Dispatchers.IO) {
-                loadLocalLockoutRecord(activeAccountKey)
+            val (loadedLockout, hasKeystoreKey) = withContext(Dispatchers.IO) {
+                val rec = loadLocalLockoutRecord(activeAccountKey)
+                val hasKey = runCatching { container.keystoreManager.hasBiometricKey() }.getOrDefault(false)
+                rec to hasKey
             }
+            lockoutRecord = loadedLockout
+
+            val hasHardwareBio = withContext(Dispatchers.Default) {
+                runCatching { BiometricAuthHelper.isStrongBiometricAvailable(this@AutofillAuthActivity) }
+                    .getOrDefault(false)
+            }
+
             val nowMs = System.currentTimeMillis()
             val cooldownMs = LockoutManager.getRemainingCooldownMs(lockoutRecord, nowMs)
             if (lockoutRecord.locked) {
@@ -436,10 +477,8 @@ class AutofillAuthActivity : FragmentActivity() {
                 holder.errorMessage = "Please wait ${(cooldownMs + 999L) / 1000L}s before trying again."
             }
 
-            val hasHardwareBio = BiometricAuthHelper.isStrongBiometricAvailable(this@AutofillAuthActivity)
             val hasWrappedBlob = !loaded.second.biometricWrappedFilePassword.isNullOrBlank() &&
                 !loaded.second.biometricIv.isNullOrBlank()
-            val hasKeystoreKey = runCatching { container.keystoreManager.hasBiometricKey() }.getOrDefault(false)
 
             val plan = AutofillUnlockPolicy.resolve(
                 configuredMode = localPrefs.unlockMode,
@@ -490,59 +529,67 @@ class AutofillAuthActivity : FragmentActivity() {
         }
         val ivB64 = meta.biometricIv ?: return
         val wrappedB64 = meta.biometricWrappedFilePassword ?: return
-        val cipher: Cipher = runCatching {
-            val iv = Base64.getDecoder().decode(ivB64)
-            container.keystoreManager.prepareBiometricDecryptCipher(iv)
-        }.getOrElse {
-            lifecycleScope.launch {
-                resetBiometricKeyInvalidatedInAutofill(
-                    warning = "Biometric key invalidated. Unlock method reset to Master Password — unlock with your Master Password.",
-                )
-            }
+        if (!biometricPromptInFlight.compareAndSet(false, true)) {
             return
         }
 
         lifecycleScope.launch {
-            val result = BiometricAuthHelper.authenticate(
-                activity = this@AutofillAuthActivity,
-                title = "Unlock eNotesMgr Autofill",
-                subtitle = "Verify identity for ${holder.targetLabel}",
-                negativeText = "Use Master Password",
-                cipher = cipher,
-            )
-            when (result) {
-                is BiometricResult.Success -> {
-                    holder.isBusy = true
-                    holder.errorMessage = null
-                    val decryptedChars = withContext(Dispatchers.Default) {
-                        runCatching {
-                            val wrappedBytes = Base64.getDecoder().decode(wrappedB64)
-                            val rawBytes = container.keystoreManager.decryptWithCipher(result.cipher, wrappedBytes)
-                            try {
-                                utf8BytesToCharArray(rawBytes)
-                            } finally {
-                                Arrays.fill(rawBytes, 0.toByte())
-                            }
-                        }.getOrNull()
-                    }
-                    if (decryptedChars == null) {
-                        resetBiometricKeyInvalidatedInAutofill(
-                            warning = "Could not unwrap biometric key. Unlock method reset to Master Password.",
-                        )
-                    } else {
-                        completeVaultDecryptAfterAuth(decryptedChars, meta)
-                    }
-                }
-
-                BiometricResult.Cancelled -> Unit
-                BiometricResult.KeyInvalidated -> {
+            try {
+                val cipher: Cipher = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val iv = Base64.getDecoder().decode(ivB64)
+                        container.keystoreManager.prepareBiometricDecryptCipher(iv)
+                    }.getOrNull()
+                } ?: run {
                     resetBiometricKeyInvalidatedInAutofill(
                         warning = "Biometric key invalidated. Unlock method reset to Master Password — unlock with your Master Password.",
                     )
+                    return@launch
                 }
-                is BiometricResult.Error -> {
-                    holder.errorMessage = result.message
+
+                val result = BiometricAuthHelper.authenticate(
+                    activity = this@AutofillAuthActivity,
+                    title = "Unlock eNotesMgr Autofill",
+                    subtitle = "Verify identity for ${holder.targetLabel}",
+                    negativeText = "Use Master Password",
+                    cipher = cipher,
+                )
+                when (result) {
+                    is BiometricResult.Success -> {
+                        holder.isBusy = true
+                        holder.errorMessage = null
+                        val decryptedChars = withContext(Dispatchers.Default) {
+                            runCatching {
+                                val wrappedBytes = Base64.getDecoder().decode(wrappedB64)
+                                val rawBytes = container.keystoreManager.decryptWithCipher(result.cipher, wrappedBytes)
+                                try {
+                                    utf8BytesToCharArray(rawBytes)
+                                } finally {
+                                    Arrays.fill(rawBytes, 0.toByte())
+                                }
+                            }.getOrNull()
+                        }
+                        if (decryptedChars == null) {
+                            resetBiometricKeyInvalidatedInAutofill(
+                                warning = "Could not unwrap biometric key. Unlock method reset to Master Password.",
+                            )
+                        } else {
+                            completeVaultDecryptAfterAuth(decryptedChars, meta)
+                        }
+                    }
+
+                    BiometricResult.Cancelled -> Unit
+                    BiometricResult.KeyInvalidated -> {
+                        resetBiometricKeyInvalidatedInAutofill(
+                            warning = "Biometric key invalidated. Unlock method reset to Master Password — unlock with your Master Password.",
+                        )
+                    }
+                    is BiometricResult.Error -> {
+                        holder.errorMessage = result.message
+                    }
                 }
+            } finally {
+                biometricPromptInFlight.set(false)
             }
         }
     }
@@ -630,16 +677,24 @@ class AutofillAuthActivity : FragmentActivity() {
                     val bioCipher = if (ivB64.isNullOrBlank() || wrappedB64.isNullOrBlank()) {
                         null
                     } else {
-                        runCatching {
-                            val iv = Base64.getDecoder().decode(ivB64)
-                            container.keystoreManager.prepareBiometricDecryptCipher(iv)
-                        }.getOrNull()
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                val iv = Base64.getDecoder().decode(ivB64)
+                                container.keystoreManager.prepareBiometricDecryptCipher(iv)
+                            }.getOrNull()
+                        }
                     }
                     if (bioCipher == null || wrappedB64.isNullOrBlank()) {
                         Arrays.fill(filePassword, '\u0000')
                         resetBiometricKeyInvalidatedInAutofill(
                             warning = "Biometric key invalidated or unavailable. Unlock method reset to Master Password — tap Unlock with your Master Password to continue.",
                         )
+                        return@launch
+                    }
+
+                    if (!biometricPromptInFlight.compareAndSet(false, true)) {
+                        Arrays.fill(filePassword, '\u0000')
+                        holder.isBusy = false
                         return@launch
                     }
 
@@ -701,6 +756,7 @@ class AutofillAuthActivity : FragmentActivity() {
                             }
                         }
                     } finally {
+                        biometricPromptInFlight.set(false)
                         if (!handedOff) {
                             Arrays.fill(filePassword, '\u0000')
                         }
@@ -746,6 +802,7 @@ class AutofillAuthActivity : FragmentActivity() {
         filePassword: CharArray,
         meta: TrustedDeviceMeta,
     ) {
+        var handedOffToHydrate = false
         try {
             val settings = withContext(Dispatchers.Default) {
                 val cipher = meta.settingsCipher
@@ -758,6 +815,8 @@ class AutofillAuthActivity : FragmentActivity() {
                 }
             }
             holder.isDarkTheme = settings.app_theme.equals("Dark", ignoreCase = true)
+            activeSessionTimeoutSeconds = settings.session_timeout_seconds
+            activeTrashedIds = settings.trashedNotes.keys
 
             // Reset active lockout counters while preserving intrusion audit timestamps.
             val cleared = LockoutManager.clearLockoutPreservingEvents(lockoutRecord)
@@ -771,7 +830,6 @@ class AutofillAuthActivity : FragmentActivity() {
             if (totpCfg?.enabled == true && totpCfg.secret.isNotBlank()) {
                 clearPendingFilePassword()
                 pendingFilePasswordChars = filePassword.copyOf()
-                Arrays.fill(filePassword, '\u0000')
                 pendingTotpConfig = totpCfg
                 holder.isBusy = false
                 holder.totpCode = ""
@@ -780,11 +838,17 @@ class AutofillAuthActivity : FragmentActivity() {
                 return
             }
 
-            hydrateBridgeAndProceed(filePassword)
+            handedOffToHydrate = true
+            hydrateBridgeAndProceed(filePassword, activeSessionTimeoutSeconds)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
-            Arrays.fill(filePassword, '\u0000')
             holder.isBusy = false
             holder.errorMessage = "Could not decrypt cached vault entries."
+        } finally {
+            if (!handedOffToHydrate) {
+                Arrays.fill(filePassword, '\u0000')
+            }
         }
     }
 
@@ -817,81 +881,122 @@ class AutofillAuthActivity : FragmentActivity() {
         pendingTotpConfig = null
 
         lifecycleScope.launch {
-            hydrateBridgeAndProceed(fpCopy)
+            hydrateBridgeAndProceed(fpCopy, activeSessionTimeoutSeconds)
         }
     }
 
-    private suspend fun hydrateBridgeAndProceed(filePassword: CharArray) {
-        try {
-            val decryptedEntries = withContext(Dispatchers.IO) {
-                val manifest = runCatching {
+    private suspend fun hydrateBridgeAndProceed(
+        filePassword: CharArray,
+        sessionTimeoutSeconds: Int,
+    ) {
+        val handle = try {
+            val manifest = withContext(Dispatchers.IO) {
+                runCatching {
                     container.localVaultRepository.readDecryptedManifest(filePassword, activeAccountKey)
-                }.getOrNull() ?: return@withContext emptyList<AutofillVaultEntry>()
+                }.getOrNull()
+            }
+            container.autofillSessionBridge.startOrJoinHydration(
+                scope = container.appScope,
+                accountKey = activeAccountKey,
+                entries = manifest?.entries.orEmpty(),
+                trashedIds = activeTrashedIds,
+                targetRequest = parsedRequest,
+                sessionTimeoutSeconds = sessionTimeoutSeconds,
+                filePassword = filePassword,
+                readCipher = { localKey, acct ->
+                    container.localVaultRepository.readCachedEntryCipher(localKey, acct)
+                },
+                decryptCipher = { cipher, pw ->
+                    container.cryptoEngine.decryptData(cipher, pw)
+                },
+                maxParallelism = 2,
+            )
+        } finally {
+            Arrays.fill(filePassword, '\u0000')
+        }
 
-                buildList {
-                    for (entry in manifest.entries) {
-                        if (entry.appProperties["Sensitive"] == "yes") continue
-                        val fileType = entry.appProperties["FileType"]?.lowercase().orEmpty()
-                        if (fileType.isNotEmpty() && fileType != "richtext") continue
-                        val localKey = entry.localKey?.takeIf { it.isNotBlank() } ?: continue
-                        if (!entry.cached) continue
+        startObservingHydrationProgress()
 
-                        val cipher = runCatching {
-                            container.localVaultRepository.readCachedEntryCipher(localKey, activeAccountKey)
-                        }.getOrNull() ?: continue
+        try {
+            handle.tier1Ready.await()
+        } catch (ce: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw ce
+        } finally {
+            holder.isBusy = false
+        }
 
-                        val plain = runCatching {
-                            container.cryptoEngine.decryptData(cipher, filePassword)
-                        }.getOrNull() ?: continue
+        if (!container.autofillSessionBridge.isUnlocked) {
+            holder.stage = AutofillAuthStage.UNLOCK
+            return
+        }
 
-                        // Double-check inner payload strictly excludes Sensitive Notes & binary data URIs!
-                        if (SensitiveNote.isSensitiveContent(plain)) continue
-                        val (_, body) = HtmlCodec.parseLegacyNote(plain)
-                        if (NoteExport.inferNoteType(body) != "richtext") continue
+        populatePickerFromBridgeSuspend(autoFillSingleExact = mode != MODE_PICK_ANY)
+    }
 
-                        add(
-                            AutofillVaultEntry(
-                                entryId = entry.id,
-                                entryName = entry.name,
-                                plaintextContent = body,
-                                isSensitive = false,
-                                isTrashed = false,
-                                isBinary = false,
-                                fileType = "richtext",
-                            ),
-                        )
+    private fun startObservingHydrationProgress() {
+        hydrationObserverJob?.cancel()
+        val bridge = container.autofillSessionBridge
+        hydrationObserverJob = lifecycleScope.launch {
+            var lastRefreshedCount = -1
+            bridge.hydrationProgress.collect { progress ->
+                val isActiveForCurrent = progress.active &&
+                    progress.totalCount > 0 &&
+                    (progress.accountKey == null || progress.accountKey == bridge.activeAccountKey)
+                holder.isHydratingRemaining = isActiveForCurrent
+                holder.hydrationStatusText = if (isActiveForCurrent) {
+                    "Unlocking matching logins… ${progress.decryptedCount}/${progress.totalCount}"
+                } else {
+                    null
+                }
+
+                if (holder.stage == AutofillAuthStage.PICKER && bridge.isUnlocked) {
+                    if (progress.decryptedCount != lastRefreshedCount || !isActiveForCurrent) {
+                        lastRefreshedCount = progress.decryptedCount
+                        val (matched, allLogins) = withContext(Dispatchers.Default) {
+                            bridge.matchForRequest(parsedRequest) to
+                                bridge.extractAllEligibleLogins(formType = parsedRequest.formType)
+                        }
+                        val hadMatchesBefore = holder.matchedCandidates.isNotEmpty()
+                        holder.matchedCandidates = matched
+                        holder.allLogins = allLogins
+                        if (!hadMatchesBefore &&
+                            matched.isNotEmpty() &&
+                            mode != MODE_PICK_ANY &&
+                            holder.searchQuery.isBlank()
+                        ) {
+                            holder.showAllVaultLogins = false
+                        }
                     }
                 }
             }
-
-            container.autofillSessionBridge.updateUnlockedSession(
-                accountKey = activeAccountKey,
-                entries = decryptedEntries,
-            )
-            populatePickerFromBridge(autoFillSingleExact = mode != MODE_PICK_ANY)
-        } finally {
-            Arrays.fill(filePassword, '\u0000')
-            holder.isBusy = false
         }
     }
 
-    private fun populatePickerFromBridge(autoFillSingleExact: Boolean) {
-        val entries = container.autofillSessionBridge.snapshotEntries()
-        val matched = AutofillCandidateMatcher.matchCandidates(parsedRequest, entries)
+    private suspend fun populatePickerFromBridgeSuspend(autoFillSingleExact: Boolean) {
+        val bridge = container.autofillSessionBridge
+        val (matched, allLogins) = withContext(Dispatchers.Default) {
+            val m = bridge.matchForRequest(parsedRequest)
+            val all = if (autoFillSingleExact && m.size == 1 && !m[0].requiresOriginVerification) {
+                emptyList()
+            } else {
+                bridge.extractAllEligibleLogins(formType = parsedRequest.formType)
+            }
+            m to all
+        }
         if (autoFillSingleExact && matched.size == 1 && !matched[0].requiresOriginVerification) {
             deliverCandidateResult(matched[0])
             return
         }
         holder.matchedCandidates = matched
-        holder.allLogins = AutofillCandidateMatcher.extractAllEligibleLogins(
-            entries = entries,
-            formType = parsedRequest.formType,
-        )
+        holder.allLogins = allLogins
         holder.showAllVaultLogins = matched.isEmpty() || mode == MODE_PICK_ANY
         holder.stage = AutofillAuthStage.PICKER
     }
 
     private fun deliverCandidateResult(candidate: AutofillMatchCandidate) {
+        container.autofillSessionBridge.touchActivity()
+        container.sessionSecurity.grantAutofillReturnGraceWindow()
+
         val liveOtp = AutofillCandidateMatcher.computeLiveTotp(candidate)
         if (!liveOtp.isNullOrBlank()) {
             // Auto-copy live 2FA code with Android 13+ EXTRA_IS_SENSITIVE & 30s auto-clear!
@@ -1276,7 +1381,7 @@ private fun AutofillAuthOverlay(
 }
 
 @Composable
-private fun AutofillCandidatePickerBody(
+internal fun AutofillCandidatePickerBody(
     holder: AutofillAuthHolder,
     warningTint: Color,
     onSelectCandidate: (AutofillMatchCandidate) -> Unit,
@@ -1296,81 +1401,110 @@ private fun AutofillCandidatePickerBody(
     } else {
         holder.matchedCandidates
     }
+    val statusText = holder.hydrationStatusText
 
-    if (holder.showAllVaultLogins) {
-        OutlinedTextField(
-            value = holder.searchQuery,
-            onValueChange = { holder.searchQuery = it },
-            placeholder = { Text("Filter non-sensitive logins...") },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        if (holder.showAllVaultLogins) {
+            OutlinedTextField(
+                value = holder.searchQuery,
+                onValueChange = { holder.searchQuery = it },
+                placeholder = { Text("Filter non-sensitive logins...") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
 
-    if (displayed.isEmpty()) {
-        Text(
-            text = "No matching non-sensitive logins found. Locked Sensitive Notes are excluded from Autofill.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    } else {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 280.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items(displayed, key = { "${it.entryId}_${it.username}_${it.displayTitle}" }) { item ->
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onSelectCandidate(item) },
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+        if (holder.isHydratingRemaining && !statusText.isNullOrBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                )
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        if (displayed.isEmpty()) {
+            Text(
+                text = "No matching non-sensitive logins found. Locked Sensitive Notes are excluded from Autofill.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 280.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                itemsIndexed(
+                    items = displayed,
+                    key = { index, item -> "${index}_${item.entryId}_${item.username}" },
+                ) { _, item ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectCandidate(item) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     ) {
-                        Text(
-                            text = item.displayTitle,
-                            style = MaterialTheme.typography.titleSmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = item.displaySubtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (item.requiresOriginVerification) {
-                                warningTint
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = item.displayTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = item.displaySubtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (item.requiresOriginVerification) {
+                                    warningTint
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
         }
-    }
 
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (holder.matchedCandidates.isNotEmpty()) {
-            OutlinedButton(
-                onClick = { holder.showAllVaultLogins = !holder.showAllVaultLogins },
-            ) {
-                Text(if (holder.showAllVaultLogins) "Show Matches" else "Search All")
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (holder.matchedCandidates.isNotEmpty()) {
+                OutlinedButton(
+                    onClick = { holder.showAllVaultLogins = !holder.showAllVaultLogins },
+                ) {
+                    Text(if (holder.showAllVaultLogins) "Show Matches" else "Search All")
+                }
+            } else {
+                Spacer(modifier = Modifier.width(1.dp))
             }
-        } else {
-            Spacer(modifier = Modifier.width(1.dp))
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         }
-        TextButton(onClick = onDismiss) { Text("Cancel") }
     }
 }

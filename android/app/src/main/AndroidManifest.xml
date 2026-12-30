@@ -60,7 +60,6 @@
             android:name=".autofill.AutofillAuthActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:noHistory="true"
             android:theme="@style/Theme.ENotesMgr.Translucent"
             android:windowSoftInputMode="adjustResize" />
 

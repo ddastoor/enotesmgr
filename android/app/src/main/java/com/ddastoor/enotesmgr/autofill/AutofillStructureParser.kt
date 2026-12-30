@@ -147,6 +147,7 @@ object AutofillStructureParser {
 
     private const val MIN_VISIBLE_ALPHA: Float = 0.01f
     private const val MAX_TRAVERSAL_NODES: Int = 2500
+    private const val MAX_INSPECTED_NODES: Int = 50_000
     private const val MAX_TRAVERSAL_DEPTH: Int = 64
 
     /**
@@ -183,6 +184,8 @@ object AutofillStructureParser {
 
     private val CONTROL_CHAR_RE = Regex("[\\u0000-\\u001f\\u007f]")
     private val SCHEME_PREFIX_RE = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$")
+    private val PORT_TAIL_RE = Regex("^\\d{1,5}(?:[/?#].*)?$")
+    private val WHITESPACE_RE = Regex("\\s+")
     private val ANDROID_PKG_RE = Regex("^[a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 
     private val NON_FILLABLE_HTML_TYPES: Set<String> = setOf(
@@ -249,127 +252,281 @@ object AutofillStructureParser {
     )
 
     /**
-     * Convert a live Android [AssistStructure] into snapshots and parse safely.
+     * Convert a live Android [AssistStructure] into snapshots and parse safely, traversing windows
+     * topmost-first with per-window visible-node budgets, early hidden-subtree pruning, and
+     * cooperative cancellation checks.
      */
     fun parseAssistStructure(
         structure: AssistStructure,
         ownPackageName: String = OWN_PACKAGE_NAME,
+        isCancelled: () -> Boolean = { false },
     ): LiveAutofillParseResult {
-        val idMap = LinkedHashMap<String, AutofillId>()
-        var seq = 0
-
-        fun snapshotNode(node: AssistStructure.ViewNode, depth: Int): AutofillNodeSnapshot? {
-            if (depth > MAX_TRAVERSAL_DEPTH || seq > MAX_TRAVERSAL_NODES) return null
-            val key = "n_${seq++}"
-            val autofillId = node.autofillId
-            if (autofillId != null) {
-                idMap[key] = autofillId
-            }
-
-            val htmlInfo = node.htmlInfo
-            val htmlTag = htmlInfo?.tag
-            val htmlAttrs = LinkedHashMap<String, String>()
-            htmlInfo?.attributes?.forEach { pair ->
-                val attrName = pair.first?.trim()?.lowercase(Locale.ROOT).orEmpty()
-                val attrVal = pair.second?.trim().orEmpty()
-                if (attrName.isNotEmpty()) {
-                    htmlAttrs[attrName] = attrVal
-                }
-            }
-
-            val childCount = node.childCount
-            val children = if (childCount > 0 && depth < MAX_TRAVERSAL_DEPTH && seq <= MAX_TRAVERSAL_NODES) {
-                buildList(childCount.coerceAtMost(256)) {
-                    for (i in 0 until childCount) {
-                        if (seq > MAX_TRAVERSAL_NODES) break
-                        val child = node.getChildAt(i) ?: continue
-                        snapshotNode(child, depth + 1)?.let { add(it) }
-                    }
-                }
-            } else {
-                emptyList()
-            }
-
-            val autofillValueText = runCatching {
-                val av = node.autofillValue
-                if (av != null && av.isText) av.textValue?.toString() else null
-            }.getOrNull()
-
-            val webScheme = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                runCatching { node.webScheme }.getOrNull()
-            } else {
-                null
-            }
-
-            val important = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                runCatching { node.importantForAutofill }.getOrDefault(AutofillNodeSnapshot.IMPORTANT_FOR_AUTOFILL_AUTO)
-            } else {
-                AutofillNodeSnapshot.IMPORTANT_FOR_AUTOFILL_AUTO
-            }
-
-            return AutofillNodeSnapshot(
-                idKey = key,
-                visibility = node.visibility,
-                alpha = node.alpha,
-                width = node.width,
-                height = node.height,
-                isEnabled = node.isEnabled,
-                isFocusable = node.isFocusable,
-                isFocused = node.isFocused,
-                importantForAutofill = important,
-                autofillType = node.autofillType,
-                autofillHints = node.autofillHints?.mapNotNull { it?.trim()?.takeIf { h -> h.isNotEmpty() } }.orEmpty(),
-                inputType = node.inputType,
-                hint = node.hint,
-                idEntry = node.idEntry,
-                contentDescription = node.contentDescription?.toString(),
-                text = node.text?.toString(),
-                autofillValueText = autofillValueText,
-                htmlTag = htmlTag,
-                htmlAttributes = htmlAttrs,
-                webDomain = node.webDomain,
-                webScheme = webScheme,
-                className = node.className,
-                children = children,
-            )
+        if (isCancelled()) {
+            return LiveAutofillParseResult(rejected("", "CANCELLED"), emptyMap())
+        }
+        val windowCount = structure.windowNodeCount
+        if (windowCount <= 0) {
+            return LiveAutofillParseResult(rejected("", "EMPTY_STRUCTURE"), emptyMap())
         }
 
         val activityPkg = structure.activityComponent?.packageName?.trim().orEmpty()
-        val windows = buildList {
-            for (i in 0 until structure.windowNodeCount) {
-                val win = structure.getWindowNodeAt(i) ?: continue
-                val root = win.rootViewNode
-                val winPkg = root?.idPackage?.takeIf { it.isNotBlank() && it != "android" } ?: activityPkg
-                add(
-                    AutofillWindowSnapshot(
-                        activityPackageName = activityPkg.ifBlank { winPkg },
-                        rootNode = root?.let { snapshotNode(it, 0) },
-                    ),
-                )
+        val nonSystemIndices = ArrayList<Int>(windowCount)
+        val allIndices = ArrayList<Int>(windowCount)
+
+        for (i in 0 until windowCount) {
+            val win = structure.getWindowNodeAt(i) ?: continue
+            allIndices.add(i)
+            val rootPkg = win.rootViewNode?.idPackage?.trim().orEmpty()
+            val isSystemOverlayWindow = rootPkg.isNotEmpty() &&
+                !rootPkg.equals("android", ignoreCase = true) &&
+                rootPkg.lowercase(Locale.ROOT) in SYSTEM_OVERLAY_PACKAGES
+            val winPkg = rootPkg.takeIf { it.isNotEmpty() && !it.equals("android", ignoreCase = true) } ?: activityPkg
+            val effectivePkgLower = activityPkg.ifBlank { winPkg }.trim().lowercase(Locale.ROOT)
+            if (!isSystemOverlayWindow && effectivePkgLower.isNotEmpty() && effectivePkgLower !in SYSTEM_OVERLAY_PACKAGES) {
+                nonSystemIndices.add(i)
             }
         }
 
-        val parsed = parseWindowSnapshots(windows, ownPackageName)
-        return LiveAutofillParseResult(parsed = parsed, idMap = idMap)
+        val candidateIndices = if (nonSystemIndices.isNotEmpty()) nonSystemIndices else allIndices
+        if (candidateIndices.isEmpty()) {
+            return LiveAutofillParseResult(rejected("", "EMPTY_STRUCTURE"), emptyMap())
+        }
+
+        var topmostResult: LiveAutofillParseResult? = null
+        var bestSupportedResult: LiveAutofillParseResult? = null
+
+        for (pos in candidateIndices.lastIndex downTo 0) {
+            if (isCancelled()) {
+                return LiveAutofillParseResult(rejected("", "CANCELLED"), emptyMap())
+            }
+            val windowIdx = candidateIndices[pos]
+            val win = structure.getWindowNodeAt(windowIdx) ?: continue
+            val root = win.rootViewNode
+            val rootPkg = root?.idPackage?.trim().orEmpty()
+            val winPkg = rootPkg.takeIf { it.isNotEmpty() && !it.equals("android", ignoreCase = true) } ?: activityPkg
+            val effectivePkg = activityPkg.ifBlank { winPkg }
+
+            val windowIdMap = LinkedHashMap<String, AutofillId>()
+            var windowVisited = 0
+            var windowInspected = 0
+            var cancelled = false
+
+            fun snapshotNode(node: AssistStructure.ViewNode, depth: Int): AutofillNodeSnapshot? {
+                if (cancelled ||
+                    depth > MAX_TRAVERSAL_DEPTH ||
+                    windowVisited >= MAX_TRAVERSAL_NODES ||
+                    windowInspected >= MAX_INSPECTED_NODES
+                ) {
+                    return null
+                }
+                windowInspected++
+                if ((windowInspected and 31) == 0 && isCancelled()) {
+                    cancelled = true
+                    return null
+                }
+
+                // Prune hidden/invisible/excluded subtrees BEFORE consuming visible-node budget or allocating!
+                val visibility = node.visibility
+                if (visibility != AutofillNodeSnapshot.VISIBILITY_VISIBLE) return null
+                val alpha = node.alpha
+                if (!alpha.isFinite() || alpha <= MIN_VISIBLE_ALPHA) return null
+
+                val important = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching { node.importantForAutofill }
+                        .getOrDefault(AutofillNodeSnapshot.IMPORTANT_FOR_AUTOFILL_AUTO)
+                } else {
+                    AutofillNodeSnapshot.IMPORTANT_FOR_AUTOFILL_AUTO
+                }
+                if (important == AutofillNodeSnapshot.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS) {
+                    return null
+                }
+
+                val htmlInfo = node.htmlInfo
+                val htmlTag = htmlInfo?.tag
+                val rawAttrs = htmlInfo?.attributes
+                val htmlAttrs: Map<String, String> = if (rawAttrs.isNullOrEmpty()) {
+                    emptyMap()
+                } else {
+                    val map = LinkedHashMap<String, String>(rawAttrs.size)
+                    for (pair in rawAttrs) {
+                        val attrName = pair.first?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                        if (attrName.isEmpty()) continue
+                        val attrVal = pair.second?.trim().orEmpty()
+                        if (attrName == "aria-hidden" && attrVal.equals("true", ignoreCase = true)) {
+                            return null
+                        }
+                        if (attrName == "style" && attrVal.isNotEmpty() && HIDDEN_STYLE_RE.containsMatchIn(attrVal)) {
+                            return null
+                        }
+                        map[attrName] = attrVal
+                    }
+                    if (map.isEmpty()) emptyMap() else map
+                }
+
+                val nodeIndex = windowVisited++
+                val key = "w${windowIdx}_n_$nodeIndex"
+                val autofillId = node.autofillId
+                if (autofillId != null) {
+                    windowIdMap[key] = autofillId
+                }
+
+                val childCount = node.childCount
+                val children = if (
+                    !cancelled &&
+                    childCount > 0 &&
+                    depth < MAX_TRAVERSAL_DEPTH &&
+                    windowVisited < MAX_TRAVERSAL_NODES &&
+                    windowInspected < MAX_INSPECTED_NODES
+                ) {
+                    val list = ArrayList<AutofillNodeSnapshot>(childCount.coerceAtMost(64))
+                    for (i in 0 until childCount) {
+                        if (cancelled ||
+                            windowVisited >= MAX_TRAVERSAL_NODES ||
+                            windowInspected >= MAX_INSPECTED_NODES
+                        ) {
+                            break
+                        }
+                        val child = node.getChildAt(i) ?: continue
+                        snapshotNode(child, depth + 1)?.let { list.add(it) }
+                    }
+                    if (list.isEmpty()) emptyList() else list
+                } else {
+                    emptyList()
+                }
+
+                val autofillValueText = runCatching {
+                    val av = node.autofillValue
+                    if (av != null && av.isText) av.textValue?.toString() else null
+                }.getOrNull()
+
+                val webScheme = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching { node.webScheme }.getOrNull()
+                } else {
+                    null
+                }
+
+                val rawHints = node.autofillHints
+                val hints = if (rawHints == null || rawHints.isEmpty()) {
+                    emptyList()
+                } else {
+                    rawHints.mapNotNull { it?.trim()?.takeIf { h -> h.isNotEmpty() } }
+                }
+
+                return AutofillNodeSnapshot(
+                    idKey = key,
+                    visibility = visibility,
+                    alpha = alpha,
+                    width = node.width,
+                    height = node.height,
+                    isEnabled = node.isEnabled,
+                    isFocusable = node.isFocusable,
+                    isFocused = node.isFocused,
+                    importantForAutofill = important,
+                    autofillType = node.autofillType,
+                    autofillHints = hints,
+                    inputType = node.inputType,
+                    hint = node.hint,
+                    idEntry = node.idEntry,
+                    contentDescription = node.contentDescription?.toString(),
+                    text = node.text?.toString(),
+                    autofillValueText = autofillValueText,
+                    htmlTag = htmlTag,
+                    htmlAttributes = htmlAttrs,
+                    webDomain = node.webDomain,
+                    webScheme = webScheme,
+                    className = node.className,
+                    children = children,
+                )
+            }
+
+            val rootSnapshot = root?.let { snapshotNode(it, 0) }
+            if (cancelled || isCancelled()) {
+                return LiveAutofillParseResult(rejected("", "CANCELLED"), emptyMap())
+            }
+
+            val windowSnapshot = AutofillWindowSnapshot(
+                activityPackageName = effectivePkg,
+                rootNode = rootSnapshot,
+            )
+            val parsed = parseWindowSnapshot(windowSnapshot, ownPackageName, isCancelled)
+            if (parsed.rejectionReason == "CANCELLED") {
+                return LiveAutofillParseResult(parsed, emptyMap())
+            }
+
+            val liveResult = LiveAutofillParseResult(parsed = parsed, idMap = windowIdMap)
+            if (topmostResult == null) {
+                topmostResult = liveResult
+            }
+            if (parsed.isSupported) {
+                if (hasFocusedCredentialField(parsed)) {
+                    return liveResult
+                }
+                if (bestSupportedResult == null) {
+                    bestSupportedResult = liveResult
+                }
+            }
+        }
+
+        return bestSupportedResult
+            ?: topmostResult
+            ?: LiveAutofillParseResult(rejected("", "EMPTY_STRUCTURE"), emptyMap())
     }
 
     /**
-     * Pure-JVM entry point parsing one or more window snapshots from an autofill request.
+     * Pure-JVM entry point parsing one or more window snapshots topmost-first.
+     * Prefers the topmost supported window with a focused credential field, then the topmost
+     * supported window, then falls back to the topmost rejection.
      */
     fun parseWindowSnapshots(
         windows: List<AutofillWindowSnapshot>,
         ownPackageName: String = OWN_PACKAGE_NAME,
+        isCancelled: () -> Boolean = { false },
     ): ParsedAutofillRequest {
+        if (isCancelled()) {
+            return rejected("", "CANCELLED")
+        }
         if (windows.isEmpty()) {
             return rejected("", "EMPTY_STRUCTURE")
         }
 
-        val targetWindow = windows.firstOrNull { win ->
-            val pkg = win.activityPackageName.trim().lowercase(Locale.ROOT)
-            pkg.isNotEmpty() && pkg !in SYSTEM_OVERLAY_PACKAGES
-        } ?: windows.first()
+        val nonSystemIndices = ArrayList<Int>(windows.size)
+        for (i in windows.indices) {
+            val pkg = windows[i].activityPackageName.trim().lowercase(Locale.ROOT)
+            if (pkg.isNotEmpty() && pkg !in SYSTEM_OVERLAY_PACKAGES) {
+                nonSystemIndices.add(i)
+            }
+        }
+        val candidateIndices = if (nonSystemIndices.isNotEmpty()) {
+            nonSystemIndices
+        } else {
+            windows.indices.toList()
+        }
 
-        return parseWindowSnapshot(targetWindow, ownPackageName)
+        var topmostParsed: ParsedAutofillRequest? = null
+        var bestSupported: ParsedAutofillRequest? = null
+
+        for (pos in candidateIndices.lastIndex downTo 0) {
+            if (isCancelled()) {
+                return rejected("", "CANCELLED")
+            }
+            val parsed = parseWindowSnapshot(windows[candidateIndices[pos]], ownPackageName, isCancelled)
+            if (parsed.rejectionReason == "CANCELLED") {
+                return parsed
+            }
+            if (topmostParsed == null) {
+                topmostParsed = parsed
+            }
+            if (parsed.isSupported) {
+                if (hasFocusedCredentialField(parsed)) {
+                    return parsed
+                }
+                if (bestSupported == null) {
+                    bestSupported = parsed
+                }
+            }
+        }
+
+        return bestSupported ?: topmostParsed ?: rejected("", "EMPTY_STRUCTURE")
     }
 
     /**
@@ -378,7 +535,11 @@ object AutofillStructureParser {
     fun parseWindowSnapshot(
         window: AutofillWindowSnapshot,
         ownPackageName: String = OWN_PACKAGE_NAME,
+        isCancelled: () -> Boolean = { false },
     ): ParsedAutofillRequest {
+        if (isCancelled()) {
+            return rejected("", "CANCELLED")
+        }
         val rawPkg = window.activityPackageName.trim()
         if (rawPkg.isEmpty() || CONTROL_CHAR_RE.containsMatchIn(rawPkg)) {
             return rejected("", "INVALID_PACKAGE_NAME")
@@ -398,6 +559,8 @@ object AutofillStructureParser {
         var seenInvalidBrowserOrigin: String? = null
         var fallbackWebOrigin: ValidatedWebOrigin? = null
         var visitedNodes = 0
+        var inspectedNodes = 0
+        var cancelled = false
         var orderCounter = 0
 
         fun traverse(
@@ -406,11 +569,23 @@ object AutofillStructureParser {
             inheritedOriginInvalid: Boolean,
             depth: Int,
         ) {
-            if (depth > MAX_TRAVERSAL_DEPTH || visitedNodes >= MAX_TRAVERSAL_NODES) return
-            visitedNodes++
+            if (cancelled ||
+                depth > MAX_TRAVERSAL_DEPTH ||
+                visitedNodes >= MAX_TRAVERSAL_NODES ||
+                inspectedNodes >= MAX_INSPECTED_NODES
+            ) {
+                return
+            }
+            inspectedNodes++
+            if ((inspectedNodes and 31) == 0 && isCancelled()) {
+                cancelled = true
+                return
+            }
 
-            // Subtree-level visibility / invisibility / exclusion shield
+            // Subtree-level visibility / invisibility / exclusion shield BEFORE consuming visible-node budget!
             if (isSubtreeHiddenOrExcluded(node)) return
+
+            visitedNodes++
 
             var currentOrigin = inheritedOrigin
             var currentOriginInvalid = inheritedOriginInvalid
@@ -462,11 +637,18 @@ object AutofillStructureParser {
             }
 
             for (child in node.children) {
+                if (cancelled || visitedNodes >= MAX_TRAVERSAL_NODES || inspectedNodes >= MAX_INSPECTED_NODES) {
+                    break
+                }
                 traverse(child, currentOrigin, currentOriginInvalid, depth + 1)
             }
         }
 
         traverse(root, inheritedOrigin = null, inheritedOriginInvalid = false, depth = 0)
+
+        if (cancelled || isCancelled()) {
+            return rejected(normalizedPkg, "CANCELLED", isVerifiedBrowser = isVerifiedBrowser)
+        }
 
         if (isVerifiedBrowser && seenInvalidBrowserOrigin != null && fallbackWebOrigin == null) {
             return rejected(normalizedPkg, "UNSAFE_WEB_ORIGIN", isVerifiedBrowser = true)
@@ -596,7 +778,7 @@ object AutofillStructureParser {
         // Guard against host:port being misidentified as a scheme (e.g. "localhost:8080")
         val isHostPort = embeddedScheme != null &&
             (embeddedScheme == "localhost" || embeddedScheme.contains('.')) &&
-            schemeMatch.groupValues[2].matches(Regex("^\\d{1,5}(?:[/?#].*)?$"))
+            PORT_TAIL_RE.matches(schemeMatch.groupValues[2])
 
         val explicitScheme = when {
             embeddedScheme != null && !isHostPort -> embeddedScheme
@@ -686,7 +868,7 @@ object AutofillStructureParser {
 
         val autocomplete = node.htmlAttributes["autocomplete"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
         if (autocomplete.isNotEmpty()) {
-            val acTokens = autocomplete.split(Regex("\\s+"))
+            val acTokens = autocomplete.split(WHITESPACE_RE)
             if (acTokens.any { it in DECOY_AUTOFILL_HINTS || containsDecoyToken(it) }) return true
         }
 
@@ -740,7 +922,7 @@ object AutofillStructureParser {
         val autocompleteTokens = node.htmlAttributes["autocomplete"]
             ?.trim()
             ?.lowercase(Locale.ROOT)
-            ?.split(Regex("\\s+"))
+            ?.split(WHITESPACE_RE)
             ?.filter { it.isNotEmpty() }
             .orEmpty()
 
@@ -872,6 +1054,11 @@ object AutofillStructureParser {
                 variation == AutofillNodeSnapshot.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
             )
     }
+
+    private fun hasFocusedCredentialField(parsed: ParsedAutofillRequest): Boolean =
+        parsed.usernameField?.isFocused == true ||
+            parsed.passwordField?.isFocused == true ||
+            parsed.otpField?.isFocused == true
 
     private fun selectBestField(items: List<CandidateFieldWithOrigin>): CandidateFieldWithOrigin? =
         items.maxWithOrNull(

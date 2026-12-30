@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Debug
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
+import java.io.BufferedReader
 import java.io.File
 
 /**
@@ -116,6 +117,15 @@ data class GraduatedThreatAssessment(
 }
 
 /**
+ * Result of a single-pass streaming scan of `/proc/self/maps` for unconditional
+ * hooking-framework tampering indicators (Frida and Xposed/LSPosed/Substrate).
+ */
+internal data class ProcMapsHardTamperScan(
+    val fridaDetected: Boolean,
+    val xposedDetected: Boolean,
+)
+
+/**
  * Runtime device integrity & anti-tampering inspector checking for test-keys builds,
  * root/su/Magisk/KernelSU artifacts, active debuggers, `/proc/self/status` TracerPid,
  * Frida/Xposed/LSPosed/Substrate hooking frameworks, ADB USB debugging, and third-party
@@ -132,6 +142,11 @@ object IntegrityChecker {
     const val CODE_TEST_KEYS_BUILD: String = "TEST_KEYS_BUILD"
     const val CODE_USB_DEBUGGING_ENABLED: String = "USB_DEBUGGING_ENABLED"
     const val CODE_ACCESSIBILITY_OVERLAY: String = "ACCESSIBILITY_OVERLAY"
+    const val FAST_HARD_TAMPER_CACHE_TTL_MS: Long = 5_000L
+
+    private val fastCacheLock = Any()
+    private var cachedFastAssessment: GraduatedThreatAssessment? = null
+    private var cachedFastAssessmentTimestampMs: Long = Long.MIN_VALUE
 
     val ROOT_INDICATOR_PATHS: List<String> = listOf(
         "/system/bin/su",
@@ -415,6 +430,56 @@ object IntegrityChecker {
     fun isTracerPidActive(procStatusContent: String): Boolean = parseTracerPid(procStatusContent) > 0
 
     /**
+     * Streams `/proc/self/maps` line-by-line (zero multi-MB `readText()` allocation) to detect
+     * Frida and Xposed/LSPosed/EdXposed/Substrate indicators case-insensitively.
+     *
+     * When [earlyExitOnFirstMatch] is `true`, stops scanning as soon as either Frida or Xposed is
+     * detected. When `false`, stops as soon as both flags are `true` (or at EOF).
+     */
+    internal fun scanProcMapsForHardTamper(
+        reader: BufferedReader,
+        earlyExitOnFirstMatch: Boolean = true,
+    ): ProcMapsHardTamperScan {
+        var fridaDetected = false
+        var xposedDetected = false
+        while (true) {
+            val line = reader.readLine() ?: break
+            if (!fridaDetected && line.contains("frida", ignoreCase = true)) {
+                fridaDetected = true
+            }
+            if (!xposedDetected && XPOSED_MAP_INDICATORS.any { line.contains(it, ignoreCase = true) }) {
+                xposedDetected = true
+            }
+            if (earlyExitOnFirstMatch) {
+                if (fridaDetected || xposedDetected) break
+            } else if (fridaDetected && xposedDetected) {
+                break
+            }
+        }
+        return ProcMapsHardTamperScan(
+            fridaDetected = fridaDetected,
+            xposedDetected = xposedDetected,
+        )
+    }
+
+    /**
+     * Streams `/proc/self/status` line-by-line and exits immediately upon encountering the
+     * `TracerPid:` line, returning `true` iff the parsed tracer PID is strictly positive.
+     */
+    internal fun scanProcStatusTracerPidActive(reader: BufferedReader): Boolean {
+        while (true) {
+            val rawLine = reader.readLine() ?: break
+            val line = rawLine.trim()
+            if (line.startsWith("TracerPid:", ignoreCase = true)) {
+                val valueStr = line.substringAfter(':').trim()
+                val parsed = valueStr.toIntOrNull() ?: 0
+                return parsed > 0
+            }
+        }
+        return false
+    }
+
+    /**
      * Pure deterministic mapper converting raw system inspection inputs into [ThreatSignals].
      */
     fun collectThreatSignalsFromInputs(
@@ -535,6 +600,71 @@ object IntegrityChecker {
     }
 
     /**
+     * Low-latency, binder-free hard-tamper check designed for latency-critical hot paths such as
+     * Android Autofill `onFillRequest` / `AutofillAuthActivity`.
+     *
+     * Skips root path enumeration, `Settings.Global` IPC, and `AccessibilityManager` /
+     * `PackageManager.loadLabel` IPC, evaluating ONLY the 4 unconditional hard-tamper signals
+     * (debugger attached, streaming `/proc/self/status` `TracerPid > 0`, streaming
+     * `/proc/self/maps` Frida/Xposed + `FRIDA_ARTIFACT_PATHS`, and `XposedBridge` class probe)
+     * with a thread-safe [FAST_HARD_TAMPER_CACHE_TTL_MS] monotonic TTL cache.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun assessHardTamperFast(context: Context? = null): GraduatedThreatAssessment {
+        return assessHardTamperFastInternal()
+    }
+
+    internal fun clearFastCacheForTesting() {
+        synchronized(fastCacheLock) {
+            cachedFastAssessment = null
+            cachedFastAssessmentTimestampMs = Long.MIN_VALUE
+        }
+    }
+
+    internal fun assessHardTamperFastInternal(
+        nowMs: Long = monotonicNowMs(),
+        debuggerProbe: () -> Boolean = ::probeDebuggerAttached,
+        tracerPidProbe: () -> Boolean = ::probeProcStatusTracerPidActive,
+        procMapsProbe: () -> ProcMapsHardTamperScan = { probeProcMapsForHardTamper(earlyExitOnFirstMatch = true) },
+        fridaPathExistsProbe: (String) -> Boolean = ::probePathExists,
+        xposedClassProbe: () -> Boolean = ::isXposedBridgeLoaded,
+    ): GraduatedThreatAssessment {
+        synchronized(fastCacheLock) {
+            val cached = cachedFastAssessment
+            if (cached != null) {
+                val ageMs = nowMs - cachedFastAssessmentTimestampMs
+                if (ageMs in 0L until FAST_HARD_TAMPER_CACHE_TTL_MS) {
+                    return cached
+                }
+            }
+
+            val debuggerAttached = runCatching { debuggerProbe() }.getOrDefault(false)
+            val tracerPidActive = runCatching { tracerPidProbe() }.getOrDefault(false)
+            val mapsScan = runCatching { procMapsProbe() }
+                .getOrDefault(ProcMapsHardTamperScan(fridaDetected = false, xposedDetected = false))
+            val fridaDetected = mapsScan.fridaDetected || FRIDA_ARTIFACT_PATHS.any { path ->
+                runCatching { fridaPathExistsProbe(path) }.getOrDefault(false)
+            }
+            val xposedDetected = mapsScan.xposedDetected ||
+                runCatching { xposedClassProbe() }.getOrDefault(false)
+
+            val signals = ThreatSignals(
+                debuggerAttached = debuggerAttached,
+                tracerPidActive = tracerPidActive,
+                fridaDetected = fridaDetected,
+                xposedDetected = xposedDetected,
+            )
+            val assessment = evaluateThreatPolicy(
+                signals = signals,
+                hardBlockRootAndUsb = false,
+            )
+            cachedFastAssessment = assessment
+            cachedFastAssessmentTimestampMs = nowMs
+            return assessment
+        }
+    }
+
+    /**
      * Runs the full Beyond-Bitwarden graduated runtime threat inspection on Android.
      */
     fun assessGraduated(
@@ -543,28 +673,29 @@ object IntegrityChecker {
     ): GraduatedThreatAssessment {
         val pathsToProbe = ROOT_INDICATOR_PATHS + FRIDA_ARTIFACT_PATHS
         val existingPaths = pathsToProbe.filterTo(mutableSetOf()) { path ->
-            runCatching { File(path).exists() }.getOrDefault(false)
+            probePathExists(path)
         }
-        val procMapsContent = runCatching {
-            File("/proc/self/maps").readText()
-        }.getOrDefault("")
-        val procStatusContent = runCatching {
-            File("/proc/self/status").readText()
-        }.getOrDefault("")
-        val debuggerConnected = runCatching {
-            Debug.isDebuggerConnected() || Debug.waitingForDebugger()
-        }.getOrDefault(false)
-        val xposedClassLoaded = isXposedBridgeLoaded()
+        val mapsScan = probeProcMapsForHardTamper(earlyExitOnFirstMatch = false)
+        val tracerPidActive = probeProcStatusTracerPidActive()
+        val debuggerConnected = probeDebuggerAttached()
+        val fridaDetected = mapsScan.fridaDetected || FRIDA_ARTIFACT_PATHS.any { it in existingPaths }
+        val xposedDetected = mapsScan.xposedDetected || isXposedBridgeLoaded()
+        val rootBinaryFound = ROOT_BINARY_PATHS.any { it in existingPaths }
+        val magiskOrKernelSuDetected = MAGISK_KSU_PATHS.any { it in existingPaths }
+        val buildTags: String? = Build.TAGS
+        val testKeysBuild = !buildTags.isNullOrBlank() &&
+            buildTags.contains("test-keys", ignoreCase = true)
         val usbDebuggingEnabled = detectUsbDebugging(context)
         val suspiciousOverlays = detectSuspiciousAccessibilityServices(context)
 
-        val signals = collectThreatSignalsFromInputs(
-            buildTags = Build.TAGS,
-            existingPaths = existingPaths,
-            procMapsContent = procMapsContent,
-            procStatusContent = procStatusContent,
-            debuggerConnected = debuggerConnected,
-            xposedClassLoaded = xposedClassLoaded,
+        val signals = ThreatSignals(
+            debuggerAttached = debuggerConnected,
+            tracerPidActive = tracerPidActive,
+            fridaDetected = fridaDetected,
+            xposedDetected = xposedDetected,
+            rootBinaryFound = rootBinaryFound,
+            magiskOrKernelSuDetected = magiskOrKernelSuDetected,
+            testKeysBuild = testKeysBuild,
             usbDebuggingEnabled = usbDebuggingEnabled,
             suspiciousAccessibilityOverlays = suspiciousOverlays,
         )
@@ -636,6 +767,34 @@ object IntegrityChecker {
         }
         return normalized.trim()
     }
+
+    private fun probeProcMapsForHardTamper(earlyExitOnFirstMatch: Boolean): ProcMapsHardTamperScan {
+        return runCatching {
+            File("/proc/self/maps").bufferedReader().use { reader ->
+                scanProcMapsForHardTamper(reader, earlyExitOnFirstMatch = earlyExitOnFirstMatch)
+            }
+        }.getOrDefault(ProcMapsHardTamperScan(fridaDetected = false, xposedDetected = false))
+    }
+
+    private fun probeProcStatusTracerPidActive(): Boolean {
+        return runCatching {
+            File("/proc/self/status").bufferedReader().use { reader ->
+                scanProcStatusTracerPidActive(reader)
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun probeDebuggerAttached(): Boolean {
+        return runCatching {
+            Debug.isDebuggerConnected() || Debug.waitingForDebugger()
+        }.getOrDefault(false)
+    }
+
+    private fun probePathExists(path: String): Boolean {
+        return runCatching { File(path).exists() }.getOrDefault(false)
+    }
+
+    private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
 
     private fun isXposedBridgeLoaded(): Boolean {
         return runCatching {

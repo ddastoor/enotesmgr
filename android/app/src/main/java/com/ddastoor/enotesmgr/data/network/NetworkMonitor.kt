@@ -14,11 +14,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Observes Android network connectivity via [ConnectivityManager.NetworkCallback] and
  * exposes the current validated online status as a hot [StateFlow].
  */
-class NetworkMonitor(context: Context) : Closeable {
-    private val connectivityManager: ConnectivityManager? =
-        context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+class NetworkMonitor(
+    context: Context,
+    autoStart: Boolean = true,
+) : Closeable {
+    private val appContext: Context? = context.applicationContext ?: context
 
-    private val _isOnline = MutableStateFlow(checkCurrentlyOnline())
+    @Volatile
+    private var connectivityManager: ConnectivityManager? = null
+
+    private val _isOnline = MutableStateFlow(false)
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
 
     private val registered = AtomicBoolean(false)
@@ -45,11 +50,25 @@ class NetworkMonitor(context: Context) : Closeable {
     }
 
     init {
-        val cm = connectivityManager
-        if (cm != null) {
-            runCatching {
+        if (autoStart) {
+            startMonitoring()
+        }
+    }
+
+    /**
+     * Refreshes the current online status and registers the system network callback once.
+     * Safe to invoke multiple times; resets registration state if registration throws.
+     */
+    fun startMonitoring() {
+        val cm = resolveConnectivityManager()
+        _isOnline.value = checkCurrentlyOnline(cm)
+        if (cm != null && registered.compareAndSet(false, true)) {
+            val registeredOk = runCatching {
                 cm.registerDefaultNetworkCallback(callback)
-                registered.set(true)
+                true
+            }.getOrDefault(false)
+            if (!registeredOk) {
+                registered.set(false)
             }
         }
     }
@@ -66,15 +85,26 @@ class NetworkMonitor(context: Context) : Closeable {
         unregister()
     }
 
-    private fun updateOnlineState() {
-        _isOnline.value = checkCurrentlyOnline()
+    private fun resolveConnectivityManager(): ConnectivityManager? {
+        connectivityManager?.let { return it }
+        val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm != null) {
+            connectivityManager = cm
+        }
+        return cm
     }
 
-    private fun checkCurrentlyOnline(): Boolean {
-        val cm = connectivityManager ?: return false
-        val activeNetwork = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    private fun updateOnlineState() {
+        _isOnline.value = checkCurrentlyOnline(resolveConnectivityManager())
+    }
+
+    private fun checkCurrentlyOnline(cm: ConnectivityManager?): Boolean {
+        val manager = cm ?: return false
+        return runCatching {
+            val activeNetwork = manager.activeNetwork ?: return@runCatching false
+            val caps = manager.getNetworkCapabilities(activeNetwork) ?: return@runCatching false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }.getOrDefault(false)
     }
 }

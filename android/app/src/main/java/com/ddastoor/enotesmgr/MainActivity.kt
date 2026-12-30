@@ -173,6 +173,10 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Lazily start display/capture & network monitors once MainActivity launches
+        // (never eagerly on cold-start AutofillService bind).
+        container.ensureUiRuntimeStarted()
+
         // OS-level screen privacy, anti-tapjacking, and autofill exclusion hardening
         container.screenProtectionMonitor.applyWindowFlagSecure(
             window,

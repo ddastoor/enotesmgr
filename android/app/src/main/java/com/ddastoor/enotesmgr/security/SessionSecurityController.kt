@@ -76,13 +76,14 @@ class SessionSecurityController(
                     val bgSec = _backgroundLockSeconds
                     val hiddenAt = hiddenSinceMs
                     if (bgSec != null && hiddenAt != null) {
-                        val remainingMs = bgSec * 1000L - (now - hiddenAt)
-                        if (remainingMs <= 0L) {
+                        val graceRemainingMs = graceRemainingMsLocked(now)
+                        val effectiveRemainingMs = maxOf(bgSec * 1000L - (now - hiddenAt), graceRemainingMs)
+                        if (effectiveRemainingMs <= 0L) {
                             clearActiveSessionForLockLocked()
                             shouldLock = true
                             revoker = tempScreenshotRevoker
                         } else {
-                            scheduleBackgroundLockTimerLocked(now, remainingMs)
+                            scheduleBackgroundLockTimerLocked(now, effectiveRemainingMs)
                         }
                     }
                 }
@@ -132,6 +133,7 @@ class SessionSecurityController(
     private var lastActivityMs: Long = 0L
     private var hiddenSinceMs: Long? = null
     private var sensitiveHiddenSinceMs: Long? = null
+    private var autofillGraceUntilMs: Long = 0L
 
     private var tempScreenshotRevoker: (() -> Unit)? = null
 
@@ -163,6 +165,39 @@ class SessionSecurityController(
     }
 
     fun isExternalScreenCaptureActive(): Boolean = synchronized(lock) { externalScreenCaptureActive }
+
+    /**
+     * Grants a short wall-clock grace window so returning from `AutofillAuthActivity` to a target
+     * app does not synchronously wipe the active autofill bridge when [backgroundLockSeconds] is
+     * `0` (Immediate).
+     *
+     * Privacy Curtain and temporary screenshot revocation still activate immediately when
+     * backgrounded, and explicit lock/logout ([stopSession]) always clears the grace window.
+     */
+    fun grantAutofillReturnGraceWindow(durationMs: Long = DEFAULT_AUTOFILL_RETURN_GRACE_MS) {
+        synchronized(lock) {
+            val clamped = durationMs.coerceIn(
+                MIN_AUTOFILL_RETURN_GRACE_MS,
+                MAX_AUTOFILL_RETURN_GRACE_MS,
+            )
+            val now = clockMs()
+            val deadline = if (Long.MAX_VALUE - clamped < now) {
+                Long.MAX_VALUE
+            } else {
+                now + clamped
+            }
+            autofillGraceUntilMs = maxOf(autofillGraceUntilMs, deadline)
+        }
+    }
+
+    /**
+     * Clears any active autofill-return grace window immediately.
+     */
+    fun clearAutofillReturnGraceWindow() {
+        synchronized(lock) {
+            autofillGraceUntilMs = 0L
+        }
+    }
 
     fun startSession() {
         var shouldLock = false
@@ -203,6 +238,7 @@ class SessionSecurityController(
             suspendCount = 0
             hiddenSinceMs = null
             sensitiveHiddenSinceMs = null
+            autofillGraceUntilMs = 0L
             backgroundCurtainRequested = false
             updatePrivacyCurtainLocked()
             tempScreenshotRevoker
@@ -292,12 +328,15 @@ class SessionSecurityController(
             cancelBackgroundJobsLocked()
 
             val bgSec = _backgroundLockSeconds
-            if (bgSec == 0) {
+            val graceRemainingMs = graceRemainingMsLocked(now)
+            if (bgSec == 0 && graceRemainingMs == 0L) {
                 clearActiveSessionForLockLocked()
                 shouldLock = true
             } else {
-                if (bgSec != null && bgSec > 0) {
-                    scheduleBackgroundLockTimerLocked(now, bgSec * 1000L)
+                if (bgSec == 0) {
+                    scheduleBackgroundLockTimerLocked(now, graceRemainingMs)
+                } else if (bgSec != null && bgSec > 0) {
+                    scheduleBackgroundLockTimerLocked(now, maxOf(bgSec * 1000L, graceRemainingMs))
                 }
                 if (sensitiveNoteOpen) {
                     sensitiveHiddenSinceMs = now
@@ -344,7 +383,8 @@ class SessionSecurityController(
                 revoker = tempScreenshotRevoker
             } else {
                 val bgSec = _backgroundLockSeconds
-                if (hiddenAt != null && bgSec != null && (now - hiddenAt) >= bgSec * 1000L) {
+                val inAutofillGrace = now < autofillGraceUntilMs
+                if (!inAutofillGrace && hiddenAt != null && bgSec != null && (now - hiddenAt) >= bgSec * 1000L) {
                     clearActiveSessionForLockLocked()
                     shouldLock = true
                     revoker = tempScreenshotRevoker
@@ -393,6 +433,14 @@ class SessionSecurityController(
         hiddenSinceMs = null
         sensitiveHiddenSinceMs = null
         sensitiveNoteOpen = false
+        autofillGraceUntilMs = 0L
+    }
+
+    private fun graceRemainingMsLocked(nowMs: Long): Long {
+        val until = autofillGraceUntilMs
+        if (until <= nowMs) return 0L
+        val diff = until - nowMs
+        return if (diff < 0L) Long.MAX_VALUE else diff
     }
 
     private fun cancelBackgroundJobsLocked() {
@@ -456,13 +504,14 @@ class SessionSecurityController(
             val hiddenAt = hiddenSinceMs ?: return
             val bgSec = _backgroundLockSeconds ?: return
             val now = clockMs()
-            val remainingMs = bgSec * 1000L - (now - hiddenAt)
-            if (remainingMs <= 0L) {
+            val graceRemainingMs = graceRemainingMsLocked(now)
+            val effectiveRemainingMs = maxOf(bgSec * 1000L - (now - hiddenAt), graceRemainingMs)
+            if (effectiveRemainingMs <= 0L) {
                 clearActiveSessionForLockLocked()
                 shouldLock = true
                 revoker = tempScreenshotRevoker
-            } else if (now > scheduledAtClockMs) {
-                scheduleBackgroundLockTimerLocked(now, remainingMs)
+            } else if (now > scheduledAtClockMs || graceRemainingMs > 0L) {
+                scheduleBackgroundLockTimerLocked(now, effectiveRemainingMs)
             }
         }
         if (shouldLock) {
@@ -506,6 +555,9 @@ class SessionSecurityController(
         const val MAX_SESSION_TIMEOUT_SECONDS = 3600
         const val DEFAULT_SESSION_TIMEOUT_SECONDS = 300
         const val DEFAULT_SENSITIVE_RELOCK_SECONDS = 30
+        const val DEFAULT_AUTOFILL_RETURN_GRACE_MS: Long = 5_000L
+        const val MIN_AUTOFILL_RETURN_GRACE_MS: Long = 1_000L
+        const val MAX_AUTOFILL_RETURN_GRACE_MS: Long = 15_000L
 
         private fun clampSessionTimeout(seconds: Int): Int =
             seconds.coerceIn(MIN_SESSION_TIMEOUT_SECONDS, MAX_SESSION_TIMEOUT_SECONDS)

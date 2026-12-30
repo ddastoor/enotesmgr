@@ -6,6 +6,7 @@ import com.ddastoor.enotesmgr.core.login.ParsedLoginDraft
 import com.ddastoor.enotesmgr.core.richtext.HtmlCodec
 import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
 import com.ddastoor.enotesmgr.core.smart.TotpSpec
+import com.ddastoor.enotesmgr.data.model.DriveFileEntry
 import java.util.Locale
 
 /**
@@ -67,6 +68,39 @@ data class AutofillSaveCandidate(
 )
 
 /**
+ * Immutable pre-parsed login record extracted once during autofill index construction.
+ * Eliminates HTML/regex scanning during latency-critical `onFillRequest` calls.
+ */
+data class IndexedLoginRecord(
+    val login: ParsedLoginDraft,
+    val totpSpec: TotpSpec?,
+    val rawTargets: List<String>,
+    val displayTitle: String,
+    val searchHaystackLower: String,
+)
+
+/**
+ * Immutable pre-parsed vault entry stored in [AutofillSessionBridge]'s lock-free snapshot.
+ */
+data class IndexedAutofillEntry(
+    val entry: AutofillVaultEntry,
+    val entryId: String,
+    val entryName: String,
+    val entryNameLower: String,
+    val logins: List<IndexedLoginRecord>,
+    val androidAppPackages: Set<String>,
+)
+
+/**
+ * Target-first hydration split separating likely target-matching entries (Tier-1)
+ * from remaining background entries (Tier-2).
+ */
+data class PrioritizedEntrySplit(
+    val tier1: List<DriveFileEntry>,
+    val tier2: List<DriveFileEntry>,
+)
+
+/**
  * Anti-phishing autofill candidate matcher, curated Android package-to-domain registry,
  * live TOTP helper, and `SaveInfo` candidate validator.
  *
@@ -83,10 +117,21 @@ object AutofillCandidateMatcher {
     private const val MAX_USERNAME_LEN: Int = 256
     private const val MAX_PASSWORD_LEN: Int = 1024
     private val CONTROL_CHAR_RE = Regex("[\\u0000-\\u001f\\u007f]")
+    private val WHITESPACE_RE = Regex("\\s+")
     private val MASKED_BULLETS_RE = Regex("^[•*●▪◦]+$")
     private val ANDROID_APP_URI_RE = Regex(
         "(?<![A-Za-z0-9])android(?:app)?://([a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z][a-zA-Z0-9_]*)+)(?![A-Za-z0-9_.-])",
         RegexOption.IGNORE_CASE,
+    )
+    private val GENERIC_TARGET_TOKENS: Set<String> = setOf(
+        "com", "org", "net", "io", "co", "in", "app", "android", "mobile", "client", "sig", "www",
+    )
+
+    private data class ScoredPriorityEntry(
+        val entry: DriveFileEntry,
+        val score: Int,
+        val matchedKwLen: Int,
+        val originalIndex: Int,
     )
 
     /**
@@ -180,13 +225,133 @@ object AutofillCandidateMatcher {
     }
 
     /**
-     * Match unlocked non-sensitive vault entries against a parsed autofill request.
-     * Ranks exact `androidapp://` & exact web host > registrable domain > curated package domain >
-     * conservative brand match, strictly excluding Sensitive Notes and phishing lookalikes.
+     * Linear-time O(N) stripper removing embedded `data:image/`, `data:audio/`, `data:video/`,
+     * and `data:application/` URI payloads from rich-text note HTML without regex backtracking.
+     * Surrounding HTML tags, login fields, usernames, passwords, URLs, and TOTP URIs are preserved intact.
      */
-    fun matchCandidates(
+    internal fun stripEmbeddedMediaDataUris(content: String): String {
+        if (!content.contains("data:", ignoreCase = true)) return content
+        val len = content.length
+        var sb: StringBuilder? = null
+        var copiedUpTo = 0
+        var searchPos = 0
+
+        while (searchPos < len) {
+            val idx = content.indexOf("data:", searchPos, ignoreCase = true)
+            if (idx < 0) break
+            val afterScheme = idx + 5
+            val isMedia = content.regionMatches(afterScheme, "image/", 0, 6, ignoreCase = true) ||
+                content.regionMatches(afterScheme, "audio/", 0, 6, ignoreCase = true) ||
+                content.regionMatches(afterScheme, "video/", 0, 6, ignoreCase = true) ||
+                content.regionMatches(afterScheme, "application/", 0, 12, ignoreCase = true)
+            if (!isMedia) {
+                searchPos = afterScheme
+                continue
+            }
+
+            val builder = sb ?: StringBuilder(minOf(len, 4096)).also { sb = it }
+            if (idx > copiedUpTo) {
+                builder.append(content, copiedUpTo, idx)
+            }
+            var end = afterScheme
+            while (end < len) {
+                val ch = content[end]
+                if (ch == '"' || ch == '\'' || ch == ')' || ch == '>' || ch == '<' || ch.isWhitespace()) {
+                    break
+                }
+                end++
+            }
+            copiedUpTo = end
+            searchPos = end
+        }
+
+        val builder = sb ?: return content
+        if (copiedUpTo < len) {
+            builder.append(content, copiedUpTo, len)
+        }
+        return builder.toString()
+    }
+
+    /**
+     * Pre-parse an eligible non-sensitive vault entry ONCE into an immutable [IndexedAutofillEntry].
+     * Returns `null` if the entry is ineligible (Sensitive, trashed, binary, PDF, or `data:` note).
+     * Even when no logins are extracted, eligible entries are retained in the index so `snapshotEntries()`
+     * and `entryCount` stay consistent with [AutofillSessionBridge] contracts.
+     */
+    fun indexEntry(entry: AutofillVaultEntry): IndexedAutofillEntry? {
+        if (!isEntryEligibleForAutofill(entry)) return null
+
+        val stripped = stripEmbeddedMediaDataUris(entry.plaintextContent)
+        val extraction = LoginParser.parseLoginsFromNote(
+            title = entry.entryName,
+            htmlOrText = stripped,
+            includeUnlabeled = true,
+        )
+        val androidAppPackages = extractAndroidAppPackages(stripped)
+        val fallbackTotp = if (extraction.logins.size == 1 && extraction.logins[0].totpSpec == null) {
+            extractFirstTotpFromContent(stripped)
+        } else {
+            null
+        }
+
+        val entryNameLower = entry.entryName.lowercase(Locale.ROOT)
+        val totalLogins = extraction.logins.size
+        val records = if (totalLogins == 0) {
+            emptyList()
+        } else {
+            extraction.logins.map { login ->
+                val effectiveTotp = login.totpSpec ?: fallbackTotp
+                val rawTargets = listOfNotNull(
+                    login.website.trim().takeIf { it.isNotEmpty() },
+                    login.domain.trim().takeIf { it.isNotEmpty() },
+                ).distinct()
+                val displayTitle = buildDisplayTitle(
+                    entryName = entry.entryName,
+                    loginLabel = login.label,
+                    totalLoginsInNote = totalLogins,
+                )
+                val searchHaystackLower = buildString {
+                    append(entryNameLower)
+                    if (login.website.isNotEmpty()) {
+                        append('\n').append(login.website.lowercase(Locale.ROOT))
+                    }
+                    if (login.domain.isNotEmpty()) {
+                        append('\n').append(login.domain.lowercase(Locale.ROOT))
+                    }
+                    if (login.username.isNotEmpty()) {
+                        append('\n').append(login.username.lowercase(Locale.ROOT))
+                    }
+                    if (login.label.isNotEmpty()) {
+                        append('\n').append(login.label.lowercase(Locale.ROOT))
+                    }
+                }
+                IndexedLoginRecord(
+                    login = login,
+                    totpSpec = effectiveTotp,
+                    rawTargets = rawTargets,
+                    displayTitle = displayTitle,
+                    searchHaystackLower = searchHaystackLower,
+                )
+            }
+        }
+
+        return IndexedAutofillEntry(
+            entry = entry,
+            entryId = entry.entryId,
+            entryName = entry.entryName,
+            entryNameLower = entryNameLower,
+            logins = records,
+            androidAppPackages = androidAppPackages,
+        )
+    }
+
+    /**
+     * Match pre-parsed [IndexedAutofillEntry] records against a parsed autofill request with
+     * ZERO HTML parsing or regex scanning of note bodies on the hot fill path.
+     */
+    fun matchIndexedCandidates(
         request: ParsedAutofillRequest,
-        entries: List<AutofillVaultEntry>,
+        indexedEntries: Collection<IndexedAutofillEntry>,
         maxResults: Int = DEFAULT_MAX_RESULTS,
     ): List<AutofillMatchCandidate> {
         if (!request.isSupported || request.formType == AutofillFormType.NONE || maxResults <= 0) {
@@ -208,35 +373,24 @@ object AutofillCandidateMatcher {
         val candidates = ArrayList<AutofillMatchCandidate>()
         val seenKeys = HashSet<String>()
 
-        for (entry in entries) {
-            if (!isEntryEligibleForAutofill(entry)) continue
-
-            val extraction = LoginParser.parseLoginsFromNote(
-                title = entry.entryName,
-                htmlOrText = entry.plaintextContent,
-                includeUnlabeled = true,
-            )
-            if (extraction.logins.isEmpty()) continue
+        for (indexed in indexedEntries) {
+            if (indexed.entry.isSensitive || indexed.entry.isTrashed || indexed.entry.isBinary) continue
+            if (indexed.logins.isEmpty()) continue
 
             val noteAndroidPackages = if (!request.isVerifiedBrowser) {
-                extractAndroidAppPackages(entry.plaintextContent)
+                indexed.androidAppPackages
             } else {
                 emptySet()
             }
 
-            val fallbackTotp = if (extraction.logins.size == 1 && extraction.logins[0].totpSpec == null) {
-                extractFirstTotpFromContent(entry.plaintextContent)
-            } else {
-                null
-            }
-
-            for (login in extraction.logins) {
-                val effectiveTotp = login.totpSpec ?: fallbackTotp
+            for (record in indexed.logins) {
+                val login = record.login
+                val effectiveTotp = record.totpSpec
                 if (!hasUsableCredentialForForm(login, effectiveTotp, request.formType)) continue
 
                 val matchInfo = evaluateLoginMatch(
-                    entryName = entry.entryName,
-                    login = login,
+                    entryName = indexed.entryName,
+                    rawTargets = record.rawTargets,
                     request = request,
                     targetPkg = targetPkg,
                     requestHost = requestHost,
@@ -245,14 +399,9 @@ object AutofillCandidateMatcher {
                     noteAndroidPackages = noteAndroidPackages,
                 ) ?: continue
 
-                val dedupKey = "${entry.entryId}|${login.username.lowercase(Locale.ROOT)}|${login.password}"
+                val dedupKey = "${indexed.entryId}|${login.username.lowercase(Locale.ROOT)}|${login.password}"
                 if (!seenKeys.add(dedupKey)) continue
 
-                val displayTitle = buildDisplayTitle(
-                    entryName = entry.entryName,
-                    loginLabel = login.label,
-                    totalLoginsInNote = extraction.logins.size,
-                )
                 val displaySubtitle = buildSafeSubtitle(
                     username = login.username,
                     matchedDomain = matchInfo.second,
@@ -262,15 +411,15 @@ object AutofillCandidateMatcher {
 
                 candidates.add(
                     AutofillMatchCandidate(
-                        entryId = entry.entryId,
-                        entryName = entry.entryName,
+                        entryId = indexed.entryId,
+                        entryName = indexed.entryName,
                         username = login.username,
                         password = login.password,
                         totpSpec = effectiveTotp,
                         matchedDomain = matchInfo.second,
                         strength = matchInfo.first,
                         requiresOriginVerification = matchInfo.third,
-                        displayTitle = displayTitle,
+                        displayTitle = record.displayTitle,
                         displaySubtitle = displaySubtitle,
                     ),
                 )
@@ -288,6 +437,53 @@ object AutofillCandidateMatcher {
     }
 
     /**
+     * Match unlocked non-sensitive vault entries against a parsed autofill request.
+     * Ranks exact `androidapp://` & exact web host > registrable domain > curated package domain >
+     * conservative brand match, strictly excluding Sensitive Notes and phishing lookalikes.
+     */
+    fun matchCandidates(
+        request: ParsedAutofillRequest,
+        entries: List<AutofillVaultEntry>,
+        maxResults: Int = DEFAULT_MAX_RESULTS,
+    ): List<AutofillMatchCandidate> {
+        if (!request.isSupported || request.formType == AutofillFormType.NONE || maxResults <= 0) {
+            return emptyList()
+        }
+        if (request.packageName.equals(AutofillStructureParser.OWN_PACKAGE_NAME, ignoreCase = true)) {
+            return emptyList()
+        }
+        val indexed = entries.mapNotNull { indexEntry(it) }
+        return matchIndexedCandidates(request = request, indexedEntries = indexed, maxResults = maxResults)
+    }
+
+    /**
+     * Extract all pre-indexed eligible login entries for manual picker search with ZERO HTML parsing.
+     */
+    fun extractAllEligibleLoginsFromIndex(
+        indexedEntries: Collection<IndexedAutofillEntry>,
+        query: String = "",
+        formType: AutofillFormType = AutofillFormType.USERNAME_AND_PASSWORD,
+        maxResults: Int = 25,
+    ): List<AutofillMatchCandidate> {
+        if (maxResults <= 0 || formType == AutofillFormType.NONE) return emptyList()
+        val q = query.trim().lowercase(Locale.ROOT)
+        val out = ArrayList<AutofillMatchCandidate>()
+        for (indexed in indexedEntries) {
+            if (indexed.entry.isSensitive || indexed.entry.isTrashed || indexed.entry.isBinary) continue
+            if (indexed.logins.isEmpty()) continue
+            appendMatchingIndexedLogins(
+                indexed = indexed,
+                queryLower = q,
+                formType = formType,
+                maxResults = maxResults,
+                out = out,
+            )
+            if (out.size >= maxResults) return out
+        }
+        return out
+    }
+
+    /**
      * Extract all non-sensitive login entries for manual picker search (strictly excluding Sensitive Notes).
      */
     fun extractAllEligibleLogins(
@@ -296,54 +492,168 @@ object AutofillCandidateMatcher {
         formType: AutofillFormType = AutofillFormType.USERNAME_AND_PASSWORD,
         maxResults: Int = 25,
     ): List<AutofillMatchCandidate> {
+        if (maxResults <= 0 || formType == AutofillFormType.NONE) return emptyList()
         val q = query.trim().lowercase(Locale.ROOT)
         val out = ArrayList<AutofillMatchCandidate>()
         for (entry in entries) {
-            if (!isEntryEligibleForAutofill(entry)) continue
-            val extraction = LoginParser.parseLoginsFromNote(
-                title = entry.entryName,
-                htmlOrText = entry.plaintextContent,
-                includeUnlabeled = true,
+            val indexed = indexEntry(entry) ?: continue
+            if (indexed.logins.isEmpty()) continue
+            appendMatchingIndexedLogins(
+                indexed = indexed,
+                queryLower = q,
+                formType = formType,
+                maxResults = maxResults,
+                out = out,
             )
-            val fallbackTotp = if (extraction.logins.size == 1 && extraction.logins[0].totpSpec == null) {
-                extractFirstTotpFromContent(entry.plaintextContent)
-            } else {
-                null
-            }
-            for (login in extraction.logins) {
-                val totp = login.totpSpec ?: fallbackTotp
-                if (!hasUsableCredentialForForm(login, totp, formType)) continue
-                val matchesQuery = q.isEmpty() ||
-                    entry.entryName.lowercase(Locale.ROOT).contains(q) ||
-                    login.website.lowercase(Locale.ROOT).contains(q) ||
-                    login.domain.lowercase(Locale.ROOT).contains(q) ||
-                    login.username.lowercase(Locale.ROOT).contains(q) ||
-                    login.label.lowercase(Locale.ROOT).contains(q)
-                if (!matchesQuery) continue
-
-                out.add(
-                    AutofillMatchCandidate(
-                        entryId = entry.entryId,
-                        entryName = entry.entryName,
-                        username = login.username,
-                        password = login.password,
-                        totpSpec = totp,
-                        matchedDomain = login.domain.ifBlank { login.website },
-                        strength = AutofillMatchStrength.TITLE_BRAND_VERIFY,
-                        requiresOriginVerification = true,
-                        displayTitle = buildDisplayTitle(entry.entryName, login.label, extraction.logins.size),
-                        displaySubtitle = buildSafeSubtitle(
-                            username = login.username,
-                            matchedDomain = login.domain.ifBlank { login.website },
-                            hasTotp = totp != null,
-                            requiresVerification = true,
-                        ),
-                    ),
-                )
-                if (out.size >= maxResults) return out
-            }
+            if (out.size >= maxResults) return out
         }
         return out
+    }
+
+    private fun appendMatchingIndexedLogins(
+        indexed: IndexedAutofillEntry,
+        queryLower: String,
+        formType: AutofillFormType,
+        maxResults: Int,
+        out: MutableList<AutofillMatchCandidate>,
+    ) {
+        for (record in indexed.logins) {
+            val login = record.login
+            val totp = record.totpSpec
+            if (!hasUsableCredentialForForm(login, totp, formType)) continue
+            if (queryLower.isNotEmpty() && !record.searchHaystackLower.contains(queryLower)) continue
+
+            out.add(
+                AutofillMatchCandidate(
+                    entryId = indexed.entryId,
+                    entryName = indexed.entryName,
+                    username = login.username,
+                    password = login.password,
+                    totpSpec = totp,
+                    matchedDomain = login.domain.ifBlank { login.website },
+                    strength = AutofillMatchStrength.TITLE_BRAND_VERIFY,
+                    requiresOriginVerification = true,
+                    displayTitle = record.displayTitle,
+                    displaySubtitle = buildSafeSubtitle(
+                        username = login.username,
+                        matchedDomain = login.domain.ifBlank { login.website },
+                        hasTotp = totp != null,
+                        requiresVerification = true,
+                    ),
+                ),
+            )
+            if (out.size >= maxResults) return
+        }
+    }
+
+    /**
+     * Extract lowercase brand, domain, and host keywords from an autofill request for
+     * Tier-1 target-first decryption prioritization.
+     */
+    fun extractTargetKeywords(request: ParsedAutofillRequest?): List<String> {
+        if (request == null) return emptyList()
+        val keywords = LinkedHashSet<String>()
+
+        fun addDomainKeywords(rawDomainOrOrigin: String?) {
+            val clean = rawDomainOrOrigin?.trim().orEmpty()
+            if (clean.isEmpty()) return
+            val registrable = LoginParser.extractRegistrableDomain(clean)?.lowercase(Locale.ROOT)
+            if (!registrable.isNullOrEmpty()) {
+                keywords.add(registrable)
+                val brand = registrable.substringBefore('.')
+                if (brand.length >= 2 && brand !in GENERIC_TARGET_TOKENS) {
+                    keywords.add(brand)
+                }
+            }
+            val hostname = LoginParser.extractHostname(clean)?.lowercase(Locale.ROOT)
+            if (!hostname.isNullOrEmpty()) {
+                keywords.add(hostname)
+            }
+        }
+
+        if (request.isVerifiedBrowser || !request.webDomain.isNullOrBlank() || !request.webOrigin.isNullOrBlank()) {
+            addDomainKeywords(request.webDomain)
+            addDomainKeywords(request.webOrigin)
+        } else {
+            val pkg = request.packageName.trim().lowercase(Locale.ROOT)
+            if (pkg.isNotEmpty()) {
+                for (dom in domainsForPackage(pkg)) {
+                    addDomainKeywords(dom)
+                }
+                for (rawSeg in pkg.split('.', '_')) {
+                    val seg = rawSeg.trim()
+                    if (seg.length >= 3 && seg !in GENERIC_TARGET_TOKENS) {
+                        keywords.add(seg)
+                    }
+                }
+            }
+        }
+
+        return keywords.toList()
+    }
+
+    /**
+     * Partition entries into Tier-1 (entry name case-insensitively matches any target keyword,
+     * sorted by exact match > prefix match > substring match) and Tier-2 (all remaining entries
+     * in their original order).
+     */
+    fun prioritizeEntriesForTarget(
+        entries: List<DriveFileEntry>,
+        targetRequest: ParsedAutofillRequest?,
+    ): PrioritizedEntrySplit {
+        if (targetRequest == null || entries.isEmpty()) {
+            return PrioritizedEntrySplit(tier1 = emptyList(), tier2 = entries)
+        }
+        val keywords = extractTargetKeywords(targetRequest)
+        if (keywords.isEmpty()) {
+            return PrioritizedEntrySplit(tier1 = emptyList(), tier2 = entries)
+        }
+
+        val tier1Scored = ArrayList<ScoredPriorityEntry>()
+        val tier2 = ArrayList<DriveFileEntry>(entries.size)
+
+        for ((idx, entry) in entries.withIndex()) {
+            val nameLower = entry.name.trim().lowercase(Locale.ROOT)
+            var bestScore = 0
+            var bestKwLen = 0
+            if (nameLower.isNotEmpty()) {
+                for (kw in keywords) {
+                    val score = when {
+                        nameLower == kw -> 3
+                        nameLower.startsWith(kw) -> 2
+                        nameLower.contains(kw) -> 1
+                        else -> 0
+                    }
+                    if (score > bestScore || (score == bestScore && score > 0 && kw.length > bestKwLen)) {
+                        bestScore = score
+                        bestKwLen = kw.length
+                    }
+                }
+            }
+            if (bestScore > 0) {
+                tier1Scored.add(
+                    ScoredPriorityEntry(
+                        entry = entry,
+                        score = bestScore,
+                        matchedKwLen = bestKwLen,
+                        originalIndex = idx,
+                    ),
+                )
+            } else {
+                tier2.add(entry)
+            }
+        }
+
+        tier1Scored.sortWith(
+            compareByDescending<ScoredPriorityEntry> { it.score }
+                .thenByDescending { it.matchedKwLen }
+                .thenBy { it.originalIndex },
+        )
+
+        return PrioritizedEntrySplit(
+            tier1 = tier1Scored.map { it.entry },
+            tier2 = tier2,
+        )
     }
 
     /**
@@ -437,6 +747,28 @@ object AutofillCandidateMatcher {
     }
 
     /**
+     * Find an existing pre-indexed non-sensitive note matching [candidate] with ZERO HTML parsing.
+     */
+    fun findExistingIndexedNoteForSave(
+        candidate: AutofillSaveCandidate,
+        indexedEntries: Collection<IndexedAutofillEntry>,
+    ): AutofillVaultEntry? {
+        val targetPkg = candidate.targetPackage.trim().lowercase(Locale.ROOT)
+        val targetHost = candidate.webOrigin
+            ?: domainsForPackage(targetPkg).firstOrNull()?.let { "https://$it" }
+            ?: "androidapp://$targetPkg"
+        val hints = if (candidate.webOrigin == null) domainsForPackage(targetPkg) else emptyList()
+
+        for (indexed in indexedEntries) {
+            if (indexed.entry.isSensitive || indexed.entry.isTrashed || indexed.entry.isBinary) continue
+            if (matchesIndexedSaveCandidate(indexed, candidate.webOrigin == null, targetPkg, targetHost, hints)) {
+                return indexed.entry
+            }
+        }
+        return null
+    }
+
+    /**
      * Find an existing non-sensitive note that matches an [AutofillSaveCandidate] (for "Update Existing Note").
      */
     fun findExistingNoteForSave(
@@ -448,24 +780,35 @@ object AutofillCandidateMatcher {
             ?: domainsForPackage(targetPkg).firstOrNull()?.let { "https://$it" }
             ?: "androidapp://$targetPkg"
         val hints = if (candidate.webOrigin == null) domainsForPackage(targetPkg) else emptyList()
+        val isNative = candidate.webOrigin == null
 
         for (entry in entries) {
-            if (!isEntryEligibleForAutofill(entry)) continue
-            if (candidate.webOrigin == null && targetPkg in extractAndroidAppPackages(entry.plaintextContent)) {
-                return entry
+            val indexed = indexEntry(entry) ?: continue
+            if (matchesIndexedSaveCandidate(indexed, isNative, targetPkg, targetHost, hints)) {
+                return indexed.entry
             }
-            val extracted = LoginParser.parseLoginsFromNote(entry.entryName, entry.plaintextContent)
-            val matched = extracted.logins.any { login ->
-                val urlCandidate = login.website.ifBlank { login.domain }
-                urlCandidate.isNotBlank() && LoginParser.domainsMatchForAutofill(
-                    entryUrlOrDomain = urlCandidate,
-                    targetOriginOrHost = targetHost,
-                    appPackageHints = hints,
-                )
-            }
-            if (matched) return entry
         }
         return null
+    }
+
+    private fun matchesIndexedSaveCandidate(
+        indexed: IndexedAutofillEntry,
+        isNative: Boolean,
+        targetPkg: String,
+        targetHost: String,
+        hints: List<String>,
+    ): Boolean {
+        if (isNative && targetPkg in indexed.androidAppPackages) {
+            return true
+        }
+        return indexed.logins.any { record ->
+            val urlCandidate = record.login.website.ifBlank { record.login.domain }
+            urlCandidate.isNotBlank() && LoginParser.domainsMatchForAutofill(
+                entryUrlOrDomain = urlCandidate,
+                targetOriginOrHost = targetHost,
+                appPackageHints = hints,
+            )
+        }
     }
 
     private fun extractAndroidAppPackages(content: String): Set<String> {
@@ -494,7 +837,7 @@ object AutofillCandidateMatcher {
 
     private fun evaluateLoginMatch(
         entryName: String,
-        login: ParsedLoginDraft,
+        rawTargets: List<String>,
         request: ParsedAutofillRequest,
         targetPkg: String,
         requestHost: String?,
@@ -502,11 +845,6 @@ object AutofillCandidateMatcher {
         curatedDomains: List<String>,
         noteAndroidPackages: Set<String> = emptySet(),
     ): Triple<AutofillMatchStrength, String, Boolean>? {
-        val rawTargets = listOfNotNull(
-            login.website.trim().takeIf { it.isNotEmpty() },
-            login.domain.trim().takeIf { it.isNotEmpty() },
-        ).distinct()
-
         // 1. Explicit androidapp://<pkg> exact match (highest priority for native apps)
         if (!request.isVerifiedBrowser) {
             if (targetPkg in noteAndroidPackages) {
@@ -641,9 +979,7 @@ object AutofillCandidateMatcher {
 
     private fun sanitizeDisplayText(raw: String, maxLen: Int): String {
         if (raw.isBlank()) return ""
-        val cleaned = CONTROL_CHAR_RE.replace(raw, " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        val cleaned = WHITESPACE_RE.replace(CONTROL_CHAR_RE.replace(raw, " "), " ").trim()
         return if (cleaned.length > maxLen) cleaned.take(maxLen - 1) + "…" else cleaned
     }
 }
