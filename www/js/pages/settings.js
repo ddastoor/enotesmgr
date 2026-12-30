@@ -28,7 +28,9 @@ import {
     listTrash,
     writeConfigAuxJson,
     deleteConfigAuxJson,
+    getUserInfoWithToken,
 } from "../drive.js";
+import { requestAccessTokenWithHint } from "../lib/google.js";
 import { nowStamp, appMetaProps } from "../lib/meta.js";
 import { encryptVerified, decryptData } from "../crypto/crypto.js";
 import {
@@ -136,7 +138,13 @@ import {
 } from "../lib/androidDownload.js";
 import { computeLineDiff, htmlToDiffLines } from "../lib/diff.js";
 import { normalizeCustomTemplates } from "../lib/templates.js";
-import { reconnectOfflineSession, registerCurrentTrustedDeviceOnDrive } from "../lib/reconnect.js";
+import {
+    reconnectOfflineSession,
+    registerCurrentTrustedDeviceOnDrive,
+    onOnlineUpgrade,
+    silentSyncOnlineSession,
+} from "../lib/reconnect.js";
+import { createAutoSyncController } from "../lib/autoSync.js";
 import { resolveNoteSortOrder, DEFAULT_NOTE_SORT_ORDER } from "../lib/noteTools.js";
 import { flushOfflineOutboxBeforeSync, createInteractiveLoginMapperController } from "./main.js";
 import { openRecoverySheetModal, openVaultSwitcherModal } from "./menu.js";
@@ -161,6 +169,10 @@ let activeBatchConvertClose = null;
 let activeAdminEscapeClose = null;
 let adminEscapeHatchVerified = false;
 let bridgeDetectedHandler = null;
+let settingsAutoSyncController = null;
+let settingsOnlineUpgradeUnsub = null;
+let settingsOnlineHandler = null;
+let settingsOfflineHandler = null;
 
 function hasOpenOverlay() {
     return Boolean(document.querySelector("#overlay-root > .modal-backdrop, #overlay-root > .drawer-backdrop, dialog[open]"));
@@ -225,6 +237,7 @@ export function render(container) {
             </header>
 
             <section class="settings-scroll">
+                <div id="settings-sync-status-pill" class="sync-status-pill" role="status" aria-live="polite" hidden></div>
                 <div id="set-offline-notice" class="auth-notice is-warning settings-offline-bar"${isOffline ? "" : " hidden"}>
                     <div class="settings-offline-bar-inner">
                         <span id="set-offline-notice-text" class="settings-offline-notice-text">Connect &amp; Sync Google to change synced settings.</span>
@@ -537,6 +550,7 @@ export function render(container) {
 
     const refs = {
         scrollEl: container.querySelector(".settings-scroll"),
+        syncStatusPill: container.querySelector("#settings-sync-status-pill"),
         offlineNotice: container.querySelector("#set-offline-notice"),
         offlineNoticeText: container.querySelector("#set-offline-notice-text"),
         connectSyncBtn: container.querySelector("#btn-set-connect-sync"),
@@ -1210,12 +1224,174 @@ export function render(container) {
         await refreshHygieneUi({ trustedForCurrent, accountKey: effectiveAcctKey });
     };
 
+    let manualReconnectingInSettings = false;
+
+    const unlockOnlineSettingsInPlace = async (upgradePayload = null) => {
+        if (generation !== loadGeneration || !refs.scrollEl || !refs.scrollEl.isConnected) return;
+        const savedScrollTop = refs.scrollEl.scrollTop;
+
+        if (upgradePayload && Array.isArray(upgradePayload.entries)) {
+            const mapped = upgradePayload.entries.map((f) => ({
+                id: f.id,
+                name: f.name,
+                meta: f.appProperties || null,
+                modifiedTime: f.modifiedTime || null,
+            }));
+            state.entries = mapped.slice();
+            selectiveState.entries = mapped;
+            selectiveState.loadedRemote = true;
+        }
+
+        if (refs.offlineNotice) {
+            refs.offlineNotice.hidden = state.mode !== "offline";
+        }
+        if (consoleState) consoleState.loading = false;
+
+        await refreshOfflineUi();
+        if (generation !== loadGeneration || !refs.scrollEl.isConnected) return;
+
+        if (state.mode === "online") {
+            const onlineControls = getOnlineSettingControls(refs);
+            const offlineManaged = new Set([
+                refs.trustSyncBtn,
+                refs.webauthnEnableBtn,
+                refs.webauthnModeSelect,
+                refs.revokeDevicesBtn,
+                refs.setAdminConsoleBtn,
+                refs.removeAdminConsoleBtn,
+                refs.adminEscapeHatchBtn,
+            ]);
+            for (const c of onlineControls) {
+                if (c && !offlineManaged.has(c)) c.disabled = false;
+            }
+            const hasOverride = Boolean(wave5State && wave5State.hasOverrideKey);
+            if (refs.requireOverrideNewDeviceCheckbox) {
+                refs.requireOverrideNewDeviceCheckbox.disabled = !hasOverride;
+            }
+            if (refs.overrideRemoveBtn) {
+                refs.overrideRemoveBtn.disabled = !hasOverride;
+            }
+            refreshTotpUi();
+            renderSelectivePicker();
+            renderScratchpadSelect(
+                refs.scratchpadNoteSelect ? refs.scratchpadNoteSelect.value : undefined
+            );
+            await refreshOverrideKeyUi({ fetchDrive: true });
+            refreshHygieneUi({ fetchRecovery: true });
+        }
+
+        if (refs.scrollEl && refs.scrollEl.isConnected) {
+            refs.scrollEl.scrollTop = savedScrollTop;
+        }
+    };
+
+    const renderSettingsSyncPill = (pill) => {
+        const el = refs.syncStatusPill;
+        if (!el || !el.isConnected) return;
+        if (!pill || pill.kind === "hidden") {
+            el.hidden = true;
+            el.textContent = "";
+            el.removeAttribute("data-state");
+            el.className = "sync-status-pill";
+            return;
+        }
+        // In cold offline mode without an in-RAM token, #set-offline-notice already provides the banner.
+        if (state.mode === "offline" && !state.accessToken && (pill.kind === "offline" || pill.kind === "needs-action")) {
+            el.hidden = true;
+            el.textContent = "";
+            el.removeAttribute("data-state");
+            el.className = "sync-status-pill";
+            return;
+        }
+
+        el.textContent = "";
+        el.dataset.state = pill.kind;
+        el.className = `sync-status-pill is-${pill.kind}`;
+
+        if (pill.kind === "offline") {
+            const dot = document.createElement("span");
+            dot.className = "sync-pill-dot";
+            dot.setAttribute("aria-hidden", "true");
+            const text = document.createElement("span");
+            text.className = "sync-pill-text";
+            text.textContent = "Offline";
+            el.append(dot, text);
+        } else if (pill.kind === "connecting") {
+            const spinner = document.createElement("span");
+            spinner.className = "sync-pill-spinner";
+            spinner.setAttribute("aria-hidden", "true");
+            const text = document.createElement("span");
+            text.className = "sync-pill-text";
+            text.textContent = pill.message || "Connecting & syncing\u2026";
+            el.append(spinner, text);
+        } else if (pill.kind === "connected") {
+            const check = document.createElement("span");
+            check.className = "sync-pill-check";
+            check.setAttribute("aria-hidden", "true");
+            check.textContent = "\u2713";
+            const text = document.createElement("span");
+            text.className = "sync-pill-text";
+            const rawMsg = pill.message || "Connected & synced";
+            text.textContent = rawMsg.startsWith("\u2713") ? rawMsg.slice(1).trim() : rawMsg;
+            el.append(check, text);
+        } else if (pill.kind === "needs-action") {
+            const text = document.createElement("span");
+            text.className = "sync-pill-text";
+            text.textContent = pill.message || "Tap to reconnect";
+            const btn = document.createElement("button");
+            btn.id = "btn-settings-pill-reconnect";
+            btn.type = "button";
+            btn.className = "sync-pill-action-btn";
+            btn.textContent = pill.reason === "retries_exhausted" ? "Tap to retry" : "Tap to reconnect";
+            btn.addEventListener("click", async () => {
+                if (state.mode === "offline") {
+                    await onSettingsConnectAndSync();
+                    return;
+                }
+                if (pill.reason === "retries_exhausted" && state.accessToken) {
+                    settingsAutoSyncController?.onNetworkOnline({ pendingCount: state.pendingOutboxCount });
+                    return;
+                }
+                let token = null;
+                try {
+                    suspendSessionTimer();
+                    try {
+                        token = await requestAccessTokenWithHint(state.userEmail || "");
+                    } finally {
+                        resumeSessionTimer();
+                    }
+                } catch (_) {
+                    return;
+                }
+                if (!token) return;
+                try {
+                    const info = await getUserInfoWithToken(token);
+                    const email = (info && info.emailAddress) || "";
+                    if (!email || !state.userEmail || email.toLowerCase() !== state.userEmail.toLowerCase()) {
+                        await showAlert(
+                            `Signed-in Google account (${email || "unknown"}) does not match ${state.userEmail || "this vault"}.`,
+                            "Account mismatch"
+                        );
+                        return;
+                    }
+                    state.accessToken = token;
+                } catch (_) {
+                    return;
+                }
+                settingsAutoSyncController?.onNetworkOnline({ pendingCount: state.pendingOutboxCount });
+            });
+            el.append(text, btn);
+        }
+        el.hidden = false;
+    };
+
     const onSettingsConnectAndSync = async () => {
         if (state.mode !== "offline" || !refs.connectSyncBtn || refs.connectSyncBtn.disabled) return;
         const savedScrollTop = refs.scrollEl ? refs.scrollEl.scrollTop : 0;
         refs.err.textContent = "";
         refs.connectSyncBtn.disabled = true;
         refs.connectSyncBtn.textContent = "Connecting...";
+        manualReconnectingInSettings = true;
 
         try {
             const res = await reconnectOfflineSession({
@@ -1298,6 +1474,8 @@ export function render(container) {
             if (refs.scrollEl && refs.scrollEl.isConnected) {
                 refs.scrollEl.scrollTop = savedScrollTop;
             }
+        } finally {
+            manualReconnectingInSettings = false;
         }
     };
 
@@ -1400,6 +1578,57 @@ export function render(container) {
     };
     window.addEventListener("enotesmgr:bridge-detected", bridgeDetectedHandler);
 
+    // Live auto-sync & online-upgrade awareness while Settings is open.
+    settingsAutoSyncController = createAutoSyncController({
+        isOnlineFn: () => (typeof navigator !== "undefined" ? navigator.onLine !== false : true),
+        canRunSilentFn: () => Boolean(state.accessToken && filePassword()),
+        runSilentSyncFn: async () => {
+            const res = await silentSyncOnlineSession({
+                accountKey: state.activeAccountKey,
+                expectedEmail: state.userEmail,
+            });
+            if (res && res.ok) {
+                await unlockOnlineSettingsInPlace(res);
+            }
+            return res;
+        },
+        onStateChange: (pill) => renderSettingsSyncPill(pill),
+    });
+
+    settingsOnlineUpgradeUnsub = onOnlineUpgrade((payload) => {
+        if (generation !== loadGeneration || !refs.scrollEl || !refs.scrollEl.isConnected) return;
+        if (manualReconnectingInSettings) {
+            settingsAutoSyncController?.notifyManualConnected("Connected & synced");
+            return;
+        }
+        if (payload && payload.source === "silent") {
+            // Silent sync already ran unlockOnlineSettingsInPlace & triggers connected state if started here;
+            // if triggered externally, still unlock controls and flash the connected pill.
+            const curKind = settingsAutoSyncController?.getState()?.kind;
+            if (curKind !== "connecting" && curKind !== "connected") {
+                void unlockOnlineSettingsInPlace(payload);
+                settingsAutoSyncController?.notifyManualConnected("Connected & synced");
+            }
+            return;
+        }
+        void unlockOnlineSettingsInPlace(payload);
+        settingsAutoSyncController?.notifyManualConnected("Connected & synced");
+    });
+
+    settingsOfflineHandler = () => {
+        syncAndroidDownloadOfflineUi(container);
+        settingsAutoSyncController?.onNetworkOffline({ pendingCount: state.pendingOutboxCount });
+    };
+    settingsOnlineHandler = () => {
+        syncAndroidDownloadOfflineUi(container);
+        settingsAutoSyncController?.onNetworkOnline({ pendingCount: state.pendingOutboxCount });
+    };
+    window.addEventListener("offline", settingsOfflineHandler);
+    window.addEventListener("online", settingsOnlineHandler);
+    if (typeof navigator !== "undefined" && navigator.onLine === false && state.accessToken) {
+        settingsAutoSyncController.onNetworkOffline({ pendingCount: state.pendingOutboxCount });
+    }
+
     // Escape dismisses the settings page, same as pressing Cancel (unless a modal is open).
     escHandler = (e) => {
         if (e.key === "Escape" && !hasOpenOverlay()) navigate("main");
@@ -1412,6 +1641,22 @@ export function teardown() {
     adminEscapeHatchVerified = false;
     lastAuditCandidates = [];
     lastDuplicateAuditState = null;
+    if (settingsOnlineUpgradeUnsub) {
+        try { settingsOnlineUpgradeUnsub(); } catch (_) {}
+        settingsOnlineUpgradeUnsub = null;
+    }
+    if (settingsOnlineHandler) {
+        window.removeEventListener("online", settingsOnlineHandler);
+        settingsOnlineHandler = null;
+    }
+    if (settingsOfflineHandler) {
+        window.removeEventListener("offline", settingsOfflineHandler);
+        settingsOfflineHandler = null;
+    }
+    if (settingsAutoSyncController) {
+        settingsAutoSyncController.destroy();
+        settingsAutoSyncController = null;
+    }
     if (activeAdminEscapeClose) {
         try { activeAdminEscapeClose(); } catch (_) {}
         activeAdminEscapeClose = null;
@@ -1499,24 +1744,8 @@ function populateFieldsFromSettings(refs, settingsObj, selectiveState) {
     }
 }
 
-async function loadSettings(
-    refs,
-    generation,
-    refreshTotpUi,
-    refreshOfflineUi,
-    refreshHygieneUi,
-    refreshOverrideKeyUi,
-    wave5State,
-    consoleState,
-    selectiveState,
-    ensureSelectableEntriesLoaded,
-    renderSelectivePicker,
-    renderScratchpadSelect
-) {
-    if (consoleState) consoleState.loading = state.mode !== "offline";
-    populateFieldsFromSettings(refs, state.settingsJson, selectiveState);
-
-    const onlineControls = [
+function getOnlineSettingControls(refs) {
+    return [
         refs.timeoutInput,
         refs.themeSelect,
         refs.fontSizeSelect,
@@ -1555,6 +1784,26 @@ async function loadSettings(
         refs.auditHibpBtn,
         refs.batchConvertLoginsBtn,
     ];
+}
+
+async function loadSettings(
+    refs,
+    generation,
+    refreshTotpUi,
+    refreshOfflineUi,
+    refreshHygieneUi,
+    refreshOverrideKeyUi,
+    wave5State,
+    consoleState,
+    selectiveState,
+    ensureSelectableEntriesLoaded,
+    renderSelectivePicker,
+    renderScratchpadSelect
+) {
+    if (consoleState) consoleState.loading = state.mode !== "offline";
+    populateFieldsFromSettings(refs, state.settingsJson, selectiveState);
+
+    const onlineControls = getOnlineSettingControls(refs);
 
     // Disable online controls synchronously BEFORE any await (offline stays disabled;
     // online stays disabled until the Drive refresh completes so user changes cannot be

@@ -136,6 +136,7 @@ body {
 }
 .main-page > .app-header,
 .main-page > .offline-bar,
+.main-page > .sync-status-pill,
 .main-page > .toolbar {
     flex-shrink: 0;
 }
@@ -956,31 +957,35 @@ body {
 }
 :root[data-theme="dark"] .modal-warning { background: #3d2e12; color: #ffe2b0; }
 
-/* ---- Offline / Cached status bar ----------------------------------------- */
+/* ---- Offline / Cached status compact pill -------------------------------- */
 .offline-bar {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: center;
     flex-wrap: wrap;
-    gap: 10px 14px;
-    margin: 8px 22px 0;
-    padding: 9px 14px;
-    border-radius: var(--radius-md);
-    background: linear-gradient(120deg, rgba(251, 231, 196, 0.85), rgba(232, 221, 251, 0.78));
+    gap: 6px 10px;
+    width: fit-content;
+    max-width: calc(100% - 24px);
+    align-self: center;
+    margin: 6px 12px 0;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: linear-gradient(120deg, rgba(251, 231, 196, 0.92), rgba(232, 221, 251, 0.86));
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
-    border: 1px solid rgba(182, 134, 46, 0.28);
-    box-shadow: 0 4px 16px rgba(80, 60, 130, 0.08);
+    border: 1px solid rgba(182, 134, 46, 0.34);
+    box-shadow: 0 3px 12px rgba(80, 60, 130, 0.09);
     color: #4f3507;
 }
 .offline-bar[hidden] { display: none !important; }
 .offline-bar-text,
 .offline-sync-status {
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 700;
-    line-height: 1.4;
-    flex: 1 1 200px;
+    line-height: 1.35;
+    flex: 0 1 auto;
     min-width: 0;
+    overflow-wrap: anywhere;
 }
 .btn-sm {
     padding: 7px 14px;
@@ -990,12 +995,171 @@ body {
 #btn-connect-sync {
     flex: 0 0 auto;
     white-space: nowrap;
+    border-radius: 999px;
+    padding: 6px 13px;
+    min-height: 36px;
+    font-size: 12.5px;
 }
 :root[data-theme="dark"] .offline-bar {
-    background: linear-gradient(120deg, rgba(74, 54, 18, 0.88), rgba(53, 44, 82, 0.88));
-    border-color: rgba(255, 217, 143, 0.28);
+    background: linear-gradient(120deg, rgba(74, 54, 18, 0.92), rgba(53, 44, 82, 0.92));
+    border-color: rgba(255, 217, 143, 0.3);
     color: #ffe2b0;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+
+/* ---- Auto-sync compact status pill --------------------------------------- */
+.sync-status-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    width: fit-content;
+    max-width: calc(100% - 24px);
+    align-self: center;
+    margin: 6px auto 0;
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.35;
+    border: 1px solid transparent;
+    box-shadow: 0 3px 12px rgba(45, 35, 80, 0.08);
+    transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease, opacity 0.18s ease;
+}
+.sync-status-pill[hidden] { display: none !important; }
+.settings-scroll > .sync-status-pill {
+    display: flex;
+    margin: 0 auto 10px;
+    max-width: 100%;
+}
+.sync-pill-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.sync-pill-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #d9820b;
+    flex-shrink: 0;
+}
+:root[data-theme="dark"] .sync-pill-dot {
+    background: #f5b841;
+}
+.sync-pill-spinner {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    flex-shrink: 0;
+    animation: sync-pill-spin 0.75s linear infinite;
+}
+@keyframes sync-pill-spin {
+    to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .sync-pill-spinner { animation-duration: 2.2s; }
+}
+.sync-pill-check {
+    font-weight: 900;
+    flex-shrink: 0;
+}
+.sync-status-pill.is-offline {
+    background: #fff5e0;
+    border-color: rgba(196, 134, 24, 0.42);
+    color: #664200;
+}
+:root[data-theme="dark"] .sync-status-pill.is-offline {
+    background: #3d2c10;
+    border-color: rgba(255, 206, 115, 0.36);
+    color: #ffe2a8;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
+}
+.sync-status-pill.is-connecting {
+    background: #eef0ff;
+    border-color: rgba(94, 86, 214, 0.35);
+    color: #362e8c;
+}
+:root[data-theme="dark"] .sync-status-pill.is-connecting {
+    background: #28244a;
+    border-color: rgba(164, 154, 255, 0.38);
+    color: #dcd6ff;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
+}
+.sync-status-pill.is-connected {
+    background: #e6f8ee;
+    border-color: rgba(24, 148, 86, 0.38);
+    color: #0f5c35;
+}
+:root[data-theme="dark"] .sync-status-pill.is-connected {
+    background: #143625;
+    border-color: rgba(88, 214, 148, 0.38);
+    color: #aef0cc;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
+}
+.sync-status-pill.is-needs-action {
+    background: #f3ecff;
+    border-color: rgba(124, 95, 208, 0.48);
+    color: #3e2778;
+}
+:root[data-theme="dark"] .sync-status-pill.is-needs-action {
+    background: #30244d;
+    border-color: rgba(182, 157, 240, 0.48);
+    color: #eae2ff;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+}
+.sync-pill-action-btn {
+    border: 0;
+    border-radius: 999px;
+    padding: 4px 12px;
+    min-height: 28px;
+    background: var(--accent-deep);
+    color: #ffffff;
+    font-family: var(--font);
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.sync-pill-action-btn:hover {
+    filter: brightness(1.08);
+}
+:root[data-theme="dark"] .sync-pill-action-btn {
+    background: var(--accent);
+    color: #171226;
+}
+
+/* ---- Non-destructive Edit Mode remote conflict banner -------------------- */
+.remote-edit-conflict-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 9px 12px;
+    border-bottom: 1px solid rgba(196, 134, 24, 0.42);
+    background: #fff6e0;
+    color: #5c3d00;
+    font-size: 0.88rem;
+}
+.remote-edit-conflict-banner[hidden] { display: none !important; }
+:root[data-theme="dark"] .remote-edit-conflict-banner {
+    background: #3b2b10;
+    border-bottom-color: rgba(255, 206, 115, 0.35);
+    color: #ffe2a8;
+}
+.remote-edit-conflict-text {
+    flex: 1 1 200px;
+    font-weight: 700;
+    line-height: 1.4;
+}
+.remote-edit-conflict-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
 }
 
 /* ---- Auth notices, Trust Device opt-in, and Trusted Offline Unlock ------- */
@@ -1282,14 +1446,20 @@ body {
 /* ---- Mobile overrides for offline, read-only, trusted unlock, & TOTP ----- */
 @media (max-width: 768px) {
     .offline-bar {
+        max-width: calc(100% - 20px);
         margin: 6px 10px 0;
-        padding: 8px 10px;
-        gap: 6px;
+        padding: 6px 14px;
+        gap: 6px 8px;
     }
     .offline-bar-text,
     .offline-sync-status {
-        font-size: 13px;
-        flex: 1 1 160px;
+        font-size: 12.5px;
+        text-align: center;
+    }
+    .sync-status-pill {
+        max-width: calc(100% - 20px);
+        padding: 6px 12px;
+        font-size: 12.5px;
     }
     .edit-toggle-btn {
         padding: 5px 12px;

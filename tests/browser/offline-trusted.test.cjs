@@ -2261,7 +2261,563 @@ const isVaultEmpty = (d) =>
         );
     }
 
-    console.log("13. CSP & runtime errors");
+    console.log("13. Smart Automatic Background Sync, Compact Connection Pill & Non-Destructive Edit Mode (Desktop 1280x800 & Mobile 360x640)");
+    {
+        const FP_AUTO = JSON.parse(C.decryptData(fileByName("config.json").content, MASTER_PW)).file_password;
+        const entriesFolderAuto = folderByName("Entries");
+        const autoSyncPageErrors = [];
+        const autoSyncCspViolations = [];
+
+        const waitStatusFor = (p) =>
+            p.waitForFunction(() => {
+                const s = document.querySelector(".status-overlay");
+                return !s || s.style.display === "none";
+            }, null, { timeout: 20000 });
+
+        const setPageOnline = async (p, online) => {
+            await p.evaluate((isOnline) => {
+                Object.defineProperty(navigator, "onLine", {
+                    configurable: true,
+                    get: () => isOnline,
+                });
+                window.dispatchEvent(new Event(isOnline ? "online" : "offline"));
+            }, online);
+        };
+
+        const putRemoteDriveNote = (id, name, html, offsetMs = 0) => {
+            const cipher = C.encryptVerified(html, FP_AUTO);
+            const modIso = new Date(Date.now() + offsetMs).toISOString();
+            drive.set(id, {
+                id,
+                name,
+                mimeType: "text/plain",
+                parents: [entriesFolderAuto.id],
+                appProperties: {
+                    FileType: "richtext",
+                    CreationMethod: "new",
+                    DateTimeCreated: modIso,
+                    DateTimeModified: modIso,
+                },
+                content: cipher,
+                modifiedTime: modIso,
+                size: String(Buffer.byteLength(cipher, "utf8")),
+                md5Checksum: crypto.createHash("md5").update(cipher).digest("hex"),
+            });
+            return drive.get(id);
+        };
+
+        const updateRemoteDriveNote = (id, html, offsetMs) => {
+            const f = drive.get(id);
+            const cipher = C.encryptVerified(html, FP_AUTO);
+            const modIso = new Date(Date.now() + offsetMs).toISOString();
+            f.content = cipher;
+            f.modifiedTime = modIso;
+            f.appProperties = { ...(f.appProperties || {}), DateTimeModified: modIso };
+            f.size = String(Buffer.byteLength(cipher, "utf8"));
+            f.md5Checksum = crypto.createHash("md5").update(cipher).digest("hex");
+            return f;
+        };
+
+        // Seed a clean target note for Edit Mode conflict testing before unlocking sessions
+        const conflictNoteId = "autosync-conflict-note-id";
+        const conflictNoteName = "AutoSync-Conflict-Target";
+        putRemoteDriveNote(conflictNoteId, conflictNoteName, "<div>Original synced conflict note body</div>", -120_000);
+
+        const openAutoSyncContext = async (opts) => {
+            const p = await newPage(browser, opts);
+            p.on("pageerror", (e) => autoSyncPageErrors.push(e.message));
+            await login(p);
+            await p.check("#mp-trust-device");
+            await unlockInput(p, MASTER_PW);
+            await onMain(p);
+            await waitStatusFor(p);
+            return p;
+        };
+
+        drive.offline = false;
+        drive.gisOffline = false;
+        drive.userEmail = DEFAULT_EMAIL;
+
+        // ---- 13A & 13B & 13C on Desktop 1280x800 ----
+        const desktopSyncPage = await openAutoSyncContext({ viewport: { width: 1280, height: 800 } });
+        try {
+            // 13A-Desktop: Mid-session Wi-Fi drop & silent recovery (1280x800)
+            const deskGisBefore = await desktopSyncPage.evaluate(() => (window.__gisCalls || []).length);
+
+            drive.offline = true;
+            await setPageOnline(desktopSyncPage, false);
+            await desktopSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "offline");
+            }, null, { timeout: 5000 });
+
+            const deskOfflineAudit = await desktopSyncPage.evaluate(() => {
+                const pill = document.getElementById("sync-status-pill");
+                const rect = pill.getBoundingClientRect();
+                const cs = getComputedStyle(pill);
+                return {
+                    state: pill.dataset.state,
+                    hasOfflineClass: pill.classList.contains("is-offline"),
+                    visible: rect.width > 0 && rect.height > 0,
+                    radius: parseFloat(cs.borderRadius) || 0,
+                    noOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+                };
+            });
+            ok(
+                deskOfflineAudit.state === "offline" &&
+                deskOfflineAudit.hasOfflineClass &&
+                deskOfflineAudit.visible &&
+                deskOfflineAudit.radius >= 20 &&
+                deskOfflineAudit.noOverflow,
+                "Desktop 1280x800 mid-session offline: compact amber #sync-status-pill[data-state='offline'] visible with pill radius and 0 overflow"
+            );
+
+            // Add a brand-new remote note directly on fake Drive while offline
+            const deskRemoteName = "AutoSync-Desktop-Remote-Note";
+            putRemoteDriveNote("autosync-desk-remote-id", deskRemoteName, "<div>Arrived via desktop silent auto-sync</div>", 10_000);
+
+            drive.offline = false;
+            await setPageOnline(desktopSyncPage, true);
+            await desktopSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "connected");
+            }, null, { timeout: 10000 });
+
+            const deskRecovered = await desktopSyncPage.evaluate((expectedName) => {
+                const pill = document.getElementById("sync-status-pill");
+                const text = pill ? pill.textContent.trim() : "";
+                const inSelect = [...document.querySelectorAll("#file-select option")].some((o) => o.value === expectedName);
+                const inSidebar = [...document.querySelectorAll("#sidebar-list .sidebar-item-name")].some((el) => el.textContent.trim() === expectedName);
+                return {
+                    state: pill ? pill.dataset.state : "",
+                    hasConnectedClass: Boolean(pill && pill.classList.contains("is-connected")),
+                    text,
+                    inSelect,
+                    inSidebar,
+                    gisCallsCount: (window.__gisCalls || []).length,
+                };
+            }, deskRemoteName);
+            ok(
+                deskRecovered.state === "connected" &&
+                deskRecovered.hasConnectedClass &&
+                /(Connected|Synced)/i.test(deskRecovered.text) &&
+                deskRecovered.inSelect &&
+                deskRecovered.inSidebar &&
+                deskRecovered.gisCallsCount === deskGisBefore,
+                `Desktop 1280x800 silent recovery: green pill ("${deskRecovered.text}"), 0 new OAuth/GIS popups, remote note appeared in sidebar & #file-select automatically`
+            );
+
+            await desktopSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(pill && pill.hidden === true);
+            }, null, { timeout: 8000 });
+            ok(true, "Desktop 1280x800 silent recovery: #sync-status-pill auto-dismissed cleanly after ~3.5s");
+
+            // 13B: Non-destructive Edit Mode protection & conflict resolution
+            await desktopSyncPage.selectOption("#file-select", conflictNoteName);
+            await waitStatusFor(desktopSyncPage);
+            await desktopSyncPage.click("#btn-edit-toggle");
+            await desktopSyncPage.waitForSelector("#editor-format-controls:not([hidden])", { timeout: 5000 });
+            await desktopSyncPage.click("#editor");
+            await desktopSyncPage.keyboard.press("End");
+            await desktopSyncPage.keyboard.type(" UNSAVED_LOCAL_DRAFT_KEEP_ME");
+
+            const conflictGisBefore = await desktopSyncPage.evaluate(() => (window.__gisCalls || []).length);
+            drive.offline = true;
+            await setPageOnline(desktopSyncPage, false);
+            await desktopSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "offline");
+            }, null, { timeout: 5000 });
+
+            // Remotely modify the open note AND add another remote note while offline
+            const conflictSiblingName = "AutoSync-Conflict-Sibling-Note";
+            updateRemoteDriveNote(conflictNoteId, "<div>REMOTE_DRIVE_UPDATE_V1</div>", 60_000);
+            putRemoteDriveNote("autosync-conflict-sibling-id", conflictSiblingName, "<div>Added while another note was edited</div>", 65_000);
+
+            drive.offline = false;
+            await setPageOnline(desktopSyncPage, true);
+            await desktopSyncPage.waitForFunction(() => {
+                const banner = document.getElementById("remote-edit-conflict-banner");
+                return Boolean(banner && !banner.hidden);
+            }, null, { timeout: 10000 });
+
+            const conflict1Audit = await desktopSyncPage.evaluate((siblingName) => {
+                const ed = document.getElementById("editor");
+                const fmt = document.getElementById("editor-format-controls");
+                const banner = document.getElementById("remote-edit-conflict-banner");
+                const hasSibling = [...document.querySelectorAll("#file-select option")].some((o) => o.value === siblingName);
+                return {
+                    editorText: ed ? ed.textContent : "",
+                    contentEditable: ed ? ed.getAttribute("contenteditable") : "",
+                    fmtVisible: Boolean(fmt && !fmt.hidden),
+                    bannerVisible: Boolean(banner && !banner.hidden),
+                    hasSibling,
+                    gisCallsCount: (window.__gisCalls || []).length,
+                };
+            }, conflictSiblingName);
+            ok(
+                conflict1Audit.editorText.includes("UNSAVED_LOCAL_DRAFT_KEEP_ME") &&
+                !conflict1Audit.editorText.includes("REMOTE_DRIVE_UPDATE_V1") &&
+                conflict1Audit.contentEditable === "true" &&
+                conflict1Audit.fmtVisible &&
+                conflict1Audit.bannerVisible &&
+                conflict1Audit.hasSibling &&
+                conflict1Audit.gisCallsCount === conflictGisBefore,
+                "Non-destructive Edit Mode: unsaved local draft preserved untouched, Edit Mode stayed active, #remote-edit-conflict-banner shown, sibling remote note synced with 0 OAuth popups"
+            );
+
+            // Click Keep Editing -> banner hides while unsaved draft remains untouched
+            await desktopSyncPage.click("#btn-conflict-keep-editing");
+            await desktopSyncPage.waitForFunction(() => {
+                const banner = document.getElementById("remote-edit-conflict-banner");
+                return Boolean(banner && banner.hidden === true);
+            }, null, { timeout: 5000 });
+            const afterKeepAudit = await desktopSyncPage.evaluate(() => ({
+                editorText: document.getElementById("editor")?.textContent || "",
+                fmtVisible: !document.getElementById("editor-format-controls")?.hidden,
+                bannerHidden: document.getElementById("remote-edit-conflict-banner")?.hidden === true,
+            }));
+            ok(
+                afterKeepAudit.bannerHidden &&
+                afterKeepAudit.fmtVisible &&
+                afterKeepAudit.editorText.includes("UNSAVED_LOCAL_DRAFT_KEEP_ME"),
+                "Clicking #btn-conflict-keep-editing hides banner while preserving UNSAVED_LOCAL_DRAFT_KEEP_ME and Edit Mode"
+            );
+
+            // Trigger a second silent conflict recovery (V2) and click Reload Remote
+            drive.offline = true;
+            await setPageOnline(desktopSyncPage, false);
+            await desktopSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "offline");
+            }, null, { timeout: 5000 });
+
+            updateRemoteDriveNote(conflictNoteId, "<div>REMOTE_DRIVE_UPDATE_V2_RELOADED</div>", 120_000);
+            drive.offline = false;
+            await setPageOnline(desktopSyncPage, true);
+            await desktopSyncPage.waitForFunction(() => {
+                const banner = document.getElementById("remote-edit-conflict-banner");
+                return Boolean(banner && !banner.hidden);
+            }, null, { timeout: 10000 });
+
+            await desktopSyncPage.click("#btn-conflict-reload-remote");
+            await waitStatusFor(desktopSyncPage);
+            await desktopSyncPage.waitForFunction(() => {
+                const banner = document.getElementById("remote-edit-conflict-banner");
+                const ed = document.getElementById("editor");
+                return Boolean(banner && banner.hidden && ed && ed.textContent.includes("REMOTE_DRIVE_UPDATE_V2_RELOADED"));
+            }, null, { timeout: 10000 });
+            const afterReloadAudit = await desktopSyncPage.evaluate(() => ({
+                editorText: document.getElementById("editor")?.textContent || "",
+                bannerHidden: document.getElementById("remote-edit-conflict-banner")?.hidden === true,
+                fmtHidden: document.getElementById("editor-format-controls")?.hidden === true,
+            }));
+            ok(
+                afterReloadAudit.bannerHidden &&
+                afterReloadAudit.fmtHidden &&
+                afterReloadAudit.editorText.includes("REMOTE_DRIVE_UPDATE_V2_RELOADED") &&
+                !afterReloadAudit.editorText.includes("UNSAVED_LOCAL_DRAFT_KEEP_ME"),
+                "Clicking #btn-conflict-reload-remote hides banner, exits Edit Mode, and cleanly loads remote Drive text"
+            );
+
+            // 13C-Desktop: Settings screen seamless silent auto-sync
+            await desktopSyncPage.click("#btn-settings");
+            await desktopSyncPage.waitForFunction(() => {
+                const el = document.getElementById("set-timeout");
+                return Boolean(el && !el.disabled);
+            }, null, { timeout: 15000 });
+            await waitStatusFor(desktopSyncPage);
+
+            const settingsGisBefore = await desktopSyncPage.evaluate(() => (window.__gisCalls || []).length);
+            drive.offline = true;
+            await setPageOnline(desktopSyncPage, false);
+            await desktopSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("settings-sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "offline");
+            }, null, { timeout: 5000 });
+            const deskSetOffOk = await desktopSyncPage.evaluate(() => {
+                const pill = document.getElementById("settings-sync-status-pill");
+                return Boolean(
+                    pill &&
+                    !pill.hidden &&
+                    pill.dataset.state === "offline" &&
+                    pill.classList.contains("is-offline") &&
+                    document.documentElement.scrollWidth <= document.documentElement.clientWidth
+                );
+            });
+            ok(deskSetOffOk, "Desktop Settings mid-session offline: #settings-sync-status-pill shows 'offline' with 0 overflow");
+
+            drive.offline = false;
+            await setPageOnline(desktopSyncPage, true);
+            await desktopSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("settings-sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "connected");
+            }, null, { timeout: 10000 });
+
+            await desktopSyncPage.fill("#set-timeout", "360");
+            const deskSetOnAudit = await desktopSyncPage.evaluate(() => {
+                const pill = document.getElementById("settings-sync-status-pill");
+                const timeoutEl = document.getElementById("set-timeout");
+                const themeEl = document.getElementById("set-theme");
+                const saveEl = document.getElementById("set-save");
+                return {
+                    state: pill ? pill.dataset.state : "",
+                    text: pill ? pill.textContent.trim() : "",
+                    timeoutVal: timeoutEl ? timeoutEl.value : "",
+                    editable: Boolean(timeoutEl && !timeoutEl.disabled && themeEl && !themeEl.disabled && saveEl && !saveEl.disabled),
+                    gisCallsCount: (window.__gisCalls || []).length,
+                };
+            });
+            ok(
+                deskSetOnAudit.state === "connected" &&
+                /(Connected|Synced)/i.test(deskSetOnAudit.text) &&
+                deskSetOnAudit.editable &&
+                deskSetOnAudit.timeoutVal === "360" &&
+                deskSetOnAudit.gisCallsCount === settingsGisBefore,
+                `Desktop Settings silent recovery: #settings-sync-status-pill flashed "${deskSetOnAudit.text}" with 0 OAuth popups and synced Settings remained editable`
+            );
+
+            await desktopSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("settings-sync-status-pill");
+                return Boolean(pill && pill.hidden === true);
+            }, null, { timeout: 8000 });
+            ok(true, "Desktop Settings silent recovery: #settings-sync-status-pill auto-dismissed after ~3.5s");
+        } finally {
+            drive.offline = false;
+            drive.gisOffline = false;
+            autoSyncCspViolations.push(...desktopSyncPage.cspViolations);
+            await desktopSyncPage.context().close();
+        }
+
+        // ---- 13A, 13C & 13D on Mobile 360x640 ----
+        const mobileSyncPage = await openAutoSyncContext({
+            viewport: { width: 360, height: 640 },
+            isMobile: true,
+            hasTouch: true,
+        });
+        try {
+            // 13A-Mobile: Mid-session Wi-Fi drop & silent recovery (360x640)
+            const mobGisBefore = await mobileSyncPage.evaluate(() => (window.__gisCalls || []).length);
+
+            drive.offline = true;
+            await setPageOnline(mobileSyncPage, false);
+            await mobileSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "offline");
+            }, null, { timeout: 5000 });
+
+            const mobOfflineAudit = await mobileSyncPage.evaluate(() => {
+                const pill = document.getElementById("sync-status-pill");
+                const rect = pill.getBoundingClientRect();
+                const cs = getComputedStyle(pill);
+                return {
+                    state: pill.dataset.state,
+                    hasOfflineClass: pill.classList.contains("is-offline"),
+                    fits360: rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= 360,
+                    radius: parseFloat(cs.borderRadius) || 0,
+                    noOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+                };
+            });
+            ok(
+                mobOfflineAudit.state === "offline" &&
+                mobOfflineAudit.hasOfflineClass &&
+                mobOfflineAudit.fits360 &&
+                mobOfflineAudit.radius >= 20 &&
+                mobOfflineAudit.noOverflow,
+                "Mobile 360x640 mid-session offline: compact amber #sync-status-pill[data-state='offline'] fits cleanly with 0 horizontal overflow"
+            );
+
+            const mobRemoteName = "AutoSync-Mobile-Remote-Note";
+            putRemoteDriveNote("autosync-mob-remote-id", mobRemoteName, "<div>Arrived via mobile silent auto-sync</div>", 180_000);
+
+            drive.offline = false;
+            await setPageOnline(mobileSyncPage, true);
+            await mobileSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "connected");
+            }, null, { timeout: 10000 });
+
+            const mobRecovered = await mobileSyncPage.evaluate((expectedName) => {
+                const pill = document.getElementById("sync-status-pill");
+                const rect = pill ? pill.getBoundingClientRect() : null;
+                const text = pill ? pill.textContent.trim() : "";
+                const inSelect = [...document.querySelectorAll("#file-select option")].some((o) => o.value === expectedName);
+                return {
+                    state: pill ? pill.dataset.state : "",
+                    hasConnectedClass: Boolean(pill && pill.classList.contains("is-connected")),
+                    text,
+                    inSelect,
+                    fits360: Boolean(rect && rect.width > 0 && rect.right <= 360),
+                    noOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+                    gisCallsCount: (window.__gisCalls || []).length,
+                };
+            }, mobRemoteName);
+            ok(
+                mobRecovered.state === "connected" &&
+                mobRecovered.hasConnectedClass &&
+                /(Connected|Synced)/i.test(mobRecovered.text) &&
+                mobRecovered.inSelect &&
+                mobRecovered.fits360 &&
+                mobRecovered.noOverflow &&
+                mobRecovered.gisCallsCount === mobGisBefore,
+                `Mobile 360x640 silent recovery: green pill ("${mobRecovered.text}"), 0 new OAuth/GIS popups, remote note appeared in #file-select automatically with 0 overflow`
+            );
+
+            await mobileSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(pill && pill.hidden === true);
+            }, null, { timeout: 8000 });
+            ok(true, "Mobile 360x640 silent recovery: #sync-status-pill auto-dismissed cleanly after ~3.5s");
+
+            // 13C-Mobile: Settings screen seamless silent auto-sync at 360x640
+            await mobileSyncPage.click("#btn-settings");
+            await mobileSyncPage.waitForFunction(() => {
+                const el = document.getElementById("set-timeout");
+                return Boolean(el && !el.disabled);
+            }, null, { timeout: 15000 });
+            await waitStatusFor(mobileSyncPage);
+
+            const mobSetGisBefore = await mobileSyncPage.evaluate(() => (window.__gisCalls || []).length);
+            drive.offline = true;
+            await setPageOnline(mobileSyncPage, false);
+            await mobileSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("settings-sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "offline");
+            }, null, { timeout: 5000 });
+
+            const mobSetOffOk = await mobileSyncPage.evaluate(() => {
+                const pill = document.getElementById("settings-sync-status-pill");
+                const r = pill ? pill.getBoundingClientRect() : null;
+                return Boolean(
+                    pill &&
+                    !pill.hidden &&
+                    pill.dataset.state === "offline" &&
+                    r && r.width > 0 && r.right <= 360 &&
+                    document.documentElement.scrollWidth <= document.documentElement.clientWidth
+                );
+            });
+            ok(mobSetOffOk, "Mobile 360x640 Settings mid-session offline: #settings-sync-status-pill shows 'offline' with 0 overflow");
+
+            drive.offline = false;
+            await setPageOnline(mobileSyncPage, true);
+            await mobileSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("settings-sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "connected");
+            }, null, { timeout: 10000 });
+
+            const mobSetOnAudit = await mobileSyncPage.evaluate(() => {
+                const pill = document.getElementById("settings-sync-status-pill");
+                const timeoutEl = document.getElementById("set-timeout");
+                return {
+                    state: pill ? pill.dataset.state : "",
+                    text: pill ? pill.textContent.trim() : "",
+                    editable: Boolean(timeoutEl && !timeoutEl.disabled),
+                    noOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+                    gisCallsCount: (window.__gisCalls || []).length,
+                };
+            });
+            ok(
+                mobSetOnAudit.state === "connected" &&
+                /(Connected|Synced)/i.test(mobSetOnAudit.text) &&
+                mobSetOnAudit.editable &&
+                mobSetOnAudit.noOverflow &&
+                mobSetOnAudit.gisCallsCount === mobSetGisBefore,
+                `Mobile 360x640 Settings silent recovery: #settings-sync-status-pill flashed "${mobSetOnAudit.text}" with 0 OAuth popups, controls editable, 0 overflow`
+            );
+            await mobileSyncPage.click("#set-cancel");
+            await onMain(mobileSyncPage);
+            await waitStatusFor(mobileSyncPage);
+
+            // 13D: Cold offline reload compact pill + manual 1-tap reconnect -> green pill (Mobile 360x640)
+            drive.offline = true;
+            drive.gisOffline = true;
+            await mobileSyncPage.reload();
+            await mobileSyncPage.waitForSelector("#mp-offline-badge", { timeout: 15000 });
+            await unlockInput(mobileSyncPage, MASTER_PW);
+            await onMain(mobileSyncPage);
+            await waitStatusFor(mobileSyncPage);
+
+            await setPageOnline(mobileSyncPage, false);
+            const coldPillAudit = await mobileSyncPage.evaluate(() => {
+                const bar = document.getElementById("offline-bar");
+                const syncPill = document.getElementById("sync-status-pill");
+                const rect = bar ? bar.getBoundingClientRect() : null;
+                const cs = bar ? getComputedStyle(bar) : null;
+                return {
+                    barVisible: Boolean(bar && !bar.hidden),
+                    radius: cs ? parseFloat(cs.borderRadius) || 0 : 0,
+                    fits360: Boolean(rect && rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= 360),
+                    noOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+                    noDuplicatePill: Boolean(syncPill && syncPill.hidden === true),
+                };
+            });
+            ok(
+                coldPillAudit.barVisible &&
+                coldPillAudit.radius >= 20 &&
+                coldPillAudit.fits360 &&
+                coldPillAudit.noOverflow &&
+                coldPillAudit.noDuplicatePill,
+                `Mobile 360x640 cold offline reload: #offline-bar renders as compact pill (borderRadius=${coldPillAudit.radius}px), fits 360px with 0 overflow and no duplicate #sync-status-pill`
+            );
+
+            // Restore network and tap 1-tap #btn-connect-sync -> hides #offline-bar & flashes green #sync-status-pill
+            drive.offline = false;
+            drive.gisOffline = false;
+            await setPageOnline(mobileSyncPage, true);
+            await mobileSyncPage.click("#btn-connect-sync");
+            await mobileSyncPage.waitForFunction(() => {
+                const bar = document.getElementById("offline-bar");
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(
+                    bar && bar.hidden === true &&
+                    pill && !pill.hidden && pill.dataset.state === "connected"
+                );
+            }, null, { timeout: 15000 });
+
+            const manualUpgradeAudit = await mobileSyncPage.evaluate(() => {
+                const bar = document.getElementById("offline-bar");
+                const pill = document.getElementById("sync-status-pill");
+                const newBtn = document.getElementById("tb-new");
+                return {
+                    barHidden: Boolean(bar && bar.hidden),
+                    pillState: pill ? pill.dataset.state : "",
+                    pillText: pill ? pill.textContent.trim() : "",
+                    onlineWritable: Boolean(newBtn && !newBtn.disabled),
+                    noOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+                };
+            });
+            ok(
+                manualUpgradeAudit.barHidden &&
+                manualUpgradeAudit.pillState === "connected" &&
+                /(Connected|Synced)/i.test(manualUpgradeAudit.pillText) &&
+                manualUpgradeAudit.onlineWritable &&
+                manualUpgradeAudit.noOverflow,
+                `Mobile 360x640 cold offline 1-tap #btn-connect-sync: upgraded to online, hid #offline-bar, and flashed green pill ("${manualUpgradeAudit.pillText}")`
+            );
+
+            await waitStatusFor(mobileSyncPage);
+            await mobileSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(pill && pill.hidden === true);
+            }, null, { timeout: 8000 });
+            ok(true, "Mobile 360x640 manual 1-tap reconnect: green #sync-status-pill auto-dismissed after ~3.5s");
+        } finally {
+            drive.offline = false;
+            drive.gisOffline = false;
+            autoSyncCspViolations.push(...mobileSyncPage.cspViolations);
+            await mobileSyncPage.context().close();
+        }
+
+        ok(
+            autoSyncCspViolations.length === 0 && autoSyncPageErrors.length === 0,
+            "Smart Auto-Sync & Connection Pill matrix: zero CSP violations and zero pageerrors" +
+            (autoSyncCspViolations.length ? " CSP:" + autoSyncCspViolations[0] : "") +
+            (autoSyncPageErrors.length ? " ERR:" + autoSyncPageErrors[0] : "")
+        );
+    }
+
+    console.log("14. CSP & runtime errors");
     ok(page.cspViolations.length === 0, "zero CSP violations" + (page.cspViolations.length ? ": " + page.cspViolations[0] : ""));
     ok(pageErrors.length === 0, "zero pageerrors" + (pageErrors.length ? ": " + pageErrors[0] : ""));
 

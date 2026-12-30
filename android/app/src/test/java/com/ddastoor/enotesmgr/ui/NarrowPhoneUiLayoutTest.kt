@@ -2,8 +2,10 @@ package com.ddastoor.enotesmgr.ui
 
 import android.app.Application
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -15,8 +17,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -69,6 +73,7 @@ import com.ddastoor.enotesmgr.ui.auth.LoginScreen
 import com.ddastoor.enotesmgr.ui.auth.UnlockScreen
 import com.ddastoor.enotesmgr.ui.components.ClipboardCountdownBanner
 import com.ddastoor.enotesmgr.ui.main.ClipboardPayload
+import com.ddastoor.enotesmgr.ui.main.ConnectionStatusPill
 import com.ddastoor.enotesmgr.ui.main.FullscreenImageZoomDialog
 import com.ddastoor.enotesmgr.ui.main.NoteToolbarSection
 import com.ddastoor.enotesmgr.ui.main.PendingEditorInsertion
@@ -77,6 +82,7 @@ import com.ddastoor.enotesmgr.ui.main.RotatePasswordDialog
 import com.ddastoor.enotesmgr.ui.main.SaveCustomTemplateDialog
 import com.ddastoor.enotesmgr.ui.main.ShoulderSurfingModeBanner
 import com.ddastoor.enotesmgr.ui.main.SplitNoteConfirmDialog
+import com.ddastoor.enotesmgr.ui.main.resolveEffectiveConnectionPill
 import com.ddastoor.enotesmgr.ui.search.SearchDialog
 import com.ddastoor.enotesmgr.ui.settings.HygieneRow
 import com.ddastoor.enotesmgr.ui.settings.ScreenshotProtectionSettingsSection
@@ -101,6 +107,8 @@ import com.ddastoor.enotesmgr.ui.viewer.IdCardViewerDialog
 import com.ddastoor.enotesmgr.viewmodel.AutofillSavePromptState
 import com.ddastoor.enotesmgr.viewmodel.BackupRestoreDialogState
 import com.ddastoor.enotesmgr.viewmodel.BatchLoginConverterState
+import com.ddastoor.enotesmgr.viewmodel.ConnectionPillKind
+import com.ddastoor.enotesmgr.viewmodel.ConnectionPillState
 import com.ddastoor.enotesmgr.viewmodel.IncomingSharePromptState
 import com.ddastoor.enotesmgr.viewmodel.InteractiveLoginConverterState
 import com.ddastoor.enotesmgr.viewmodel.LockoutUiState
@@ -1549,6 +1557,145 @@ class NarrowPhoneUiLayoutTest {
         composeRule.onNodeWithText("Save Image", useUnmergedTree = true).performClick()
         composeRule.waitForIdle()
         assertEquals(2, savedCalls)
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. Compact Connection Status Pill (All 4 Visible States + Click + HIDDEN)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun connectionStatusPill_allFourVisibleStatesClickAndHiddenFitNarrowPhoneAt130PercentFontScale() {
+        var currentPill by mutableStateOf(
+            ConnectionPillState(
+                kind = ConnectionPillKind.OFFLINE,
+                message = "Offline (no internet) · 2 pending",
+                pendingOutboxCount = 2,
+            ),
+        )
+        var actionClicks = 0
+
+        setNarrowPhoneContent {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .testTag("connection_pill_host"),
+                contentAlignment = Alignment.Center,
+            ) {
+                ConnectionStatusPill(
+                    pill = currentPill,
+                    onActionClick = { actionClicks++ },
+                )
+            }
+        }
+
+        // 1. OFFLINE pill renders unclipped within 360dp viewport at 1.3x font scale
+        assertTextNodeUnclipped("Offline (no internet) · 2 pending", scrollIntoView = false)
+
+        // 2. CONNECTED_SYNCED pill renders single-line and unclipped
+        composeRule.runOnIdle {
+            currentPill = ConnectionPillState(
+                kind = ConnectionPillKind.CONNECTED_SYNCED,
+                message = "Connected · Synced",
+            )
+        }
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Connected · Synced", requireSingleLine = true, scrollIntoView = false)
+
+        // 3. NEEDS_ACTION pill renders message + single-line "Reconnect" button and fires onActionClick
+        composeRule.runOnIdle {
+            currentPill = ConnectionPillState(
+                kind = ConnectionPillKind.NEEDS_ACTION,
+                message = "Sign in to sync with Google Drive",
+                actionLabel = "Reconnect",
+            )
+        }
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Sign in to sync with Google Drive", scrollIntoView = false)
+        assertTextNodeUnclipped("Reconnect", requireSingleLine = true, scrollIntoView = false)
+        composeRule.onNodeWithText("Reconnect", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, actionClicks)
+
+        // 4. CONNECTING pill (indeterminate CircularProgressIndicator): pause clock auto-advance so
+        // Compose idling does not spin indefinitely, advance frames, and verify unclipped bounds!
+        try {
+            composeRule.mainClock.autoAdvance = false
+            composeRule.runOnUiThread {
+                currentPill = ConnectionPillState(
+                    kind = ConnectionPillKind.CONNECTING,
+                    message = "Connecting to Google Drive…",
+                )
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            }
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.mainClock.advanceTimeBy(100L)
+            composeRule.mainClock.advanceTimeByFrame()
+            assertTextNodeUnclipped("Connecting to Google Drive…", scrollIntoView = false)
+
+            // 5. HIDDEN renders cleanly with strictly zero child nodes
+            composeRule.runOnUiThread {
+                currentPill = ConnectionPillState(kind = ConnectionPillKind.HIDDEN)
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            }
+            composeRule.mainClock.advanceTimeByFrame()
+            composeRule.mainClock.advanceTimeBy(100L)
+            composeRule.mainClock.advanceTimeByFrame()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+        }
+        composeRule.waitForIdle()
+
+        val hostChildren = composeRule.onNodeWithTag("connection_pill_host", useUnmergedTree = true)
+            .fetchSemanticsNode().children
+        assertTrue("Expected HIDDEN pill to emit zero nodes, found ${hostChildren.size}", hostChildren.isEmpty())
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Connecting to Google Drive…", useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Reconnect", useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+    }
+
+    @Test
+    fun resolveEffectiveConnectionPill_mapsExplicitOfflineAndOnlineStatesCleanly() {
+        val explicit = ConnectionPillState(
+            kind = ConnectionPillKind.CONNECTED_SYNCED,
+            message = "Connected · Synced",
+        )
+        assertEquals(
+            explicit,
+            resolveEffectiveConnectionPill(
+                VaultUiState(
+                    mode = VaultMode.OFFLINE,
+                    isOnline = false,
+                    connectionPill = explicit,
+                ),
+            ),
+        )
+
+        val onlineHidden = resolveEffectiveConnectionPill(
+            VaultUiState(mode = VaultMode.ONLINE, isOnline = true),
+        )
+        assertEquals(ConnectionPillKind.HIDDEN, onlineHidden.kind)
+
+        val offlineNoNet = resolveEffectiveConnectionPill(
+            VaultUiState(mode = VaultMode.OFFLINE, isOnline = false, pendingOutboxCount = 3),
+        )
+        assertEquals(ConnectionPillKind.OFFLINE, offlineNoNet.kind)
+        assertEquals("Offline (no internet) · 3 pending", offlineNoNet.message)
+        assertEquals(null, offlineNoNet.actionLabel)
+
+        val offlineWithNet = resolveEffectiveConnectionPill(
+            VaultUiState(mode = VaultMode.OFFLINE, isOnline = true, pendingOutboxCount = 1),
+        )
+        assertEquals(ConnectionPillKind.NEEDS_ACTION, offlineWithNet.kind)
+        assertEquals("Offline mode · 1 pending", offlineWithNet.message)
+        assertEquals("Reconnect", offlineWithNet.actionLabel)
     }
 
     private companion object {

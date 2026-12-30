@@ -75,6 +75,7 @@ import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
@@ -284,6 +285,8 @@ import com.ddastoor.enotesmgr.ui.viewer.IdCardViewerDialog
 import com.ddastoor.enotesmgr.ui.viewer.PdfViewerContent
 import com.ddastoor.enotesmgr.ui.viewer.PdfViewerSheet
 import com.ddastoor.enotesmgr.viewmodel.BacklinksState
+import com.ddastoor.enotesmgr.viewmodel.ConnectionPillKind
+import com.ddastoor.enotesmgr.viewmodel.ConnectionPillState
 import com.ddastoor.enotesmgr.viewmodel.MainUiActionEvent
 import com.ddastoor.enotesmgr.viewmodel.NoteViewMode
 import com.ddastoor.enotesmgr.viewmodel.OpenNoteState
@@ -674,15 +677,22 @@ fun MainScreen(
                             )
                         }
 
-                        // Offline / Sync Banner
-                        if (uiState.isOffline) {
-                            OfflineSyncBanner(
-                                isOnline = uiState.isOnline,
-                                isSyncing = uiState.isSyncing,
-                                lastSyncAt = uiState.lastSyncAt,
-                                onConnectSync = onConnectSync,
-                            )
-                        } else if (uiState.isSyncing && uiState.syncProgress != null) {
+                        // Compact Connection Status Pill & Sync Progress
+                        val effectivePill = resolveEffectiveConnectionPill(uiState)
+                        if (effectivePill.kind != ConnectionPillKind.HIDDEN) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                ConnectionStatusPill(
+                                    pill = effectivePill,
+                                    onActionClick = onConnectSync,
+                                )
+                            }
+                        }
+                        if (uiState.isSyncing && uiState.syncProgress != null) {
                             val prog = uiState.syncProgress
                             val fraction = if (prog.total > 0) prog.done.toFloat() / prog.total.toFloat() else 0f
                             LinearProgressIndicator(
@@ -878,6 +888,16 @@ fun MainScreen(
                                     )
                                 }
                             }
+                        }
+
+                        // Non-destructive Remote Edit Conflict Notice Banner
+                        val conflictNotice = uiState.remoteEditConflictNotice
+                        if (!conflictNotice.isNullOrBlank()) {
+                            RemoteEditConflictBanner(
+                                notice = conflictNotice,
+                                onKeepEditing = { viewModel.dismissRemoteEditConflictNotice() },
+                                onReloadRemote = { viewModel.reloadRemoteNoteDiscardingDraft() },
+                            )
                         }
 
                         // Clean Read-Only / Smart Action Bar (rich-text note open)
@@ -2464,68 +2484,184 @@ internal fun ShoulderSurfingModeBanner(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun OfflineSyncBanner(
-    isOnline: Boolean,
-    isSyncing: Boolean,
-    lastSyncAt: Long?,
-    onConnectSync: () -> Unit,
-) {
-    val extended = LocalENotesExtendedColors.current
-    val container = if (isOnline) {
-        MaterialTheme.colorScheme.primaryContainer
-    } else {
-        extended.sensitiveContainer
+internal fun resolveEffectiveConnectionPill(uiState: VaultUiState): ConnectionPillState {
+    if (uiState.connectionPill.kind != ConnectionPillKind.HIDDEN) {
+        return uiState.connectionPill
     }
-    val content = if (isOnline) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        extended.onSensitiveContainer
+    if (uiState.isOffline) {
+        val pendingSuffix = if (uiState.pendingOutboxCount > 0) {
+            " · ${uiState.pendingOutboxCount} pending"
+        } else {
+            ""
+        }
+        return if (uiState.isOnline) {
+            ConnectionPillState(
+                kind = ConnectionPillKind.NEEDS_ACTION,
+                message = "Offline mode$pendingSuffix",
+                actionLabel = "Reconnect",
+                pendingOutboxCount = uiState.pendingOutboxCount,
+            )
+        } else {
+            ConnectionPillState(
+                kind = ConnectionPillKind.OFFLINE,
+                message = "Offline (no internet)$pendingSuffix",
+                actionLabel = null,
+                pendingOutboxCount = uiState.pendingOutboxCount,
+            )
+        }
+    }
+    return uiState.connectionPill
+}
+
+@Composable
+internal fun ConnectionStatusPill(
+    pill: ConnectionPillState,
+    onActionClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (pill.kind == ConnectionPillKind.HIDDEN) return
+
+    val extended = LocalENotesExtendedColors.current
+    val containerColor = when (pill.kind) {
+        ConnectionPillKind.OFFLINE -> extended.sensitiveContainer
+        ConnectionPillKind.CONNECTING -> MaterialTheme.colorScheme.primaryContainer
+        ConnectionPillKind.CONNECTED_SYNCED -> extended.success.copy(alpha = 0.16f)
+        ConnectionPillKind.NEEDS_ACTION -> MaterialTheme.colorScheme.secondaryContainer
+        ConnectionPillKind.HIDDEN -> Color.Transparent
+    }
+    val contentColor = when (pill.kind) {
+        ConnectionPillKind.OFFLINE -> extended.onSensitiveContainer
+        ConnectionPillKind.CONNECTING -> MaterialTheme.colorScheme.onPrimaryContainer
+        ConnectionPillKind.CONNECTED_SYNCED -> extended.success
+        ConnectionPillKind.NEEDS_ACTION -> MaterialTheme.colorScheme.onSecondaryContainer
+        ConnectionPillKind.HIDDEN -> Color.Transparent
+    }
+    val borderColor = when (pill.kind) {
+        ConnectionPillKind.OFFLINE -> extended.sensitive.copy(alpha = 0.45f)
+        ConnectionPillKind.CONNECTING -> MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+        ConnectionPillKind.CONNECTED_SYNCED -> extended.success.copy(alpha = 0.4f)
+        ConnectionPillKind.NEEDS_ACTION -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.4f)
+        ConnectionPillKind.HIDDEN -> Color.Transparent
     }
 
     Surface(
-        modifier = Modifier.fillMaxWidth(),
-        color = container,
-        contentColor = content,
+        modifier = modifier.widthIn(max = 560.dp),
+        shape = RoundedCornerShape(999.dp),
+        color = containerColor,
+        contentColor = contentColor,
+        border = BorderStroke(1.dp, borderColor),
+        tonalElevation = 1.dp,
     ) {
-        FlowRow(
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            when (pill.kind) {
+                ConnectionPillKind.OFFLINE -> Icon(
+                    imageVector = Icons.Rounded.CloudOff,
+                    contentDescription = null,
+                    tint = extended.sensitive,
+                    modifier = Modifier.size(16.dp),
+                )
+                ConnectionPillKind.CONNECTING -> CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                ConnectionPillKind.CONNECTED_SYNCED -> Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = extended.success,
+                    modifier = Modifier.size(16.dp),
+                )
+                ConnectionPillKind.NEEDS_ACTION -> Icon(
+                    imageVector = Icons.Rounded.Sync,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(16.dp),
+                )
+                ConnectionPillKind.HIDDEN -> Unit
+            }
+
+            Text(
+                text = pill.message,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = if (pill.kind == ConnectionPillKind.NEEDS_ACTION) {
+                    Modifier.weight(1f)
+                } else {
+                    Modifier.weight(1f, fill = false)
+                },
+            )
+
+            if (pill.kind == ConnectionPillKind.NEEDS_ACTION) {
+                FilledTonalButton(
+                    onClick = onActionClick,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 32.dp),
+                ) {
+                    Text(
+                        text = pill.actionLabel ?: "Reconnect",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RemoteEditConflictBanner(
+    notice: String,
+    onKeepEditing: () -> Unit,
+    onReloadRemote: () -> Unit,
+) {
+    val extended = LocalENotesExtendedColors.current
+    Surface(
+        color = extended.sensitiveContainer,
+        contentColor = extended.onSensitiveContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
-                modifier = Modifier.align(Alignment.CenterVertically),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Icon(
-                    imageVector = if (isOnline) Icons.Rounded.Sync else Icons.Rounded.CloudOff,
+                    imageVector = Icons.Rounded.WarningAmber,
                     contentDescription = null,
-                    modifier = Modifier.size(18.dp),
+                    tint = extended.sensitive,
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .size(18.dp),
                 )
                 Text(
-                    text = if (isOnline) {
-                        "Back online — tap Connect & Sync"
-                    } else {
-                        "Offline (no internet) · Last synced ${formatTimestamp(lastSyncAt)}"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
+                    text = notice,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
                 )
             }
-            if (isOnline) {
-                FilledTonalButton(
-                    onClick = onConnectSync,
-                    enabled = !isSyncing,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    modifier = Modifier.heightIn(min = 34.dp),
-                ) {
-                    Text(
-                        text = if (isSyncing) "Syncing..." else "Connect & Sync",
-                        style = MaterialTheme.typography.labelSmall,
-                    )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                TextButton(onClick = onKeepEditing) {
+                    Text("Keep Editing")
+                }
+                FilledTonalButton(onClick = onReloadRemote) {
+                    Text("Reload Remote")
                 }
             }
         }

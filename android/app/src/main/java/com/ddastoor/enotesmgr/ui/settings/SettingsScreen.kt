@@ -35,7 +35,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
@@ -122,6 +121,8 @@ import com.ddastoor.enotesmgr.security.SessionSecurityController
 import com.ddastoor.enotesmgr.security.ThreatAction
 import com.ddastoor.enotesmgr.ui.components.QrCodeCard
 import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
+import com.ddastoor.enotesmgr.ui.main.ConnectionStatusPill
+import com.ddastoor.enotesmgr.ui.main.resolveEffectiveConnectionPill
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
 import com.ddastoor.enotesmgr.ui.tools.AccountSwitcherDialog
@@ -135,6 +136,7 @@ import com.ddastoor.enotesmgr.ui.tools.OverrideKeyManagementDialog
 import com.ddastoor.enotesmgr.ui.tools.PrintEmergencySheetDialog
 import com.ddastoor.enotesmgr.ui.tools.SelectiveOfflinePickerDialog
 import com.ddastoor.enotesmgr.ui.tools.TrustedDevicesAdminCard
+import com.ddastoor.enotesmgr.viewmodel.ConnectionPillKind
 import com.ddastoor.enotesmgr.viewmodel.TotpEnrollmentState
 import com.ddastoor.enotesmgr.viewmodel.VaultUiState
 import com.ddastoor.enotesmgr.viewmodel.VaultViewModel
@@ -359,44 +361,22 @@ fun SettingsScreen(
                 .padding(innerPadding)
                 .imePadding(),
         ) {
-            // Sticky Offline Reconnect Bar (#21) pinned above scroll area
-            if (isOffline) {
-                Surface(
+            // Sticky Connection Status Pill pinned above scroll area
+            val effectivePill = resolveEffectiveConnectionPill(uiState)
+            if (effectivePill.kind != ConnectionPillKind.HIDDEN) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 8.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    color = extended.sensitiveContainer,
-                    contentColor = extended.onSensitiveContainer,
-                    border = BorderStroke(1.dp, extended.sensitive.copy(alpha = 0.45f)),
-                    tonalElevation = 2.dp,
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CloudOff,
-                            contentDescription = null,
-                            tint = extended.sensitive,
-                        )
-                        Text(
-                            text = "Offline mode — reconnect to change synced vault settings.",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        FilledTonalButton(
-                            onClick = {
-                                onConnectSync?.invoke()
-                                    ?: viewModel.connectAndSyncOnline(context, silentOnly = false)
-                            },
-                            enabled = !isBusy,
-                            shape = RoundedCornerShape(12.dp),
-                        ) {
-                            Text("Reconnect")
-                        }
-                    }
+                    ConnectionStatusPill(
+                        pill = effectivePill,
+                        onActionClick = {
+                            onConnectSync?.invoke()
+                                ?: viewModel.connectAndSyncOnline(context, silentOnly = false)
+                        },
+                    )
                 }
             }
 

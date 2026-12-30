@@ -7,6 +7,7 @@
 //   3. Companion Extension Bridge Security, Nonce, Origin & Race Conditions (www/js/lib/extensionBridge.js)
 //   4. Extension MV3 Security Audit, Pure-Node ZIP Parser, Byte-Parity & Branding Guardrail
 //   5. Mobile Web -> Native Android App APK Download Helpers (www/js/lib/androidDownload.js)
+//   6. Smart Automatic Background Sync Controller (www/js/lib/autoSync.js)
 //
 // Usage: node tests/phase5-wave8.test.mjs
 
@@ -67,6 +68,14 @@ const {
   isOfflineForDownload,
   triggerAndroidApkDownload,
 } = await imp("www/js/lib/androidDownload.js");
+
+const {
+  AUTO_SYNC_BACKOFF_MS,
+  FOREGROUND_STALE_SYNC_MS,
+  CONNECTED_PILL_TTL_MS,
+  NON_RETRYABLE_REASONS,
+  createAutoSyncController,
+} = await imp("www/js/lib/autoSync.js");
 
 let passed = 0;
 let failures = 0;
@@ -3817,6 +3826,7 @@ function parseAndVerifyZip(zipBuf) {
     path.join(ROOT, "www", "js", "lib", "loginParser.js"),
     path.join(ROOT, "www", "js", "lib", "extensionBridge.js"),
     path.join(ROOT, "www", "js", "lib", "androidDownload.js"),
+    path.join(ROOT, "www", "js", "lib", "autoSync.js"),
     path.join(ROOT, "scripts", "build-extension-zip.mjs"),
     path.join(ROOT, "tests", "phase5-wave8.test.mjs"),
     ...allExtFiles.filter((f) => /\.(?:js|mjs|html|css|json|md)$/i.test(f)),
@@ -4138,6 +4148,537 @@ console.log("\n=== 5. Mobile Web -> Native Android App APK Download Helpers ==="
         noDocRes === false,
       "triggerAndroidApkDownload: falls back to parentNode.removeChild when remove() absent and returns false cleanly without document"
     );
+  }
+}
+
+// ============================================================================
+// SECTION 6 — Smart Automatic Background Sync Controller (www/js/lib/autoSync.js)
+// ============================================================================
+console.log("\n=== 6. Smart Automatic Background Sync Controller (autoSync.js) ===");
+
+{
+  function createFakeTimers() {
+    let nextId = 1;
+    const active = new Map();
+    const scheduled = [];
+    const cleared = [];
+
+    return {
+      scheduleTimer(fn, delayMs) {
+        const id = nextId++;
+        const entry = { id, fn, delayMs };
+        active.set(id, entry);
+        scheduled.push({ id, delayMs });
+        return id;
+      },
+      clearTimer(id) {
+        if (active.delete(id)) {
+          cleared.push(id);
+        }
+      },
+      pending() {
+        return Array.from(active.values());
+      },
+      pendingDelays() {
+        return Array.from(active.values()).map((e) => e.delayMs);
+      },
+      scheduledDelays() {
+        return scheduled.map((e) => e.delayMs);
+      },
+      clearedIds() {
+        return cleared.slice();
+      },
+      fireNext() {
+        const first = active.values().next().value;
+        if (!first) return false;
+        active.delete(first.id);
+        first.fn();
+        return true;
+      },
+    };
+  }
+
+  // 6A. Exact constant values & non-retryable set
+  ok(
+    Array.isArray(AUTO_SYNC_BACKOFF_MS) &&
+      Object.isFrozen(AUTO_SYNC_BACKOFF_MS) &&
+      AUTO_SYNC_BACKOFF_MS.length === 3 &&
+      AUTO_SYNC_BACKOFF_MS[0] === 1500 &&
+      AUTO_SYNC_BACKOFF_MS[1] === 4000 &&
+      AUTO_SYNC_BACKOFF_MS[2] === 10000,
+    `AUTO_SYNC_BACKOFF_MS equals frozen [1500, 4000, 10000] (got [${AUTO_SYNC_BACKOFF_MS.join(", ")}])`
+  );
+  ok(
+    FOREGROUND_STALE_SYNC_MS === 300000,
+    `FOREGROUND_STALE_SYNC_MS === 300000 (got ${FOREGROUND_STALE_SYNC_MS})`
+  );
+  ok(
+    CONNECTED_PILL_TTL_MS === 3500,
+    `CONNECTED_PILL_TTL_MS === 3500 (got ${CONNECTED_PILL_TTL_MS})`
+  );
+  ok(
+    NON_RETRYABLE_REASONS instanceof Set &&
+      NON_RETRYABLE_REASONS.has("oauth_required") &&
+      NON_RETRYABLE_REASONS.has("consent_required") &&
+      NON_RETRYABLE_REASONS.has("password_required") &&
+      NON_RETRYABLE_REASONS.has("totp_required") &&
+      NON_RETRYABLE_REASONS.has("revoked") &&
+      NON_RETRYABLE_REASONS.has("account_mismatch") &&
+      NON_RETRYABLE_REASONS.has("vault_not_found") &&
+      NON_RETRYABLE_REASONS.has("logged_out"),
+    "NON_RETRYABLE_REASONS contains all interactive/fatal auth & session reasons"
+  );
+
+  // 6B. offline -> online with canRunSilentFn() === true: connecting -> connected -> auto-hide hidden after 3500ms
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    const calls = [];
+    let online = false;
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => online,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: async (ctx) => {
+        calls.push(ctx);
+        return { ok: true, flushedCount: ctx.pendingCount };
+      },
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onNetworkOffline({ pendingCount: 2 });
+    online = true;
+    ctrl.onNetworkOnline({ pendingCount: 2 });
+    await flushMicrotasks();
+
+    const beforeHideKinds = states.map((s) => s.kind);
+    const connectedState = states[states.length - 1];
+    const hideDelays = timers.pendingDelays();
+    const fired = timers.fireNext();
+    await flushMicrotasks();
+    const afterHideState = ctrl.getState();
+
+    ok(
+      beforeHideKinds.join(" -> ") === "offline -> connecting -> connected" &&
+        calls.length === 1 &&
+        calls[0].attempt === 0 &&
+        calls[0].pendingCount === 2 &&
+        connectedState.message.includes("Connected") &&
+        connectedState.message.includes("2") &&
+        hideDelays.length === 1 &&
+        hideDelays[0] === CONNECTED_PILL_TTL_MS &&
+        fired === true &&
+        afterHideState.kind === "hidden" &&
+        afterHideState.message === "" &&
+        timers.pending().length === 0,
+      `offline -> online (silent): offline -> connecting -> connected -> hidden after ${CONNECTED_PILL_TTL_MS}ms`
+    );
+    ctrl.destroy();
+  }
+
+  // 6C. Bounded backoff retries: fails transiently 2x then succeeds on retry #2 (delays [1500, 4000])
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    const attempts = [];
+    const retryDelaysSeen = [];
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: async ({ attempt }) => {
+        attempts.push(attempt);
+        if (attempt === 0) return { ok: false, reason: "network_error", retryable: true };
+        if (attempt === 1) throw new Error("transient socket reset");
+        return { ok: true };
+      },
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onNetworkOnline();
+    await flushMicrotasks();
+    retryDelaysSeen.push(...timers.pendingDelays());
+    timers.fireNext();
+    await flushMicrotasks();
+    retryDelaysSeen.push(...timers.pendingDelays());
+    timers.fireNext();
+    await flushMicrotasks();
+
+    const neverNeedsAction = states.every((s) => s.kind !== "needs-action");
+    const reachedConnected = ctrl.getState().kind === "connected";
+    const hideDelay = timers.pendingDelays();
+    timers.fireNext();
+    await flushMicrotasks();
+    const finalHidden = ctrl.getState().kind === "hidden";
+
+    ok(
+      attempts.join(",") === "0,1,2" &&
+        retryDelaysSeen.join(",") === "1500,4000" &&
+        neverNeedsAction &&
+        reachedConnected &&
+        hideDelay.length === 1 &&
+        hideDelay[0] === CONNECTED_PILL_TTL_MS &&
+        finalHidden,
+      `bounded backoff: fails transiently 2x (delays [${retryDelaysSeen.join(", ")}]), succeeds on retry #2 without needs-action, connected -> hidden`
+    );
+    ctrl.destroy();
+  }
+
+  // 6D. Retry exhaustion: fails transiently 4x (initial + 3 backoff retries [1500, 4000, 10000]) -> needs-action (retries_exhausted)
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    const attempts = [];
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: async ({ attempt }) => {
+        attempts.push(attempt);
+        return { ok: false, reason: "network_error", retryable: true };
+      },
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onNetworkOnline();
+    await flushMicrotasks();
+    while (timers.fireNext()) {
+      await flushMicrotasks();
+    }
+
+    const finalState = ctrl.getState();
+    ok(
+      attempts.join(",") === "0,1,2,3" &&
+        timers.scheduledDelays().join(",") === "1500,4000,10000" &&
+        timers.pending().length === 0 &&
+        finalState.kind === "needs-action" &&
+        finalState.reason === "retries_exhausted" &&
+        finalState.attempt === 3 &&
+        finalState.message.includes("Tap to retry"),
+      `retry exhaustion: 4 attempts with exact backoff delays [${timers.scheduledDelays().join(", ")}] -> needs-action (reason: ${finalState.reason})`
+    );
+    ctrl.destroy();
+  }
+
+  // 6E. Non-retryable immediate halt: stops after 1 attempt with ZERO backoff timers
+  for (const reason of ["oauth_required", "password_required", "totp_required", "revoked"]) {
+    const timers = createFakeTimers();
+    const states = [];
+    let attempts = 0;
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: async () => {
+        attempts++;
+        return { ok: false, reason };
+      },
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onNetworkOnline();
+    await flushMicrotasks();
+    const st = ctrl.getState();
+    ok(
+      attempts === 1 &&
+        timers.scheduledDelays().length === 0 &&
+        timers.pending().length === 0 &&
+        st.kind === "needs-action" &&
+        st.reason === reason,
+      `non-retryable halt (${reason}): stops after 1 attempt with 0 backoff timers and emits needs-action`
+    );
+    ctrl.destroy();
+  }
+
+  // Explicit retryable: false on a custom reason also halts immediately
+  {
+    const timers = createFakeTimers();
+    let attempts = 0;
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: async () => {
+        attempts++;
+        return { ok: false, reason: "custom_fatal", retryable: false, message: "Custom action required" };
+      },
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+    ctrl.onNetworkOnline();
+    await flushMicrotasks();
+    const st = ctrl.getState();
+    ok(
+      attempts === 1 &&
+        timers.scheduledDelays().length === 0 &&
+        st.kind === "needs-action" &&
+        st.reason === "custom_fatal" &&
+        st.message === "Custom action required",
+      "explicit retryable: false halts after 1 attempt with 0 timers and preserves custom message"
+    );
+    ctrl.destroy();
+  }
+
+  // 6F. Cold reload (canRunSilentFn() === false): immediately emits needs-action (oauth_required) without calling runSilentSyncFn
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    let syncCalls = 0;
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => false,
+      runSilentSyncFn: async () => {
+        syncCalls++;
+        return { ok: true };
+      },
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onNetworkOnline({ pendingCount: 1 });
+    await flushMicrotasks();
+    const st = ctrl.getState();
+
+    ok(
+      syncCalls === 0 &&
+        timers.scheduledDelays().length === 0 &&
+        states.length === 1 &&
+        st.kind === "needs-action" &&
+        st.reason === "oauth_required" &&
+        st.pendingCount === 1,
+      "cold reload (canRunSilentFn() === false): immediately emits needs-action (oauth_required) with 0 runSilentSyncFn calls"
+    );
+    ctrl.destroy();
+  }
+
+  // 6G. Stale in-flight promise ignored when onNetworkOffline() or destroy() occurs mid-request
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    let resolveInFlight = null;
+    let online = true;
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => online,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: () =>
+        new Promise((resolve) => {
+          resolveInFlight = resolve;
+        }),
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onNetworkOnline();
+    await flushMicrotasks();
+    const sawConnecting = ctrl.getState().kind === "connecting";
+
+    // Network drops while request is still in-flight
+    online = false;
+    ctrl.onNetworkOffline({ pendingCount: 1 });
+    const countAfterOffline = states.length;
+
+    // Stale in-flight promise later resolves with ok: true -> MUST be ignored!
+    resolveInFlight({ ok: true });
+    await flushMicrotasks();
+
+    ok(
+      sawConnecting &&
+        ctrl.getState().kind === "offline" &&
+        states.length === countAfterOffline &&
+        timers.pending().length === 0,
+      "stale in-flight promise ignored when onNetworkOffline() occurs mid-request"
+    );
+    ctrl.destroy();
+  }
+
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    let resolveInFlight = null;
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: () =>
+        new Promise((resolve) => {
+          resolveInFlight = resolve;
+        }),
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onNetworkOnline();
+    await flushMicrotasks();
+    const countBeforeDestroy = states.length;
+    ctrl.destroy();
+
+    resolveInFlight({ ok: true });
+    await flushMicrotasks();
+    ctrl.onNetworkOffline();
+    ctrl.onNetworkOnline();
+    ctrl.notifyManualConnected();
+    const fgAfterDestroy = ctrl.onForegroundReturn({ pendingOutboxCount: 3, lastSyncAt: 0 });
+
+    ok(
+      states.length === countBeforeDestroy &&
+        timers.pending().length === 0 &&
+        fgAfterDestroy === false,
+      "stale in-flight promise and all subsequent triggers ignored after destroy()"
+    );
+  }
+
+  // 6H. onForegroundReturn: skips when fresh & 0 pending; runs single silent sync when pending > 0 OR stale (>= 5 min)
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    let now = 1_000_000;
+    let calls = 0;
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: async () => {
+        calls++;
+        return { ok: true };
+      },
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+      nowFn: () => now,
+    });
+
+    // Fresh (< 5 min) and 0 pending -> skip
+    const freshSkipped = ctrl.onForegroundReturn({
+      pendingOutboxCount: 0,
+      lastSyncAt: now - (FOREGROUND_STALE_SYNC_MS - 1),
+    });
+    const nullSyncSkipped = ctrl.onForegroundReturn({
+      pendingOutboxCount: 0,
+      lastSyncAt: null,
+    });
+    await flushMicrotasks();
+
+    ok(
+      freshSkipped === false && nullSyncSkipped === false && calls === 0 && states.length === 0,
+      "onForegroundReturn skips silently when freshly synced (< 5 min) and pendingOutboxCount === 0"
+    );
+
+    // Fresh (< 5 min) but pendingOutboxCount > 0 -> triggers single silent sync
+    const pendingTriggered = ctrl.onForegroundReturn({
+      pendingOutboxCount: 2,
+      lastSyncAt: now - 1000,
+    });
+    await flushMicrotasks();
+    const afterPendingState = ctrl.getState().kind;
+    timers.fireNext();
+    await flushMicrotasks();
+
+    ok(
+      pendingTriggered === true && calls === 1 && afterPendingState === "connected" && ctrl.getState().kind === "hidden",
+      "onForegroundReturn triggers single silent sync when pendingOutboxCount > 0 (even when recently synced)"
+    );
+
+    // Stale (>= 5 min exact boundary) with 0 pending -> triggers single silent sync
+    const staleTriggered = ctrl.onForegroundReturn({
+      pendingOutboxCount: 0,
+      lastSyncAt: now - FOREGROUND_STALE_SYNC_MS,
+    });
+    await flushMicrotasks();
+    const afterStaleState = ctrl.getState().kind;
+    timers.fireNext();
+    await flushMicrotasks();
+
+    ok(
+      staleTriggered === true && calls === 2 && afterStaleState === "connected" && ctrl.getState().kind === "hidden",
+      "onForegroundReturn triggers single silent sync when stale (>= 5 min) with pendingOutboxCount === 0"
+    );
+    ctrl.destroy();
+  }
+
+  // onForegroundReturn single-shot behavior (no backoff retries if it fails transiently)
+  {
+    const timers = createFakeTimers();
+    let calls = 0;
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: async () => {
+        calls++;
+        return { ok: false, reason: "network_error", retryable: true };
+      },
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+      nowFn: () => 500_000,
+    });
+    const ran = ctrl.onForegroundReturn({ pendingOutboxCount: 1, lastSyncAt: 499_000 });
+    await flushMicrotasks();
+    ok(
+      ran === true &&
+        calls === 1 &&
+        timers.scheduledDelays().length === 0 &&
+        ctrl.getState().kind === "needs-action",
+      "onForegroundReturn executes a single silent sync without scheduling background backoff retry storms"
+    );
+    ctrl.destroy();
+  }
+
+  // 6I. notifyManualConnected: cancels pending retry timers, emits connected, auto-dismisses to hidden
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    let attempts = 0;
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: async () => {
+        attempts++;
+        return { ok: false, reason: "network_error", retryable: true };
+      },
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.onNetworkOnline();
+    await flushMicrotasks();
+    const pendingRetryId = timers.pending()[0]?.id;
+    const pendingRetryDelay = timers.pending()[0]?.delayMs;
+
+    ctrl.notifyManualConnected("Connected & synced");
+    const connectedSnap = ctrl.getState();
+    const retryWasCleared = timers.clearedIds().includes(pendingRetryId);
+    const hideDelays = timers.pendingDelays();
+
+    timers.fireNext();
+    await flushMicrotasks();
+    const hiddenSnap = ctrl.getState();
+
+    ok(
+      attempts === 1 &&
+        pendingRetryDelay === 1500 &&
+        retryWasCleared === true &&
+        connectedSnap.kind === "connected" &&
+        connectedSnap.message === "Connected & synced" &&
+        hideDelays.length === 1 &&
+        hideDelays[0] === CONNECTED_PILL_TTL_MS &&
+        hiddenSnap.kind === "hidden" &&
+        timers.pending().length === 0,
+      "notifyManualConnected cancels pending retry timer, emits connected, and auto-dismisses to hidden after 3500ms"
+    );
+    ctrl.destroy();
   }
 }
 

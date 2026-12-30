@@ -32,6 +32,7 @@ import {
     findChild,
     findChildren,
     getUserInfo,
+    getUserInfoWithToken,
     listFileRevisions,
     downloadRevisionText,
     findTrashFolder,
@@ -149,9 +150,12 @@ import {
 } from "../lib/pdfViewer.js";
 import {
     reconnectOfflineSession,
+    silentSyncOnlineSession,
+    emitOnlineUpgrade,
     formatPartialSyncWarning,
     registerCurrentTrustedDeviceOnDrive,
 } from "../lib/reconnect.js";
+import { createAutoSyncController } from "../lib/autoSync.js";
 import {
     extractNoteHeadingsFromElement,
     buildDuplicateNoteName,
@@ -213,7 +217,10 @@ let cachedManifest = null;
 let keydownHandler = null;
 let beforeUnloadHandler = null;
 let popStateHandler = null;
-let onlineStatusHandler = null;
+let networkOnlineHandler = null;
+let networkOfflineHandler = null;
+let autoSyncController = null;
+let pendingRemoteConflictEntry = null;
 let visibilityChangeHandler = null;
 let windowBlurHandler = null;
 let pageHideHandler = null;
@@ -395,6 +402,7 @@ export function render(container) {
                 <span id="offline-sync-status" class="offline-sync-status"></span>
                 <button id="btn-connect-sync" class="btn btn-filled btn-connect-sync" type="button">Connect &amp; Sync Google</button>
             </div>
+            <div id="sync-status-pill" class="sync-status-pill" role="status" aria-live="polite" hidden></div>
 
             <section class="toolbar glass">
                 <select id="file-select" class="file-select" title="Select a note"></select>
@@ -436,6 +444,13 @@ export function render(container) {
 
                 <section class="note-area">
                     <div id="editor-wrap" class="editor-wrap is-readonly">
+                        <div id="remote-edit-conflict-banner" class="remote-edit-conflict-banner" role="alert" hidden>
+                            <span id="remote-edit-conflict-text" class="remote-edit-conflict-text">This note changed on Google Drive while you were editing. Save to overwrite or Reload Remote.</span>
+                            <div class="remote-edit-conflict-actions">
+                                <button id="btn-conflict-keep-editing" type="button" class="btn btn-tonal btn-sm">Keep Editing</button>
+                                <button id="btn-conflict-reload-remote" type="button" class="btn btn-filled btn-sm">Reload Remote</button>
+                            </div>
+                        </div>
                         <div class="editor-toolbar">
                             <button id="btn-edit-toggle" class="edit-toggle-btn" type="button" aria-pressed="false" title="Toggle Read-Only / Edit mode (E)">🔒 Read-Only · Edit</button>
                             <button id="btn-note-find" class="icon-btn-sm" type="button" title="Find in note (Ctrl+F)" aria-label="Find in note" hidden>🔍</button>
@@ -536,8 +551,12 @@ export function render(container) {
         await logout({ purgeDrafts: true });
     });
 
-    // Offline banner button
-    container.querySelector("#btn-connect-sync").addEventListener("click", onConnectAndSync);
+    // Offline banner button & remote edit conflict banner actions
+    container.querySelector("#btn-connect-sync").addEventListener("click", () => onConnectAndSyncGoogle());
+    container.querySelector("#btn-conflict-keep-editing").addEventListener("click", () => {
+        hideRemoteEditConflictBanner();
+    });
+    container.querySelector("#btn-conflict-reload-remote").addEventListener("click", onReloadRemoteConflictNote);
 
     // Desktop split-view sidebar controls
     container.querySelector("#btn-sidebar-toggle").addEventListener("click", onToggleSidebar);
@@ -788,10 +807,32 @@ export function render(container) {
     container.querySelector("#hidden-ins-audio").addEventListener("change", onInsertAudio);
     container.querySelector("#scan-photo-input").addEventListener("change", onScanPhoto);
 
-    // Online / offline network banner updates.
-    onlineStatusHandler = () => updateOfflineBar();
-    window.addEventListener("online", onlineStatusHandler);
-    window.addEventListener("offline", onlineStatusHandler);
+    // Online / offline network banner & auto-reconnect pill engine.
+    autoSyncController = createAutoSyncController({
+        isOnlineFn: () => (typeof navigator !== "undefined" ? navigator.onLine !== false : true),
+        canRunSilentFn: () => Boolean(state.accessToken && filePassword()),
+        runSilentSyncFn: () => runSilentSyncAndApply(),
+        onStateChange: (pill) => renderSyncStatusPill(pill),
+    });
+
+    networkOfflineHandler = () => {
+        updateOfflineBar();
+        if (autoSyncController) {
+            autoSyncController.onNetworkOffline({ pendingCount: state.pendingOutboxCount });
+        }
+    };
+    networkOnlineHandler = () => {
+        updateOfflineBar();
+        if (autoSyncController) {
+            autoSyncController.onNetworkOnline({ pendingCount: state.pendingOutboxCount });
+        }
+    };
+    window.addEventListener("offline", networkOfflineHandler);
+    window.addEventListener("online", networkOnlineHandler);
+
+    if (typeof navigator !== "undefined" && navigator.onLine === false && state.mode === "online") {
+        autoSyncController.onNetworkOffline({ pendingCount: state.pendingOutboxCount });
+    }
 
     // Sensitive-note background auto-re-lock, QR transfer auto-close, & normal-note draft flush.
     visibilityChangeHandler = onVisibilityChange;
@@ -1013,11 +1054,19 @@ export function teardown() {
         window.removeEventListener("popstate", popStateHandler);
         popStateHandler = null;
     }
-    if (onlineStatusHandler) {
-        window.removeEventListener("online", onlineStatusHandler);
-        window.removeEventListener("offline", onlineStatusHandler);
-        onlineStatusHandler = null;
+    if (networkOnlineHandler) {
+        window.removeEventListener("online", networkOnlineHandler);
+        networkOnlineHandler = null;
     }
+    if (networkOfflineHandler) {
+        window.removeEventListener("offline", networkOfflineHandler);
+        networkOfflineHandler = null;
+    }
+    if (autoSyncController) {
+        autoSyncController.destroy();
+        autoSyncController = null;
+    }
+    pendingRemoteConflictEntry = null;
     if (visibilityChangeHandler) {
         document.removeEventListener("visibilitychange", visibilityChangeHandler);
         visibilityChangeHandler = null;
@@ -1346,7 +1395,14 @@ async function refreshEntries(selectedName = "") {
             } else {
                 files = await withStatus("Loading...", () => listChildren(state.folders.entries));
             }
-            entries = files.map((f) => ({ id: f.id, name: f.name, meta: f.appProperties || null }));
+            entries = files.map((f) => ({
+                id: f.id,
+                name: f.name,
+                meta: f.appProperties || null,
+                modifiedTime: f.modifiedTime || null,
+                size: typeof f.size === "number" ? f.size : (f.size ? Number(f.size) : null),
+                md5Checksum: f.md5Checksum || null,
+            }));
         }
         sortEntries();
         rebuildSelect(selectedName);
@@ -1378,6 +1434,7 @@ async function onSelectChange(e) {
         cancelDraftAutosave();
         lastDraftedKey = null;
         hideDraftRecoveryBanner();
+        hideRemoteEditConflictBanner();
         current = null;
         state.currentNoteId = null;
         sensitiveHiddenAt = null;
@@ -1597,6 +1654,7 @@ async function loadNote(entry) {
         cancelDraftAutosave();
         lastDraftedKey = null;
         hideDraftRecoveryBanner();
+        hideRemoteEditConflictBanner();
         hideTocPopover();
 
         if (state.mode === "offline" && entry.cached === false) {
@@ -1618,6 +1676,7 @@ async function loadNote(entry) {
                 skipReason: entry.skipReason || null,
                 localKey: entry.localKey || null,
                 approxBytes: typeof entry.size === "number" ? entry.size : null,
+                modifiedTime: entry.modifiedTime || null,
                 baseModifiedTime: entry.modifiedTime || null,
                 baseMd5Checksum: entry.md5Checksum || null,
                 baseContentHash: null,
@@ -1711,6 +1770,7 @@ async function loadNote(entry) {
             skipReason: entry.skipReason || null,
             localKey: entry.localKey || null,
             approxBytes: typeof entry.size === "number" ? entry.size : (cipherByteLength ?? utf8Encoder.encode(content).byteLength),
+            modifiedTime: entry.modifiedTime || null,
             baseModifiedTime: entry.modifiedTime || null,
             baseMd5Checksum: entry.md5Checksum || null,
             baseContentHash: null,
@@ -2129,6 +2189,7 @@ async function saveCurrentNote() {
     });
     current.meta = meta;
     current.approxBytes = cipherBytes;
+    current.modifiedTime = null;
     const listed = entries.find((x) => x.id === current.id);
     if (listed) listed.meta = meta;
     if (!current.sensitive && !isMediaType(meta)) {
@@ -2140,6 +2201,7 @@ async function saveCurrentNote() {
     dirty = false;
     disarmUnsavedGuards();
     hideDraftRecoveryBanner();
+    hideRemoteEditConflictBanner();
     if (currentSortOrder === "modified") {
         sortEntries();
         rebuildSelect(current.name);
@@ -3673,6 +3735,7 @@ function revertUnsavedChanges() {
     cancelDraftAutosave();
     lastDraftedKey = null;
     hideDraftRecoveryBanner();
+    hideRemoteEditConflictBanner();
     if (current && current.id) {
         purgeNoteDraft(current.id).catch(() => {});
     }
@@ -3746,6 +3809,643 @@ function formatLastSync(ts) {
         });
     } catch (_) {
         return new Date(ts).toLocaleString();
+    }
+}
+
+function showRemoteEditConflictBanner(message) {
+    const banner = document.getElementById("remote-edit-conflict-banner");
+    const textEl = document.getElementById("remote-edit-conflict-text");
+    if (!banner) return;
+    if (textEl && typeof message === "string" && message.trim()) {
+        textEl.textContent = message.trim();
+    }
+    banner.hidden = false;
+}
+
+function hideRemoteEditConflictBanner() {
+    pendingRemoteConflictEntry = null;
+    const banner = document.getElementById("remote-edit-conflict-banner");
+    if (banner) banner.hidden = true;
+}
+
+async function onReloadRemoteConflictNote() {
+    const targetEntry =
+        pendingRemoteConflictEntry ||
+        (current ? entries.find((x) => x.id === current.id) : null);
+    hideRemoteEditConflictBanner();
+    if (!targetEntry || !current) return;
+
+    const prevSensitive = Boolean(current.sensitive);
+    const prevPassword = current.notePassword || null;
+    cancelDraftAutosave();
+    lastDraftedKey = null;
+    hideDraftRecoveryBanner();
+    if (current.id) {
+        await purgeNoteDraft(current.id).catch(() => {});
+    }
+    dirty = false;
+    disarmUnsavedGuards();
+    setEditMode(false);
+
+    if (prevSensitive && prevPassword) {
+        try {
+            let cipherBytes = null;
+            const stored = await withStatus("Reloading...", async () => {
+                const cipher = await downloadText(targetEntry.id);
+                cipherBytes = utf8Encoder.encode(cipher).byteLength;
+                return decryptData(cipher, filePassword());
+            });
+            if (isSensitiveContent(stored)) {
+                const decrypted = decryptData(unwrapSensitive(stored), prevPassword);
+                const { meta: noteMeta, content } = targetEntry.meta && targetEntry.meta.FileType
+                    ? { meta: targetEntry.meta, content: decrypted }
+                    : parseNote(decrypted);
+                current = {
+                    id: targetEntry.id,
+                    name: targetEntry.name,
+                    meta: noteMeta,
+                    sensitive: true,
+                    notePassword: prevPassword,
+                    cached: true,
+                    localKey: null,
+                    approxBytes: cipherBytes,
+                    modifiedTime: targetEntry.modifiedTime || null,
+                    baseModifiedTime: targetEntry.modifiedTime || null,
+                    baseMd5Checksum: targetEntry.md5Checksum || null,
+                    baseContentHash: null,
+                    pendingOfflineSync: false,
+                };
+                state.currentNoteId = current.id;
+                displayNote(noteMeta, content);
+                recordRecentNote(current.id);
+                if (isMediaType(noteMeta)) {
+                    savedContentHash = null;
+                    savedContentHtml = null;
+                } else {
+                    savedContentHtml = content;
+                    await snapshotContentHash();
+                    current.baseContentHash = savedContentHash;
+                }
+                dirty = false;
+                disarmUnsavedGuards();
+                setEditMode(false);
+                refreshNoteToc();
+                return;
+            }
+        } catch (_) {
+            /* fall through to standard loadNote */
+        }
+    }
+    await loadNote(targetEntry);
+}
+
+function renderSyncStatusPill(pill) {
+    const el = document.getElementById("sync-status-pill");
+    if (!el) return;
+    if (!pill || pill.kind === "hidden") {
+        el.hidden = true;
+        el.textContent = "";
+        el.removeAttribute("data-state");
+        el.className = "sync-status-pill";
+        return;
+    }
+    // Avoid duplicate pills in cold offline mode where #offline-bar is already the compact pill.
+    if (state.mode === "offline" && (pill.kind === "offline" || pill.kind === "needs-action")) {
+        el.hidden = true;
+        el.textContent = "";
+        el.removeAttribute("data-state");
+        el.className = "sync-status-pill";
+        return;
+    }
+
+    el.textContent = "";
+    el.dataset.state = pill.kind;
+    el.className = `sync-status-pill is-${pill.kind}`;
+
+    if (pill.kind === "offline") {
+        const dot = document.createElement("span");
+        dot.className = "sync-pill-dot";
+        dot.setAttribute("aria-hidden", "true");
+        const text = document.createElement("span");
+        text.className = "sync-pill-text";
+        text.textContent = pill.pendingCount > 0
+            ? `Offline \u00B7 Pending sync (${pill.pendingCount})`
+            : "Offline \u00B7 Changes pause until back online";
+        el.append(dot, text);
+    } else if (pill.kind === "connecting") {
+        const spinner = document.createElement("span");
+        spinner.className = "sync-pill-spinner";
+        spinner.setAttribute("aria-hidden", "true");
+        const text = document.createElement("span");
+        text.className = "sync-pill-text";
+        text.textContent = pill.message || "Connecting & syncing\u2026";
+        el.append(spinner, text);
+    } else if (pill.kind === "connected") {
+        const check = document.createElement("span");
+        check.className = "sync-pill-check";
+        check.setAttribute("aria-hidden", "true");
+        check.textContent = "\u2713";
+        const text = document.createElement("span");
+        text.className = "sync-pill-text";
+        const rawMsg = pill.message || "Connected & synced";
+        text.textContent = rawMsg.startsWith("\u2713") ? rawMsg.slice(1).trim() : rawMsg;
+        el.append(check, text);
+    } else if (pill.kind === "needs-action") {
+        const text = document.createElement("span");
+        text.className = "sync-pill-text";
+        text.textContent = pill.message || "Tap to reconnect";
+        const btn = document.createElement("button");
+        btn.id = "btn-pill-reconnect";
+        btn.type = "button";
+        btn.className = "sync-pill-action-btn";
+        btn.textContent = pill.reason === "retries_exhausted" ? "Tap to retry" : "Tap to reconnect";
+        btn.addEventListener("click", () => {
+            onConnectAndSyncGoogle(pill.reason);
+        });
+        el.append(text, btn);
+    }
+    el.hidden = false;
+}
+
+async function flushOfflineOutboxSilently({ fp, acctKey, folders = null, openId = null, openName = "" }) {
+    const outboxOps = await listOfflineOutboxOps(fp, acctKey);
+    if (!outboxOps || outboxOps.length === 0) {
+        return { openId, openName, flushedCount: 0, conflictCount: 0 };
+    }
+    const entriesFolderId = (folders && folders.entries) || (state.folders && state.folders.entries);
+    if (!entriesFolderId) {
+        return { openId, openName, flushedCount: 0, conflictCount: 0 };
+    }
+
+    const remoteEntries = await listChildrenForSync(entriesFolderId);
+    const remoteById = new Map(remoteEntries.map((r) => [r.id, r]));
+    const remoteNamesLower = new Set(remoteEntries.map((r) => String(r.name || "").toLowerCase()));
+
+    const pickUniqueCopyName = (baseName) => {
+        const clean = String(baseName || "Untitled").trim() || "Untitled";
+        let candidate = `${clean} (offline copy)`;
+        let n = 2;
+        while (remoteNamesLower.has(candidate.toLowerCase())) {
+            candidate = `${clean} (offline copy ${n++})`;
+        }
+        remoteNamesLower.add(candidate.toLowerCase());
+        return candidate;
+    };
+
+    const pickUniqueCreateName = (baseName) => {
+        const clean = String(baseName || "Untitled").trim() || "Untitled";
+        if (!remoteNamesLower.has(clean.toLowerCase())) {
+            remoteNamesLower.add(clean.toLowerCase());
+            return clean;
+        }
+        return pickUniqueCopyName(clean);
+    };
+
+    let nextOpenId = openId;
+    let nextOpenName = openName;
+    let flushedCount = 0;
+    let conflictCount = 0;
+
+    for (const { opId, op } of outboxOps) {
+        const stamp = nowStamp();
+        const isSensitive = Boolean(op.isSensitive);
+        const layer1 = isSensitive ? op.sealedContent : (op.contentHtml ?? "");
+        const localCipher = encryptData(layer1, fp);
+        const baseMeta = {
+            DateTimeCreated: (op.appProperties && op.appProperties.DateTimeCreated) || stamp,
+            DateTimeModified: (op.appProperties && op.appProperties.DateTimeModified) || stamp,
+            CreationMethod: (op.appProperties && op.appProperties.CreationMethod) || "new",
+            FileType: (op.appProperties && op.appProperties.FileType) || "richtext",
+            ...(isSensitive ? { Sensitive: "yes" } : {}),
+        };
+
+        if (op.type === "create") {
+            const finalName = pickUniqueCreateName(op.name);
+            const uploaded = await upsertTextFile(finalName, localCipher, entriesFolderId, {
+                create: baseMeta,
+                update: { ...baseMeta, DateTimeModified: stamp },
+            });
+            if (nextOpenId === op.targetId || (op.tempId && nextOpenId === op.tempId)) {
+                nextOpenId = uploaded.id;
+                nextOpenName = finalName;
+            }
+            await removeOfflineOutboxOp(opId);
+            flushedCount++;
+            continue;
+        }
+
+        const remote = remoteById.get(op.targetId) || remoteEntries.find((r) => r.name === op.name);
+        if (!remote) {
+            const finalName = pickUniqueCreateName(op.name);
+            const uploaded = await upsertTextFile(finalName, localCipher, entriesFolderId, {
+                create: baseMeta,
+                update: { ...baseMeta, DateTimeModified: stamp },
+            });
+            if (nextOpenId === op.targetId) {
+                nextOpenId = uploaded.id;
+                nextOpenName = finalName;
+            }
+            await removeOfflineOutboxOp(opId);
+            flushedCount++;
+            continue;
+        }
+
+        const remoteCipher = await downloadText(remote.id);
+        const remoteStored = decryptData(remoteCipher, fp);
+        const timeChanged = Boolean(
+            op.baseModifiedTime && remote.modifiedTime && remote.modifiedTime !== op.baseModifiedTime
+        );
+        const md5Changed = Boolean(
+            op.baseMd5Checksum && remote.md5Checksum && remote.md5Checksum !== op.baseMd5Checksum
+        );
+        let diverged = timeChanged || md5Changed;
+
+        if (!isSensitive && !isSensitiveContent(remoteStored)) {
+            const remoteContent = remote.appProperties && remote.appProperties.FileType
+                ? remoteStored
+                : parseNote(remoteStored).content;
+            const localContent = op.contentHtml ?? "";
+            const [remoteHash, localHash] = await Promise.all([
+                sha256Hex(remoteContent),
+                sha256Hex(localContent),
+            ]);
+            if (remoteHash === localHash) {
+                await removeOfflineOutboxOp(opId);
+                flushedCount++;
+                continue;
+            }
+            if (op.baseContentHash) {
+                diverged = remoteHash !== op.baseContentHash;
+            }
+        }
+
+        if (diverged) {
+            // Leave diverged ops safely queued for explicit user conflict resolution.
+            conflictCount++;
+            continue;
+        }
+
+        await upsertTextFile(remote.name, localCipher, entriesFolderId, {
+            update: { ...baseMeta, DateTimeModified: stamp },
+        });
+        await removeOfflineOutboxOp(opId);
+        flushedCount++;
+    }
+
+    return { openId: nextOpenId, openName: nextOpenName, flushedCount, conflictCount };
+}
+
+async function silentlyRefreshCleanOpenNote(latest) {
+    if (!latest || !current || current.id !== latest.id) return;
+    if (editMode && dirty) return;
+
+    const noteId = latest.id;
+    const prevPassword = current.sensitive ? current.notePassword : null;
+    if (current.sensitive && !prevPassword) return;
+
+    try {
+        const cipher = await downloadText(noteId);
+        if (!document.getElementById("file-select")) return;
+        if (!current || current.id !== noteId || (editMode && dirty)) return;
+
+        const cipherBytes = utf8Encoder.encode(cipher).byteLength;
+        const stored = decryptData(cipher, filePassword());
+
+        let decrypted = stored;
+        let isSens = false;
+        let activeNotePw = null;
+        if (isSensitiveContent(stored)) {
+            if (!prevPassword) return;
+            try {
+                decrypted = decryptData(unwrapSensitive(stored), prevPassword);
+                isSens = true;
+                activeNotePw = prevPassword;
+            } catch (_) {
+                return;
+            }
+        } else if (isMarkedSensitive(latest.meta)) {
+            return;
+        }
+
+        if (current.cached === false) {
+            clearStaleMediaViewer();
+        }
+
+        const { meta: noteMeta, content } = latest.meta && latest.meta.FileType
+            ? { meta: latest.meta, content: decrypted }
+            : parseNote(decrypted);
+        current = {
+            id: latest.id,
+            name: latest.name,
+            meta: noteMeta,
+            sensitive: isSens,
+            notePassword: activeNotePw,
+            cached: true,
+            skipReason: null,
+            localKey: null,
+            approxBytes: cipherBytes,
+            modifiedTime: latest.modifiedTime || null,
+            baseModifiedTime: latest.modifiedTime || null,
+            baseMd5Checksum: latest.md5Checksum || null,
+            baseContentHash: null,
+            pendingOfflineSync: false,
+        };
+        state.currentNoteId = current.id;
+        if (!current.sensitive && !isMediaType(noteMeta)) {
+            notePlainTextCache.set(current.id, htmlToPlainText(content));
+            if (state.ramNoteTexts) state.ramNoteTexts.set(current.id, content);
+        }
+        displayNote(noteMeta, content);
+        if (isMediaType(noteMeta)) {
+            savedContentHash = null;
+            savedContentHtml = null;
+        } else {
+            savedContentHtml = content;
+            await snapshotContentHash();
+            current.baseContentHash = savedContentHash;
+        }
+        dirty = false;
+        disarmUnsavedGuards();
+        refreshNoteToc();
+    } catch (_) {
+        /* non-blocking background refresh: keep current view untouched on error */
+    }
+}
+
+async function runSilentSyncAndApply() {
+    const acctKey = state.activeAccountKey;
+    const isDirtyOpen = () => Boolean(editMode && dirty && current);
+    let openId = current ? current.id : null;
+    let openName = current ? current.name : "";
+    const openModifiedTime = current ? (current.modifiedTime || current.baseModifiedTime || null) : null;
+    const openDateTimeModified = current && current.meta ? (current.meta.DateTimeModified || null) : null;
+    const openSavedHtml = savedContentHtml;
+
+    const res = await silentSyncOnlineSession({
+        accountKey: acctKey,
+        expectedEmail: state.userEmail,
+        openNoteId: openId,
+        openNoteModifiedTime: openModifiedTime,
+        openNoteDateTimeModified: openDateTimeModified,
+        openNoteSavedHtml: openSavedHtml,
+        isOpenNoteDirtyFn: isDirtyOpen,
+        flushOutboxFn: async ({ accountKey, filePassword: fp, folders }) => {
+            const flushRes = await flushOfflineOutboxSilently({
+                fp,
+                acctKey: accountKey,
+                folders,
+                openId,
+                openName,
+            });
+            if (flushRes) {
+                openId = flushRes.openId;
+                openName = flushRes.openName;
+            }
+            return flushRes;
+        },
+    });
+
+    if (!res || !res.ok) {
+        return res || { ok: false, reason: "sync_failed", retryable: true };
+    }
+
+    if (!document.getElementById("file-select")) {
+        return res;
+    }
+
+    if (Array.isArray(res.entries)) {
+        entries = res.entries.map((f) => ({
+            id: f.id,
+            name: f.name,
+            meta: f.appProperties || null,
+            modifiedTime: f.modifiedTime || null,
+            size: typeof f.size === "number" ? f.size : (f.size ? Number(f.size) : null),
+            md5Checksum: f.md5Checksum || null,
+        }));
+        sortEntries();
+        rebuildSelect(current ? current.name : "");
+    }
+
+    const effectiveSettings = res.settingsJson || state.settingsJson;
+    if (effectiveSettings) {
+        currentSortOrder = resolveNoteSortOrder(effectiveSettings);
+        const sortEl = document.getElementById("sidebar-sort-select");
+        if (sortEl) sortEl.value = currentSortOrder;
+        applySidebarCollapsed(Boolean(effectiveSettings.sidebar_collapsed === true));
+    }
+
+    // Non-destructive Edit Mode guard: NEVER call loadNote() or mutate #editor / dirty while editing!
+    if (editMode && dirty && current) {
+        if (res.openNoteRemoteChanged) {
+            pendingRemoteConflictEntry =
+                res.remoteOpenEntry || entries.find((x) => x.id === current.id) || null;
+            showRemoteEditConflictBanner(
+                "This note changed on Google Drive while you were editing. Save to overwrite or Reload Remote."
+            );
+        }
+    } else if (current) {
+        const latest =
+            entries.find((x) => x.id === current.id) ||
+            (openId ? entries.find((x) => x.id === openId) : null);
+        if (latest) {
+            const remoteChanged = Boolean(
+                (latest.modifiedTime && current.modifiedTime && latest.modifiedTime !== current.modifiedTime) ||
+                (latest.meta &&
+                    latest.meta.DateTimeModified &&
+                    current.meta &&
+                    current.meta.DateTimeModified &&
+                    latest.meta.DateTimeModified !== current.meta.DateTimeModified) ||
+                current.cached === false
+            );
+            if (remoteChanged) {
+                await silentlyRefreshCleanOpenNote(latest);
+            } else if (latest.modifiedTime && !current.modifiedTime) {
+                current.modifiedTime = latest.modifiedTime;
+            }
+        }
+    }
+
+    updateOfflineBar();
+    updateButtons();
+    updateSyncOfflineButton();
+    return res;
+}
+
+async function onConnectAndSyncGoogle(reason = null) {
+    if (state.mode === "offline") {
+        await onConnectAndSync();
+        return;
+    }
+    if (connecting) return;
+
+    if (reason === "retries_exhausted" && state.accessToken) {
+        if (autoSyncController) {
+            autoSyncController.onNetworkOnline({ pendingCount: state.pendingOutboxCount });
+        }
+        return;
+    }
+
+    connecting = true;
+    updateSyncOfflineButton();
+    try {
+        // Re-acquire RAM-only OAuth token if absent or expired.
+        if (
+            !state.accessToken ||
+            reason === "oauth_required" ||
+            reason === "consent_required" ||
+            reason === "account_mismatch"
+        ) {
+            let token = null;
+            try {
+                suspendSessionTimer();
+                try {
+                    token = await requestAccessTokenWithHint(state.userEmail || "");
+                } finally {
+                    resumeSessionTimer();
+                }
+            } catch (err) {
+                console.error(err);
+                await showAlert("Google sign-in was cancelled or failed.", "Sign-in failed");
+                return;
+            }
+            if (!token) return;
+
+            let userInfo;
+            try {
+                userInfo = await withStatus("Connecting to Google Drive...", () => getUserInfoWithToken(token));
+            } catch (err) {
+                console.error(err);
+                await showAlert("Could not reach Google Drive. Please try again.", "Connection failed");
+                return;
+            }
+            const returnedEmail = (userInfo && userInfo.emailAddress) || "";
+            if (
+                !returnedEmail ||
+                !state.userEmail ||
+                returnedEmail.toLowerCase() !== state.userEmail.toLowerCase()
+            ) {
+                await showAlert(
+                    `Signed-in Google account (${returnedEmail || "unknown"}) does not match ${state.userEmail || "this vault"}.`,
+                    "Account mismatch"
+                );
+                return;
+            }
+            state.accessToken = token;
+        }
+
+        let res = await runSilentSyncAndApply();
+
+        // Interactive fallback when remote config.json or TOTP changed while offline.
+        if (res && !res.ok && res.reason === "password_required" && state.folders && state.folders.config) {
+            const configFiles = await withStatus("Verifying vault...", () =>
+                findChildren(state.folders.config, CONFIG_FILE_NAME)
+            );
+            const driveConfigCipher = configFiles && configFiles[0] ? await downloadText(configFiles[0].id) : null;
+            if (!driveConfigCipher) return;
+            let verified = false;
+            let promptError = "";
+            while (!verified) {
+                const enteredMaster = await showPasswordPrompt(
+                    "Your master password or vault configuration changed on Google Drive. Enter your current master password to reconnect:",
+                    { title: "Verify Master Password", okLabel: "Verify", error: promptError }
+                );
+                if (enteredMaster === null) return;
+                let remoteConfig = null;
+                try {
+                    remoteConfig = await withStatus("Verifying...", async () =>
+                        JSON.parse(decryptData(driveConfigCipher, enteredMaster))
+                    );
+                } catch (_) {
+                    remoteConfig = null;
+                }
+                if (!remoteConfig || typeof remoteConfig.file_password !== "string" || !remoteConfig.file_password) {
+                    promptError = "Incorrect master password. Please try again.";
+                    continue;
+                }
+                if (remoteConfig.file_password !== filePassword()) {
+                    state.accessToken = null;
+                    await forgetDevice(state.activeAccountKey).catch(() => {});
+                    await showAlert(
+                        "Your vault encryption key changed on Google Drive. Please sign in again.",
+                        "Encryption key changed"
+                    );
+                    logout({ forceLogin: true });
+                    return;
+                }
+                state.configCipher = driveConfigCipher;
+                verified = true;
+            }
+            res = await runSilentSyncAndApply();
+        }
+
+        if (res && !res.ok && res.reason === "totp_required" && state.folders && state.folders.config) {
+            const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+            const driveSettingsCipher = sf ? await downloadText(sf.id) : null;
+            const driveSettings = driveSettingsCipher
+                ? JSON.parse(decryptData(driveSettingsCipher, filePassword()))
+                : null;
+            const totp = driveSettings && driveSettings.totp;
+            if (totp && totp.secret) {
+                const totpPeriod = typeof totp.period === "number" && totp.period > 0 ? totp.period : 30;
+                const totpDigits = Number.isInteger(totp.digits) && totp.digits >= 1 && totp.digits <= 10 ? totp.digits : 6;
+                const totpAlgorithm = typeof totp.algorithm === "string" && totp.algorithm ? totp.algorithm : undefined;
+                let lockedOut = false;
+                let localAttempts = 0;
+                const ok = await showTotpPrompt({
+                    title: "Two-Factor Authentication",
+                    message: `Enter the ${totpDigits}-digit code from your authenticator app to reconnect.`,
+                    okLabel: "Verify",
+                    onVerify: async (code) => {
+                        const valid = await verifyTotp(totp.secret, code, {
+                            period: totpPeriod,
+                            digits: totpDigits,
+                            ...(totpAlgorithm ? { algorithm: totpAlgorithm } : {}),
+                        });
+                        if (valid) {
+                            await resetFailedTotpAttempts(state.activeAccountKey).catch(() => {});
+                            return { ok: true };
+                        }
+                        localAttempts++;
+                        const attRes = await recordFailedTotpAttempt(state.activeAccountKey).catch(() => ({
+                            attempts: localAttempts,
+                            lockedOut: localAttempts >= MAX_FAILED_TOTP_ATTEMPTS,
+                        }));
+                        const effective = Math.max(localAttempts, Number(attRes?.attempts) || 0);
+                        if (attRes?.lockedOut || effective >= MAX_FAILED_TOTP_ATTEMPTS) {
+                            lockedOut = true;
+                            return { abort: true };
+                        }
+                        const remaining = Math.max(0, MAX_FAILED_TOTP_ATTEMPTS - effective);
+                        return { error: remaining > 0 ? `Invalid code. ${remaining} attempt(s) remaining.` : "Invalid code." };
+                    },
+                });
+                if (!ok) {
+                    if (lockedOut) {
+                        await showAlert("Too many invalid authenticator codes. Please sign in again later.", "Two-Factor Authentication");
+                        logout({ forceLogin: true });
+                    }
+                    return;
+                }
+                state.totpVerified = true;
+                res = await runSilentSyncAndApply();
+            }
+        }
+
+        if (res && res.ok) {
+            emitOnlineUpgrade({
+                source: "manual",
+                entries: res.entries || [],
+                flushedCount: res.flushedCount || 0,
+                conflictCount: res.conflictCount || 0,
+                settingsJson: res.settingsJson || state.settingsJson,
+            });
+            if (autoSyncController) {
+                autoSyncController.notifyManualConnected("Connected & synced");
+            }
+        }
+    } finally {
+        connecting = false;
+        updateSyncOfflineButton();
     }
 }
 
@@ -4157,6 +4857,9 @@ async function onConnectAndSync() {
                             cached: true,
                             localKey: null,
                             approxBytes: cipherBytes,
+                            modifiedTime: stillThere.modifiedTime || null,
+                            baseModifiedTime: stillThere.modifiedTime || null,
+                            baseMd5Checksum: stillThere.md5Checksum || null,
                         };
                         state.currentNoteId = current.id;
                         displayNote(noteMeta, content);
@@ -4232,6 +4935,9 @@ async function onConnectAndSync() {
         }
 
         updateButtons();
+        if (autoSyncController) {
+            autoSyncController.notifyManualConnected("Connected & synced");
+        }
         const syncResult = res.syncResult;
         if (syncResult && syncResult.partialFailures > 0) {
             await showAlert(
@@ -4731,6 +5437,12 @@ function onVisibilityChange() {
             relockSensitiveNote();
         }
     }
+    if (!document.hidden && autoSyncController) {
+        autoSyncController.onForegroundReturn({
+            pendingOutboxCount: state.pendingOutboxCount,
+            lastSyncAt: state.lastSyncAt,
+        });
+    }
 }
 
 function onMainWindowBlur() {
@@ -4763,6 +5475,7 @@ function relockSensitiveNote() {
     hideTocPopover();
     cancelDraftAutosave();
     hideDraftRecoveryBanner();
+    hideRemoteEditConflictBanner();
     clearSecretRevealTimers();
     clearAllTotpIntervals();
     clearLuhnWarning();

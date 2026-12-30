@@ -107,6 +107,7 @@ import com.ddastoor.enotesmgr.security.GraduatedThreatAssessment
 import com.ddastoor.enotesmgr.security.ScreenProtectionMonitor
 import com.ddastoor.enotesmgr.security.SessionSecurityController
 import com.google.android.gms.common.api.CommonStatusCodes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -119,6 +120,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.StandardCharsets
@@ -198,6 +200,9 @@ class VaultViewModel(
     internal var draftDebounceMs: Long = DEFAULT_DRAFT_DEBOUNCE_MS
     internal var clock: () -> Long = System::currentTimeMillis
     internal var cooldownTickMs: Long = 250L
+    internal var silentReconnectBackoffMs: List<Long> = listOf(1_500L, 4_000L, 10_000L)
+    internal var connectedPillAutoHideMs: Long = 3_500L
+    internal var foregroundStaleSyncMs: Long = 5L * 60_000L
 
     private val _uiState = MutableStateFlow(VaultUiState())
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
@@ -253,6 +258,20 @@ class VaultViewModel(
     private var backlinksJob: Job? = null
     private var lockoutCooldownJob: Job? = null
     private var batchLoginJob: Job? = null
+    private var silentReconnectRetryJob: Job? = null
+    private var connectedPillHideJob: Job? = null
+    private var activeRemoteConflictEntry: DriveFileEntry? = null
+    private var openNoteLoadedModifiedTime: String? = null
+
+    private sealed interface SyncAttemptOutcome {
+        data class Succeeded(val message: String) : SyncAttemptOutcome
+        data class NeedsInteractiveAction(
+            val message: String,
+            val actionLabel: String = "Reconnect",
+        ) : SyncAttemptOutcome
+        data object RetryableFailure : SyncAttemptOutcome
+        data object Skipped : SyncAttemptOutcome
+    }
 
     private data class RichTextSmartSnapshot(
         val quickCopyLines: List<QuickCopyLine>,
@@ -392,13 +411,14 @@ class VaultViewModel(
             networkMonitor.isOnline.drop(1).collect { online ->
                 _uiState.update { it.copy(isOnline = online) }
                 val state = _uiState.value
-                if (
-                    online &&
-                    filePasswordChars != null &&
-                    state.mode == VaultMode.OFFLINE &&
+                val isUnlockedWorkspace = filePasswordChars != null &&
                     (state.screen == VaultScreen.MAIN || state.screen == VaultScreen.SETTINGS)
-                ) {
-                    connectAndSyncOnline(appContext, silentOnly = true)
+                if (isUnlockedWorkspace) {
+                    if (!online) {
+                        showOfflinePill(state.pendingOutboxCount, state.lastSyncAt)
+                    } else {
+                        startSilentAutoSyncWithBackoff()
+                    }
                 }
             }
         }
@@ -648,6 +668,9 @@ class VaultViewModel(
                         toastMessage = if (wasReconnect) diagnostic else null,
                     )
                 }
+                if (wasReconnect && filePasswordChars != null) {
+                    showNeedsActionPill("Could not sign in · Tap to retry")
+                }
                 return@launch
             }
 
@@ -677,6 +700,9 @@ class VaultViewModel(
                             },
                         )
                     }
+                    if (wasReconnect && filePasswordChars != null) {
+                        showNeedsActionPill("Sign-in cancelled · Tap to reconnect")
+                    }
                 }
 
                 is AuthResolutionResult.Failed -> {
@@ -692,6 +718,9 @@ class VaultViewModel(
                             inlineError = if (!wasReconnect) diagnostic else null,
                             toastMessage = if (wasReconnect) diagnostic else null,
                         )
+                    }
+                    if (wasReconnect && filePasswordChars != null) {
+                        showNeedsActionPill("Could not sign in · Tap to retry")
                     }
                 }
             }
@@ -1541,10 +1570,14 @@ class VaultViewModel(
             requireOverrideOnNewDevice = effectiveSettings.requireOverrideOnNewDevice,
         )
 
+        activeRemoteConflictEntry = null
+        openNoteLoadedModifiedTime = null
         _uiState.update {
             it.copy(
                 busyMessage = null,
                 syncProgress = null,
+                connectionPill = ConnectionPillState(),
+                remoteEditConflictNotice = null,
                 screen = VaultScreen.MAIN,
                 mode = VaultMode.ONLINE,
                 activeAccountKey = activeAccountKey,
@@ -1897,9 +1930,13 @@ class VaultViewModel(
             requireOverrideOnNewDevice = settings.requireOverrideOnNewDevice,
         )
 
+        activeRemoteConflictEntry = null
+        openNoteLoadedModifiedTime = null
         _uiState.update {
             it.copy(
                 busyMessage = null,
+                connectionPill = ConnectionPillState(),
+                remoteEditConflictNotice = null,
                 screen = VaultScreen.MAIN,
                 mode = VaultMode.OFFLINE,
                 activeAccountKey = activeAccountKey,
@@ -1931,13 +1968,25 @@ class VaultViewModel(
                     trustedAccounts = accounts,
                 )
             }
+            if (
+                filePasswordChars != null &&
+                !networkMonitor.isOnline.value &&
+                _uiState.value.connectionPill.kind == ConnectionPillKind.OFFLINE
+            ) {
+                showOfflinePill(pendingOutbox, meta.lastSyncAt)
+            }
             refreshDeviceConsoleState()
         }
         hydrateAutofillBridgeFromLocalCache()
         flushPendingPostUnlockActions()
 
         if (networkMonitor.isOnline.value) {
-            connectAndSyncOnline(appContext, silentOnly = true)
+            startSilentAutoSyncWithBackoff()
+        } else {
+            showOfflinePill(
+                pendingOutbox = _uiState.value.pendingOutboxCount,
+                lastSyncAt = meta.lastSyncAt,
+            )
         }
     }
 
@@ -1978,7 +2027,10 @@ class VaultViewModel(
                         val ctx = pendingReconnect ?: return@launch
                         pendingReconnect = null
                         _uiState.update { it.copy(totpVerified = true) }
-                        finishOnlineReconnectSync(ctx)
+                        val outcome = reconnectMutex.withLock {
+                            finishOnlineReconnectSync(ctx)
+                        }
+                        applyStandaloneSyncOutcome(outcome)
                     }
                     challenge.isOffline -> {
                         val ctx = pendingOfflineUnlock ?: return@launch
@@ -2065,6 +2117,13 @@ class VaultViewModel(
         if (wasReconnect) {
             driveApi.accessToken = null
             _uiState.update { it.copy(isSyncing = false, busyMessage = null) }
+            if (filePasswordChars != null && _uiState.value.mode == VaultMode.OFFLINE) {
+                if (networkMonitor.isOnline.value) {
+                    showNeedsActionPill("2FA verification cancelled · Tap to reconnect")
+                } else {
+                    showOfflinePill(_uiState.value.pendingOutboxCount, _uiState.value.lastSyncAt)
+                }
+            }
         }
     }
 
@@ -3052,91 +3111,428 @@ class VaultViewModel(
         return diff == 0 && a.isNotEmpty()
     }
 
-    // ---- Automatic Silent Reconnect & Online Sync ---------------------------
+    // ---- Automatic Silent Reconnect, Status Pill & Online Sync --------------
 
-    fun connectAndSyncOnline(context: Context, silentOnly: Boolean = false) {
-        viewModelScope.launch {
-            if (filePasswordChars == null) return@launch
-            if (!reconnectMutex.tryLock()) return@launch
+    private fun showConnectedSyncedPill(
+        message: String,
+        cancelRetryJob: Boolean = true,
+    ) {
+        if (cancelRetryJob) {
+            silentReconnectRetryJob?.cancel()
+            silentReconnectRetryJob = null
+        }
+        connectedPillHideJob?.cancel()
+        _uiState.update {
+            it.copy(
+                connectionPill = ConnectionPillState(
+                    kind = ConnectionPillKind.CONNECTED_SYNCED,
+                    message = message,
+                    actionLabel = null,
+                    pendingOutboxCount = it.pendingOutboxCount,
+                ),
+            )
+        }
+        connectedPillHideJob = viewModelScope.launch {
+            delay(connectedPillAutoHideMs)
+            _uiState.update { cur ->
+                if (cur.connectionPill.kind == ConnectionPillKind.CONNECTED_SYNCED) {
+                    cur.copy(connectionPill = ConnectionPillState())
+                } else {
+                    cur
+                }
+            }
+        }
+    }
+
+    private fun showOfflinePill(pendingOutbox: Int, lastSyncAt: Long?) {
+        silentReconnectRetryJob?.cancel()
+        silentReconnectRetryJob = null
+        connectedPillHideJob?.cancel()
+        connectedPillHideJob = null
+        val msg = buildString {
+            append("Offline (no internet)")
+            if (pendingOutbox > 0) {
+                append(" · ")
+                append(pendingOutbox)
+                append(" pending")
+            } else if (lastSyncAt != null && lastSyncAt > 0L) {
+                append(" · Synced ")
+                append(formatShortRelativeSync(lastSyncAt))
+            }
+        }
+        _uiState.update {
+            it.copy(
+                connectionPill = ConnectionPillState(
+                    kind = ConnectionPillKind.OFFLINE,
+                    message = msg,
+                    actionLabel = null,
+                    pendingOutboxCount = pendingOutbox,
+                ),
+            )
+        }
+    }
+
+    private fun showNeedsActionPill(
+        message: String,
+        actionLabel: String = "Reconnect",
+        cancelRetryJob: Boolean = true,
+    ) {
+        if (cancelRetryJob) {
+            silentReconnectRetryJob?.cancel()
+            silentReconnectRetryJob = null
+        }
+        connectedPillHideJob?.cancel()
+        connectedPillHideJob = null
+        _uiState.update {
+            it.copy(
+                connectionPill = ConnectionPillState(
+                    kind = ConnectionPillKind.NEEDS_ACTION,
+                    message = message,
+                    actionLabel = actionLabel,
+                    pendingOutboxCount = it.pendingOutboxCount,
+                ),
+            )
+        }
+    }
+
+    private fun formatShortRelativeSync(lastSyncAt: Long): String {
+        val elapsedMs = (clock() - lastSyncAt).coerceAtLeast(0L)
+        val mins = elapsedMs / 60_000L
+        return when {
+            mins < 1L -> "just now"
+            mins < 60L -> "${mins}m ago"
+            mins < 24L * 60L -> "${mins / 60L}h ago"
+            else -> "${mins / (24L * 60L)}d ago"
+        }
+    }
+
+    private fun clearSilentRetryJobIfSelf(job: Job?) {
+        if (job != null && silentReconnectRetryJob === job) {
+            silentReconnectRetryJob = null
+        }
+    }
+
+    private fun applyStandaloneSyncOutcome(outcome: SyncAttemptOutcome) {
+        when (outcome) {
+            is SyncAttemptOutcome.Succeeded -> showConnectedSyncedPill(outcome.message)
+            is SyncAttemptOutcome.NeedsInteractiveAction -> {
+                if (filePasswordChars != null) {
+                    showNeedsActionPill(outcome.message, outcome.actionLabel)
+                }
+            }
+            SyncAttemptOutcome.RetryableFailure -> {
+                if (filePasswordChars != null) {
+                    val state = _uiState.value
+                    if (!networkMonitor.isOnline.value) {
+                        showOfflinePill(state.pendingOutboxCount, state.lastSyncAt)
+                    } else if (state.mode == VaultMode.OFFLINE) {
+                        showNeedsActionPill("Could not connect · Tap to retry")
+                    } else if (state.connectionPill.kind == ConnectionPillKind.CONNECTING) {
+                        showNeedsActionPill("Could not sync · Tap to retry", actionLabel = "Retry")
+                    }
+                }
+            }
+            SyncAttemptOutcome.Skipped -> Unit
+        }
+    }
+
+    internal fun startSilentAutoSyncWithBackoff() {
+        if (filePasswordChars == null) return
+        if (!networkMonitor.isOnline.value) {
+            val state = _uiState.value
+            showOfflinePill(state.pendingOutboxCount, state.lastSyncAt)
+            return
+        }
+        val previousJob = silentReconnectRetryJob
+        previousJob?.cancel()
+        connectedPillHideJob?.cancel()
+        connectedPillHideJob = null
+
+        silentReconnectRetryJob = viewModelScope.launch {
+            val myJob = coroutineContext[Job]
+            previousJob?.join()
+            val backoffs = silentReconnectBackoffMs
+            var attempt = 0
             try {
-                val currentMode = _uiState.value.mode
-                if (currentMode == VaultMode.ONLINE) {
-                    syncOnlineVaultNow(silentOnly = silentOnly)
-                    return@launch
-                }
-
-                _uiState.update {
-                    it.copy(
-                        isSyncing = true,
-                        busyMessage = if (!silentOnly) "Connecting to Google Drive..." else null,
-                    )
-                }
-                sessionSecurity.suspendTimers()
-                val expectedAccount = _uiState.value.userEmail.trim().takeIf { it.isNotEmpty() }?.let {
-                    Account(it, GoogleDriveAuthManager.GOOGLE_ACCOUNT_TYPE)
-                }
-                val authResult = try {
-                    authManagerAuthorizeOverride?.invoke(context, expectedAccount)
-                        ?: authManager.authorize(context, expectedAccount)
-                } finally {
-                    sessionSecurity.resumeTimers()
-                }
-
-                when (authResult) {
-                    is AuthResult.Authorized -> {
-                        completeOnlineReconnectWithTokenLocked(authResult.accessToken, silentOnly)
+                while (true) {
+                    if (filePasswordChars == null) return@launch
+                    if (!networkMonitor.isOnline.value) {
+                        val cur = _uiState.value
+                        showOfflinePill(cur.pendingOutboxCount, cur.lastSyncAt)
+                        return@launch
                     }
-                    is AuthResult.NeedsResolution -> {
-                        if (!silentOnly) {
-                            pendingAuthForReconnect = true
-                            _uiState.update {
-                                it.copy(
-                                    busyMessage = null,
-                                    isSyncing = false,
-                                    pendingAuthIntent = authResult.pendingIntent,
+
+                    _uiState.update {
+                        it.copy(
+                            connectionPill = ConnectionPillState(
+                                kind = ConnectionPillKind.CONNECTING,
+                                message = "Connecting to Google Drive…",
+                                actionLabel = null,
+                                pendingOutboxCount = it.pendingOutboxCount,
+                            ),
+                        )
+                    }
+
+                    val outcome = reconnectMutex.withLock {
+                        attemptConnectAndSyncInternal(appContext, silentOnly = true)
+                    }
+
+                    when (outcome) {
+                        is SyncAttemptOutcome.Succeeded -> {
+                            clearSilentRetryJobIfSelf(myJob)
+                            showConnectedSyncedPill(outcome.message, cancelRetryJob = false)
+                            return@launch
+                        }
+                        is SyncAttemptOutcome.NeedsInteractiveAction -> {
+                            clearSilentRetryJobIfSelf(myJob)
+                            if (filePasswordChars != null) {
+                                showNeedsActionPill(
+                                    message = outcome.message,
+                                    actionLabel = outcome.actionLabel,
+                                    cancelRetryJob = false,
                                 )
                             }
-                        } else {
-                            _uiState.update { it.copy(busyMessage = null, isSyncing = false) }
+                            return@launch
                         }
-                    }
-                    is AuthResult.Failed -> {
-                        val toastText = if (!silentOnly) {
-                            if (authResult.statusCode == CommonStatusCodes.CANCELED) {
-                                "Google sign-in was cancelled. Staying in offline mode."
+                        SyncAttemptOutcome.Skipped -> {
+                            clearSilentRetryJobIfSelf(myJob)
+                            return@launch
+                        }
+                        SyncAttemptOutcome.RetryableFailure -> {
+                            if (filePasswordChars == null) {
+                                clearSilentRetryJobIfSelf(myJob)
+                                return@launch
+                            }
+                            if (!networkMonitor.isOnline.value) {
+                                clearSilentRetryJobIfSelf(myJob)
+                                val cur = _uiState.value
+                                showOfflinePill(cur.pendingOutboxCount, cur.lastSyncAt)
+                                return@launch
+                            }
+                            if (attempt < backoffs.size) {
+                                val delayMs = backoffs[attempt].coerceAtLeast(0L)
+                                attempt++
+                                delay(delayMs)
                             } else {
-                                formatGoogleAuthFailureMessage(
-                                    context = context,
-                                    statusCode = authResult.statusCode,
-                                    rawMessage = authResult.message,
-                                )
+                                clearSilentRetryJobIfSelf(myJob)
+                                val cur = _uiState.value
+                                if (cur.mode == VaultMode.OFFLINE) {
+                                    showNeedsActionPill(
+                                        message = "Could not connect · Tap to retry",
+                                        actionLabel = "Reconnect",
+                                        cancelRetryJob = false,
+                                    )
+                                } else {
+                                    showNeedsActionPill(
+                                        message = "Could not sync · Tap to retry",
+                                        actionLabel = "Retry",
+                                        cancelRetryJob = false,
+                                    )
+                                }
+                                return@launch
                             }
-                        } else {
-                            null
-                        }
-                        _uiState.update {
-                            it.copy(
-                                busyMessage = null,
-                                isSyncing = false,
-                                toastMessage = toastText ?: it.toastMessage,
-                            )
                         }
                     }
                 }
             } finally {
-                reconnectMutex.unlock()
+                clearSilentRetryJobIfSelf(myJob)
+            }
+        }
+    }
+
+    fun onAppReturnedToForeground() {
+        if (filePasswordChars == null) return
+        val state = _uiState.value
+        if (state.screen != VaultScreen.MAIN && state.screen != VaultScreen.SETTINGS) return
+        if (!networkMonitor.isOnline.value) return
+        if (state.isSyncing) return
+        if (silentReconnectRetryJob?.isActive == true) return
+        val lastSync = state.lastSyncAt
+        val shouldSync = state.mode == VaultMode.OFFLINE ||
+            state.pendingOutboxCount > 0 ||
+            lastSync == null ||
+            (clock() - lastSync) >= foregroundStaleSyncMs
+        if (shouldSync) {
+            startSilentAutoSyncWithBackoff()
+        }
+    }
+
+    fun dismissRemoteEditConflictNotice() {
+        onUserActivity()
+        activeRemoteConflictEntry = null
+        _uiState.update { it.copy(remoteEditConflictNotice = null) }
+    }
+
+    fun reloadRemoteNoteDiscardingDraft() {
+        onUserActivity()
+        val targetEntry = activeRemoteConflictEntry
+            ?: _uiState.value.openNote?.let { open ->
+                _uiState.value.entries.firstOrNull { it.id == open.id }
+            }
+        activeRemoteConflictEntry = null
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        _uiState.update { it.copy(remoteEditConflictNotice = null) }
+        val currentOpen = _uiState.value.openNote
+        if (targetEntry == null) return
+        viewModelScope.launch {
+            if (currentOpen != null) {
+                runCatching { localVault.deleteEditDraft(currentOpen.id, activeAccountKey) }
+                if (currentOpen.isSensitive && currentNotePasswordChars != null) {
+                    refreshOpenNoteAfterReconnect(targetEntry, currentOpen)
+                    if (_uiState.value.openNote?.isDirty == true) {
+                        loadNoteInternal(targetEntry)
+                    }
+                } else {
+                    loadNoteInternal(targetEntry)
+                }
+            } else {
+                loadNoteInternal(targetEntry)
+            }
+        }
+    }
+
+    fun connectAndSyncOnline(context: Context, silentOnly: Boolean = false) {
+        if (!silentOnly) {
+            silentReconnectRetryJob?.cancel()
+            silentReconnectRetryJob = null
+        }
+        viewModelScope.launch {
+            if (filePasswordChars == null) return@launch
+            if (!silentOnly) {
+                val outcome = reconnectMutex.withLock {
+                    _uiState.update {
+                        it.copy(
+                            connectionPill = ConnectionPillState(
+                                kind = ConnectionPillKind.CONNECTING,
+                                message = "Connecting to Google Drive…",
+                                actionLabel = null,
+                                pendingOutboxCount = it.pendingOutboxCount,
+                            ),
+                        )
+                    }
+                    attemptConnectAndSyncInternal(context, silentOnly = false)
+                }
+                applyStandaloneSyncOutcome(outcome)
+            } else {
+                if (!reconnectMutex.tryLock()) return@launch
+                val outcome = try {
+                    _uiState.update {
+                        it.copy(
+                            connectionPill = ConnectionPillState(
+                                kind = ConnectionPillKind.CONNECTING,
+                                message = "Connecting to Google Drive…",
+                                actionLabel = null,
+                                pendingOutboxCount = it.pendingOutboxCount,
+                            ),
+                        )
+                    }
+                    attemptConnectAndSyncInternal(context, silentOnly = true)
+                } finally {
+                    reconnectMutex.unlock()
+                }
+                applyStandaloneSyncOutcome(outcome)
+            }
+        }
+    }
+
+    private suspend fun attemptConnectAndSyncInternal(
+        context: Context,
+        silentOnly: Boolean,
+    ): SyncAttemptOutcome {
+        if (filePasswordChars == null) return SyncAttemptOutcome.Skipped
+        val currentMode = _uiState.value.mode
+        if (currentMode == VaultMode.ONLINE) {
+            return syncOnlineVaultNow(silentOnly = silentOnly)
+        }
+
+        _uiState.update {
+            it.copy(
+                isSyncing = true,
+                busyMessage = if (!silentOnly) "Connecting to Google Drive..." else null,
+            )
+        }
+        sessionSecurity.suspendTimers()
+        val expectedAccount = _uiState.value.userEmail.trim().takeIf { it.isNotEmpty() }?.let {
+            runCatching { Account(it, GoogleDriveAuthManager.GOOGLE_ACCOUNT_TYPE) }.getOrNull()
+        }
+        val authResult = try {
+            authManagerAuthorizeOverride?.invoke(context, expectedAccount)
+                ?: authManager.authorize(context, expectedAccount)
+        } catch (e: CancellationException) {
+            _uiState.update { it.copy(busyMessage = null, isSyncing = false, syncProgress = null) }
+            throw e
+        } finally {
+            sessionSecurity.resumeTimers()
+        }
+
+        return when (authResult) {
+            is AuthResult.Authorized -> {
+                completeOnlineReconnectWithTokenLocked(authResult.accessToken, silentOnly)
+            }
+            is AuthResult.NeedsResolution -> {
+                if (!silentOnly) {
+                    pendingAuthForReconnect = true
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            isSyncing = false,
+                            pendingAuthIntent = authResult.pendingIntent,
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(busyMessage = null, isSyncing = false) }
+                }
+                SyncAttemptOutcome.NeedsInteractiveAction("Sign in to sync with Google Drive")
+            }
+            is AuthResult.Failed -> {
+                val toastText = if (!silentOnly) {
+                    if (authResult.statusCode == CommonStatusCodes.CANCELED) {
+                        "Google sign-in was cancelled. Staying in offline mode."
+                    } else {
+                        formatGoogleAuthFailureMessage(
+                            context = context,
+                            statusCode = authResult.statusCode,
+                            rawMessage = authResult.message,
+                        )
+                    }
+                } else {
+                    null
+                }
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        isSyncing = false,
+                        toastMessage = toastText ?: it.toastMessage,
+                    )
+                }
+                when (authResult.statusCode) {
+                    CommonStatusCodes.CANCELED ->
+                        SyncAttemptOutcome.NeedsInteractiveAction("Sign-in cancelled · Tap to reconnect")
+                    CommonStatusCodes.SIGN_IN_REQUIRED,
+                    CommonStatusCodes.INVALID_ACCOUNT,
+                    CommonStatusCodes.RESOLUTION_REQUIRED,
+                    -> SyncAttemptOutcome.NeedsInteractiveAction("Sign in to sync with Google Drive")
+                    else -> SyncAttemptOutcome.RetryableFailure
+                }
             }
         }
     }
 
     private suspend fun completeOnlineReconnectWithToken(token: String, silentOnly: Boolean) {
-        reconnectMutex.withLock {
+        silentReconnectRetryJob?.cancel()
+        silentReconnectRetryJob = null
+        val outcome = reconnectMutex.withLock {
             completeOnlineReconnectWithTokenLocked(token, silentOnly)
         }
+        applyStandaloneSyncOutcome(outcome)
     }
 
-    private suspend fun completeOnlineReconnectWithTokenLocked(token: String, silentOnly: Boolean) {
-        val fp = filePasswordChars ?: return
+    private suspend fun completeOnlineReconnectWithTokenLocked(
+        token: String,
+        silentOnly: Boolean,
+    ): SyncAttemptOutcome {
+        val fp = filePasswordChars ?: return SyncAttemptOutcome.Skipped
         driveApi.accessToken = token
         driveApi.clearFileIdCache()
         installAccountVerifiedRefreshHandler()
@@ -3165,7 +3561,7 @@ class VaultViewModel(
                         },
                     )
                 }
-                return
+                return SyncAttemptOutcome.NeedsInteractiveAction("Wrong Google account · Tap to reconnect")
             }
 
             if (userInfo.displayName.isNotBlank()) {
@@ -3205,7 +3601,7 @@ class VaultViewModel(
                     )
                 }
                 logout(forceLogin = true)
-                return
+                return SyncAttemptOutcome.NeedsInteractiveAction("Vault not found")
             }
 
             // Fail-closed Drive settings.json decryption: failure means key rotated remotely!
@@ -3231,7 +3627,7 @@ class VaultViewModel(
                         )
                     }
                     logout(forceLogin = true)
-                    return
+                    return SyncAttemptOutcome.NeedsInteractiveAction("Encryption key changed")
                 }
             }
 
@@ -3260,7 +3656,7 @@ class VaultViewModel(
                     )
                 }
                 logout(forceLogin = true)
-                return
+                return SyncAttemptOutcome.NeedsInteractiveAction("Device revoked")
             }
 
             val reconnectCtx = PendingReconnectContext(
@@ -3281,7 +3677,10 @@ class VaultViewModel(
                             toastMessage = "Master password changed on Drive — tap Connect & Sync to verify.",
                         )
                     }
-                    return
+                    return SyncAttemptOutcome.NeedsInteractiveAction(
+                        message = "Master password changed · Tap to verify",
+                        actionLabel = "Verify",
+                    )
                 }
                 pendingReconnect = reconnectCtx
                 _uiState.update {
@@ -3291,11 +3690,17 @@ class VaultViewModel(
                         pendingReconnectMasterVerify = PendingReconnectMasterVerify(),
                     )
                 }
-                return
+                return SyncAttemptOutcome.NeedsInteractiveAction(
+                    message = "Master password verification required",
+                    actionLabel = "Verify",
+                )
             }
 
-            continueReconnectAfterConfigCheck(reconnectCtx, silentOnly)
-        } catch (_: Exception) {
+            return continueReconnectAfterConfigCheck(reconnectCtx, silentOnly)
+        } catch (e: CancellationException) {
+            _uiState.update { it.copy(busyMessage = null, isSyncing = false, syncProgress = null) }
+            throw e
+        } catch (e: Exception) {
             driveApi.accessToken = null
             _uiState.update {
                 it.copy(
@@ -3307,6 +3712,11 @@ class VaultViewModel(
                         it.toastMessage
                     },
                 )
+            }
+            return if (e is DriveApiException && (e.statusCode == 401 || e.statusCode == 403)) {
+                SyncAttemptOutcome.NeedsInteractiveAction("Sign in to sync with Google Drive")
+            } else {
+                SyncAttemptOutcome.RetryableFailure
             }
         }
     }
@@ -3373,7 +3783,10 @@ class VaultViewModel(
             }
 
             _uiState.update { it.copy(pendingReconnectMasterVerify = null) }
-            continueReconnectAfterConfigCheck(ctx, silentOnly = false)
+            val outcome = reconnectMutex.withLock {
+                continueReconnectAfterConfigCheck(ctx, silentOnly = false)
+            }
+            applyStandaloneSyncOutcome(outcome)
         }
     }
 
@@ -3387,12 +3800,19 @@ class VaultViewModel(
                 isSyncing = false,
             )
         }
+        if (filePasswordChars != null && _uiState.value.mode == VaultMode.OFFLINE) {
+            if (networkMonitor.isOnline.value) {
+                showNeedsActionPill("Master password verification cancelled · Tap to reconnect")
+            } else {
+                showOfflinePill(_uiState.value.pendingOutboxCount, _uiState.value.lastSyncAt)
+            }
+        }
     }
 
     private suspend fun continueReconnectAfterConfigCheck(
         ctx: PendingReconnectContext,
         silentOnly: Boolean,
-    ) {
+    ): SyncAttemptOutcome {
         val driveTotp = ctx.driveSettings?.totp
         val driveTotpEnabled = driveTotp?.enabled == true
         val localTotpSecret = _uiState.value.settings.totp?.secret
@@ -3414,7 +3834,7 @@ class VaultViewModel(
                         },
                     )
                 }
-                return
+                return SyncAttemptOutcome.NeedsInteractiveAction("2FA config invalid")
             }
             if (silentOnly) {
                 driveApi.accessToken = null
@@ -3425,7 +3845,10 @@ class VaultViewModel(
                         toastMessage = "2FA verification required — tap Connect & Sync to go online.",
                     )
                 }
-                return
+                return SyncAttemptOutcome.NeedsInteractiveAction(
+                    message = "2FA required · Tap to verify",
+                    actionLabel = "Verify",
+                )
             }
             pendingReconnect = ctx
             val meta = ctx.meta
@@ -3442,16 +3865,19 @@ class VaultViewModel(
                     ),
                 )
             }
-            return
+            return SyncAttemptOutcome.NeedsInteractiveAction(
+                message = "2FA verification required",
+                actionLabel = "Verify",
+            )
         }
 
         pendingReconnect = null
-        finishOnlineReconnectSync(ctx)
+        return finishOnlineReconnectSync(ctx)
     }
 
-    private suspend fun finishOnlineReconnectSync(ctx: PendingReconnectContext) {
-        val folders = vaultFolders ?: return
-        val fp = filePasswordChars ?: return
+    private suspend fun finishOnlineReconnectSync(ctx: PendingReconnectContext): SyncAttemptOutcome {
+        val folders = vaultFolders ?: return SyncAttemptOutcome.Skipped
+        val fp = filePasswordChars ?: return SyncAttemptOutcome.Skipped
         var effectiveSettings = ctx.driveSettings ?: _uiState.value.settings
         var effectiveSettingsCipher = ctx.driveSettingsCipher
 
@@ -3487,6 +3913,7 @@ class VaultViewModel(
 
             val remoteEntries = driveApi.listChildrenForSync(folders.entries)
             val state = _uiState.value
+            val prevEntries = state.entries
             val syncResult = localVault.syncVaultFromDrive(
                 filePassword = fp,
                 configCipher = ctx.driveConfigCipher,
@@ -3511,6 +3938,7 @@ class VaultViewModel(
             applySettingsToSession(effectiveSettings)
             val now = clock()
             val prevOpen = _uiState.value.openNote
+            val prevOpenEntry = prevOpen?.let { open -> prevEntries.firstOrNull { it.id == open.id } }
             val remainingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
             val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
 
@@ -3520,6 +3948,14 @@ class VaultViewModel(
                 flushSummary.flushedCount > 0 ->
                     "Synced ${flushSummary.flushedCount} offline change(s) with Google Drive"
                 else -> "Synced with Google Drive"
+            }
+
+            val pillMessage = when {
+                flushSummary.conflictCount > 0 ->
+                    "Connected · ${flushSummary.conflictCount} conflict(s)"
+                flushSummary.flushedCount > 0 ->
+                    "Connected · Synced ${flushSummary.flushedCount} change(s)"
+                else -> "Connected · Synced"
             }
 
             _uiState.update {
@@ -3549,7 +3985,21 @@ class VaultViewModel(
                 val mappedId = flushSummary.tempIdToDriveId[prevOpen.id] ?: prevOpen.id
                 val stillThere = syncedEntries.firstOrNull { it.id == mappedId }
                     ?: syncedEntries.firstOrNull { it.name == prevOpen.name }
-                if (stillThere != null) {
+                val isEditingDirty = prevOpen.editMode && prevOpen.isDirty
+                if (isEditingDirty) {
+                    val baselineModified = openNoteLoadedModifiedTime ?: prevOpenEntry?.modifiedTime
+                    if (
+                        stillThere != null &&
+                        stillThere.modifiedTime != null &&
+                        baselineModified != null &&
+                        stillThere.modifiedTime != baselineModified
+                    ) {
+                        activeRemoteConflictEntry = stillThere
+                        _uiState.update {
+                            it.copy(remoteEditConflictNotice = REMOTE_EDIT_CONFLICT_NOTICE)
+                        }
+                    }
+                } else if (stillThere != null) {
                     refreshOpenNoteAfterReconnect(stillThere, prevOpen)
                 } else {
                     clearOpenNoteState()
@@ -3558,7 +4008,11 @@ class VaultViewModel(
 
             refreshDeviceConsoleState()
             refreshHygieneStats()
-        } catch (_: Exception) {
+            return SyncAttemptOutcome.Succeeded(pillMessage)
+        } catch (e: CancellationException) {
+            _uiState.update { it.copy(busyMessage = null, isSyncing = false, syncProgress = null) }
+            throw e
+        } catch (e: Exception) {
             driveApi.accessToken = null
             _uiState.update {
                 it.copy(
@@ -3567,6 +4021,11 @@ class VaultViewModel(
                     syncProgress = null,
                     toastMessage = "Could not sync with Google Drive. Staying in offline mode.",
                 )
+            }
+            return if (e is DriveApiException && (e.statusCode == 401 || e.statusCode == 403)) {
+                SyncAttemptOutcome.NeedsInteractiveAction("Sign in to sync with Google Drive")
+            } else {
+                SyncAttemptOutcome.RetryableFailure
             }
         }
     }
@@ -3603,10 +4062,11 @@ class VaultViewModel(
         }
     }
 
-    private suspend fun syncOnlineVaultNow(silentOnly: Boolean) {
-        val folders = vaultFolders ?: return
-        val fp = filePasswordChars ?: return
+    private suspend fun syncOnlineVaultNow(silentOnly: Boolean): SyncAttemptOutcome {
+        val folders = vaultFolders ?: return SyncAttemptOutcome.Skipped
+        val fp = filePasswordChars ?: return SyncAttemptOutcome.Skipped
         val state = _uiState.value
+        val prevEntries = state.entries
 
         _uiState.update {
             it.copy(
@@ -3615,6 +4075,51 @@ class VaultViewModel(
             )
         }
         try {
+            // Do not silently enroll an untrusted online-only device into local offline caching.
+            if (silentOnly && !state.trustedDevice) {
+                val remoteEntries = driveApi.listChildrenForSync(folders.entries)
+                val now = clock()
+                val prevOpen = _uiState.value.openNote
+                val prevOpenEntry = prevOpen?.let { open -> prevEntries.firstOrNull { it.id == open.id } }
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        isSyncing = false,
+                        syncProgress = null,
+                        lastSyncAt = now,
+                        entries = remoteEntries,
+                    )
+                }
+                if (prevOpen != null) {
+                    val stillThere = remoteEntries.firstOrNull { it.id == prevOpen.id }
+                        ?: remoteEntries.firstOrNull { it.name == prevOpen.name }
+                    val isEditingDirty = prevOpen.editMode && prevOpen.isDirty
+                    val baselineModified = openNoteLoadedModifiedTime ?: prevOpenEntry?.modifiedTime
+                    if (isEditingDirty) {
+                        if (
+                            stillThere != null &&
+                            stillThere.modifiedTime != null &&
+                            baselineModified != null &&
+                            stillThere.modifiedTime != baselineModified
+                        ) {
+                            activeRemoteConflictEntry = stillThere
+                            _uiState.update {
+                                it.copy(remoteEditConflictNotice = REMOTE_EDIT_CONFLICT_NOTICE)
+                            }
+                        }
+                    } else if (
+                        !prevOpen.editMode &&
+                        stillThere != null &&
+                        stillThere.modifiedTime != null &&
+                        baselineModified != null &&
+                        stillThere.modifiedTime != baselineModified
+                    ) {
+                        refreshOpenNoteAfterReconnect(stillThere, prevOpen)
+                    }
+                }
+                return SyncAttemptOutcome.Succeeded("Connected · Synced")
+            }
+
             val resolvedKey = runCatching { localVault.resolveAccountKeyByEmail(state.userEmail) }.getOrNull()
                 ?: localVault.createAccountKey(state.userEmail)
             activeAccountKey = localVault.setActiveAccountKey(resolvedKey)
@@ -3622,7 +4127,7 @@ class VaultViewModel(
             val existingMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
 
             // Flush any pending outbox ops for this account first.
-            runCatching { flushOfflineOutboxBeforeSync(folders, fp) }
+            val flushSummary = runCatching { flushOfflineOutboxBeforeSync(folders, fp) }.getOrNull()
 
             val browserDeviceId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
             val assignedDeviceId = existingMeta?.deviceId?.takeIf { it.isNotBlank() }
@@ -3678,9 +4183,21 @@ class VaultViewModel(
                 deviceLabel = deviceInfo.label,
             )
 
+            val syncedEntries = syncResult.manifest.entries
             val now = clock()
+            val prevOpen = _uiState.value.openNote
+            val prevOpenEntry = prevOpen?.let { open -> prevEntries.firstOrNull { it.id == open.id } }
             val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
             val remainingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
+            val conflictCount = flushSummary?.conflictCount ?: 0
+            val flushedCount = flushSummary?.flushedCount ?: 0
+            val pillMessage = when {
+                conflictCount > 0 ->
+                    "Connected · $conflictCount conflict(s)"
+                flushedCount > 0 ->
+                    "Connected · Synced $flushedCount change(s)"
+                else -> "Connected · Synced"
+            }
             _uiState.update {
                 it.copy(
                     busyMessage = null,
@@ -3693,14 +4210,48 @@ class VaultViewModel(
                     hasTrustedDeviceMeta = true,
                     trustedAccountEmail = state.userEmail,
                     lastSyncAt = now,
-                    entries = syncResult.manifest.entries,
+                    entries = syncedEntries,
                     pendingOutboxCount = remainingOutbox,
                     toastMessage = if (!silentOnly) "Offline cache synced" else it.toastMessage,
                 )
             }
+
+            if (prevOpen != null) {
+                val mappedId = flushSummary?.tempIdToDriveId?.get(prevOpen.id) ?: prevOpen.id
+                val stillThere = syncedEntries.firstOrNull { it.id == mappedId }
+                    ?: syncedEntries.firstOrNull { it.name == prevOpen.name }
+                val isEditingDirty = prevOpen.editMode && prevOpen.isDirty
+                val baselineModified = openNoteLoadedModifiedTime ?: prevOpenEntry?.modifiedTime
+                if (isEditingDirty) {
+                    if (
+                        stillThere != null &&
+                        stillThere.modifiedTime != null &&
+                        baselineModified != null &&
+                        stillThere.modifiedTime != baselineModified
+                    ) {
+                        activeRemoteConflictEntry = stillThere
+                        _uiState.update {
+                            it.copy(remoteEditConflictNotice = REMOTE_EDIT_CONFLICT_NOTICE)
+                        }
+                    }
+                } else if (
+                    !prevOpen.editMode &&
+                    stillThere != null &&
+                    stillThere.modifiedTime != null &&
+                    baselineModified != null &&
+                    stillThere.modifiedTime != baselineModified
+                ) {
+                    refreshOpenNoteAfterReconnect(stillThere, prevOpen)
+                }
+            }
+
             refreshDeviceConsoleState()
             refreshHygieneStats()
-        } catch (_: Exception) {
+            return SyncAttemptOutcome.Succeeded(pillMessage)
+        } catch (e: CancellationException) {
+            _uiState.update { it.copy(busyMessage = null, isSyncing = false, syncProgress = null) }
+            throw e
+        } catch (e: Exception) {
             _uiState.update {
                 it.copy(
                     busyMessage = null,
@@ -3715,6 +4266,11 @@ class VaultViewModel(
                         it.alertDialog
                     },
                 )
+            }
+            return if (e is DriveApiException && (e.statusCode == 401 || e.statusCode == 403)) {
+                SyncAttemptOutcome.NeedsInteractiveAction("Sign in to sync with Google Drive")
+            } else {
+                SyncAttemptOutcome.RetryableFailure
             }
         }
     }
@@ -3936,6 +4492,8 @@ class VaultViewModel(
         draftSaveJob = null
         backlinksJob?.cancel()
         backlinksJob = null
+        activeRemoteConflictEntry = null
+        openNoteLoadedModifiedTime = entry.modifiedTime
         clearEditorHistory()
         setCurrentNotePassword(notePassword)
         sessionSecurity.setSensitiveNoteOpen(isSensitive)
@@ -3978,6 +4536,7 @@ class VaultViewModel(
             recordRecentNote(entry.id)
             _uiState.update {
                 it.copy(
+                    remoteEditConflictNotice = null,
                     backlinksState = BacklinksState(noteId = entry.id),
                     openNote = OpenNoteState(
                         id = entry.id,
@@ -4012,6 +4571,7 @@ class VaultViewModel(
             recordRecentNote(entry.id)
             _uiState.update {
                 it.copy(
+                    remoteEditConflictNotice = null,
                     backlinksState = BacklinksState(noteId = entry.id),
                     openNote = OpenNoteState(
                         id = entry.id,
@@ -4410,10 +4970,12 @@ class VaultViewModel(
     private fun exitEditModeClean() {
         draftSaveJob?.cancel()
         draftSaveJob = null
+        activeRemoteConflictEntry = null
         clearEditorHistory()
         _uiState.update { state ->
             val open = state.openNote ?: return@update state
             state.copy(
+                remoteEditConflictNotice = null,
                 openNote = open.copy(
                     editMode = false,
                     isDirty = false,
@@ -4696,12 +5258,28 @@ class VaultViewModel(
             )
             val smart = buildRichTextSmartSnapshot(open.blocks, serializedHtml)
 
+            activeRemoteConflictEntry = null
+            if (updatedEntry.modifiedTime != null) {
+                openNoteLoadedModifiedTime = updatedEntry.modifiedTime
+            }
             _uiState.update { cur ->
                 val updatedEntries = cur.entries.map { if (it.id == open.id) updatedEntry else it }
+                val updatedPill = when {
+                    isOfflineSave && cur.connectionPill.kind == ConnectionPillKind.OFFLINE ->
+                        cur.connectionPill.copy(
+                            message = "Offline (no internet) · $pendingOutboxCountNow pending",
+                            pendingOutboxCount = pendingOutboxCountNow,
+                        )
+                    isOfflineSave && cur.connectionPill.kind == ConnectionPillKind.NEEDS_ACTION ->
+                        cur.connectionPill.copy(pendingOutboxCount = pendingOutboxCountNow)
+                    else -> cur.connectionPill
+                }
                 cur.copy(
                     busyMessage = null,
                     entries = updatedEntries,
                     pendingOutboxCount = pendingOutboxCountNow,
+                    connectionPill = updatedPill,
+                    remoteEditConflictNotice = null,
                     openNote = cur.openNote?.copy(
                         meta = updatedMeta,
                         cached = updatedEntry.cached,
@@ -6607,10 +7185,22 @@ class VaultViewModel(
         lockoutCooldownJob = null
         batchLoginJob?.cancel()
         batchLoginJob = null
+        silentReconnectRetryJob?.cancel()
+        silentReconnectRetryJob = null
+        connectedPillHideJob?.cancel()
+        connectedPillHideJob = null
+        activeRemoteConflictEntry = null
+        openNoteLoadedModifiedTime = null
         autofillHydrateJob?.cancel()
         autofillHydrateJob = null
         autofillSaveMatchJob?.cancel()
         autofillSaveMatchJob = null
+        _uiState.update {
+            it.copy(
+                connectionPill = ConnectionPillState(),
+                remoteEditConflictNotice = null,
+            )
+        }
         cancelSecretRevealTimers()
         clearEditorHistory()
         clearPendingUnlockContexts()
@@ -6761,6 +7351,8 @@ class VaultViewModel(
         closeCharacterGrid()
         cancelSecretRevealTimers()
         clearEditorHistory()
+        activeRemoteConflictEntry = null
+        openNoteLoadedModifiedTime = null
         setCurrentNotePassword(null)
         sessionSecurity.setSensitiveNoteOpen(false)
         savedContentHtml = null
@@ -6771,6 +7363,7 @@ class VaultViewModel(
                 openNote = null,
                 revisionsState = null,
                 characterGrid = null,
+                remoteEditConflictNotice = null,
                 toastMessage = "Sensitive note re-locked due to inactivity.",
             )
         }
@@ -11943,7 +12536,7 @@ class VaultViewModel(
         driveApi.setAuthRefreshHandler {
             val expectedEmail = _uiState.value.userEmail.trim()
             val expectedAccount = expectedEmail.takeIf { it.isNotEmpty() }?.let {
-                Account(it, GoogleDriveAuthManager.GOOGLE_ACCOUNT_TYPE)
+                runCatching { Account(it, GoogleDriveAuthManager.GOOGLE_ACCOUNT_TYPE) }.getOrNull()
             }
             val freshToken = (
                 authManagerSilentRefreshOverride?.invoke(appContext, expectedAccount)
@@ -11984,6 +12577,8 @@ class VaultViewModel(
         backlinksJob = null
         cancelSecretRevealTimers()
         clearEditorHistory()
+        activeRemoteConflictEntry = null
+        openNoteLoadedModifiedTime = null
         setCurrentNotePassword(null)
         sessionSecurity.setSensitiveNoteOpen(false)
         savedContentHtml = null
@@ -11993,6 +12588,7 @@ class VaultViewModel(
                 openNote = null,
                 revisionsState = null,
                 backlinksState = BacklinksState(),
+                remoteEditConflictNotice = null,
             )
         }
     }
@@ -13159,6 +13755,12 @@ class VaultViewModel(
         backlinksJob?.cancel()
         lockoutCooldownJob?.cancel()
         batchLoginJob?.cancel()
+        silentReconnectRetryJob?.cancel()
+        silentReconnectRetryJob = null
+        connectedPillHideJob?.cancel()
+        connectedPillHideJob = null
+        activeRemoteConflictEntry = null
+        openNoteLoadedModifiedTime = null
         autofillHydrateJob?.cancel()
         autofillSaveMatchJob?.cancel()
         cancelSecretRevealTimers()
@@ -13190,6 +13792,9 @@ class VaultViewModel(
         internal const val BIOMETRIC_KEY_INVALIDATED_WARNING: String =
             "Biometric unlock was reset because device fingerprints or lock screen changed. " +
                 "Unlock method reverted to Master Password only — please unlock with your Master Password."
+        internal const val REMOTE_EDIT_CONFLICT_NOTICE: String =
+            "This note was updated on Google Drive while you were editing. " +
+                "Save to overwrite or reload the remote version."
         private val SCRATCHPAD_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
         private val EXTENSION_RE = Regex("\\.[^.]+$")
 

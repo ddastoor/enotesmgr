@@ -1285,6 +1285,10 @@ function buildCorruptedPdf() {
             await page.click("#btn-settings");
             await page.waitForSelector("#set-strip-gallery-exif");
             await waitStatus(page);
+            await page.waitForFunction(() => {
+                const el = document.getElementById("set-strip-gallery-exif");
+                return Boolean(el && !el.disabled);
+            });
             await page.check("#set-strip-gallery-exif");
             await page.click("#set-save");
             await onMain(page);

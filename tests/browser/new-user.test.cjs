@@ -171,6 +171,7 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         await page.waitForFunction(() => !document.querySelector("#set-trust-status") || document.querySelector("#set-trust-status").textContent.trim().length > 0);
         out.settingsScreen = await screen(page, [
             "#set-offline-notice",
+            "#settings-sync-status-pill",
             "#set-security-section",
             "#set-offline-section",
             "#set-webauthn-section",

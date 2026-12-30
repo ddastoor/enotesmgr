@@ -694,6 +694,7 @@ class MainActivity : FragmentActivity() {
         super.onStart()
         container.screenProtectionMonitor.attachActivity(this)
         viewModel.checkPendingAutofillSavePrompt()
+        viewModel.onAppReturnedToForeground()
     }
 
     override fun onNewIntent(intent: Intent) {

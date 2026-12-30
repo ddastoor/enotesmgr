@@ -70,6 +70,21 @@ enum class VaultMode {
     OFFLINE,
 }
 
+enum class ConnectionPillKind {
+    HIDDEN,
+    OFFLINE,
+    CONNECTING,
+    CONNECTED_SYNCED,
+    NEEDS_ACTION,
+}
+
+data class ConnectionPillState(
+    val kind: ConnectionPillKind = ConnectionPillKind.HIDDEN,
+    val message: String = "",
+    val actionLabel: String? = null,
+    val pendingOutboxCount: Int = 0,
+)
+
 enum class UnsavedChoice {
     SAVE,
     DISCARD,
@@ -567,6 +582,8 @@ data class VaultUiState(
     // Sync & hygiene telemetry
     val isSyncing: Boolean = false,
     val syncProgress: VaultSyncProgress? = null,
+    val connectionPill: ConnectionPillState = ConnectionPillState(),
+    val remoteEditConflictNotice: String? = null,
     val hygiene: VaultHygieneState = VaultHygieneState(),
     val exportedNoteEvent: ExportedNote? = null,
     val pendingShareFileEvent: PendingShareFileEvent? = null,

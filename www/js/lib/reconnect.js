@@ -29,6 +29,7 @@ import {
 } from "../state.js";
 import {
     getUserInfo,
+    getUserInfoWithToken,
     findChild,
     findChildren,
     listChildren,
@@ -78,6 +79,43 @@ const RECHECK_DELAY_MS = 1200;
 const DEVICE_TOUCH_THROTTLE_MS = 5 * 60 * 1000;
 
 let reconnecting = false;
+const onlineUpgradeListeners = new Set();
+
+/**
+ * Subscribe to successful online-upgrade / silent-sync events across pages.
+ * Returns an unsubscribe function.
+ *
+ * @param {(payload: object) => void} listener
+ * @returns {() => void}
+ */
+export function onOnlineUpgrade(listener) {
+    if (typeof listener !== "function") {
+        return () => {};
+    }
+    onlineUpgradeListeners.add(listener);
+    return () => {
+        onlineUpgradeListeners.delete(listener);
+    };
+}
+
+/**
+ * Notify all subscribed listeners that the session has upgraded or synced online.
+ *
+ * @param {object} [payload]
+ */
+export function emitOnlineUpgrade(payload = {}) {
+    const snapshot = payload && typeof payload === "object" ? { ...payload } : {};
+    for (const listener of Array.from(onlineUpgradeListeners)) {
+        try {
+            listener(snapshot);
+        } catch (_) {}
+    }
+}
+
+function isAuthStatusError(err) {
+    const status = err && typeof err.status === "number" ? err.status : null;
+    return status === 401 || status === 403;
+}
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -840,6 +878,20 @@ export async function reconnectOfflineSession(options = {}) {
             }
         }
 
+        emitOnlineUpgrade({
+            source: "manual",
+            entries: remoteEntries || [],
+            flushedCount:
+                flushResult && typeof flushResult.flushedCount === "number"
+                    ? flushResult.flushedCount
+                    : 0,
+            conflictCount:
+                flushResult && typeof flushResult.conflictCount === "number"
+                    ? flushResult.conflictCount
+                    : 0,
+            settingsJson: finalSettings,
+        });
+
         return {
             ok: true,
             syncResult,
@@ -848,6 +900,407 @@ export async function reconnectOfflineSession(options = {}) {
             settingsJson: finalSettings,
             configCipher: driveConfigCipher,
             settingsCipher: finalSettingsCipher,
+        };
+    } finally {
+        reconnecting = false;
+    }
+}
+
+/**
+ * Non-blocking background sync using the EXISTING in-RAM `state.accessToken`.
+ *
+ * Strictly guarantees:
+ *   - ZERO `requestAccessToken` popups (uses `getUserInfoWithToken` first so an
+ *     expired token returns `{ ok: false, reason: "oauth_required", retryable: false }`)
+ *   - ZERO blocking `withStatus` spinner modals
+ *   - ZERO `showAlert` dialogs on transient failures
+ *   - Full fail-closed security checks: email match, vault folder existence,
+ *     remote key rotation, device revocation, remote config.json change, and
+ *     newly-enabled/changed remote TOTP.
+ *
+ * @param {object} [options]
+ * @returns {Promise<
+ *   | { ok: true, entries: Array<object>, flushedCount: number, conflictCount: number, openNoteRemoteChanged: boolean, remoteOpenEntry: object|null, settingsJson: object|null, syncResult: object|null }
+ *   | { ok: false, reason: string, retryable: boolean, loggedOut?: boolean }
+ * >}
+ */
+export async function silentSyncOnlineSession(options = {}) {
+    if (reconnecting) {
+        return { ok: false, reason: "already_connecting", retryable: true };
+    }
+    const token = state.accessToken;
+    const currentFp = filePassword();
+    if (!token) {
+        return { ok: false, reason: "oauth_required", retryable: false };
+    }
+    if (!currentFp) {
+        return { ok: false, reason: "logged_out", retryable: false };
+    }
+
+    reconnecting = true;
+    const acctKey = options.accountKey || state.activeAccountKey;
+    const expectedEmail =
+        typeof options.expectedEmail === "string"
+            ? options.expectedEmail
+            : state.userEmail || "";
+    const getUserInfoFn =
+        typeof options.getUserInfoFn === "function"
+            ? options.getUserInfoFn
+            : () => getUserInfoWithToken(token);
+    const findFoldersFn =
+        typeof options.findFoldersFn === "function" ? options.findFoldersFn : findFolders;
+    const listEntriesFn =
+        typeof options.listChildrenForSyncFn === "function"
+            ? options.listChildrenForSyncFn
+            : listChildrenForSync;
+    const syncVaultFn =
+        typeof options.syncVaultFn === "function" ? options.syncVaultFn : syncVaultFromDrive;
+    const wasOfflineMode = state.mode === "offline";
+
+    try {
+        // 1. Verify existing in-RAM OAuth token without invoking interactive 401 refresh popups.
+        let userInfo;
+        try {
+            userInfo = await getUserInfoFn();
+        } catch (err) {
+            if (isAuthStatusError(err)) {
+                state.accessToken = null;
+                return { ok: false, reason: "oauth_required", retryable: false };
+            }
+            return { ok: false, reason: "network_error", retryable: true };
+        }
+
+        const signedInEmail = (userInfo && userInfo.emailAddress) || "";
+        if (
+            !signedInEmail ||
+            !expectedEmail ||
+            signedInEmail.toLowerCase() !== expectedEmail.toLowerCase()
+        ) {
+            state.accessToken = null;
+            return { ok: false, reason: "account_mismatch", retryable: false };
+        }
+        if (userInfo.displayName) {
+            state.fullName = userInfo.displayName;
+            if (typeof document !== "undefined") {
+                const fnEl = document.getElementById("fullname");
+                if (fnEl) fnEl.textContent = state.fullName;
+            }
+        }
+
+        // 2. Ensure Drive folders exist (fail closed identically to reconnectOfflineSession if wiped).
+        let folders;
+        try {
+            folders = await findFoldersFn();
+        } catch (err) {
+            if (isAuthStatusError(err)) {
+                state.accessToken = null;
+                return { ok: false, reason: "oauth_required", retryable: false };
+            }
+            return { ok: false, reason: "network_error", retryable: true };
+        }
+
+        if (!folders || !folders.config || !folders.entries) {
+            state.accessToken = null;
+            await forgetDevice(acctKey).catch(() => {});
+            logout({ forceLogin: true });
+            return { ok: false, reason: "vault_not_found", retryable: false, loggedOut: true };
+        }
+
+        // 3. Fetch remote Config/config.json and Config/settings.json silently.
+        let meta = null;
+        let configFiles = null;
+        let driveConfigCipher = null;
+        let driveSettingsCipher = null;
+        try {
+            meta = await getTrustedDeviceMeta(acctKey).catch(() => null);
+            const [foundConfigs, settingsFile] = await Promise.all([
+                findChildren(folders.config, CONFIG_FILE_NAME),
+                findChild(folders.config, SETTINGS_FILE_NAME),
+            ]);
+            configFiles = foundConfigs;
+            const preferredConfigCipher = state.configCipher || (meta && meta.configCipher) || null;
+            const configDownloadP =
+                configFiles.length === 1
+                    ? downloadText(configFiles[0].id)
+                    : configFiles.length > 1
+                        ? Promise.all(configFiles.map((f) => downloadText(f.id))).then(
+                              (ciphers) =>
+                                  (preferredConfigCipher &&
+                                      ciphers.find((c) => c === preferredConfigCipher)) ||
+                                  ciphers[0]
+                          )
+                        : Promise.resolve(null);
+            const settingsDownloadP = settingsFile
+                ? downloadText(settingsFile.id)
+                : Promise.resolve(null);
+            [driveConfigCipher, driveSettingsCipher] = await Promise.all([
+                configDownloadP,
+                settingsDownloadP,
+            ]);
+        } catch (err) {
+            if (isAuthStatusError(err)) {
+                state.accessToken = null;
+                return { ok: false, reason: "oauth_required", retryable: false };
+            }
+            return { ok: false, reason: "network_error", retryable: true };
+        }
+
+        if (!configFiles || configFiles.length === 0 || !driveConfigCipher) {
+            state.accessToken = null;
+            await forgetDevice(acctKey).catch(() => {});
+            logout({ forceLogin: true });
+            return { ok: false, reason: "vault_not_found", retryable: false, loggedOut: true };
+        }
+
+        // 3a. Fail-closed on Drive settings.json decryption (vault key rotation check).
+        let driveSettings = null;
+        if (driveSettingsCipher !== null) {
+            try {
+                driveSettings = JSON.parse(decryptData(driveSettingsCipher, currentFp));
+            } catch (_) {
+                state.accessToken = null;
+                await forgetDevice(acctKey).catch(() => {});
+                logout({ forceLogin: true });
+                return { ok: false, reason: "revoked", retryable: false, loggedOut: true };
+            }
+        }
+
+        // 3b. Fail-closed device revocation & epoch check.
+        const revCheck = await isDeviceRevoked(driveSettings, acctKey).catch(() => ({
+            revoked: false,
+            reason: null,
+        }));
+        const browserDeviceIdForRev = await getBrowserDeviceId().catch(() => null);
+        const driveEpoch =
+            typeof driveSettings?.device_epoch === "number" ? driveSettings.device_epoch : 0;
+        const isLocallyTrusted = Boolean(state.trustedDevice || (meta && meta.configCipher));
+        const localEpoch = isLocallyTrusted
+            ? (meta && typeof meta.deviceEpoch === "number" ? meta.deviceEpoch : 0)
+            : (typeof state.settingsJson?.device_epoch === "number"
+                ? state.settingsJson.device_epoch
+                : 0);
+        const policyRevCheck = isDeviceRevokedBySettings(driveSettings, {
+            deviceId: meta?.deviceId || null,
+            browserDeviceId: isLocallyTrusted ? browserDeviceIdForRev : null,
+            deviceEpoch: localEpoch,
+        });
+        if (revCheck?.revoked || policyRevCheck.revoked || driveEpoch > localEpoch) {
+            state.accessToken = null;
+            await forgetDevice(acctKey).catch(() => {});
+            logout({ forceLogin: true });
+            return { ok: false, reason: "revoked", retryable: false, loggedOut: true };
+        }
+
+        // 3c. Remote config.json change requires interactive Master Password re-verification.
+        const knownConfigCipher = state.configCipher || (meta && meta.configCipher) || null;
+        if (wasOfflineMode) {
+            if (!knownConfigCipher || driveConfigCipher !== knownConfigCipher) {
+                return { ok: false, reason: "password_required", retryable: false };
+            }
+        } else if (knownConfigCipher && driveConfigCipher !== knownConfigCipher) {
+            return { ok: false, reason: "password_required", retryable: false };
+        }
+
+        // 3d. Remote TOTP newly enabled or secret rotated requires interactive 2FA verification.
+        const driveTotpEnabled = Boolean(
+            driveSettings && driveSettings.totp && driveSettings.totp.enabled
+        );
+        const driveTotpSecret = driveSettings && driveSettings.totp && driveSettings.totp.secret;
+        const localTotpSecret =
+            state.settingsJson && state.settingsJson.totp && state.settingsJson.totp.secret;
+        if (driveTotpEnabled && (!state.totpVerified || driveTotpSecret !== localTotpSecret)) {
+            return { ok: false, reason: "totp_required", retryable: false };
+        }
+
+        // 4. Flush pending offline outbox (if any) via caller hook before pulling Drive entries.
+        const effectiveSettings = driveSettings || state.settingsJson;
+        let flushedCount = 0;
+        let conflictCount = 0;
+        if (typeof options.flushOutboxFn === "function") {
+            try {
+                const flushRes = await options.flushOutboxFn({
+                    accountKey: acctKey,
+                    filePassword: currentFp,
+                    folders: {
+                        manager: folders.manager ?? null,
+                        entries: folders.entries,
+                        config: folders.config,
+                        recovery: folders.recovery ?? null,
+                    },
+                    settingsJson: effectiveSettings,
+                });
+                if (flushRes && typeof flushRes === "object") {
+                    if (typeof flushRes.flushedCount === "number" && flushRes.flushedCount > 0) {
+                        flushedCount = flushRes.flushedCount;
+                    }
+                    if (typeof flushRes.conflictCount === "number" && flushRes.conflictCount > 0) {
+                        conflictCount = flushRes.conflictCount;
+                    }
+                }
+            } catch (flushErr) {
+                if (isAuthStatusError(flushErr)) {
+                    state.accessToken = null;
+                    return { ok: false, reason: "oauth_required", retryable: false };
+                }
+                return { ok: false, reason: "network_error", retryable: true };
+            }
+        }
+
+        // 5. List remote entries and check whether a dirty open note changed on Drive.
+        let remoteEntries;
+        try {
+            remoteEntries = await listEntriesFn(folders.entries);
+        } catch (listErr) {
+            if (isAuthStatusError(listErr)) {
+                state.accessToken = null;
+                return { ok: false, reason: "oauth_required", retryable: false };
+            }
+            return { ok: false, reason: "network_error", retryable: true };
+        }
+
+        const safeEntries = Array.isArray(remoteEntries) ? remoteEntries : [];
+        const openNoteId =
+            typeof options.openNoteId === "string" && options.openNoteId ? options.openNoteId : null;
+        const remoteOpenEntry = openNoteId
+            ? safeEntries.find((e) => e && e.id === openNoteId) || null
+            : null;
+        const isOpenNoteDirty =
+            typeof options.isOpenNoteDirtyFn === "function"
+                ? Boolean(options.isOpenNoteDirtyFn())
+                : false;
+        const openNoteModifiedTime =
+            typeof options.openNoteModifiedTime === "string" && options.openNoteModifiedTime
+                ? options.openNoteModifiedTime
+                : null;
+        const openNoteDateTimeModified =
+            typeof options.openNoteDateTimeModified === "string" && options.openNoteDateTimeModified
+                ? options.openNoteDateTimeModified
+                : null;
+
+        let openNoteRemoteChanged = Boolean(
+            isOpenNoteDirty &&
+            openNoteId &&
+            remoteOpenEntry &&
+            (
+                (openNoteModifiedTime &&
+                    remoteOpenEntry.modifiedTime &&
+                    remoteOpenEntry.modifiedTime !== openNoteModifiedTime) ||
+                (!openNoteModifiedTime &&
+                    openNoteDateTimeModified &&
+                    remoteOpenEntry.appProperties &&
+                    remoteOpenEntry.appProperties.DateTimeModified &&
+                    remoteOpenEntry.appProperties.DateTimeModified !== openNoteDateTimeModified)
+            )
+        );
+        if (
+            !openNoteRemoteChanged &&
+            isOpenNoteDirty &&
+            openNoteId &&
+            remoteOpenEntry &&
+            !openNoteModifiedTime &&
+            typeof options.openNoteSavedHtml === "string" &&
+            !(remoteOpenEntry.appProperties && remoteOpenEntry.appProperties.Sensitive === "yes")
+        ) {
+            try {
+                const remoteCipher = await downloadText(remoteOpenEntry.id);
+                const remotePlain = decryptData(remoteCipher, currentFp);
+                const remoteBody =
+                    remoteOpenEntry.appProperties && remoteOpenEntry.appProperties.FileType
+                        ? remotePlain
+                        : remotePlain.replace(/^[\s\S]*?\r?\n\r?\n/, "");
+                if (remoteBody !== options.openNoteSavedHtml) {
+                    openNoteRemoteChanged = true;
+                }
+            } catch (_) {
+                /* best-effort conflict probe */
+            }
+        }
+
+        // 6. Commit online session state.
+        state.mode = "online";
+        state.folders = {
+            manager: folders.manager ?? null,
+            entries: folders.entries,
+            config: folders.config,
+            recovery: folders.recovery ?? null,
+        };
+        state.activeAccountKey = acctKey;
+        state.settingsJson = effectiveSettings;
+        state.configCipher = driveConfigCipher;
+        state.settingsCipher = driveSettingsCipher;
+        state.offlineOutboxEnabled = Boolean(
+            effectiveSettings && effectiveSettings.offline_edit_outbox
+        );
+        state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
+        state.lastSyncAt = Date.now();
+
+        // 7. Refresh trusted-device offline cache in the background when trusted.
+        let syncResult = null;
+        let finalSettings = effectiveSettings;
+        if (state.trustedDevice) {
+            try {
+                syncResult = await syncVaultFn({
+                    accountKey: acctKey,
+                    filePassword: currentFp,
+                    configCipher: driveConfigCipher,
+                    settingsCipher: driveSettingsCipher,
+                    settingsJson: effectiveSettings,
+                    accountEmail: expectedEmail || state.userEmail,
+                    username: state.username,
+                    fullName: state.fullName,
+                    entriesList: safeEntries,
+                    downloadFn: (id, item) =>
+                        downloadText(id, {
+                            sizeBytes: item?.sizeBytes,
+                            onRateLimit: item?.onRateLimit,
+                        }),
+                    totpEnabled: Boolean(
+                        effectiveSettings && effectiveSettings.totp && effectiveSettings.totp.enabled
+                    ),
+                });
+                if (syncResult && syncResult.deviceId) {
+                    const regRes = await registerCurrentTrustedDeviceOnDrive({
+                        deviceId: syncResult.deviceId,
+                        label: syncResult.deviceLabel || undefined,
+                        epoch:
+                            typeof effectiveSettings?.device_epoch === "number"
+                                ? effectiveSettings.device_epoch
+                                : 0,
+                        accountKey: acctKey,
+                    }).catch(() => null);
+                    if (regRes && regRes.ok && regRes.updated && regRes.settingsJson) {
+                        finalSettings = regRes.settingsJson;
+                    }
+                }
+            } catch (syncErr) {
+                console.warn("Silent trusted-device cache refresh skipped:", formatSafeSyncError(syncErr));
+            }
+        }
+
+        if (options.applyUi !== false && typeof document !== "undefined") {
+            applyTheme();
+            applyNoteFontSize();
+        }
+
+        emitOnlineUpgrade({
+            source: "silent",
+            entries: safeEntries,
+            flushedCount,
+            conflictCount,
+            openNoteRemoteChanged,
+            remoteOpenEntry,
+            settingsJson: finalSettings,
+        });
+
+        return {
+            ok: true,
+            entries: safeEntries,
+            flushedCount,
+            conflictCount,
+            openNoteRemoteChanged,
+            remoteOpenEntry,
+            settingsJson: finalSettings,
+            syncResult,
         };
     } finally {
         reconnecting = false;
