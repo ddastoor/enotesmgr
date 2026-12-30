@@ -1,7 +1,7 @@
 // Real-Chromium E2E & adversarial security tests for the PC-Only Trusted Devices Admin Console
 // and Per-Device Revocation Kill-Switch:
 //   1. Zero-byte fresh settings.json parity (untrusted setup creates no trusted_devices/admin_device_ids)
-//      + Service Worker enotesmgr-shell-v19 precaching ./js/lib/deviceConsole.js
+//      + Service Worker enotesmgr-shell-v20 precaching ./js/lib/deviceConsole.js & ./js/lib/androidDownload.js
 //   2. PC Admin setup, automatic per-device registration, Master Password guard & Rename
 //   3. Multi-device registration (Admin PC + Mobile Phone + Work Laptop) with real separate IDB vaults
 //   4. 1-Click Single-Device Revoke (Lost Phone ONLY) without bumping device_epoch:
@@ -222,9 +222,9 @@ async function installWebAuthnMock(page) {
     };
 
     // -----------------------------------------------------------------------
-    // 1. Setup brand-new account on Admin PC + SW v19 precache + zero-byte parity
+    // 1. Setup brand-new account on Admin PC + SW v20 precache + zero-byte parity
     // -----------------------------------------------------------------------
-    console.log("1. PC setup, zero-byte parity, SW v19 precache & Admin Console initial state");
+    console.log("1. PC setup, zero-byte parity, SW v20 precache & Admin Console initial state");
     const pcPage = await openTrackedPage({
         viewport: { width: 1280, height: 800 },
         userAgent: DESKTOP_UA,
@@ -232,7 +232,7 @@ async function installWebAuthnMock(page) {
     await installWebAuthnMock(pcPage);
     await pcPage.reload();
 
-    // Verify SW registers & caches deviceConsole.js, csvImport.js, templates.js in enotesmgr-shell-v19
+    // Verify SW registers & caches deviceConsole.js, androidDownload.js, csvImport.js, templates.js in enotesmgr-shell-v20
     const swInfo = await pcPage.evaluate(async () => {
         if (!("serviceWorker" in navigator)) return { ok: false };
         const reg = await Promise.race([
@@ -240,22 +240,24 @@ async function installWebAuthnMock(page) {
             new Promise((_, rej) => setTimeout(() => rej(new Error("sw timeout")), 15000)),
         ]);
         const cacheNames = await caches.keys();
-        const v19 = cacheNames.find((n) => n === "enotesmgr-shell-v19");
+        const v20 = cacheNames.find((n) => n === "enotesmgr-shell-v20");
         let hasDeviceConsole = false;
+        let hasAndroidDownload = false;
         let hasCsvImport = false;
         let hasTemplates = false;
-        if (v19) {
-            const cache = await caches.open(v19);
+        if (v20) {
+            const cache = await caches.open(v20);
             const keys = await cache.keys();
             hasDeviceConsole = keys.some((r) => r.url.endsWith("/js/lib/deviceConsole.js"));
+            hasAndroidDownload = keys.some((r) => r.url.endsWith("/js/lib/androidDownload.js"));
             hasCsvImport = keys.some((r) => r.url.endsWith("/js/lib/csvImport.js"));
             hasTemplates = keys.some((r) => r.url.endsWith("/js/lib/templates.js"));
         }
-        return { active: Boolean(reg && reg.active), cacheNames, hasDeviceConsole, hasCsvImport, hasTemplates };
+        return { active: Boolean(reg && reg.active), cacheNames, hasDeviceConsole, hasAndroidDownload, hasCsvImport, hasTemplates };
     });
     ok(
-        swInfo.active && swInfo.hasDeviceConsole && swInfo.hasCsvImport && swInfo.hasTemplates,
-        `Service Worker active with enotesmgr-shell-v19 precaching deviceConsole.js, csvImport.js, templates.js (caches: ${(swInfo.cacheNames || []).join(", ")})`
+        swInfo.active && swInfo.hasDeviceConsole && swInfo.hasAndroidDownload && swInfo.hasCsvImport && swInfo.hasTemplates,
+        `Service Worker active with enotesmgr-shell-v20 precaching deviceConsole.js, androidDownload.js, csvImport.js, templates.js (caches: ${(swInfo.cacheNames || []).join(", ")})`
     );
 
     await login(pcPage);

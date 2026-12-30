@@ -83,7 +83,7 @@ Base64( salt[16] || nonce[24] || crypto_secretbox_easy(utf8_plaintext, nonce, ke
 
 | Security Control | Implementation & Guarantees |
 | --- | --- |
-| **Screenshot, Recents & Screen-Recording Protection** | Sets `WindowManager.LayoutParams.FLAG_SECURE` to block screenshots, screen recording, casting to non-secure displays, and Recents app-switcher thumbnails, paired with a Privacy Curtain overlay (`SessionSecurityController`) and Android 14+ `DETECT_SCREEN_RECORDING` runtime monitoring (`ScreenProtectionMonitor`). |
+| **Screenshot, Recents & Screen-Recording Protection** | Sets `WindowManager.LayoutParams.FLAG_SECURE` to block screenshots, screen recording, casting to non-secure displays, and Recents app-switcher thumbnails, paired with a Privacy Curtain overlay (`SessionSecurityController`) and Android 14+ `DETECT_SCREEN_RECORDING` runtime monitoring (`ScreenProtectionMonitor`). *(Note: `ScreenProtectionPolicy.DEFAULT_BLOCK_SCREENSHOTS` temporarily remains `false` during active phone testing so testers can capture screenshots — while live screen-recording/cast protection and all other Beyond-Bitwarden shields remain active — until explicitly flipped back to `true` before merging to `main`.)* |
 | **StrongBox / Android Keystore AES-256-GCM + Class-3 Biometrics** | `AndroidKeystoreManager` generates hardware-backed 256-bit AES-GCM keys (12-byte randomized IV, 128-bit auth tag), preferring StrongBox Secure Element on Android 9+ with automatic TEE fallback (`enotesmgr_device_wrap_v1` for local blob wrapping and `enotesmgr_biometric_v1` for biometric unlock). `BiometricAuthHelper` enforces Class-3 `BIOMETRIC_STRONG` bound to `BiometricPrompt.CryptoObject` with per-use authentication (`timeout = 0` on API 30+, `-1` on API 26–29), explicit user confirmation (`setConfirmationRequired(true)`), and `setInvalidatedByBiometricEnrollment(true)`. |
 | **Sensitive Clipboard (`EXTRA_IS_SENSITIVE`) + 30s Auto-Wipe** | `SecureClipboardManager` marks copied secrets with `ClipDescription.EXTRA_IS_SENSITIVE` (Android 13+ / compat key on older versions) so OS clipboard previews hide plaintext, runs a wall-clock (`SystemClock.elapsedRealtime()`) 30-second auto-wipe, and wipes active secrets immediately when the vault locks (`clearOnLock()`). |
 | **Incognito Keyboard (`IME_FLAG_NO_PERSONALIZED_LEARNING`)** | Sensitive inputs (master password, note passwords, secret fields) set `EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING` so IMEs never learn typed secrets or sync keystroke telemetry. |
@@ -149,7 +149,7 @@ In GitHub, open **Settings -> Secrets and variables -> Actions -> New repository
 ### Step 3: Copy the CI-Printed `SHA-1` Fingerprint & Register in GCP Project `404699677771`
 
 1. Trigger (or inspect the latest run of) the **Android APK Build & Verify** workflow (`.github/workflows/android-apk.yml`).
-2. Open the workflow run's **Summary** tab — the `apksigner verify --verbose --print-certs` step prints copy-paste-ready uppercase colon-formatted `SHA-1` and `SHA-256` fingerprints for both the signed Release APK (`eNotesMgr-release-signed-apk`) and the Debug APK (`eNotesMgr-debug-apk`).
+2. Open the workflow run's **Summary** tab (or the rolling **`android-latest`** GitHub Release notes) — the `apksigner verify --verbose --print-certs` step prints copy-paste-ready uppercase colon-formatted `SHA-1` and `SHA-256` fingerprints for the signed Release APK (`eNotesMgr-release.apk`). When all 4 signing secrets are configured, CI retires Debug APK assembly/uploads so only the signed Release APK is distributed; on unsigned fallback runs, the Debug APK `SHA-1` is printed instead.
    - You can also inspect locally with `apksigner verify --verbose --print-certs app-release.apk` or `keytool -list -v -keystore ~/secrets/enotesmgr-release.keystore -alias enotesmgr-release`.
 3. Open [Google Cloud Console](https://console.cloud.google.com/) and switch to **Project `404699677771`**.
 4. Confirm **Google Drive API** is enabled under **APIs & Services -> Enabled APIs & services**.
@@ -190,7 +190,7 @@ cd android
 
 ### Local Signed Release Build (Interactive Shell — No History Leaks)
 
-`android/app/build.gradle.kts` enables v2+v3 signing when all four environment variables are set, and fails fast with a `GradleException` if `ENOTESMGR_KEYSTORE_PATH` is set to a missing file or any of the remaining 3 signing variables is omitted:
+`android/app/build.gradle.kts` enables v2+v3 signing when all four signing environment variables are set, fails fast with a `GradleException` if `ENOTESMGR_KEYSTORE_PATH` is set to a missing file or any of the remaining 3 signing variables is omitted, and optionally accepts `ENOTESMGR_VERSION_CODE` (integer `>= 1`, fallback `1`) and `ENOTESMGR_VERSION_NAME` (non-empty string, fallback `"1.0.0"`):
 
 ```bash
 export ENOTESMGR_KEYSTORE_PATH="$HOME/secrets/enotesmgr-release.keystore"
@@ -198,6 +198,9 @@ export ENOTESMGR_KEY_ALIAS="enotesmgr-release"
 read -r -s -p "Keystore password: " ENOTESMGR_KEYSTORE_PASSWORD && echo
 export ENOTESMGR_KEYSTORE_PASSWORD
 export ENOTESMGR_KEY_PASSWORD="$ENOTESMGR_KEYSTORE_PASSWORD"
+# Optional monotonic version overrides (CI sets 100 + run_number / 1.0.<run_number>):
+# export ENOTESMGR_VERSION_CODE="101"
+# export ENOTESMGR_VERSION_NAME="1.0.1"
 
 cd android
 ./gradlew assembleRelease --stacktrace
@@ -226,16 +229,22 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 ---
 
-## 5. Continuous Integration (GitHub Actions)
+## 5. Continuous Integration & Automated Rolling GitHub Release (`android-latest`)
 
-The workflow [`.github/workflows/android-apk.yml`](../.github/workflows/android-apk.yml) runs automatically on `push` and `pull_request` to `main` and `feature/phase3-potentials` (when `android/**` or `.github/workflows/android-apk.yml` changes) as well as manual `workflow_dispatch`:
+The workflow [`.github/workflows/android-apk.yml`](../.github/workflows/android-apk.yml) (`permissions: contents: write`) runs automatically on `push` and `pull_request` to `main` and `feature/phase3-potentials` (when `android/**` or `.github/workflows/android-apk.yml` changes) as well as manual `workflow_dispatch`:
 
 1. Sets up **JDK 21 (Eclipse Temurin)** and Gradle caching via `gradle/actions/setup-gradle@v4`.
-2. Decodes `ENOTESMGR_KEYSTORE_B64` into `$RUNNER_TEMP/enotesmgr-release.keystore` (`chmod 600`) when all 4 signing secrets are configured and validates the keystore/alias via `keytool -list -storepass:env` with zero password exposure. If secrets are not yet configured, writes the 3-step signing guide to `$GITHUB_STEP_SUMMARY` and continues cleanly in unsigned mode.
-3. Runs `./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --stacktrace`.
-4. Verifies signatures using `apksigner verify --verbose --print-certs` (enforcing v2+v3 signing on signed release builds) and prints copy-paste-ready uppercase colon-formatted `SHA-1` & `SHA-256` fingerprints for GCP Project `404699677771` into both logs and `$GITHUB_STEP_SUMMARY`.
-5. Uploads downloadable artifacts:
-   - Always: `eNotesMgr-debug-apk` and `android-test-and-lint-reports`
-   - When signing secrets are configured: `eNotesMgr-release-signed-apk` and `eNotesMgr-release-r8-mapping`
-   - When signing secrets are not configured: `eNotesMgr-release-unsigned-apk`
-6. Runs an `if: always()` cleanup step removing `$RUNNER_TEMP/enotesmgr-release.keystore`.
+2. Computes monotonic CI release versioning (`ENOTESMGR_VERSION_CODE = 100 + github.run_number`, `ENOTESMGR_VERSION_NAME = 1.0.<run_number>`) so every signed Release APK upgrades in-place seamlessly without uninstalling.
+3. Decodes the permanent PKCS12 keystore (`ENOTESMGR_KEYSTORE_B64`) into `$RUNNER_TEMP/enotesmgr-release.keystore` (`chmod 600`) when all 4 signing secrets are configured and validates the keystore/alias via `keytool -list -storepass:env` with zero password exposure. If secrets are not yet configured (e.g. fork PRs), writes the 3-step signing guide to `$GITHUB_STEP_SUMMARY` and continues cleanly in unsigned fallback mode.
+4. Builds and verifies:
+   - **When signed:** runs `./gradlew testDebugUnitTest lintDebug assembleRelease --stacktrace` (retiring `assembleDebug` so there is zero Debug vs. Release APK confusion while still executing all JVM/Robolectric tests and Android Lint), verifies v2 + v3 signatures via `apksigner verify --verbose --print-certs`, publishes `eNotesMgr-release.apk` + `eNotesMgr-release.apk.sha256`, and prints copy-paste-ready `SHA-1` & `SHA-256` fingerprints for GCP Project `404699677771` into logs and `$GITHUB_STEP_SUMMARY`.
+   - **When unsigned (fallback):** runs `./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --stacktrace`, verifies `app-debug.apk`, and confirms `app-release-unsigned.apk` is present.
+5. Uploads downloadable workflow artifacts:
+   - **Always:** `android-test-and-lint-reports`
+   - **When signed:** `eNotesMgr-release-signed-apk` (`eNotesMgr-release.apk` + `eNotesMgr-release.apk.sha256`) and `eNotesMgr-release-r8-mapping`
+   - **When unsigned:** `eNotesMgr-debug-apk` and `eNotesMgr-release-unsigned-apk`
+6. **Publishes / updates the rolling `android-latest` GitHub Release** (on `push` and `workflow_dispatch` when signed) with `eNotesMgr-release.apk`, `eNotesMgr-release.apk.sha256`, and full version/fingerprint/checksum release notes at the permanent direct download URL:
+   - **Signed Release APK:** [`https://github.com/ddastoor/enotesmgr/releases/latest/download/eNotesMgr-release.apk`](https://github.com/ddastoor/enotesmgr/releases/latest/download/eNotesMgr-release.apk)
+   - **SHA-256 Checksum:** [`https://github.com/ddastoor/enotesmgr/releases/latest/download/eNotesMgr-release.apk.sha256`](https://github.com/ddastoor/enotesmgr/releases/latest/download/eNotesMgr-release.apk.sha256)
+   - *(Uninstall any earlier Debug APK once before installing the signed Release APK; all subsequent signed Releases upgrade in-place automatically.)*
+7. Runs an `if: always()` cleanup step removing `$RUNNER_TEMP/enotesmgr-release.keystore`.

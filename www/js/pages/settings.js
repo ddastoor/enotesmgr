@@ -128,6 +128,12 @@ import { runLocalPasswordAudit, runHibpBreachCheck } from "../lib/breachAudit.js
 import { findDuplicateLoginClusters } from "../lib/duplicateAudit.js";
 import { buildLoginConversionPlan, isAlreadyStructuredLogin } from "../lib/loginParser.js";
 import { notifyVaultLocked, isExtensionDetected } from "../lib/extensionBridge.js";
+import {
+    shouldShowAndroidAppDownload,
+    triggerAndroidApkDownload,
+    isOfflineForDownload,
+    ANDROID_RELEASES_PAGE_URL,
+} from "../lib/androidDownload.js";
 import { computeLineDiff, htmlToDiffLines } from "../lib/diff.js";
 import { normalizeCustomTemplates } from "../lib/templates.js";
 import { reconnectOfflineSession, registerCurrentTrustedDeviceOnDrive } from "../lib/reconnect.js";
@@ -1197,6 +1203,7 @@ export function render(container) {
         refs.forgetBtn.hidden = !trustedForCurrent;
         refs.forgetBtn.disabled = false;
         refs.trustSyncBtn.disabled = state.mode === "offline" || !vaultSupported;
+        syncAndroidDownloadOfflineUi(container);
         await refreshDeviceConsoleUi(meta);
         await refreshWebAuthnUi(trustedForCurrent, effectiveAcctKey);
         await refreshDuressUi(trustedForCurrent, effectiveAcctKey);
@@ -5174,6 +5181,30 @@ async function copyPlainTextToClipboard(text) {
     }
 }
 
+function syncAndroidDownloadOfflineUi(rootEl) {
+    if (!rootEl) return;
+    const btn = rootEl.querySelector("#btn-settings-download-android");
+    const offlineHint = rootEl.querySelector("#set-android-offline-hint");
+    if (!btn && !offlineHint) return;
+    const offlineNow = isOfflineForDownload(state.mode === "offline");
+    if (btn) {
+        if (offlineNow) {
+            btn.classList.add("is-offline-disabled");
+            btn.dataset.offline = "true";
+            btn.setAttribute("aria-describedby", "set-android-offline-hint");
+            btn.title = "Connect to the internet to download eNotesMgr-release.apk";
+        } else {
+            btn.classList.remove("is-offline-disabled");
+            delete btn.dataset.offline;
+            btn.removeAttribute("aria-describedby");
+            btn.title = "Download the signed Native Android APK (eNotesMgr-release.apk)";
+        }
+    }
+    if (offlineHint) {
+        offlineHint.hidden = !offlineNow;
+    }
+}
+
 function buildCompanionSection(section) {
     if (!section) return;
     section.textContent = "";
@@ -5181,6 +5212,118 @@ function buildCompanionSection(section) {
     const heading = document.createElement("h2");
     heading.className = "settings-section-title";
     heading.textContent = "Browser Quick-Lookup Bookmarklet & Companion";
+
+    // Mobile non-iOS: Dedicated Native Android App release APK card
+    let androidBox = null;
+    if (shouldShowAndroidAppDownload()) {
+        androidBox = document.createElement("div");
+        androidBox.id = "set-android-app-box";
+        androidBox.className = "android-app-box";
+
+        const androidTitle = document.createElement("h3");
+        androidTitle.className = "android-app-title";
+        androidTitle.textContent = "Native Android App";
+
+        const androidIntro = document.createElement("p");
+        androidIntro.className = "settings-hint";
+        androidIntro.textContent =
+            "Install the signed Native Android release app for biometric unlock, system Autofill, and offline vault access.";
+
+        const androidRow = document.createElement("div");
+        androidRow.className = "android-download-row";
+
+        const offlineNow = isOfflineForDownload(state.mode === "offline");
+
+        const androidDownloadBtn = document.createElement("button");
+        androidDownloadBtn.id = "btn-settings-download-android";
+        androidDownloadBtn.type = "button";
+        androidDownloadBtn.className =
+            "btn btn-primary btn-sm btn-android-download" +
+            (offlineNow ? " is-offline-disabled" : "");
+        if (offlineNow) {
+            androidDownloadBtn.dataset.offline = "true";
+            androidDownloadBtn.setAttribute("aria-describedby", "set-android-offline-hint");
+            androidDownloadBtn.title = "Connect to the internet to download eNotesMgr-release.apk";
+        } else {
+            androidDownloadBtn.title = "Download the signed Native Android APK (eNotesMgr-release.apk)";
+        }
+        androidDownloadBtn.textContent = "Download Native Android App";
+
+        const releasesLink = document.createElement("a");
+        releasesLink.id = "link-settings-android-releases";
+        releasesLink.className = "btn btn-tonal btn-sm";
+        releasesLink.href = ANDROID_RELEASES_PAGE_URL;
+        releasesLink.target = "_blank";
+        releasesLink.rel = "noopener noreferrer";
+        releasesLink.textContent = "Release Notes & SHA-256";
+
+        androidRow.append(androidDownloadBtn, releasesLink);
+
+        const androidOfflineHint = document.createElement("p");
+        androidOfflineHint.id = "set-android-offline-hint";
+        androidOfflineHint.className = "settings-hint android-offline-hint";
+        androidOfflineHint.setAttribute("role", "status");
+        androidOfflineHint.setAttribute("aria-live", "polite");
+        androidOfflineHint.textContent =
+            "Connect to the internet to download eNotesMgr-release.apk.";
+        androidOfflineHint.hidden = !offlineNow;
+
+        const androidSteps = document.createElement("ol");
+        androidSteps.id = "set-android-install-steps";
+        androidSteps.className = "android-install-steps";
+
+        const addAndroidStep = (parts) => {
+            const li = document.createElement("li");
+            for (const p of parts) {
+                if (typeof p === "string") {
+                    li.appendChild(document.createTextNode(p));
+                } else if (p && p.code) {
+                    const c = document.createElement("code");
+                    c.textContent = p.code;
+                    li.appendChild(c);
+                } else if (p && p.strong) {
+                    const s = document.createElement("strong");
+                    s.textContent = p.strong;
+                    li.appendChild(s);
+                }
+            }
+            androidSteps.appendChild(li);
+        };
+
+        addAndroidStep([
+            "Tap ",
+            { strong: "Download Native Android App" },
+            " above to save ",
+            { code: "eNotesMgr-release.apk" },
+            ".",
+        ]);
+        addAndroidStep([
+            "Open the downloaded ",
+            { code: ".apk" },
+            " and allow ",
+            { strong: "\"Install unknown apps\"" },
+            " for your browser if prompted once.",
+        ]);
+        addAndroidStep([
+            "Upgrading from an earlier Debug test build? Uninstall the old Debug app once first; future Release builds upgrade in place.",
+        ]);
+
+        androidDownloadBtn.addEventListener("click", async () => {
+            syncAndroidDownloadOfflineUi(androidBox);
+            await triggerAndroidApkDownload({
+                isOffline: state.mode === "offline",
+                showAlertFn: showAlert,
+            });
+        });
+
+        androidBox.append(
+            androidTitle,
+            androidIntro,
+            androidRow,
+            androidOfflineHint,
+            androidSteps
+        );
+    }
 
     const intro = document.createElement("p");
     intro.className = "settings-hint";
@@ -5363,7 +5506,11 @@ function buildCompanionSection(section) {
         }
     });
 
-    section.append(heading, intro, urlRow, actionsRow, codePreview, extBox);
+    if (androidBox) {
+        section.append(heading, androidBox, intro, urlRow, actionsRow, codePreview, extBox);
+    } else {
+        section.append(heading, intro, urlRow, actionsRow, codePreview, extBox);
+    }
 }
 
 // --- Phase 3 Wave 8: Batch "Scan & Convert Login Notes" Wizard ---------------

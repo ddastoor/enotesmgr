@@ -80,14 +80,17 @@
    - `ScreenProtectionPolicy.DEFAULT_BLOCK_SCREENSHOTS = false` in `android/app/src/main/java/com/ddastoor/enotesmgr/security/ScreenProtectionMonitor.kt` (line 69) is **temporarily `false`** so the user can capture and share screenshots during testing.
    - **100% of all other Beyond-Bitwarden shields remain active:** live screen recording/cast Privacy Curtain & `FLAG_SECURE`, anti-tapjacking (`filterTouchesWhenObscured`), incognito keyboard, 30-second sensitive clipboard auto-wipe, StrongBox/TEE hardware Keystore wrapping, tamper hard-block, PC-only Admin Console, and Autofill security shields.
    - **Once user confirms testing is finished:** flip `DEFAULT_BLOCK_SCREENSHOTS` back to `true`, verify `BeyondBitwardenShieldsTest.kt`, and re-run full Android tests.
-9. **Permanent Release Signing Keystore & GCP Project `404699677771` (`enotes-manager`):**
+9. **Permanent PKCS12 Release Signing, Monotonic CI Versioning & Automated `android-latest` GitHub Release (GCP Project `404699677771`):**
    - Web OAuth Client ID: `404699677771-aljb7q3d6789dh535g5r7piu3b2fdabf.apps.googleusercontent.com`
    - Android Package Name: `com.ddastoor.enotesmgr` — Android OAuth Client ID **must** be registered inside **GCP Project `404699677771`** so Android shares the exact same Google Drive `appDataFolder` as Web.
-   - 4 GitHub Repository Secrets for automated v2+v3 signed Release APKs in `.github/workflows/android-apk.yml`:
+   - 4 GitHub Repository Secrets for permanent PKCS12 v2+v3 signed Release APKs in `.github/workflows/android-apk.yml`:
      - `ENOTESMGR_KEYSTORE_B64`
      - `ENOTESMGR_KEYSTORE_PASSWORD`
      - `ENOTESMGR_KEY_ALIAS`
      - `ENOTESMGR_KEY_PASSWORD`
+   - **Monotonic CI `versionCode` for In-Place Upgrades:** `android/app/build.gradle.kts` reads optional `ENOTESMGR_VERSION_CODE` (`>= 1`, default `1`) and `ENOTESMGR_VERSION_NAME` (default `"1.0.0"`). Signed CI runs pass `ENOTESMGR_VERSION_CODE = 100 + github.run_number` and `ENOTESMGR_VERSION_NAME = 1.0.<run_number>`, ensuring seamless in-place Release APK upgrades without uninstalling (after a one-time uninstall of any earlier Debug APK).
+   - **Automated Rolling GitHub Release (`android-latest`):** On `push` and `workflow_dispatch` when signing secrets are present, `.github/workflows/android-apk.yml` (`permissions: contents: write`) retires `assembleDebug` / `eNotesMgr-debug-apk` (running `testDebugUnitTest lintDebug assembleRelease`), verifies v2+v3 signatures, generates `eNotesMgr-release.apk` + `eNotesMgr-release.apk.sha256`, and updates the rolling `android-latest` GitHub Release at:
+     - `https://github.com/ddastoor/enotesmgr/releases/latest/download/eNotesMgr-release.apk`
 
 ---
 
@@ -272,8 +275,8 @@ cd android && ./gradlew testDebugUnitTest lintDebug assembleDebug assembleReleas
 
 ### Post-Testing Finalization Checklist (Before Merging to `main`)
 - [ ] Complete and verify **Bulletproof Android Autofill ANR & Instagram Hardening** (all 6 parts + 5 test categories + real Instagram smoke test on phone).
-- [ ] Once user confirms screenshot testing is finished, flip `ScreenProtectionPolicy.DEFAULT_BLOCK_SCREENSHOTS` in `android/app/src/main/java/com/ddastoor/enotesmgr/security/ScreenProtectionMonitor.kt` back to **`true`** and verify `BeyondBitwardenShieldsTest.kt`.
-- [ ] Configure the 4 permanent release signing GitHub Secrets (`ENOTESMGR_KEYSTORE_B64`, `ENOTESMGR_KEYSTORE_PASSWORD`, `ENOTESMGR_KEY_ALIAS`, `ENOTESMGR_KEY_PASSWORD`) and register the CI-printed Release `SHA-1` for `com.ddastoor.enotesmgr` in **GCP Project `404699677771`**.
+- [ ] Once user confirms phone testing is finished, flip `ScreenProtectionPolicy.DEFAULT_BLOCK_SCREENSHOTS` in `android/app/src/main/java/com/ddastoor/enotesmgr/security/ScreenProtectionMonitor.kt` back from `false` to **`true`** (it remains `false` during phone testing until explicitly requested) and verify `BeyondBitwardenShieldsTest.kt`.
+- [ ] Verify permanent PKCS12 release signing secrets (`ENOTESMGR_KEYSTORE_B64`, `ENOTESMGR_KEYSTORE_PASSWORD`, `ENOTESMGR_KEY_ALIAS`, `ENOTESMGR_KEY_PASSWORD`), GCP Project `404699677771` Release `SHA-1` registration for `com.ddastoor.enotesmgr`, monotonic CI `versionCode` (`100 + run_number`) in-place upgrade, and automated `android-latest` GitHub Release publishing (`https://github.com/ddastoor/enotesmgr/releases/latest/download/eNotesMgr-release.apk`).
 - [ ] Only when the user explicitly requests merging to `main`: update from `origin/main`, merge `feature/phase3-potentials`, run the **full** Web suite (`node tests/run-all.mjs`) AND full Android Gradle suite (`testDebugUnitTest lintDebug assembleDebug assembleRelease`), push `main`, and verify GitHub Pages + GitHub Actions are 100% green.
 
 ---

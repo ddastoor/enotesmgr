@@ -10,12 +10,22 @@ android {
     namespace = "com.ddastoor.enotesmgr"
     compileSdk = 35
 
+    val ciVersionCode = System.getenv("ENOTESMGR_VERSION_CODE")
+        ?.trim()
+        ?.toIntOrNull()
+        ?.takeIf { it >= 1 }
+        ?: 1
+    val ciVersionName = System.getenv("ENOTESMGR_VERSION_NAME")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: "1.0.0"
+
     defaultConfig {
         applicationId = "com.ddastoor.enotesmgr"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = ciVersionCode
+        versionName = ciVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

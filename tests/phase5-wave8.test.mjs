@@ -6,6 +6,7 @@
 //   2. Multi-Login Free-Flowing Extractor & Lossless Template Converter (www/js/lib/loginParser.js)
 //   3. Companion Extension Bridge Security, Nonce, Origin & Race Conditions (www/js/lib/extensionBridge.js)
 //   4. Extension MV3 Security Audit, Pure-Node ZIP Parser, Byte-Parity & Branding Guardrail
+//   5. Mobile Web -> Native Android App APK Download Helpers (www/js/lib/androidDownload.js)
 //
 // Usage: node tests/phase5-wave8.test.mjs
 
@@ -55,6 +56,17 @@ const {
   createDeterministicZipBuffer,
   computeCrc32,
 } = await imp("scripts/build-extension-zip.mjs");
+
+const {
+  ANDROID_APK_DOWNLOAD_URL,
+  ANDROID_RELEASES_PAGE_URL,
+  ANDROID_APK_FILENAME,
+  MOBILE_VIEWPORT_QUERY,
+  isIosUserAgent,
+  shouldShowAndroidAppDownload,
+  isOfflineForDownload,
+  triggerAndroidApkDownload,
+} = await imp("www/js/lib/androidDownload.js");
 
 let passed = 0;
 let failures = 0;
@@ -3804,6 +3816,7 @@ function parseAndVerifyZip(zipBuf) {
   const brandingAuditFiles = [
     path.join(ROOT, "www", "js", "lib", "loginParser.js"),
     path.join(ROOT, "www", "js", "lib", "extensionBridge.js"),
+    path.join(ROOT, "www", "js", "lib", "androidDownload.js"),
     path.join(ROOT, "scripts", "build-extension-zip.mjs"),
     path.join(ROOT, "tests", "phase5-wave8.test.mjs"),
     ...allExtFiles.filter((f) => /\.(?:js|mjs|html|css|json|md)$/i.test(f)),
@@ -3820,6 +3833,312 @@ function parseAndVerifyZip(zipBuf) {
     brandingHits.length === 0,
     `zero bare product-name references across ${brandingAuditFiles.length} audited files (${brandingHits.join(", ") || "clean"})`
   );
+}
+
+// ============================================================================
+// SECTION 5 — Mobile Web -> Native Android App APK Download Helpers
+// ============================================================================
+console.log("\n=== 5. Mobile Web -> Native Android App APK Download Helpers ===");
+
+{
+  const ANDROID_UA =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+  const IPHONE_UA =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
+  const IPAD_UA =
+    "Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
+  const IPOD_UA =
+    "Mozilla/5.0 (iPod touch; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 Mobile/15E148 Safari/604.1";
+  const MAC_SAFARI_UA =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+  const WIN_CHROME_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+  const LINUX_CHROME_UA =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+  // 5A. Exact URL, filename & viewport query constants
+  ok(
+    ANDROID_APK_DOWNLOAD_URL ===
+      "https://github.com/ddastoor/enotesmgr/releases/latest/download/eNotesMgr-release.apk",
+    `ANDROID_APK_DOWNLOAD_URL matches exact signed release APK URL (${ANDROID_APK_DOWNLOAD_URL})`
+  );
+  ok(
+    ANDROID_RELEASES_PAGE_URL === "https://github.com/ddastoor/enotesmgr/releases/latest",
+    `ANDROID_RELEASES_PAGE_URL matches exact GitHub releases URL (${ANDROID_RELEASES_PAGE_URL})`
+  );
+  ok(
+    ANDROID_APK_FILENAME === "eNotesMgr-release.apk",
+    `ANDROID_APK_FILENAME === "eNotesMgr-release.apk"`
+  );
+  ok(
+    MOBILE_VIEWPORT_QUERY === "(max-width: 768px)",
+    `MOBILE_VIEWPORT_QUERY === "(max-width: 768px)"`
+  );
+
+  // 5B. isIosUserAgent matrix
+  const iosCases = [
+    ["iPhone UA", IPHONE_UA, "iPhone", 5, true],
+    ["iPad UA", IPAD_UA, "iPad", 5, true],
+    ["iPod UA", IPOD_UA, "iPod", 5, true],
+    ["iPadOS desktop-mode Safari (MacIntel + maxTouchPoints=5)", MAC_SAFARI_UA, "MacIntel", 5, true],
+    ["iPadOS touch boundary (MacIntel + maxTouchPoints=2)", MAC_SAFARI_UA, "MacIntel", 2, true],
+    ["macOS desktop (MacIntel + maxTouchPoints=0)", MAC_SAFARI_UA, "MacIntel", 0, false],
+    ["macOS single-touch (MacIntel + maxTouchPoints=1)", MAC_SAFARI_UA, "MacIntel", 1, false],
+    ["Android Chrome UA", ANDROID_UA, "Linux armv81", 5, false],
+    ["Windows Chrome UA", WIN_CHROME_UA, "Win32", 0, false],
+    ["Linux Chrome UA", LINUX_CHROME_UA, "Linux x86_64", 0, false],
+    ["empty strings", "", "", 0, false],
+  ];
+  for (const [label, ua, plat, touch, expected] of iosCases) {
+    const got = isIosUserAgent(ua, plat, touch);
+    ok(got === expected, `isIosUserAgent(${label}) === ${expected} (got ${got})`);
+  }
+
+  // 5C. shouldShowAndroidAppDownload full viewport x UA matrix
+  let seenQuery = null;
+  const mobileMm = (q) => {
+    seenQuery = q;
+    return { matches: true };
+  };
+  const desktopMm = (q) => {
+    seenQuery = q;
+    return { matches: false };
+  };
+
+  ok(
+    shouldShowAndroidAppDownload({
+      matchMediaFn: mobileMm,
+      userAgent: ANDROID_UA,
+      platform: "Linux armv81",
+      maxTouchPoints: 5,
+    }) === true && seenQuery === MOBILE_VIEWPORT_QUERY,
+    "shouldShowAndroidAppDownload: mobile viewport + Android UA -> true (queries MOBILE_VIEWPORT_QUERY)"
+  );
+  ok(
+    shouldShowAndroidAppDownload({
+      matchMediaFn: mobileMm,
+      userAgent: LINUX_CHROME_UA,
+      platform: "Linux x86_64",
+      maxTouchPoints: 0,
+    }) === true,
+    "shouldShowAndroidAppDownload: mobile viewport + generic Linux/Chromium UA -> true"
+  );
+  ok(
+    shouldShowAndroidAppDownload({
+      matchMediaFn: mobileMm,
+      userAgent: IPHONE_UA,
+      platform: "iPhone",
+      maxTouchPoints: 5,
+    }) === false,
+    "shouldShowAndroidAppDownload: mobile viewport + iPhone UA -> false"
+  );
+  ok(
+    shouldShowAndroidAppDownload({
+      matchMediaFn: mobileMm,
+      userAgent: IPAD_UA,
+      platform: "iPad",
+      maxTouchPoints: 5,
+    }) === false,
+    "shouldShowAndroidAppDownload: mobile viewport + iPad UA -> false"
+  );
+  ok(
+    shouldShowAndroidAppDownload({
+      matchMediaFn: mobileMm,
+      userAgent: MAC_SAFARI_UA,
+      platform: "MacIntel",
+      maxTouchPoints: 5,
+    }) === false,
+    "shouldShowAndroidAppDownload: mobile viewport + iPadOS desktop Safari (MacIntel, maxTouchPoints=5) -> false"
+  );
+  ok(
+    shouldShowAndroidAppDownload({
+      matchMediaFn: desktopMm,
+      userAgent: ANDROID_UA,
+      platform: "Linux armv81",
+      maxTouchPoints: 5,
+    }) === false,
+    "shouldShowAndroidAppDownload: desktop viewport + Android UA -> false"
+  );
+  ok(
+    shouldShowAndroidAppDownload({
+      matchMediaFn: desktopMm,
+      userAgent: WIN_CHROME_UA,
+      platform: "Win32",
+      maxTouchPoints: 0,
+    }) === false,
+    "shouldShowAndroidAppDownload: desktop viewport + Desktop UA -> false"
+  );
+  ok(
+    shouldShowAndroidAppDownload({
+      matchMediaFn: () => {
+        throw new Error("matchMedia error");
+      },
+      userAgent: ANDROID_UA,
+    }) === false &&
+      shouldShowAndroidAppDownload({ userAgent: ANDROID_UA }) === false,
+    "shouldShowAndroidAppDownload: missing or throwing matchMedia returns false safely"
+  );
+
+  // 5D. isOfflineForDownload
+  ok(
+    isOfflineForDownload(true, { onLine: true }) === true,
+    "isOfflineForDownload(isOfflineFlag=true, onLine=true) === true"
+  );
+  ok(
+    isOfflineForDownload(false, { onLine: false }) === true,
+    "isOfflineForDownload(isOfflineFlag=false, nav={onLine:false}) === true"
+  );
+  ok(
+    isOfflineForDownload(true, { onLine: false }) === true,
+    "isOfflineForDownload(isOfflineFlag=true, nav={onLine:false}) === true"
+  );
+  ok(
+    isOfflineForDownload(false, { onLine: true }) === false &&
+      isOfflineForDownload(false, {}) === false,
+    "isOfflineForDownload returns false when online"
+  );
+
+  // 5E. triggerAndroidApkDownload — offline vs online DOM lifecycle
+  const makeMockDoc = (useParentRemoveChild = false) => {
+    const events = [];
+    const created = [];
+    const bodyChildren = [];
+    const doc = {
+      body: {
+        children: bodyChildren,
+        appendChild(el) {
+          el.parentNode = doc.body;
+          bodyChildren.push(el);
+          events.push("append");
+          return el;
+        },
+        removeChild(el) {
+          const idx = bodyChildren.indexOf(el);
+          if (idx >= 0) bodyChildren.splice(idx, 1);
+          el.parentNode = null;
+          events.push("removeChild");
+        },
+      },
+      createElement(tag) {
+        const el = {
+          tagName: String(tag).toUpperCase(),
+          href: "",
+          download: "",
+          rel: "",
+          style: {},
+          parentNode: null,
+          clicked: false,
+          click() {
+            el.clicked = true;
+            events.push("click");
+          },
+        };
+        if (!useParentRemoveChild) {
+          el.remove = () => {
+            const idx = bodyChildren.indexOf(el);
+            if (idx >= 0) bodyChildren.splice(idx, 1);
+            el.parentNode = null;
+            events.push("remove");
+          };
+        }
+        created.push(el);
+        return el;
+      },
+    };
+    return { doc, events, created, bodyChildren };
+  };
+
+  // Offline via isOffline: true
+  {
+    const mock = makeMockDoc();
+    const alerts = [];
+    const res = await triggerAndroidApkDownload({
+      isOffline: true,
+      nav: { onLine: true },
+      doc: mock.doc,
+      showAlertFn: async (msg, title) => alerts.push({ msg, title }),
+    });
+    ok(
+      res === false &&
+        alerts.length === 1 &&
+        alerts[0].title === "Offline" &&
+        alerts[0].msg.includes("Connect to the internet") &&
+        alerts[0].msg.includes(ANDROID_APK_FILENAME) &&
+        mock.created.length === 0 &&
+        mock.events.length === 0,
+      "triggerAndroidApkDownload(isOffline=true): returns false, shows Offline alert mentioning 'Connect to the internet', creates/clicks zero anchors"
+    );
+  }
+
+  // Offline via nav.onLine === false
+  {
+    const mock = makeMockDoc();
+    const alerts = [];
+    const res = await triggerAndroidApkDownload({
+      isOffline: false,
+      nav: { onLine: false },
+      doc: mock.doc,
+      showAlertFn: async (msg, title) => alerts.push({ msg, title }),
+    });
+    ok(
+      res === false &&
+        alerts.length === 1 &&
+        alerts[0].title === "Offline" &&
+        alerts[0].msg.includes("Connect to the internet") &&
+        mock.created.length === 0 &&
+        mock.events.length === 0,
+      "triggerAndroidApkDownload(nav.onLine=false): returns false, shows Offline alert, creates/clicks zero anchors"
+    );
+  }
+
+  // Online happy path (el.remove())
+  {
+    const mock = makeMockDoc(false);
+    const alerts = [];
+    const res = await triggerAndroidApkDownload({
+      isOffline: false,
+      nav: { onLine: true },
+      doc: mock.doc,
+      showAlertFn: async (msg, title) => alerts.push({ msg, title }),
+    });
+    const a = mock.created[0];
+    ok(
+      res === true &&
+        alerts.length === 0 &&
+        mock.created.length === 1 &&
+        a.tagName === "A" &&
+        a.href === ANDROID_APK_DOWNLOAD_URL &&
+        a.download === ANDROID_APK_FILENAME &&
+        a.rel === "noopener noreferrer" &&
+        a.style.display === "none" &&
+        a.clicked === true &&
+        mock.events.join(",") === "append,click,remove" &&
+        mock.bodyChildren.length === 0,
+      "triggerAndroidApkDownload(online): creates hidden <a> with exact href/download/rel, appends, clicks, removes from DOM, and returns true"
+    );
+  }
+
+  // Online fallback removal via parentNode.removeChild + missing doc guard
+  {
+    const mock = makeMockDoc(true);
+    const res = await triggerAndroidApkDownload({
+      isOffline: false,
+      nav: { onLine: true },
+      doc: mock.doc,
+    });
+    const noDocRes = await triggerAndroidApkDownload({
+      isOffline: false,
+      nav: { onLine: true },
+      doc: null,
+    });
+    ok(
+      res === true &&
+        mock.events.join(",") === "append,click,removeChild" &&
+        mock.bodyChildren.length === 0 &&
+        noDocRes === false,
+      "triggerAndroidApkDownload: falls back to parentNode.removeChild when remove() absent and returns false cleanly without document"
+    );
+  }
 }
 
 console.log(`\nSummary: ${passed} passed, ${failures} failed`);

@@ -11,6 +11,11 @@ import { copySecretWithAutoClear } from "../lib/clipboard.js";
 import { showPasswordGeneratorModal } from "../lib/pwgen.js";
 import { buildOtpAuthUri, formatSecretForDisplay } from "../lib/totp.js";
 import { renderQrSvg } from "../lib/qr.js";
+import {
+    shouldShowAndroidAppDownload,
+    triggerAndroidApkDownload,
+    isOfflineForDownload,
+} from "../lib/androidDownload.js";
 
 const isMobile = () => window.matchMedia("(max-width: 768px)").matches;
 
@@ -687,6 +692,29 @@ export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing, o
                 } else {
                     await flashStatus("Device forgotten");
                 }
+            },
+        });
+    }
+
+    // Native Android APK download section (mobile non-iOS browsers only).
+    if (shouldShowAndroidAppDownload()) {
+        addSection("Android App");
+        addItem({
+            id: "menu-download-android",
+            action: "dl-android-apk",
+            label: "Download Native Android App",
+            title: isOffline
+                ? "Connect to the internet to download eNotesMgr-release.apk"
+                : "Download the signed Native Android APK (eNotesMgr-release.apk)",
+            disabled: isOffline,
+            onClick: async () => {
+                if (isOfflineForDownload(isOffline)) {
+                    close();
+                    await triggerAndroidApkDownload({ isOffline: true, showAlertFn: showAlert });
+                    return;
+                }
+                close();
+                await triggerAndroidApkDownload({ isOffline: false, showAlertFn: showAlert });
             },
         });
     }

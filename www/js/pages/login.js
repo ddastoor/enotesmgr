@@ -10,6 +10,10 @@ import {
     getTrustedDeviceMeta,
     isTrustedVaultExpired,
 } from "../lib/localVault.js";
+import {
+    shouldShowAndroidAppDownload,
+    triggerAndroidApkDownload,
+} from "../lib/androidDownload.js";
 
 let renderGen = 0;
 
@@ -40,6 +44,20 @@ export function render(container, params = {}) {
 
     loginBtn.addEventListener("click", () => onLogin(loginBtn));
 
+    let downloadAndroidBtn = null;
+    if (shouldShowAndroidAppDownload()) {
+        downloadAndroidBtn = document.createElement("button");
+        downloadAndroidBtn.id = "btn-login-download-android";
+        downloadAndroidBtn.type = "button";
+        downloadAndroidBtn.className = "btn btn-tonal full-width btn-android-download";
+        downloadAndroidBtn.textContent = "Download Native Android App";
+        downloadAndroidBtn.title = "Download the signed Native Android APK (eNotesMgr-release.apk)";
+        downloadAndroidBtn.addEventListener("click", async () => {
+            await triggerAndroidApkDownload({ showAlertFn: showAlert });
+        });
+        card.appendChild(downloadAndroidBtn);
+    }
+
     if (isLocalVaultSupported() && !(params && params.skipOfflineCheck)) {
         (async () => {
             let hasValidOffline = false;
@@ -66,7 +84,11 @@ export function render(container, params = {}) {
             backBtn.addEventListener("click", () => {
                 navigate("masterPassword", { mode: "offline" });
             });
-            card.appendChild(backBtn);
+            if (downloadAndroidBtn && downloadAndroidBtn.parentNode === card) {
+                card.insertBefore(backBtn, downloadAndroidBtn);
+            } else {
+                card.appendChild(backBtn);
+            }
         })().catch(() => {});
     }
 }

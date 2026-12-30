@@ -1830,7 +1830,438 @@ const isVaultEmpty = (d) =>
         await mobilePage.context().close();
     }
 
-    console.log("12. CSP & runtime errors");
+    console.log('12. Mobile Web "Download Native Android App" UI (Android, iOS, iPadOS & Desktop PC)');
+    {
+        const EXPECTED_APK_URL =
+            "https://github.com/ddastoor/enotesmgr/releases/latest/download/eNotesMgr-release.apk";
+        const EXPECTED_RELEASES_URL = "https://github.com/ddastoor/enotesmgr/releases/latest";
+        const EXPECTED_APK_FILENAME = "eNotesMgr-release.apk";
+        const ANDROID_MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+        const IPHONE_MOBILE_UA =
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
+        const IPADOS_DESKTOP_UA =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+        const DESKTOP_PC_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+        const githubNetworkRequests = [];
+        const androidSectionPageErrors = [];
+        const androidSectionCspViolations = [];
+
+        const waitStatus = (p) =>
+            p.waitForFunction(() => {
+                const s = document.querySelector(".status-overlay");
+                return !s || s.style.display === "none";
+            }, null, { timeout: 20000 });
+
+        const openAndroidTestPage = async (opts, extraInitFn = null) => {
+            const p = await newPage(browser, opts);
+            p.on("pageerror", (e) => androidSectionPageErrors.push(e.message));
+            await p.context().route("https://github.com/**", (route) => {
+                githubNetworkRequests.push(route.request().url());
+                return route.abort("blockedbyclient");
+            });
+            await p.addInitScript(() => {
+                window.__androidApkClicks = [];
+                const origClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function (...args) {
+                    const href = this.getAttribute("href") || this.href || "";
+                    if (href.startsWith("https://github.com/")) {
+                        window.__androidApkClicks.push({
+                            href: this.href,
+                            download: this.download,
+                            rel: this.rel,
+                            connected: this.isConnected,
+                        });
+                        return;
+                    }
+                    return origClick.apply(this, args);
+                };
+            });
+            if (extraInitFn) {
+                await p.addInitScript(extraInitFn);
+            }
+            await p.reload();
+            await p.waitForSelector("#login-btn", { timeout: 15000 });
+            return p;
+        };
+
+        const isExpectedApkClick = (clicks) =>
+            Array.isArray(clicks) &&
+            clicks.length === 1 &&
+            clicks[0].href === EXPECTED_APK_URL &&
+            clicks[0].download === EXPECTED_APK_FILENAME &&
+            clicks[0].rel === "noopener noreferrer" &&
+            clicks[0].connected === true;
+
+        // 12A. Mobile Android (360x640, Android Chrome UA)
+        drive.offline = false;
+        drive.gisOffline = false;
+        const androidPage = await openAndroidTestPage({
+            viewport: { width: 360, height: 640 },
+            userAgent: ANDROID_MOBILE_UA,
+            isMobile: true,
+            hasTouch: true,
+        });
+        try {
+            // Login screen (online): visible, exact label, fits in 360px, click triggers exact APK anchor
+            await androidPage.waitForSelector("#btn-login-download-android", { timeout: 10000 });
+            const loginAudit = await androidPage.evaluate(() => {
+                const btn = document.getElementById("btn-login-download-android");
+                const rect = btn ? btn.getBoundingClientRect() : null;
+                return {
+                    visible: Boolean(btn && rect && rect.width > 0 && rect.height > 0),
+                    text: btn ? btn.textContent.trim() : "",
+                    fits360: Boolean(rect && rect.left >= 0 && rect.right <= 360),
+                    noOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+                };
+            });
+            ok(
+                loginAudit.visible &&
+                loginAudit.text === "Download Native Android App" &&
+                loginAudit.fits360 &&
+                loginAudit.noOverflow,
+                `Android 360x640 Login: #btn-login-download-android visible ("${loginAudit.text}"), fits 360px with 0 horizontal overflow`
+            );
+
+            await androidPage.evaluate(() => { window.__androidApkClicks = []; });
+            await androidPage.click("#btn-login-download-android");
+            const loginClicks = await androidPage.evaluate(() => ({
+                clicks: window.__androidApkClicks,
+                leftoverAnchors: document.querySelectorAll('a[download="eNotesMgr-release.apk"]').length,
+            }));
+            ok(
+                isExpectedApkClick(loginClicks.clicks) && loginClicks.leftoverAnchors === 0,
+                "Android 360x640 Login online: clicking #btn-login-download-android triggers exact APK anchor (href/download/rel) and cleans DOM"
+            );
+
+            // Login screen while browser offline (context.setOffline(true))
+            await androidPage.evaluate(() => { window.__androidApkClicks = []; });
+            await androidPage.context().setOffline(true);
+            await androidPage.click("#btn-login-download-android");
+            const loginOffModal = modal(androidPage, "Connect to the internet");
+            await loginOffModal.waitFor({ timeout: 10000 });
+            const loginOffText = await loginOffModal.textContent();
+            const loginOffClicks = await androidPage.evaluate(() => window.__androidApkClicks.length);
+            ok(
+                loginOffClicks === 0 &&
+                loginOffText.includes("Offline") &&
+                loginOffText.includes("Connect to the internet"),
+                "Android 360x640 Login offline: blocks download and shows Offline alert modal"
+            );
+            await clickModal(androidPage, "Connect to the internet", "OK");
+            await androidPage.context().setOffline(false);
+
+            // Unlocked online on Mobile 360x640 (trusted so we can reload into offline mode next)
+            await login(androidPage);
+            await androidPage.check("#mp-trust-device");
+            await unlockInput(androidPage, MASTER_PW);
+            await onMain(androidPage);
+            await waitStatus(androidPage);
+
+            // Menu drawer (online)
+            await androidPage.click("#btn-more");
+            await androidPage.waitForSelector("#menu-download-android", { timeout: 10000 });
+            const menuOnlineAudit = await androidPage.evaluate(() => {
+                const sections = [...document.querySelectorAll(".drawer-section")].map((el) => el.textContent.trim());
+                const btn = document.getElementById("menu-download-android");
+                const rect = btn ? btn.getBoundingClientRect() : null;
+                return {
+                    hasAndroidSection: sections.includes("Android App"),
+                    visible: Boolean(btn && rect && rect.width > 0 && rect.height > 0),
+                    enabled: Boolean(btn && !btn.disabled),
+                    text: btn ? btn.textContent.trim() : "",
+                };
+            });
+            ok(
+                menuOnlineAudit.hasAndroidSection &&
+                menuOnlineAudit.visible &&
+                menuOnlineAudit.enabled &&
+                menuOnlineAudit.text === "Download Native Android App",
+                'Android 360x640 Menu online: "Android App" section & enabled #menu-download-android visible'
+            );
+
+            await androidPage.evaluate(() => { window.__androidApkClicks = []; });
+            await androidPage.click("#menu-download-android");
+            const menuOnlineClicks = await androidPage.evaluate(() => ({
+                clicks: window.__androidApkClicks,
+                leftoverAnchors: document.querySelectorAll('a[download="eNotesMgr-release.apk"]').length,
+            }));
+            ok(
+                isExpectedApkClick(menuOnlineClicks.clicks) && menuOnlineClicks.leftoverAnchors === 0,
+                "Android 360x640 Menu online: clicking #menu-download-android triggers exact APK download anchor"
+            );
+
+            // Settings (online)
+            await androidPage.click("#btn-settings");
+            await androidPage.waitForSelector("#set-android-app-box", { timeout: 15000 });
+            await waitStatus(androidPage);
+            const settingsOnlineAudit = await androidPage.evaluate((expectedRelUrl) => {
+                const box = document.getElementById("set-android-app-box");
+                const btn = document.getElementById("btn-settings-download-android");
+                const rel = document.getElementById("link-settings-android-releases");
+                const steps = document.getElementById("set-android-install-steps");
+                const hint = document.getElementById("set-android-offline-hint");
+                const fits = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= 360;
+                };
+                return {
+                    boxFits: fits(box),
+                    btnFits: fits(btn),
+                    btnText: btn ? btn.textContent.trim() : "",
+                    btnOfflineClass: Boolean(btn && btn.classList.contains("is-offline-disabled")),
+                    btnDataOffline: btn ? btn.dataset.offline : undefined,
+                    relFits: fits(rel),
+                    relHref: rel ? rel.getAttribute("href") : "",
+                    relTarget: rel ? rel.getAttribute("target") : "",
+                    relRel: rel ? rel.getAttribute("rel") : "",
+                    stepsFits: fits(steps),
+                    stepCount: steps ? steps.querySelectorAll("li").length : 0,
+                    hintHidden: Boolean(hint && hint.hidden),
+                    noOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+                    relMatches: Boolean(rel && rel.getAttribute("href") === expectedRelUrl),
+                };
+            }, EXPECTED_RELEASES_URL);
+            ok(
+                settingsOnlineAudit.boxFits &&
+                settingsOnlineAudit.btnFits &&
+                settingsOnlineAudit.btnText === "Download Native Android App" &&
+                !settingsOnlineAudit.btnOfflineClass &&
+                settingsOnlineAudit.btnDataOffline === undefined &&
+                settingsOnlineAudit.relFits &&
+                settingsOnlineAudit.relMatches &&
+                settingsOnlineAudit.relTarget === "_blank" &&
+                settingsOnlineAudit.relRel === "noopener noreferrer" &&
+                settingsOnlineAudit.stepsFits &&
+                settingsOnlineAudit.stepCount === 3 &&
+                settingsOnlineAudit.hintHidden &&
+                settingsOnlineAudit.noOverflow,
+                "Android 360x640 Settings online: #set-android-app-box, button, releases link & 3 install steps visible, unclipped, 0 overflow, offline hint hidden"
+            );
+
+            await androidPage.evaluate(() => { window.__androidApkClicks = []; });
+            await androidPage.click("#btn-settings-download-android");
+            const settingsOnlineClicks = await androidPage.evaluate(() => ({
+                clicks: window.__androidApkClicks,
+                leftoverAnchors: document.querySelectorAll('a[download="eNotesMgr-release.apk"]').length,
+            }));
+            ok(
+                isExpectedApkClick(settingsOnlineClicks.clicks) && settingsOnlineClicks.leftoverAnchors === 0,
+                "Android 360x640 Settings online: clicking #btn-settings-download-android triggers exact APK download anchor"
+            );
+
+            // Unlocked OFFLINE on Mobile 360x640
+            drive.offline = true;
+            drive.gisOffline = true;
+            await androidPage.reload();
+            await androidPage.waitForSelector("#mp-offline-badge", { timeout: 15000 });
+            await unlockInput(androidPage, MASTER_PW);
+            await onMain(androidPage);
+            await waitStatus(androidPage);
+
+            // Menu drawer (offline)
+            await androidPage.click("#btn-more");
+            await androidPage.waitForSelector("#menu-download-android", { timeout: 10000 });
+            const menuOfflineAudit = await androidPage.evaluate(() => {
+                const btn = document.getElementById("menu-download-android");
+                return {
+                    present: Boolean(btn),
+                    disabled: Boolean(btn && btn.disabled === true),
+                };
+            });
+            ok(
+                menuOfflineAudit.present && menuOfflineAudit.disabled,
+                "Android 360x640 Menu offline: #menu-download-android is disabled"
+            );
+            await androidPage.click(".drawer-dismiss");
+
+            // Settings (offline)
+            await androidPage.click("#btn-settings");
+            await androidPage.waitForSelector("#set-android-app-box", { timeout: 15000 });
+            await waitStatus(androidPage);
+            const settingsOfflineAudit = await androidPage.evaluate(() => {
+                const btn = document.getElementById("btn-settings-download-android");
+                const hint = document.getElementById("set-android-offline-hint");
+                const hintRect = hint ? hint.getBoundingClientRect() : null;
+                return {
+                    hintVisible: Boolean(hint && !hint.hidden && hintRect && hintRect.width > 0 && hintRect.height > 0),
+                    hasOfflineClass: Boolean(btn && btn.classList.contains("is-offline-disabled")),
+                    dataOffline: btn ? btn.getAttribute("data-offline") : null,
+                    noOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+                };
+            });
+            ok(
+                settingsOfflineAudit.hintVisible &&
+                settingsOfflineAudit.hasOfflineClass &&
+                settingsOfflineAudit.dataOffline === "true" &&
+                settingsOfflineAudit.noOverflow,
+                'Android 360x640 Settings offline: #set-android-offline-hint visible, button has .is-offline-disabled & data-offline="true", 0 overflow'
+            );
+
+            await androidPage.evaluate(() => { window.__androidApkClicks = []; });
+            await androidPage.click("#btn-settings-download-android");
+            const settingsOffModal = modal(androidPage, "Connect to the internet");
+            await settingsOffModal.waitFor({ timeout: 10000 });
+            const settingsOffText = await settingsOffModal.textContent();
+            const settingsOffClicks = await androidPage.evaluate(() => window.__androidApkClicks.length);
+            ok(
+                settingsOffClicks === 0 &&
+                settingsOffText.includes("Offline") &&
+                settingsOffText.includes("Connect to the internet"),
+                "Android 360x640 Settings offline: clicking #btn-settings-download-android shows Offline alert modal without triggering download"
+            );
+            await clickModal(androidPage, "Connect to the internet", "OK");
+        } finally {
+            drive.offline = false;
+            drive.gisOffline = false;
+            androidSectionCspViolations.push(...androidPage.cspViolations);
+            await androidPage.context().close();
+        }
+
+        // 12B. Mobile iOS (360x640 iPhone UA) & iPadOS desktop-mode (768x1024, MacIntel + maxTouchPoints=5)
+        const iosMatrix = [
+            {
+                label: "Mobile iOS (360x640 iPhone UA)",
+                opts: {
+                    viewport: { width: 360, height: 640 },
+                    userAgent: IPHONE_MOBILE_UA,
+                    isMobile: true,
+                    hasTouch: true,
+                },
+                initFn: null,
+                verifyEnv: null,
+            },
+            {
+                label: "iPadOS desktop-mode (768x1024, MacIntel + maxTouchPoints=5)",
+                opts: {
+                    viewport: { width: 768, height: 1024 },
+                    userAgent: IPADOS_DESKTOP_UA,
+                    hasTouch: true,
+                },
+                initFn: () => {
+                    Object.defineProperty(navigator, "platform", {
+                        configurable: true,
+                        get: () => "MacIntel",
+                    });
+                    Object.defineProperty(navigator, "maxTouchPoints", {
+                        configurable: true,
+                        get: () => 5,
+                    });
+                },
+                verifyEnv: async (p) =>
+                    p.evaluate(() => ({
+                        mobileQuery: window.matchMedia("(max-width: 768px)").matches,
+                        platform: navigator.platform,
+                        maxTouchPoints: navigator.maxTouchPoints,
+                    })),
+            },
+        ];
+
+        for (const cfg of iosMatrix) {
+            const p = await openAndroidTestPage(cfg.opts, cfg.initFn);
+            try {
+                let envOk = true;
+                if (cfg.verifyEnv) {
+                    const env = await cfg.verifyEnv(p);
+                    envOk = env.mobileQuery === true && env.platform === "MacIntel" && env.maxTouchPoints === 5;
+                }
+                const loginHasBtn = (await p.locator("#btn-login-download-android").count()) > 0;
+                await login(p);
+                await unlockInput(p, MASTER_PW);
+                await onMain(p);
+                await waitStatus(p);
+
+                await p.click("#btn-more");
+                await p.waitForSelector(".drawer-list", { timeout: 10000 });
+                const menuHasAndroid = await p.evaluate(() => {
+                    const sections = [...document.querySelectorAll(".drawer-section")].map((el) => el.textContent.trim());
+                    return Boolean(document.getElementById("menu-download-android")) || sections.includes("Android App");
+                });
+                await p.click(".drawer-dismiss");
+
+                await p.click("#btn-settings");
+                await p.waitForSelector("#set-companion-section", { timeout: 15000 });
+                await waitStatus(p);
+                const settingsHasBox = (await p.locator("#set-android-app-box, #btn-settings-download-android").count()) > 0;
+
+                ok(
+                    envOk && !loginHasBtn && !menuHasAndroid && !settingsHasBox,
+                    `${cfg.label}: Android APK download is NOT rendered on Login, Menu, or Settings`
+                );
+            } finally {
+                androidSectionCspViolations.push(...p.cspViolations);
+                await p.context().close();
+            }
+        }
+
+        // 12C. Desktop PC (1280x800)
+        const desktopPage = await openAndroidTestPage({
+            viewport: { width: 1280, height: 800 },
+            userAgent: DESKTOP_PC_UA,
+        });
+        try {
+            const loginHasBtn = (await desktopPage.locator("#btn-login-download-android").count()) > 0;
+            await login(desktopPage);
+            await unlockInput(desktopPage, MASTER_PW);
+            await onMain(desktopPage);
+            await waitStatus(desktopPage);
+
+            await desktopPage.click("#btn-more");
+            await desktopPage.waitForSelector(".drawer-list", { timeout: 10000 });
+            const desktopMenuAudit = await desktopPage.evaluate(() => {
+                const sections = [...document.querySelectorAll(".drawer-section")].map((el) => el.textContent.trim());
+                const exp = document.querySelector('[data-action="dl-export"]');
+                const expRect = exp ? exp.getBoundingClientRect() : null;
+                return {
+                    hasAndroid: Boolean(document.getElementById("menu-download-android")) || sections.includes("Android App"),
+                    pcExportVisible: Boolean(exp && expRect && expRect.width > 0 && expRect.height > 0),
+                };
+            });
+            await desktopPage.click(".drawer-dismiss");
+
+            await desktopPage.click("#btn-settings");
+            await desktopPage.waitForSelector("#set-companion-section", { timeout: 15000 });
+            await waitStatus(desktopPage);
+            const desktopSettingsAudit = await desktopPage.evaluate(() => {
+                const extZip = document.getElementById("btn-download-ext-zip");
+                const extRect = extZip ? extZip.getBoundingClientRect() : null;
+                return {
+                    hasAndroidBox: Boolean(
+                        document.getElementById("set-android-app-box") ||
+                        document.getElementById("btn-settings-download-android")
+                    ),
+                    extZipVisible: Boolean(extZip && extRect && extRect.width > 0 && extRect.height > 0),
+                };
+            });
+
+            ok(
+                !loginHasBtn &&
+                !desktopMenuAudit.hasAndroid &&
+                desktopMenuAudit.pcExportVisible &&
+                !desktopSettingsAudit.hasAndroidBox &&
+                desktopSettingsAudit.extZipVisible,
+                "Desktop PC (1280x800): Android APK download NOT rendered on Login/Menu/Settings while PC Export Utility & Chrome Companion ZIP ARE visible"
+            );
+        } finally {
+            androidSectionCspViolations.push(...desktopPage.cspViolations);
+            await desktopPage.context().close();
+        }
+
+        ok(
+            githubNetworkRequests.length === 0 &&
+            androidSectionCspViolations.length === 0 &&
+            androidSectionPageErrors.length === 0,
+            "Android APK download matrix: zero real external GitHub requests, zero CSP violations, and zero pageerrors" +
+            (githubNetworkRequests.length ? " GITHUB_REQ:" + githubNetworkRequests[0] : "") +
+            (androidSectionCspViolations.length ? " CSP:" + androidSectionCspViolations[0] : "") +
+            (androidSectionPageErrors.length ? " ERR:" + androidSectionPageErrors[0] : "")
+        );
+    }
+
+    console.log("13. CSP & runtime errors");
     ok(page.cspViolations.length === 0, "zero CSP violations" + (page.cspViolations.length ? ": " + page.cspViolations[0] : ""));
     ok(pageErrors.length === 0, "zero pageerrors" + (pageErrors.length ? ": " + pageErrors[0] : ""));
 
