@@ -77,6 +77,9 @@ data class IndexedLoginRecord(
     val rawTargets: List<String>,
     val displayTitle: String,
     val searchHaystackLower: String,
+    val extractedHosts: Set<String> = emptySet(),
+    val registrableDomains: Set<String> = emptySet(),
+    val explicitAndroidPackages: Set<String> = emptySet(),
 )
 
 /**
@@ -325,12 +328,31 @@ object AutofillCandidateMatcher {
                         append('\n').append(login.label.lowercase(Locale.ROOT))
                     }
                 }
+                val extractedHosts = LinkedHashSet<String>(rawTargets.size)
+                val registrableDomains = LinkedHashSet<String>(rawTargets.size)
+                val explicitAndroidPackages = LinkedHashSet<String>()
+                for (raw in rawTargets) {
+                    val lower = raw.lowercase(Locale.ROOT)
+                    if (lower.startsWith("androidapp://")) {
+                        val pkg = lower.removePrefix("androidapp://").substringBefore('/').trim()
+                        if (pkg.isNotEmpty()) explicitAndroidPackages.add(pkg)
+                    } else if (lower.startsWith("android://")) {
+                        val pkg = lower.removePrefix("android://").substringBefore('/').trim()
+                        if (pkg.isNotEmpty()) explicitAndroidPackages.add(pkg)
+                    } else {
+                        LoginParser.extractHostname(raw)?.lowercase(Locale.ROOT)?.let { extractedHosts.add(it) }
+                        LoginParser.extractRegistrableDomain(raw)?.lowercase(Locale.ROOT)?.let { registrableDomains.add(it) }
+                    }
+                }
                 IndexedLoginRecord(
                     login = login,
                     totpSpec = effectiveTotp,
                     rawTargets = rawTargets,
                     displayTitle = displayTitle,
                     searchHaystackLower = searchHaystackLower,
+                    extractedHosts = if (extractedHosts.isEmpty()) emptySet() else extractedHosts,
+                    registrableDomains = if (registrableDomains.isEmpty()) emptySet() else registrableDomains,
+                    explicitAndroidPackages = if (explicitAndroidPackages.isEmpty()) emptySet() else explicitAndroidPackages,
                 )
             }
         }
@@ -363,7 +385,25 @@ object AutofillCandidateMatcher {
 
         val targetPkg = request.packageName.trim().lowercase(Locale.ROOT)
         val curatedDomains = if (!request.isVerifiedBrowser) domainsForPackage(targetPkg) else emptyList()
+        val curatedHosts = if (curatedDomains.isEmpty()) {
+            emptySet()
+        } else {
+            curatedDomains.mapNotNull { LoginParser.extractHostname(it)?.lowercase(Locale.ROOT) }.toSet()
+        }
+        val curatedRegDomains = if (curatedDomains.isEmpty()) {
+            emptySet()
+        } else {
+            curatedDomains.mapNotNull {
+                LoginParser.extractRegistrableDomain(it)?.lowercase(Locale.ROOT)
+                    ?: LoginParser.extractHostname(it)?.lowercase(Locale.ROOT)
+            }.toSet()
+        }
         val requestHost = if (request.isVerifiedBrowser) request.webDomain?.lowercase(Locale.ROOT) else null
+        val requestRegDomain = if (requestHost != null) {
+            LoginParser.extractRegistrableDomain(requestHost)?.lowercase(Locale.ROOT)
+        } else {
+            null
+        }
         val targetForMatcher = if (request.isVerifiedBrowser) {
             request.webOrigin ?: return emptyList()
         } else {
@@ -388,14 +428,17 @@ object AutofillCandidateMatcher {
                 val effectiveTotp = record.totpSpec
                 if (!hasUsableCredentialForForm(login, effectiveTotp, request.formType)) continue
 
-                val matchInfo = evaluateLoginMatch(
+                val matchInfo = evaluateIndexedLoginMatch(
                     entryName = indexed.entryName,
-                    rawTargets = record.rawTargets,
+                    record = record,
                     request = request,
                     targetPkg = targetPkg,
                     requestHost = requestHost,
+                    requestRegDomain = requestRegDomain,
                     targetForMatcher = targetForMatcher,
                     curatedDomains = curatedDomains,
+                    curatedHosts = curatedHosts,
+                    curatedRegDomains = curatedRegDomains,
                     noteAndroidPackages = noteAndroidPackages,
                 ) ?: continue
 
@@ -754,14 +797,37 @@ object AutofillCandidateMatcher {
         indexedEntries: Collection<IndexedAutofillEntry>,
     ): AutofillVaultEntry? {
         val targetPkg = candidate.targetPackage.trim().lowercase(Locale.ROOT)
+        val isNative = candidate.webOrigin == null
         val targetHost = candidate.webOrigin
             ?: domainsForPackage(targetPkg).firstOrNull()?.let { "https://$it" }
             ?: "androidapp://$targetPkg"
-        val hints = if (candidate.webOrigin == null) domainsForPackage(targetPkg) else emptyList()
+        val hints = if (isNative) domainsForPackage(targetPkg) else emptyList()
+        val matchHosts = buildSet {
+            LoginParser.extractHostname(targetHost)?.lowercase(Locale.ROOT)?.let { add(it) }
+            for (h in hints) {
+                LoginParser.extractHostname(h)?.lowercase(Locale.ROOT)?.let { add(it) }
+            }
+        }
+        val matchRegDomains = buildSet {
+            LoginParser.extractRegistrableDomain(targetHost)?.lowercase(Locale.ROOT)?.let { add(it) }
+            for (h in hints) {
+                LoginParser.extractRegistrableDomain(h)?.lowercase(Locale.ROOT)?.let { add(it) }
+            }
+        }
 
         for (indexed in indexedEntries) {
             if (indexed.entry.isSensitive || indexed.entry.isTrashed || indexed.entry.isBinary) continue
-            if (matchesIndexedSaveCandidate(indexed, candidate.webOrigin == null, targetPkg, targetHost, hints)) {
+            if (
+                matchesIndexedSaveCandidate(
+                    indexed = indexed,
+                    isNative = isNative,
+                    targetPkg = targetPkg,
+                    targetHost = targetHost,
+                    hints = hints,
+                    matchHosts = matchHosts,
+                    matchRegDomains = matchRegDomains,
+                )
+            ) {
                 return indexed.entry
             }
         }
@@ -776,15 +842,37 @@ object AutofillCandidateMatcher {
         entries: List<AutofillVaultEntry>,
     ): AutofillVaultEntry? {
         val targetPkg = candidate.targetPackage.trim().lowercase(Locale.ROOT)
+        val isNative = candidate.webOrigin == null
         val targetHost = candidate.webOrigin
             ?: domainsForPackage(targetPkg).firstOrNull()?.let { "https://$it" }
             ?: "androidapp://$targetPkg"
-        val hints = if (candidate.webOrigin == null) domainsForPackage(targetPkg) else emptyList()
-        val isNative = candidate.webOrigin == null
+        val hints = if (isNative) domainsForPackage(targetPkg) else emptyList()
+        val matchHosts = buildSet {
+            LoginParser.extractHostname(targetHost)?.lowercase(Locale.ROOT)?.let { add(it) }
+            for (h in hints) {
+                LoginParser.extractHostname(h)?.lowercase(Locale.ROOT)?.let { add(it) }
+            }
+        }
+        val matchRegDomains = buildSet {
+            LoginParser.extractRegistrableDomain(targetHost)?.lowercase(Locale.ROOT)?.let { add(it) }
+            for (h in hints) {
+                LoginParser.extractRegistrableDomain(h)?.lowercase(Locale.ROOT)?.let { add(it) }
+            }
+        }
 
         for (entry in entries) {
             val indexed = indexEntry(entry) ?: continue
-            if (matchesIndexedSaveCandidate(indexed, isNative, targetPkg, targetHost, hints)) {
+            if (
+                matchesIndexedSaveCandidate(
+                    indexed = indexed,
+                    isNative = isNative,
+                    targetPkg = targetPkg,
+                    targetHost = targetHost,
+                    hints = hints,
+                    matchHosts = matchHosts,
+                    matchRegDomains = matchRegDomains,
+                )
+            ) {
                 return indexed.entry
             }
         }
@@ -797,11 +885,19 @@ object AutofillCandidateMatcher {
         targetPkg: String,
         targetHost: String,
         hints: List<String>,
+        matchHosts: Set<String>,
+        matchRegDomains: Set<String>,
     ): Boolean {
         if (isNative && targetPkg in indexed.androidAppPackages) {
             return true
         }
         return indexed.logins.any { record ->
+            if (isNative && targetPkg in record.explicitAndroidPackages) {
+                return@any true
+            }
+            val possibleDomainMatch = record.extractedHosts.any { it in matchHosts } ||
+                record.registrableDomains.any { it in matchRegDomains }
+            if (!possibleDomainMatch) return@any false
             val urlCandidate = record.login.website.ifBlank { record.login.domain }
             urlCandidate.isNotBlank() && LoginParser.domainsMatchForAutofill(
                 entryUrlOrDomain = urlCandidate,
@@ -835,72 +931,79 @@ object AutofillCandidateMatcher {
         }
     }
 
-    private fun evaluateLoginMatch(
+    private fun evaluateIndexedLoginMatch(
         entryName: String,
-        rawTargets: List<String>,
+        record: IndexedLoginRecord,
         request: ParsedAutofillRequest,
         targetPkg: String,
         requestHost: String?,
+        requestRegDomain: String?,
         targetForMatcher: String,
         curatedDomains: List<String>,
+        curatedHosts: Set<String>,
+        curatedRegDomains: Set<String>,
         noteAndroidPackages: Set<String> = emptySet(),
     ): Triple<AutofillMatchStrength, String, Boolean>? {
-        // 1. Explicit androidapp://<pkg> exact match (highest priority for native apps)
+        val rawTargets = record.rawTargets
+
+        // 1. Explicit androidapp://<pkg> exact match (O(1) pre-indexed set check)
         if (!request.isVerifiedBrowser) {
-            if (targetPkg in noteAndroidPackages) {
+            if (targetPkg in noteAndroidPackages || targetPkg in record.explicitAndroidPackages) {
                 return Triple(AutofillMatchStrength.EXACT_ANDROID_APP, targetPkg, false)
-            }
-            for (raw in rawTargets) {
-                val lower = raw.lowercase(Locale.ROOT)
-                if (lower == "androidapp://$targetPkg" || lower == "android://$targetPkg") {
-                    return Triple(AutofillMatchStrength.EXACT_ANDROID_APP, targetPkg, false)
-                }
             }
         }
 
-        // 2. Verified Browser web origin matching (strict eTLD+1 / exact host / loopback via LoginParser)
+        // 2. Verified Browser web origin matching (O(1) pre-indexed host/registrable filter + strict confirmation)
         if (request.isVerifiedBrowser && requestHost != null) {
-            for (raw in rawTargets) {
-                if (LoginParser.domainsMatchForAutofill(raw, targetForMatcher)) {
-                    val entryHost = LoginParser.extractHostname(raw)
-                    val strength = if (entryHost != null && entryHost.equals(requestHost, ignoreCase = true)) {
-                        AutofillMatchStrength.EXACT_ORIGIN
-                    } else {
-                        AutofillMatchStrength.REGISTRABLE_DOMAIN
+            if (rawTargets.isNotEmpty()) {
+                val possibleMatch = requestHost in record.extractedHosts ||
+                    (requestRegDomain != null && requestRegDomain in record.registrableDomains)
+                if (!possibleMatch) return null
+                for (raw in rawTargets) {
+                    if (LoginParser.domainsMatchForAutofill(raw, targetForMatcher)) {
+                        val entryHost = LoginParser.extractHostname(raw)
+                        val strength = if (entryHost != null && entryHost.equals(requestHost, ignoreCase = true)) {
+                            AutofillMatchStrength.EXACT_ORIGIN
+                        } else {
+                            AutofillMatchStrength.REGISTRABLE_DOMAIN
+                        }
+                        val displayDom = LoginParser.extractRegistrableDomain(raw) ?: entryHost ?: requestHost
+                        return Triple(strength, displayDom, false)
                     }
-                    val displayDom = LoginParser.extractRegistrableDomain(raw) ?: entryHost ?: requestHost
-                    return Triple(strength, displayDom, false)
                 }
+                return null
             }
 
             // Conservative title-brand fallback ONLY when note lacks an explicit different website
-            if (rawTargets.isEmpty()) {
-                val titleMatch = LoginParser.matchTitleBrandToHostname(entryName, requestHost)
-                if (titleMatch.matched) {
-                    val displayDom = LoginParser.extractRegistrableDomain(requestHost) ?: requestHost
-                    return Triple(AutofillMatchStrength.TITLE_BRAND_VERIFY, displayDom, true)
-                }
+            val titleMatch = LoginParser.matchTitleBrandToHostname(entryName, requestHost)
+            if (titleMatch.matched) {
+                val displayDom = LoginParser.extractRegistrableDomain(requestHost) ?: requestHost
+                return Triple(AutofillMatchStrength.TITLE_BRAND_VERIFY, displayDom, true)
             }
             return null
         }
 
-        // 3. Native Android app matched via curated verified package -> official domains map
+        // 3. Native Android app matched via curated verified package -> official domains map (O(1) pre-filter)
         if (!request.isVerifiedBrowser && curatedDomains.isNotEmpty()) {
-            for (raw in rawTargets) {
-                if (LoginParser.domainsMatchForAutofill(raw, targetForMatcher, appPackageHints = curatedDomains)) {
-                    val displayDom = LoginParser.extractRegistrableDomain(raw)
-                        ?: curatedDomains.first()
-                    return Triple(AutofillMatchStrength.CURATED_PACKAGE_DOMAIN, displayDom, false)
+            if (rawTargets.isNotEmpty()) {
+                val possibleMatch = record.registrableDomains.any { it in curatedRegDomains } ||
+                    record.extractedHosts.any { it in curatedHosts }
+                if (!possibleMatch) return null
+                for (raw in rawTargets) {
+                    if (LoginParser.domainsMatchForAutofill(raw, targetForMatcher, appPackageHints = curatedDomains)) {
+                        val displayDom = LoginParser.extractRegistrableDomain(raw)
+                            ?: curatedDomains.first()
+                        return Triple(AutofillMatchStrength.CURATED_PACKAGE_DOMAIN, displayDom, false)
+                    }
                 }
+                return null
             }
 
             // Conservative curated-domain brand match ONLY when note lacks an explicit different website
-            if (rawTargets.isEmpty()) {
-                for (officialDomain in curatedDomains) {
-                    val brandMatch = LoginParser.matchTitleBrandToHostname(entryName, officialDomain)
-                    if (brandMatch.matched) {
-                        return Triple(AutofillMatchStrength.CURATED_PACKAGE_BRAND, officialDomain, false)
-                    }
+            for (officialDomain in curatedDomains) {
+                val brandMatch = LoginParser.matchTitleBrandToHostname(entryName, officialDomain)
+                if (brandMatch.matched) {
+                    return Triple(AutofillMatchStrength.CURATED_PACKAGE_BRAND, officialDomain, false)
                 }
             }
         }
