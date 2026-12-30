@@ -24,6 +24,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import com.ddastoor.enotesmgr.security.ScreenProtectionPolicy
 import java.time.Instant
 
 const val CONFIG_FILE_NAME: String = "config.json"
@@ -1113,8 +1114,40 @@ data class CachedVaultStats(
     val maxFailedAttempts: Int = SettingsJson.DEFAULT_MAX_FAILED_ATTEMPTS,
 )
 
+enum class VaultUnlockMode(val wireValue: String) {
+    MASTER_PASSWORD_ONLY("master_password_only"),
+    BIOMETRICS("biometrics"),
+    MASTER_AND_BIOMETRICS("master_and_biometrics"),
+    ;
+
+    val displayLabel: String
+        get() = when (this) {
+            MASTER_PASSWORD_ONLY -> "Master Password"
+            BIOMETRICS -> "Biometrics"
+            MASTER_AND_BIOMETRICS -> "Master Password + Biometrics"
+        }
+
+    companion object {
+        fun fromWireValue(raw: String?): VaultUnlockMode? {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wireValue == clean }
+        }
+    }
+}
+
 data class LocalSecurityPrefs(
     val requireMasterWithBiometrics: Boolean = false,
     val blockOnRootTamper: Boolean = false,
     val autofillSavePromptEnabled: Boolean = true,
-)
+    val blockScreenshots: Boolean = ScreenProtectionPolicy.DEFAULT_BLOCK_SCREENSHOTS,
+    val unlockMode: VaultUnlockMode = if (requireMasterWithBiometrics) {
+        VaultUnlockMode.MASTER_AND_BIOMETRICS
+    } else {
+        VaultUnlockMode.MASTER_PASSWORD_ONLY
+    },
+) {
+    fun withUnlockMode(mode: VaultUnlockMode): LocalSecurityPrefs = copy(
+        unlockMode = mode,
+        requireMasterWithBiometrics = mode == VaultUnlockMode.MASTER_AND_BIOMETRICS,
+    )
+}

@@ -1061,7 +1061,8 @@ class Wave3IntegrationTest {
                 }
                 val ghFile = dstBucket.listInFolder(ENTRIES_FOLDER_NAME).first { it.name == "GitHub" }
                 val ghHtml = decryptNoteCipher(ghFile.content, dstFp)
-                assertTrue(ghHtml.contains("||GhPass!88||"))
+                assertTrue(ghHtml.contains("""<span class="secret-mask">GhPass!88</span>"""))
+                assertFalse(ghHtml.contains("||GhPass!88||"))
                 assertFalse("XSS payload must be escaped", ghHtml.contains("<script>"))
                 assertTrue(ghHtml.contains("&lt;script&gt;"))
 

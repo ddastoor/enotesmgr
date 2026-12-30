@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -57,7 +59,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
-import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -67,6 +69,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -105,7 +108,7 @@ import kotlin.math.roundToInt
 
 // ---- 7. RecoveryCodesScreen -------------------------------------------------
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun RecoveryCodesScreen(
     uiState: VaultUiState,
@@ -127,7 +130,9 @@ fun RecoveryCodesScreen(
             TopAppBar(
                 title = {
                     Text(
-                        if (flow != null) "Save Recovery Codes" else "Recovery Codes",
+                        text = if (flow != null) "Save Recovery Codes" else "Recovery Codes",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 },
                 navigationIcon = {
@@ -209,6 +214,11 @@ fun RecoveryCodesScreen(
     if (showRegenerateConfirm) {
         AlertDialog(
             onDismissRequest = { showRegenerateConfirm = false },
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 520.dp),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             icon = {
                 Icon(
                     imageVector = Icons.Rounded.VpnKey,
@@ -218,30 +228,41 @@ fun RecoveryCodesScreen(
             },
             title = { Text("Generate New Recovery Codes?") },
             text = {
-                Text(
-                    "Generate 10 new 16-digit recovery codes? They replace ALL your current recovery codes, " +
-                        "which stop working once you confirm you've saved the new set.",
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showRegenerateConfirm = false
-                        viewModel.regenerateRecoveryCodes()
-                    },
-                ) {
-                    Text("Generate")
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "Generate 10 new 16-digit recovery codes? They replace ALL your current recovery codes, " +
+                            "which stop working once you confirm you've saved the new set.",
+                    )
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { showRegenerateConfirm = false }) {
-                    Text("Cancel")
+            confirmButton = {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(
+                        onClick = { showRegenerateConfirm = false },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = {
+                            showRegenerateConfirm = false
+                            viewModel.regenerateRecoveryCodes()
+                        },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Text("Generate")
+                    }
                 }
             },
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GeneratedCodesContent(
     flow: RecoveryCodesFlowState,
@@ -332,6 +353,7 @@ private fun GeneratedCodesContent(
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Medium,
                                 ),
+                                modifier = Modifier.weight(1f),
                             )
                         }
                         if (index < flow.codes.lastIndex) {
@@ -349,9 +371,10 @@ private fun GeneratedCodesContent(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 FilledTonalButton(
                     onClick = {
@@ -359,8 +382,8 @@ private fun GeneratedCodesContent(
                         onSaveToFile()
                     },
                     enabled = !isBusy,
-                    modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Download,
@@ -368,7 +391,7 @@ private fun GeneratedCodesContent(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Save to File", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Save to File")
                 }
 
                 OutlinedButton(
@@ -377,8 +400,8 @@ private fun GeneratedCodesContent(
                         onCopyAll()
                     },
                     enabled = !isBusy,
-                    modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ContentCopy,
@@ -386,7 +409,7 @@ private fun GeneratedCodesContent(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Copy All (30s)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Copy All (30s)")
                 }
             }
 
@@ -428,6 +451,7 @@ private fun GeneratedCodesContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ManageRecoveryCodesContent(
     uiState: VaultUiState,
@@ -473,16 +497,18 @@ private fun ManageRecoveryCodesContent(
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = "Generate Recovery Codes",
                     style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.align(Alignment.CenterVertically),
                 )
                 Surface(
+                    modifier = Modifier.align(Alignment.CenterVertically),
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -491,6 +517,8 @@ private fun ManageRecoveryCodesContent(
                         text = uiState.hygiene.recoveryCodesStatus,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
@@ -566,6 +594,27 @@ private val PASSPHRASE_SEPARATORS = listOf(
     SeparatorOption("", "None"),
 )
 
+@Stable
+private class PasswordGeneratorUiHolder {
+    // 0 = Random Password, 1 = Passphrase
+    var selectedTab by mutableIntStateOf(0)
+    var regenNonce by mutableIntStateOf(0)
+
+    // Random Password options
+    var pwLength by mutableIntStateOf(20)
+    var useUpper by mutableStateOf(true)
+    var useLower by mutableStateOf(true)
+    var useDigits by mutableStateOf(true)
+    var useSymbols by mutableStateOf(true)
+    var excludeAmbiguous by mutableStateOf(false)
+
+    // Passphrase options
+    var wordCount by mutableIntStateOf(5)
+    var separator by mutableStateOf("-")
+    var capitalize by mutableStateOf(false)
+    var includeNumber by mutableStateOf(false)
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PasswordGeneratorDialog(
@@ -575,56 +624,43 @@ fun PasswordGeneratorDialog(
     onDismiss: () -> Unit,
 ) {
     val extended = LocalENotesExtendedColors.current
-
-    // 0 = Random Password, 1 = Passphrase
-    var selectedTab by remember { mutableIntStateOf(0) }
-    var regenNonce by remember { mutableIntStateOf(0) }
-
-    // Random Password options
-    var pwLength by remember { mutableIntStateOf(20) }
-    var useUpper by remember { mutableStateOf(true) }
-    var useLower by remember { mutableStateOf(true) }
-    var useDigits by remember { mutableStateOf(true) }
-    var useSymbols by remember { mutableStateOf(true) }
-    var excludeAmbiguous by remember { mutableStateOf(false) }
-
-    // Passphrase options
-    var wordCount by remember { mutableIntStateOf(5) }
-    var separator by remember { mutableStateOf("-") }
-    var capitalize by remember { mutableStateOf(false) }
-    var includeNumber by remember { mutableStateOf(false) }
-
-    val enabledCharsetCount = listOf(useUpper, useLower, useDigits, useSymbols).count { it }
+    val state = remember { PasswordGeneratorUiHolder() }
+    val enabledCharsetCount = listOf(
+        state.useUpper,
+        state.useLower,
+        state.useDigits,
+        state.useSymbols,
+    ).count { it }
 
     val generated: GeneratedPassword = remember(
-        selectedTab,
-        regenNonce,
-        pwLength,
-        useUpper,
-        useLower,
-        useDigits,
-        useSymbols,
-        excludeAmbiguous,
-        wordCount,
-        separator,
-        capitalize,
-        includeNumber,
+        state.selectedTab,
+        state.regenNonce,
+        state.pwLength,
+        state.useUpper,
+        state.useLower,
+        state.useDigits,
+        state.useSymbols,
+        state.excludeAmbiguous,
+        state.wordCount,
+        state.separator,
+        state.capitalize,
+        state.includeNumber,
     ) {
-        if (selectedTab == 0) {
+        if (state.selectedTab == 0) {
             PasswordGenerator.generateRandomPassword(
-                length = pwLength,
-                upper = useUpper,
-                lower = useLower,
-                digits = useDigits,
-                symbols = useSymbols,
-                excludeAmbiguous = excludeAmbiguous,
+                length = state.pwLength,
+                upper = state.useUpper,
+                lower = state.useLower,
+                digits = state.useDigits,
+                symbols = state.useSymbols,
+                excludeAmbiguous = state.excludeAmbiguous,
             )
         } else {
             PasswordGenerator.generatePassphrase(
-                words = wordCount,
-                separator = separator,
-                capitalize = capitalize,
-                includeNumber = includeNumber,
+                words = state.wordCount,
+                separator = state.separator,
+                capitalize = state.capitalize,
+                includeNumber = state.includeNumber,
             )
         }
     }
@@ -647,6 +683,8 @@ fun PasswordGeneratorDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 20.dp)
                 .widthIn(max = 500.dp),
@@ -674,16 +712,31 @@ fun PasswordGeneratorDialog(
                     )
                 }
 
-                PrimaryTabRow(selectedTabIndex = selectedTab) {
+                PrimaryScrollableTabRow(
+                    selectedTabIndex = state.selectedTab,
+                    edgePadding = 4.dp,
+                ) {
                     Tab(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        text = { Text("Random Password") },
+                        selected = state.selectedTab == 0,
+                        onClick = { state.selectedTab = 0 },
+                        text = {
+                            Text(
+                                text = "Random Password",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                     )
                     Tab(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        text = { Text("Passphrase") },
+                        selected = state.selectedTab == 1,
+                        onClick = { state.selectedTab = 1 },
+                        text = {
+                            Text(
+                                text = "Passphrase",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                     )
                 }
 
@@ -710,7 +763,7 @@ fun PasswordGeneratorDialog(
                                 ),
                                 modifier = Modifier.weight(1f),
                             )
-                            IconButton(onClick = { regenNonce++ }) {
+                            IconButton(onClick = { state.regenNonce++ }) {
                                 Icon(
                                     imageVector = Icons.Rounded.Refresh,
                                     contentDescription = "Regenerate",
@@ -732,6 +785,8 @@ fun PasswordGeneratorDialog(
                                     text = "$strengthLabel · ${generated.entropyBits} bits",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                 )
                             }
@@ -739,23 +794,24 @@ fun PasswordGeneratorDialog(
                     }
                 }
 
-                if (selectedTab == 0) {
+                if (state.selectedTab == 0) {
                     // Random Password controls
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text("Length", style = MaterialTheme.typography.labelLarge)
                             Text(
-                                text = "$pwLength characters",
+                                text = "${state.pwLength} characters",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary,
                             )
                         }
                         Slider(
-                            value = pwLength.toFloat(),
-                            onValueChange = { pwLength = it.roundToInt() },
+                            value = state.pwLength.toFloat(),
+                            onValueChange = { state.pwLength = it.roundToInt() },
                             valueRange = PasswordGenerator.MIN_PW_LENGTH.toFloat()..PasswordGenerator.MAX_PW_LENGTH.toFloat(),
                         )
                     }
@@ -765,49 +821,50 @@ fun PasswordGeneratorDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         FilterChip(
-                            selected = useUpper,
-                            onClick = { if (!useUpper || enabledCharsetCount > 1) useUpper = !useUpper },
+                            selected = state.useUpper,
+                            onClick = { if (!state.useUpper || enabledCharsetCount > 1) state.useUpper = !state.useUpper },
                             label = { Text("A–Z") },
                         )
                         FilterChip(
-                            selected = useLower,
-                            onClick = { if (!useLower || enabledCharsetCount > 1) useLower = !useLower },
+                            selected = state.useLower,
+                            onClick = { if (!state.useLower || enabledCharsetCount > 1) state.useLower = !state.useLower },
                             label = { Text("a–z") },
                         )
                         FilterChip(
-                            selected = useDigits,
-                            onClick = { if (!useDigits || enabledCharsetCount > 1) useDigits = !useDigits },
+                            selected = state.useDigits,
+                            onClick = { if (!state.useDigits || enabledCharsetCount > 1) state.useDigits = !state.useDigits },
                             label = { Text("0–9") },
                         )
                         FilterChip(
-                            selected = useSymbols,
-                            onClick = { if (!useSymbols || enabledCharsetCount > 1) useSymbols = !useSymbols },
+                            selected = state.useSymbols,
+                            onClick = { if (!state.useSymbols || enabledCharsetCount > 1) state.useSymbols = !state.useSymbols },
                             label = { Text("Symbols") },
                         )
                     }
 
                     GeneratorSwitchRow(
                         label = "Exclude ambiguous characters (0, O, o, 1, l, I, |)",
-                        checked = excludeAmbiguous,
-                        onCheckedChange = { excludeAmbiguous = it },
+                        checked = state.excludeAmbiguous,
+                        onCheckedChange = { state.excludeAmbiguous = it },
                     )
                 } else {
                     // Passphrase controls
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text("Word count", style = MaterialTheme.typography.labelLarge)
                             Text(
-                                text = "$wordCount words",
+                                text = "${state.wordCount} words",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary,
                             )
                         }
                         Slider(
-                            value = wordCount.toFloat(),
-                            onValueChange = { wordCount = it.roundToInt() },
+                            value = state.wordCount.toFloat(),
+                            onValueChange = { state.wordCount = it.roundToInt() },
                             valueRange = PasswordGenerator.MIN_WORDS.toFloat()..PasswordGenerator.MAX_WORDS.toFloat(),
                             steps = PasswordGenerator.MAX_WORDS - PasswordGenerator.MIN_WORDS - 1,
                         )
@@ -821,8 +878,8 @@ fun PasswordGeneratorDialog(
                         ) {
                             PASSPHRASE_SEPARATORS.forEach { option ->
                                 FilterChip(
-                                    selected = separator == option.value,
-                                    onClick = { separator = option.value },
+                                    selected = state.separator == option.value,
+                                    onClick = { state.separator = option.value },
                                     label = { Text(option.label) },
                                 )
                             }
@@ -831,30 +888,34 @@ fun PasswordGeneratorDialog(
 
                     GeneratorSwitchRow(
                         label = "Capitalize each word",
-                        checked = capitalize,
-                        onCheckedChange = { capitalize = it },
+                        checked = state.capitalize,
+                        onCheckedChange = { state.capitalize = it },
                     )
 
                     GeneratorSwitchRow(
                         label = "Include a random number",
-                        checked = includeNumber,
-                        onCheckedChange = { includeNumber = it },
+                        checked = state.includeNumber,
+                        onCheckedChange = { state.includeNumber = it },
                     )
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    TextButton(onClick = onDismiss) {
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
                         Text("Close")
                     }
                     FilledTonalButton(
                         onClick = { onCopy(generated.value) },
                         shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ContentCopy,
@@ -871,6 +932,7 @@ fun PasswordGeneratorDialog(
                                 onDismiss()
                             },
                             shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         ) {
                             Text("Insert")
                         }
@@ -924,6 +986,8 @@ fun TemplatePickerDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 20.dp)
                 .widthIn(max = 480.dp),
@@ -1100,6 +1164,7 @@ private fun templateIcon(templateId: String): ImageVector = when (templateId) {
 
 // ---- 10. DecryptSensitiveFileDialog -----------------------------------------
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DecryptSensitiveFileDialog(
     viewModel: VaultViewModel,
@@ -1149,9 +1214,14 @@ fun DecryptSensitiveFileDialog(
 
     AlertDialog(
         onDismissRequest = { if (!isDecrypting) onDismiss() },
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
         properties = DialogProperties(
             dismissOnClickOutside = !isDecrypting,
             dismissOnBackPress = !isDecrypting,
+            usePlatformDefaultWidth = false,
         ),
         icon = {
             Icon(
@@ -1164,7 +1234,7 @@ fun DecryptSensitiveFileDialog(
         text = {
             Column(
                 modifier = Modifier
-                    .imePadding()
+                    .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -1192,6 +1262,7 @@ fun DecryptSensitiveFileDialog(
                     enabled = !isDecrypting,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.FileOpen,
@@ -1275,26 +1346,35 @@ fun DecryptSensitiveFileDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = runDecrypt,
-                enabled = pickedRawContent != null && password.isNotEmpty() && !isDecrypting,
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (isDecrypting) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Decrypting...")
-                } else {
-                    Text("Decrypt & Save")
+                TextButton(
+                    onClick = onDismiss,
+                    enabled = !isDecrypting,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
                 }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !isDecrypting) {
-                Text("Cancel")
+                Button(
+                    onClick = runDecrypt,
+                    enabled = pickedRawContent != null && password.isNotEmpty() && !isDecrypting,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    if (isDecrypting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Decrypting...")
+                    } else {
+                        Text("Decrypt & Save")
+                    }
+                }
             }
         },
     )

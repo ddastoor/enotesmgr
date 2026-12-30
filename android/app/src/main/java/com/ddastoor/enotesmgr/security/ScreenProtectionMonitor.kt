@@ -27,25 +27,31 @@ import kotlinx.coroutines.launch
  * Immutable snapshot of screen-capture / external-display / temporary-screenshot protection state.
  *
  * Security invariants:
- * - [shouldFlagSecure] is `true` by default and ONLY becomes `false` during an active temporary
- *   screenshot window when NO screen recording or external/cast display is active.
+ * - [shouldFlagSecure] is ALWAYS `true` whenever [isScreenCaptured] is `true` (active screen
+ *   recording or external/cast display), regardless of [blockScreenshots] or temporary windows.
+ * - When [blockScreenshots] is `true` and no capture is active, [shouldFlagSecure] is `true`
+ *   and ONLY becomes `false` during an active temporary screenshot window.
+ * - When [blockScreenshots] is `false` (temporary default during UI testing), static screenshots
+ *   are permitted while no capture is active, while live recording and external/cast displays
+ *   still force both [shouldFlagSecure] and [shouldForcePrivacyCurtain].
  * - [shouldForcePrivacyCurtain] is `true` whenever screen recording or external/cast mirroring
- *   is active, regardless of app focus or temporary screenshot settings.
+ *   is active, regardless of app focus or screenshot settings.
  */
 data class ScreenProtectionState(
     val isScreenCaptured: Boolean = false,
     val captureReason: String? = null,
     val tempScreenshotsAllowedUntilMs: Long = 0L,
     val remainingTempScreenshotSeconds: Int = 0,
+    val blockScreenshots: Boolean = ScreenProtectionPolicy.DEFAULT_BLOCK_SCREENSHOTS,
 ) {
     val shouldFlagSecure: Boolean
-        get() = isScreenCaptured || remainingTempScreenshotSeconds <= 0
+        get() = isScreenCaptured || (blockScreenshots && remainingTempScreenshotSeconds <= 0)
 
     val shouldForcePrivacyCurtain: Boolean
         get() = isScreenCaptured
 
     val isTempScreenshotsActive: Boolean
-        get() = !isScreenCaptured && remainingTempScreenshotSeconds > 0
+        get() = !isScreenCaptured && blockScreenshots && remainingTempScreenshotSeconds > 0
 }
 
 /**
@@ -53,6 +59,14 @@ data class ScreenProtectionState(
  * Fully unit-testable on the JVM without Android framework dependencies.
  */
 object ScreenProtectionPolicy {
+
+    /**
+     * Temporarily `false` while the user tests UI flows and sends feedback screenshots.
+     * Flipping this single constant back to `true` restores strict `FLAG_SECURE` screenshot
+     * blocking by default across all Activities. Live screen recording and external/cast display
+     * shields remain unconditionally enforced regardless of this setting.
+     */
+    const val DEFAULT_BLOCK_SCREENSHOTS: Boolean = false
 
     const val DEFAULT_TEMP_SCREENSHOT_SECONDS: Int = 300
     const val MAX_TEMP_SCREENSHOT_SECONDS: Int = 300
@@ -90,26 +104,32 @@ object ScreenProtectionPolicy {
     }
 
     /**
-     * Computes the effective [ScreenProtectionState] from capture flags and temporary allowance
-     * deadline at [nowMs].
+     * Computes the effective [ScreenProtectionState] from capture flags, [blockScreenshots],
+     * and temporary allowance deadline at [nowMs].
      *
      * Guarantees:
-     * 1. Default (`tempAllowedUntilMs <= 0`, no capture): `shouldFlagSecure = true`,
-     *    `shouldForcePrivacyCurtain = false`.
-     * 2. Temporary allowance active (`nowMs < tempAllowedUntilMs`) and no capture:
-     *    `shouldFlagSecure = false`, `remainingTempScreenshotSeconds = ceil(remainingMs / 1000)`
+     * 1. Active screen recording or external/cast display: immediately overrides [blockScreenshots]
+     *    and any temporary allowance, zeroes `tempScreenshotsAllowedUntilMs`, forces
+     *    `shouldFlagSecure = true`, and forces `shouldForcePrivacyCurtain = true`.
+     * 2. Static screenshots allowed (`blockScreenshots = false`, no capture):
+     *    `shouldFlagSecure = false`, `shouldForcePrivacyCurtain = false`,
+     *    `isTempScreenshotsActive = false`.
+     * 3. Strict blocking (`blockScreenshots = true`, `tempAllowedUntilMs <= 0`, no capture):
+     *    `shouldFlagSecure = true`, `shouldForcePrivacyCurtain = false`.
+     * 4. Strict blocking with active temporary allowance (`blockScreenshots = true`,
+     *    `nowMs < tempAllowedUntilMs`, no capture): `shouldFlagSecure = false`,
+     *    `isTempScreenshotsActive = true`, `remainingTempScreenshotSeconds = ceil(remainingMs / 1000)`
      *    clamped to `1..MAX_TEMP_SCREENSHOT_SECONDS`.
-     * 3. Countdown expired (`nowMs >= tempAllowedUntilMs`): `shouldFlagSecure = true`,
-     *    `remainingTempScreenshotSeconds = 0`, `tempScreenshotsAllowedUntilMs = 0L`.
-     * 4. Active screen recording or external/cast display: immediately overrides any temporary
-     *    allowance, zeroes `tempScreenshotsAllowedUntilMs`, forces `shouldFlagSecure = true`,
-     *    and forces `shouldForcePrivacyCurtain = true`.
+     * 5. Countdown expired (`blockScreenshots = true`, `nowMs >= tempAllowedUntilMs`):
+     *    `shouldFlagSecure = true`, `remainingTempScreenshotSeconds = 0`,
+     *    `tempScreenshotsAllowedUntilMs = 0L`.
      */
     fun computeState(
         isRecording: Boolean,
         hasExternalCastDisplay: Boolean,
         tempAllowedUntilMs: Long,
         nowMs: Long,
+        blockScreenshots: Boolean = DEFAULT_BLOCK_SCREENSHOTS,
     ): ScreenProtectionState {
         if (isRecording || hasExternalCastDisplay) {
             val reason = when {
@@ -122,15 +142,17 @@ object ScreenProtectionPolicy {
                 captureReason = reason,
                 tempScreenshotsAllowedUntilMs = 0L,
                 remainingTempScreenshotSeconds = 0,
+                blockScreenshots = blockScreenshots,
             )
         }
 
-        if (tempAllowedUntilMs <= 0L || nowMs >= tempAllowedUntilMs) {
+        if (!blockScreenshots || tempAllowedUntilMs <= 0L || nowMs >= tempAllowedUntilMs) {
             return ScreenProtectionState(
                 isScreenCaptured = false,
                 captureReason = null,
                 tempScreenshotsAllowedUntilMs = 0L,
                 remainingTempScreenshotSeconds = 0,
+                blockScreenshots = blockScreenshots,
             )
         }
 
@@ -154,6 +176,7 @@ object ScreenProtectionPolicy {
             captureReason = null,
             tempScreenshotsAllowedUntilMs = effectiveUntilMs,
             remainingTempScreenshotSeconds = remainingSeconds,
+            blockScreenshots = true,
         )
     }
 
@@ -188,11 +211,14 @@ class ScreenProtectionMonitor(
 
     private val lock = Any()
 
-    private val _state = MutableStateFlow(ScreenProtectionState())
+    private val _state = MutableStateFlow(
+        ScreenProtectionState(blockScreenshots = ScreenProtectionPolicy.DEFAULT_BLOCK_SCREENSHOTS),
+    )
     val state: StateFlow<ScreenProtectionState> = _state.asStateFlow()
 
     private var isRecording: Boolean = false
     private var hasExternalCastDisplay: Boolean = false
+    private var blockScreenshots: Boolean = ScreenProtectionPolicy.DEFAULT_BLOCK_SCREENSHOTS
     private var tempAllowedUntilMs: Long = 0L
 
     private var countdownJob: Job? = null
@@ -394,6 +420,31 @@ class ScreenProtectionMonitor(
     }
 
     /**
+     * Updates whether static screenshots are blocked (`FLAG_SECURE`) when no screen recording or
+     * external/cast display is active.
+     *
+     * - Switching to `false` clears any active temporary screenshot timer so screenshots are
+     *   permitted while not captured.
+     * - Switching from `false` to `true` immediately clears any residual timer and engages
+     *   `FLAG_SECURE` unless a fresh 5-minute temporary window is subsequently requested.
+     * - Active screen recording and external/cast displays ALWAYS force `FLAG_SECURE` and the
+     *   Privacy Curtain regardless of [enabled].
+     */
+    fun setBlockScreenshots(enabled: Boolean) {
+        synchronized(lock) {
+            val changed = blockScreenshots != enabled
+            blockScreenshots = enabled
+            if (!enabled || changed) {
+                countdownGeneration++
+                countdownJob?.cancel()
+                countdownJob = null
+                tempAllowedUntilMs = 0L
+            }
+            recomputeStateLocked(clockMs())
+        }
+    }
+
+    /**
      * Temporarily allows screenshots by disabling `FLAG_SECURE` for up to
      * [MAX_TEMP_SCREENSHOT_SECONDS] (5 minutes) with an automatic 1-second countdown ticker.
      *
@@ -414,6 +465,15 @@ class ScreenProtectionMonitor(
                 hasExternalCastDisplay = hasExternalCastDisplay,
             ) ?: return false
 
+            if (!blockScreenshots) {
+                countdownGeneration++
+                countdownJob?.cancel()
+                countdownJob = null
+                tempAllowedUntilMs = 0L
+                recomputeStateLocked(now)
+                return true
+            }
+
             countdownJob?.cancel()
             countdownGeneration++
             val myGeneration = countdownGeneration
@@ -428,7 +488,7 @@ class ScreenProtectionMonitor(
                             return@launch
                         }
                         val computed = recomputeStateLocked(tickNow)
-                        if (computed.isScreenCaptured || computed.remainingTempScreenshotSeconds <= 0) {
+                        if (computed.isScreenCaptured || !computed.blockScreenshots || computed.remainingTempScreenshotSeconds <= 0) {
                             tempAllowedUntilMs = 0L
                             countdownJob = null
                             null
@@ -458,7 +518,8 @@ class ScreenProtectionMonitor(
     }
 
     /**
-     * Immediately cancels any active temporary screenshot window and restores `FLAG_SECURE`.
+     * Immediately cancels any active temporary screenshot window and restores `FLAG_SECURE`
+     * when [ScreenProtectionState.blockScreenshots] or screen capture is active.
      * Safe to invoke from background, lock, logout, or capture-detection callbacks.
      */
     fun revokeTemporaryScreenshots() {
@@ -537,6 +598,7 @@ class ScreenProtectionMonitor(
             hasExternalCastDisplay = hasExternalCastDisplay,
             tempAllowedUntilMs = tempAllowedUntilMs,
             nowMs = nowMs,
+            blockScreenshots = blockScreenshots,
         )
         if (next.tempScreenshotsAllowedUntilMs == 0L) {
             tempAllowedUntilMs = 0L
@@ -546,6 +608,8 @@ class ScreenProtectionMonitor(
     }
 
     companion object {
+        const val DEFAULT_BLOCK_SCREENSHOTS: Boolean =
+            ScreenProtectionPolicy.DEFAULT_BLOCK_SCREENSHOTS
         const val DEFAULT_TEMP_SCREENSHOT_SECONDS: Int =
             ScreenProtectionPolicy.DEFAULT_TEMP_SCREENSHOT_SECONDS
         const val MAX_TEMP_SCREENSHOT_SECONDS: Int =

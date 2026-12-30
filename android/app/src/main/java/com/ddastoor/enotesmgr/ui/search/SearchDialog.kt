@@ -2,6 +2,7 @@ package com.ddastoor.enotesmgr.ui.search
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,14 +15,18 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Label
@@ -185,8 +190,10 @@ fun SearchDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxWidth(0.94f)
-                .fillMaxHeight(0.86f),
+                .fillMaxHeight(0.88f),
             shape = RoundedCornerShape(26.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 6.dp,
@@ -207,11 +214,15 @@ fun SearchDialog(
                             text = if (ramSearchMode) "Search Inside Notes" else "Search Notes",
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = "${uiState.entries.size} total notes",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     if (onChangeSortMode != null) {
@@ -281,14 +292,21 @@ fun SearchDialog(
                                 .fillMaxWidth()
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
                                 text = "${bulkMode.selectedIds.size} selected",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 if (onBulkPin != null) {
                                     IconButton(
                                         onClick = { onBulkPin(true) },
@@ -361,8 +379,8 @@ fun SearchDialog(
                     ),
                 )
 
-                // Encrypted Tag Filter Chips
-                if (allTags.isNotEmpty()) {
+                // Encrypted Tag Filter Chips (hidden during Shoulder-Surfing Mode)
+                if (allTags.isNotEmpty() && !uiState.shoulderSurfingMode) {
                     Spacer(modifier = Modifier.height(10.dp))
                     LazyRow(
                         modifier = Modifier.fillMaxWidth(),
@@ -507,6 +525,7 @@ fun SearchDialog(
                                         isPinned = result.entry.id in pinnedIds,
                                         tags = tagsMap[result.entry.id].orEmpty(),
                                         isCurrentlyOpen = uiState.openNote?.id == result.entry.id,
+                                        shoulderSurfingMode = uiState.shoulderSurfingMode,
                                         onClick = { pickEntry(result.entry) },
                                     )
                                 }
@@ -563,6 +582,7 @@ fun SearchDialog(
                                             tags = tagsMap[entry.id].orEmpty(),
                                             isOffline = uiState.isOffline,
                                             isCurrentlyOpen = uiState.openNote?.id == entry.id,
+                                            shoulderSurfingMode = uiState.shoulderSurfingMode,
                                             bulkModeEnabled = bulkMode.enabled,
                                             isBulkSelected = entry.id in bulkMode.selectedIds,
                                             sensitiveTint = extended.sensitive,
@@ -584,6 +604,7 @@ fun SearchDialog(
                                             tags = tagsMap[entry.id].orEmpty(),
                                             isOffline = uiState.isOffline,
                                             isCurrentlyOpen = uiState.openNote?.id == entry.id,
+                                            shoulderSurfingMode = uiState.shoulderSurfingMode,
                                             bulkModeEnabled = bulkMode.enabled,
                                             isBulkSelected = entry.id in bulkMode.selectedIds,
                                             sensitiveTint = extended.sensitive,
@@ -605,6 +626,7 @@ fun SearchDialog(
                                             tags = tagsMap[entry.id].orEmpty(),
                                             isOffline = uiState.isOffline,
                                             isCurrentlyOpen = uiState.openNote?.id == entry.id,
+                                            shoulderSurfingMode = uiState.shoulderSurfingMode,
                                             bulkModeEnabled = bulkMode.enabled,
                                             isBulkSelected = entry.id in bulkMode.selectedIds,
                                             sensitiveTint = extended.sensitive,
@@ -635,7 +657,10 @@ fun SearchDialog(
                             ) {
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier.padding(24.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(24.dp),
                                 ) {
                                     Text(
                                         text = "No titles match \"$trimmedQuery\"",
@@ -672,6 +697,7 @@ fun SearchDialog(
                                         tags = tagsMap[entry.id].orEmpty(),
                                         isOffline = uiState.isOffline,
                                         isCurrentlyOpen = uiState.openNote?.id == entry.id,
+                                        shoulderSurfingMode = uiState.shoulderSurfingMode,
                                         bulkModeEnabled = bulkMode.enabled,
                                         isBulkSelected = entry.id in bulkMode.selectedIds,
                                         sensitiveTint = extended.sensitive,
@@ -723,6 +749,7 @@ private fun SearchEntryRow(
     tags: List<String>,
     isOffline: Boolean,
     isCurrentlyOpen: Boolean,
+    shoulderSurfingMode: Boolean = false,
     bulkModeEnabled: Boolean = false,
     isBulkSelected: Boolean = false,
     sensitiveTint: androidx.compose.ui.graphics.Color,
@@ -750,6 +777,7 @@ private fun SearchEntryRow(
     } else {
         MaterialTheme.colorScheme.outlineVariant
     }
+    val displayTitle = if (shoulderSurfingMode && !isCurrentlyOpen) "••••••" else entry.name
 
     Surface(
         modifier = Modifier
@@ -790,7 +818,7 @@ private fun SearchEntryRow(
                         Spacer(modifier = Modifier.width(4.dp))
                     }
                     Text(
-                        text = entry.name,
+                        text = displayTitle,
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
@@ -804,9 +832,11 @@ private fun SearchEntryRow(
                             color = sensitiveContainer,
                         ) {
                             Text(
-                                text = "🔒 Sensitive",
+                                text = "Sensitive",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = onSensitiveContainer,
+                                maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             )
                         }
@@ -820,7 +850,7 @@ private fun SearchEntryRow(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                if (tags.isNotEmpty()) {
+                if (tags.isNotEmpty() && !shoulderSurfingMode) {
                     Spacer(modifier = Modifier.height(4.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -844,6 +874,7 @@ private fun RamSearchResultCard(
     isPinned: Boolean,
     tags: List<String>,
     isCurrentlyOpen: Boolean,
+    shoulderSurfingMode: Boolean = false,
     onClick: () -> Unit,
 ) {
     val extended = LocalENotesExtendedColors.current
@@ -882,6 +913,7 @@ private fun RamSearchResultCard(
             }
         }
     }
+    val displayTitle = if (shoulderSurfingMode && !isCurrentlyOpen) "••••••" else result.entry.name
 
     Surface(
         modifier = Modifier
@@ -914,7 +946,7 @@ private fun RamSearchResultCard(
                     Spacer(modifier = Modifier.width(4.dp))
                 }
                 Text(
-                    text = result.entry.name,
+                    text = displayTitle,
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
@@ -936,15 +968,23 @@ private fun RamSearchResultCard(
             }
             if (result.snippet.isNotBlank()) {
                 Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = annotatedSnippet,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (shoulderSurfingMode) {
+                    Text(
+                        text = "Snippet hidden (Shoulder-Surfing Mode ON)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        text = annotatedSnippet,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-            if (tags.isNotEmpty()) {
+            if (tags.isNotEmpty() && !shoulderSurfingMode) {
                 Spacer(modifier = Modifier.height(6.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -969,6 +1009,8 @@ private fun SmallTagBadge(tag: String) {
             text = "#$tag",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSecondaryContainer,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
         )
     }
@@ -985,7 +1027,12 @@ private fun EmptySearchPlaceholder(
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,

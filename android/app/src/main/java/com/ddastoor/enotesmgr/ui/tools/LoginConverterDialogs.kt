@@ -7,19 +7,25 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
@@ -28,8 +34,6 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -120,6 +124,8 @@ fun InteractiveLoginConverterDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxSize()
                 .padding(12.dp),
             shape = RoundedCornerShape(24.dp),
@@ -129,7 +135,12 @@ fun InteractiveLoginConverterDialog(
                 TopAppBar(
                     title = {
                         Column {
-                            Text("Convert to Login Template", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Convert to Login Template",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             Text(
                                 text = state.noteName,
                                 style = MaterialTheme.typography.bodySmall,
@@ -200,6 +211,7 @@ fun InteractiveLoginConverterDialog(
                                             text = tabTitle,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 180.dp),
                                         )
                                     },
                                 )
@@ -276,7 +288,7 @@ fun InteractiveLoginConverterDialog(
                                     .fillMaxWidth()
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
@@ -301,22 +313,27 @@ fun InteractiveLoginConverterDialog(
                     item { Spacer(modifier = Modifier.height(8.dp)) }
                 }
 
-                // Sticky bottom action footer
+                // Sticky bottom action footer (wrap-safe on narrow screens & large font scales)
                 HorizontalDivider()
-                Row(
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    TextButton(onClick = onDismiss) {
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
                         Text("Cancel")
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Button(onClick = onApply) {
+                    Button(
+                        onClick = onApply,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
                         Text(
-                            if (state.preserveVerbatimOriginal) {
+                            text = if (state.preserveVerbatimOriginal) {
                                 "Convert & Preserve Original"
                             } else {
                                 "Convert to Login"
@@ -351,10 +368,11 @@ private fun ActiveLoginFieldsCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -368,10 +386,15 @@ private fun ActiveLoginFieldsCard(
                         text = "Login ${entryIndex + 1} Details",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 if (entryCount > 1) {
-                    TextButton(onClick = onRemoveEntry) {
+                    TextButton(
+                        onClick = onRemoveEntry,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
                         Icon(
                             Icons.Default.DeleteOutline,
                             contentDescription = null,
@@ -420,7 +443,9 @@ private fun ActiveLoginFieldsCard(
             SecureOutlinedTextField(
                 value = entry.totpRaw,
                 onValueChange = { onUpdateField(LoginFieldSlot.TOTP, it) },
-                label = { Text("2FA / TOTP Secret or otpauth:// URI (Optional)") },
+                label = { Text("2FA / TOTP Secret (Optional)") },
+                placeholder = { Text("Base32 secret or otpauth:// URI") },
+                supportingText = { Text("Base32 secret or otpauth:// URI") },
                 isPassword = false,
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -455,15 +480,19 @@ private fun HighlightAssignSection(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = "Highlight-to-Assign Substring",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = onToggleExpanded) {
+                TextButton(
+                    onClick = onToggleExpanded,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
                     Text(if (expanded) "Hide Text" else "Highlight Text")
                 }
             }
@@ -478,20 +507,28 @@ private fun HighlightAssignSection(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    BasicTextField(
-                        value = fieldValue,
-                        onValueChange = onValueChange,
-                        readOnly = true,
-                        textStyle = TextStyle(
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = MaterialTheme.typography.bodySmall.fontSize,
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(10.dp),
-                    )
+                            .heightIn(min = 84.dp, max = 220.dp)
+                            .verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
+                        BasicTextField(
+                            value = fieldValue,
+                            onValueChange = onValueChange,
+                            readOnly = true,
+                            textStyle = TextStyle(
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = MaterialTheme.typography.bodySmall.fontSize,
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier
+                                .widthIn(min = 240.dp)
+                                .padding(10.dp),
+                        )
+                    }
                 }
                 if (selectedText.isNotEmpty()) {
                     Text(
@@ -598,7 +635,7 @@ private fun SourceBlockAssignCard(
  * Strictly skips locked Sensitive Notes & binary files, masks all passwords, and allows
  * opening any individual candidate in [InteractiveLoginConverterDialog].
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun BatchLoginConverterDialog(
     state: BatchLoginConverterState,
@@ -620,6 +657,8 @@ fun BatchLoginConverterDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxSize()
                 .padding(14.dp),
             shape = RoundedCornerShape(24.dp),
@@ -629,11 +668,18 @@ fun BatchLoginConverterDialog(
                 TopAppBar(
                     title = {
                         Column {
-                            Text("Batch Convert Logins", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Batch Convert Logins",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             Text(
                                 text = "Free-flowing credentials -> Login Template",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     },
@@ -653,7 +699,10 @@ fun BatchLoginConverterDialog(
                     when {
                         state.isScanning -> {
                             Column(
-                                modifier = Modifier.align(Alignment.Center),
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(24.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
@@ -663,19 +712,24 @@ fun BatchLoginConverterDialog(
                         }
 
                         !state.error.isNullOrBlank() -> {
-                            Text(
-                                text = state.error,
-                                color = MaterialTheme.colorScheme.error,
+                            Column(
                                 modifier = Modifier
                                     .align(Alignment.Center)
+                                    .verticalScroll(rememberScrollState())
                                     .padding(24.dp),
-                            )
+                            ) {
+                                Text(
+                                    text = state.error,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
                         }
 
                         report == null || report.candidates.isEmpty() -> {
                             Column(
                                 modifier = Modifier
                                     .align(Alignment.Center)
+                                    .verticalScroll(rememberScrollState())
                                     .padding(24.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -731,7 +785,10 @@ fun BatchLoginConverterDialog(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.End,
                                             ) {
-                                                TextButton(onClick = { onSelectAll(!allSelected) }) {
+                                                TextButton(
+                                                    onClick = { onSelectAll(!allSelected) },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                ) {
                                                     Text(if (allSelected) "Deselect All" else "Select All")
                                                 }
                                             }
@@ -755,20 +812,23 @@ fun BatchLoginConverterDialog(
                 }
 
                 HorizontalDivider()
-                Row(
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    TextButton(onClick = onDismiss) {
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
                         Text("Cancel")
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
                     Button(
                         onClick = onConvertSelected,
                         enabled = selectedCount > 0 && !state.isConverting && !state.isScanning,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         Text("Convert Selected ($selectedCount)")
                     }
@@ -778,6 +838,7 @@ fun BatchLoginConverterDialog(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BatchCandidateRow(
     candidate: BatchLoginCandidate,
@@ -802,34 +863,22 @@ private fun BatchCandidateRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
         ) {
             Checkbox(checked = selected, onCheckedChange = { onToggle() })
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                    .padding(start = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = candidate.entryName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    Text(
-                        text = candidate.confidence.name,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = badgeColor,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
+                Text(
+                    text = candidate.entryName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(
                     text = candidate.previewSummary,
                     style = MaterialTheme.typography.bodySmall,
@@ -837,11 +886,27 @@ private fun BatchCandidateRow(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-            OutlinedButton(onClick = onCustomize) {
-                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Map")
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = candidate.confidence.name,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeColor,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                    )
+                    OutlinedButton(
+                        onClick = onCustomize,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Map")
+                    }
+                }
             }
         }
     }

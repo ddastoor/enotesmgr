@@ -16,6 +16,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -25,10 +28,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Visibility
@@ -65,7 +70,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.PlatformImeOptions
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ddastoor.enotesmgr.core.totp.QrMatrix
 import com.ddastoor.enotesmgr.security.ClipboardCountdown
@@ -284,74 +288,81 @@ fun PrivacyCurtainOverlay(
             },
         color = MaterialTheme.colorScheme.background,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(32.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
+            Column(
                 modifier = Modifier
-                    .size(84.dp)
-                    .background(
-                        color = if (isCaptureBlock) {
-                            MaterialTheme.colorScheme.errorContainer
-                        } else {
-                            MaterialTheme.colorScheme.primaryContainer
-                        },
-                        shape = CircleShape,
-                    ),
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(32.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Icon(
-                    imageVector = if (isCaptureBlock) Icons.Rounded.Shield else Icons.Rounded.Lock,
-                    contentDescription = if (isCaptureBlock) "Screen capture blocked" else "Protected",
-                    tint = if (isCaptureBlock) {
+                Box(
+                    modifier = Modifier
+                        .size(84.dp)
+                        .background(
+                            color = if (isCaptureBlock) {
+                                MaterialTheme.colorScheme.errorContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            },
+                            shape = CircleShape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (isCaptureBlock) Icons.Rounded.Shield else Icons.Rounded.Lock,
+                        contentDescription = if (isCaptureBlock) "Screen capture blocked" else "Protected",
+                        tint = if (isCaptureBlock) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        },
+                        modifier = Modifier.size(40.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.height(20.dp))
+                Text(
+                    text = if (isCaptureBlock) "Screen Capture Blocked" else "eNotesMgr Protected",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = if (isCaptureBlock) {
                         MaterialTheme.colorScheme.error
                     } else {
-                        MaterialTheme.colorScheme.onPrimaryContainer
+                        MaterialTheme.colorScheme.onBackground
                     },
-                    modifier = Modifier.size(40.dp),
                 )
-            }
-            Spacer(modifier = Modifier.height(20.dp))
-            Text(
-                text = if (isCaptureBlock) "Screen Capture Blocked" else "eNotesMgr Protected",
-                style = MaterialTheme.typography.headlineSmall,
-                color = if (isCaptureBlock) {
-                    MaterialTheme.colorScheme.error
-                } else {
-                    MaterialTheme.colorScheme.onBackground
-                },
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = if (isCaptureBlock) {
-                    captureReason!!
-                } else {
-                    "Vault contents are hidden while inactive."
-                },
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = if (isCaptureBlock) FontWeight.SemiBold else FontWeight.Normal,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (isCaptureBlock) {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Vault contents and secrets stay hidden while screen recording, casting, or external display mirroring is active.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = if (isCaptureBlock) {
+                        captureReason!!
+                    } else {
+                        "Vault contents are hidden while inactive."
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = if (isCaptureBlock) FontWeight.SemiBold else FontWeight.Normal,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (isCaptureBlock) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "Vault contents and secrets stay hidden while screen recording, casting, or external display mirroring is active.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
 }
 
 /**
- * Compact floating Material 3 pill banner showing the live clipboard auto-wipe countdown
- * with instant `Clear now` and `Keep` actions.
+ * Compact floating Material 3 banner showing the live clipboard auto-wipe countdown
+ * with instant `Clear now` and `Keep` actions that never clip on narrow phones.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ClipboardCountdownBanner(
     countdown: ClipboardCountdown?,
@@ -367,41 +378,58 @@ fun ClipboardCountdownBanner(
     ) {
         if (countdown != null) {
             Surface(
-                shape = RoundedCornerShape(28.dp),
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.inverseSurface,
                 contentColor = MaterialTheme.colorScheme.inverseOnSurface,
                 shadowElevation = 6.dp,
             ) {
-                Row(
-                    modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentPasteOff,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.inversePrimary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "${countdown.label} · Clearing in ${countdown.secondsRemaining}s",
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    TextButton(onClick = onClearNow) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentPasteOff,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.inversePrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
                         Text(
-                            text = "Clear now",
-                            color = MaterialTheme.colorScheme.inversePrimary,
+                            text = "${countdown.label} · Clearing in ${countdown.secondsRemaining}s",
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.weight(1f),
                         )
                     }
-                    TextButton(onClick = onKeep) {
-                        Text(
-                            text = "Keep",
-                            color = MaterialTheme.colorScheme.inverseOnSurface,
-                        )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        TextButton(
+                            onClick = onClearNow,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "Clear now",
+                                color = MaterialTheme.colorScheme.inversePrimary,
+                            )
+                        }
+                        TextButton(
+                            onClick = onKeep,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "Keep",
+                                color = MaterialTheme.colorScheme.inverseOnSurface,
+                            )
+                        }
                     }
                 }
             }

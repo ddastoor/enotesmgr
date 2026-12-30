@@ -1,5 +1,7 @@
 package com.ddastoor.enotesmgr.viewmodel
 
+import android.accounts.Account
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -74,7 +76,9 @@ import com.ddastoor.enotesmgr.core.templates.NoteTemplates
 import com.ddastoor.enotesmgr.core.templates.TemplateValidationResult
 import com.ddastoor.enotesmgr.core.totp.QrGenerator
 import com.ddastoor.enotesmgr.core.totp.TotpEngine
+import com.ddastoor.enotesmgr.data.auth.AuthResolutionResult
 import com.ddastoor.enotesmgr.data.auth.AuthResult
+import com.ddastoor.enotesmgr.data.auth.GoogleDriveAuthManager
 import com.ddastoor.enotesmgr.data.drive.DriveApiException
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
 import com.ddastoor.enotesmgr.data.model.CONFIG_FILE_NAME
@@ -96,11 +100,13 @@ import com.ddastoor.enotesmgr.data.model.TrustedDeviceMeta
 import com.ddastoor.enotesmgr.data.model.VaultFolders
 import com.ddastoor.enotesmgr.data.model.VaultJson
 import com.ddastoor.enotesmgr.data.model.VaultManifest
+import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
 import com.ddastoor.enotesmgr.security.BiometricAuthHelper
 import com.ddastoor.enotesmgr.security.BiometricKeyInvalidatedException
 import com.ddastoor.enotesmgr.security.GraduatedThreatAssessment
 import com.ddastoor.enotesmgr.security.ScreenProtectionMonitor
 import com.ddastoor.enotesmgr.security.SessionSecurityController
+import com.google.android.gms.common.api.CommonStatusCodes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -166,6 +172,27 @@ class VaultViewModel(
     internal var graduatedIntegrityEvaluator: (hardBlockRootAndUsb: Boolean) -> GraduatedThreatAssessment =
         { hardBlock -> integrityChecker.assessGraduated(appContext, hardBlock) }
 
+    internal var biometricAvailabilityChecker: () -> Boolean = {
+        runCatching { BiometricAuthHelper.isStrongBiometricAvailable(appContext) }.getOrDefault(false)
+    }
+    internal var biometricKeyExistsChecker: () -> Boolean = {
+        runCatching { keystore.hasBiometricKey() }.getOrDefault(false)
+    }
+    internal var biometricKeyDeleter: () -> Unit = {
+        runCatching { keystore.deleteBiometricKey() }
+    }
+    internal var biometricEncryptExecutor: (Cipher, ByteArray) -> Pair<ByteArray, ByteArray> = { cipher, plaintext ->
+        keystore.encryptWithCipher(cipher, plaintext)
+    }
+    internal var biometricDecryptExecutor: (Cipher, ByteArray) -> ByteArray = { cipher, ciphertext ->
+        keystore.decryptWithCipher(cipher, ciphertext)
+    }
+    internal var biometricDecryptCipherPreparer: (ByteArray) -> Cipher = { iv ->
+        keystore.prepareBiometricDecryptCipher(iv)
+    }
+    internal var authManagerAuthorizeOverride: (suspend (Context, Account?) -> AuthResult)? = null
+    internal var authManagerSilentRefreshOverride: (suspend (Context, Account?) -> String?)? = null
+
     internal var hibpFetcher: HibpRangeFetcher = OkHttpHibpRangeFetcher()
     internal var characterGridTimeoutSeconds: Int = DEFAULT_CHAR_GRID_TIMEOUT_SECONDS
     internal var draftDebounceMs: Long = DEFAULT_DRAFT_DEBOUNCE_MS
@@ -182,6 +209,7 @@ class VaultViewModel(
     private var pendingBackupFilePassword: CharArray? = null
 
     private var activeAccountKey: String = LocalVaultRepository.PRIMARY_ACCOUNT_KEY
+    private var activeLockoutScopeOverride: String? = null
     private val escapeHatchSession: EscapeHatchSession = EscapeHatchSession(clock = { clock() })
     private var activeLoginMapper: InteractiveLoginMapper? = null
     private var cachedOverrideVerifier: String? = null
@@ -197,6 +225,17 @@ class VaultViewModel(
     private var cachedBiometricIvB64: String? = null
     private var pendingAuthForReconnect: Boolean = false
     private var initialized: Boolean = false
+
+    // Editor cursor hint for cursor-accurate inline image / audio insertions (volatile RAM only)
+    private var editorCursorBlockIndex: Int = -1
+    private var editorCursorCharOffset: Int = 0
+
+    internal fun effectiveLockoutScope(): String = activeLockoutScopeOverride ?: activeAccountKey
+
+    internal fun updateEditorCursorPosition(blockIndex: Int, charOffsetInBlock: Int) {
+        editorCursorBlockIndex = blockIndex
+        editorCursorCharOffset = charOffsetInBlock.coerceAtLeast(0)
+    }
 
     // ---- Editor snapshot, Undo/Redo stacks & background jobs -----------------
 
@@ -374,11 +413,12 @@ class VaultViewModel(
             _uiState.update { it.copy(isInitializing = true, inlineError = null) }
             withContext(Dispatchers.IO) { sweepEphemeralFiles() }
 
-            val localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+            var localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
                 .getOrDefault(LocalSecurityPrefs())
+            screenProtection.setBlockScreenshots(localPrefs.blockScreenshots)
             val assessment = evaluateDeviceIntegrity(localPrefs.blockOnRootTamper)
             val report = assessment.toLegacyIntegrityReport()
-            val bioAvailable = BiometricAuthHelper.isStrongBiometricAvailable(appContext)
+            val bioAvailable = biometricAvailabilityChecker()
             activeAccountKey = runCatching { localVault.getActiveAccountKey() }
                 .getOrDefault(LocalVaultRepository.PRIMARY_ACCOUNT_KEY)
             val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
@@ -418,11 +458,16 @@ class VaultViewModel(
                     runCatching { localVault.forgetDevice(accountKey = activeAccountKey) }
                     cachedBiometricIvB64 = null
                     val remainingAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+                    if (remainingAccounts.isEmpty() && localPrefs.unlockMode != VaultUnlockMode.MASTER_PASSWORD_ONLY) {
+                        localPrefs = localPrefs.withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+                        runCatching { localVault.saveLocalSecurityPrefs(localPrefs) }
+                    }
                     _uiState.update {
                         it.copy(
                             isInitializing = false,
                             screen = VaultScreen.LOGIN,
                             mode = VaultMode.ONLINE,
+                            localSecurityPrefs = localPrefs,
                             trustedAccounts = remainingAccounts,
                             hasTrustedDeviceMeta = remainingAccounts.isNotEmpty(),
                             trustedDevice = false,
@@ -436,7 +481,18 @@ class VaultViewModel(
                     return@launch
                 }
 
+                var keyInvalidatedNotice: String? = null
+                val hadWrappedBlob = !meta.biometricWrappedFilePassword.isNullOrBlank() || !meta.biometricIv.isNullOrBlank()
                 val hasBio = hasValidBiometricEnrollment(meta)
+                if (hadWrappedBlob && !hasBio) {
+                    biometricKeyDeleter()
+                    runCatching { localVault.clearBiometricWrappedFilePassword(activeAccountKey) }
+                    localPrefs = localPrefs.withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+                    runCatching { localVault.saveLocalSecurityPrefs(localPrefs) }
+                    keyInvalidatedNotice =
+                        "Biometric unlock was reset because device fingerprints or lock screen changed. " +
+                            "Unlock method reverted to Master Password only — unlock with your Master Password to re-enroll."
+                }
                 cachedBiometricIvB64 = if (hasBio) meta.biometricIv else null
                 val lockoutUi = buildLockoutUiState(localLockout, isOnline = false, hasDuress = hasDuress)
                 startLockoutCooldownTicker(localLockout, isOnline = false)
@@ -445,6 +501,7 @@ class VaultViewModel(
                         isInitializing = false,
                         screen = VaultScreen.UNLOCK,
                         mode = VaultMode.OFFLINE,
+                        localSecurityPrefs = localPrefs,
                         activeAccountKey = activeAccountKey,
                         trustedAccounts = trustedAccounts,
                         hasTrustedDeviceMeta = true,
@@ -458,6 +515,7 @@ class VaultViewModel(
                         defaultTrustDeviceChecked = true,
                         pendingOutboxCount = pendingOutbox,
                         lockout = lockoutUi,
+                        loginNotice = keyInvalidatedNotice ?: it.loginNotice,
                     )
                 }
                 return@launch
@@ -486,21 +544,28 @@ class VaultViewModel(
 
     // ---- Google Drive Auth --------------------------------------------------
 
-    fun startGoogleSignIn(context: Context) {
+    fun startGoogleSignIn(context: Context, account: Account? = null) {
         viewModelScope.launch {
             if (!authOpMutex.tryLock()) return@launch
             try {
                 pendingAuthForReconnect = false
+                driveApi.accessToken = null
+                driveApi.clearFileIdCache()
+                vaultFolders = null
+                activeLockoutScopeOverride = null
+                clearPendingUnlockContexts()
                 _uiState.update {
                     it.copy(
                         busyMessage = "Signing in with Google...",
                         inlineError = null,
                         loginNotice = null,
+                        pendingAccountPicker = false,
                     )
                 }
                 sessionSecurity.suspendTimers()
                 val result = try {
-                    authManager.authorize(context)
+                    authManagerAuthorizeOverride?.invoke(context, account)
+                        ?: authManager.authorize(context, account)
                 } finally {
                     sessionSecurity.resumeTimers()
                 }
@@ -517,10 +582,19 @@ class VaultViewModel(
                         }
                     }
                     is AuthResult.Failed -> {
+                        val errorText = if (result.statusCode == CommonStatusCodes.CANCELED) {
+                            "Google sign-in was cancelled. Please try again."
+                        } else {
+                            formatGoogleAuthFailureMessage(
+                                context = context,
+                                statusCode = result.statusCode,
+                                rawMessage = result.message,
+                            )
+                        }
                         _uiState.update {
                             it.copy(
                                 busyMessage = null,
-                                inlineError = result.message,
+                                inlineError = errorText,
                             )
                         }
                     }
@@ -535,36 +609,117 @@ class VaultViewModel(
         _uiState.update { it.copy(pendingAuthIntent = null) }
     }
 
+    fun consumePendingAccountPicker() {
+        _uiState.update { it.copy(pendingAccountPicker = false) }
+    }
+
     fun onGoogleResolutionResult(context: Context, data: Intent?) {
+        onGoogleResolutionResult(
+            context = context,
+            resultCode = if (data != null) Activity.RESULT_OK else Activity.RESULT_CANCELED,
+            data = data,
+            launchError = null,
+        )
+    }
+
+    fun onGoogleResolutionResult(
+        context: Context,
+        resultCode: Int,
+        data: Intent?,
+        launchError: String? = null,
+    ) {
         viewModelScope.launch {
-            val token = authManager.parseResolutionIntent(context, data)
             val wasReconnect = pendingAuthForReconnect
             pendingAuthForReconnect = false
 
-            if (token.isNullOrBlank()) {
+            if (!launchError.isNullOrBlank()) {
+                val diagnostic = formatGoogleAuthFailureMessage(
+                    context = context,
+                    statusCode = null,
+                    rawMessage = launchError,
+                )
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
                         isSyncing = false,
-                        inlineError = if (!wasReconnect) {
-                            "Google sign-in was cancelled or failed. Please try again."
-                        } else {
-                            null
-                        },
-                        toastMessage = if (wasReconnect) {
-                            "Google sign-in was cancelled. Staying in offline mode."
-                        } else {
-                            null
-                        },
+                        inlineError = if (!wasReconnect) diagnostic else null,
+                        toastMessage = if (wasReconnect) diagnostic else null,
                     )
                 }
                 return@launch
             }
 
-            if (wasReconnect) {
-                completeOnlineReconnectWithToken(token, silentOnly = false)
-            } else {
-                onGoogleTokenAcquired(token)
+            when (val parsed = authManager.parseResolutionResult(context, resultCode, data)) {
+                is AuthResolutionResult.Authorized -> {
+                    if (wasReconnect) {
+                        completeOnlineReconnectWithToken(parsed.accessToken, silentOnly = false)
+                    } else {
+                        onGoogleTokenAcquiredInternal(parsed.accessToken)
+                    }
+                }
+
+                AuthResolutionResult.Cancelled -> {
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            isSyncing = false,
+                            inlineError = if (!wasReconnect) {
+                                "Google sign-in was cancelled. Please try again."
+                            } else {
+                                null
+                            },
+                            toastMessage = if (wasReconnect) {
+                                "Google sign-in was cancelled. Staying in offline mode."
+                            } else {
+                                null
+                            },
+                        )
+                    }
+                }
+
+                is AuthResolutionResult.Failed -> {
+                    val diagnostic = formatGoogleAuthFailureMessage(
+                        context = context,
+                        statusCode = parsed.statusCode,
+                        rawMessage = parsed.message,
+                    )
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            isSyncing = false,
+                            inlineError = if (!wasReconnect) diagnostic else null,
+                            toastMessage = if (wasReconnect) diagnostic else null,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun formatGoogleAuthFailureMessage(
+        context: Context,
+        statusCode: Int?,
+        rawMessage: String,
+    ): String {
+        val cleanBase = rawMessage.trim().ifEmpty { "Google Drive authorization failed." }
+        val sha1 = runCatching { authManager.getSigningCertSha1(context) }.getOrNull()
+        val isOAuthConfigError = statusCode == CommonStatusCodes.DEVELOPER_ERROR ||
+            statusCode == GoogleDriveAuthManager.STATUS_DEVELOPER_CONSOLE_MISCONFIGURED
+        return buildString {
+            append("Google sign-in failed")
+            if (statusCode != null && !cleanBase.contains(statusCode.toString())) {
+                append(" (status ")
+                append(statusCode)
+                append(")")
+            }
+            append(": ")
+            append(cleanBase)
+            if (!sha1.isNullOrBlank()) {
+                append("\nAPK SHA-1: ")
+                append(sha1)
+                if (isOAuthConfigError) {
+                    append(" — register this SHA-1 for com.ddastoor.enotesmgr in Google Cloud Console OAuth.")
+                }
             }
         }
     }
@@ -599,6 +754,14 @@ class VaultViewModel(
             }.getOrNull()
             if (resolvedExistingKey != null) {
                 activeAccountKey = localVault.setActiveAccountKey(resolvedExistingKey)
+                activeLockoutScopeOverride = null
+            } else {
+                val cleanEmail = userInfo.emailAddress.trim().lowercase()
+                activeLockoutScopeOverride = if (cleanEmail.isNotEmpty()) {
+                    "online:$cleanEmail"
+                } else {
+                    null
+                }
             }
 
             _uiState.update {
@@ -624,7 +787,9 @@ class VaultViewModel(
                 cachedBiometricIvB64 = if (bioEnrolled) meta?.biometricIv else null
 
                 // Wave 3 Lockout + Override Key discovery (monotonic merge of local + Drive Config/lockout.json)
-                val lockoutScope = resolvedExistingKey ?: activeAccountKey
+                // Untrusted accounts use an isolated "online:<email>" lockout scope so Account #2
+                // never reads, writes, or wipes Account #1's local lockout/duress/trusted vault!
+                val lockoutScope = effectiveLockoutScope()
                 val localLockout = loadLocalLockoutRecord(lockoutScope)
                 val driveLockoutFile = runCatching { driveApi.readLockoutFile(folders.config) }.getOrNull()
                 lockoutFileExistedOnDrive = driveLockoutFile != null
@@ -1068,100 +1233,28 @@ class VaultViewModel(
                 return@launch
             }
 
+            // 5. Strict 2-factor local unlock enforcement: refuse single-factor Master Password bypass!
+            if (isMasterAndBiometricRequiredNow()) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = TWO_FACTOR_UNLOCK_REQUIRED_ERROR,
+                    )
+                }
+                return@launch
+            }
+
             _uiState.update { it.copy(busyMessage = "Unlocking...", inlineError = null) }
             val masterChars = input.toCharArray()
             try {
                 val loaded = loadConfigJsonSafe(folders, masterChars)
                 val fpChars = loaded.config.file_password.toCharArray()
-
-                // Fail-closed settings.json loading so TOTP can never be silently dropped.
-                val settingsFile = driveApi.findChild(folders.config, SETTINGS_FILE_NAME)
-                var settings = SettingsJson()
-                var settingsCipher: String? = null
-                if (settingsFile != null) {
-                    val dlCipher = try {
-                        driveApi.downloadText(settingsFile.id)
-                    } catch (e: Exception) {
-                        Arrays.fill(fpChars, '\u0000')
-                        throw IllegalStateException("SETTINGS_LOAD_FAILED", e)
-                    }
-                    val decryptedSettings = withContext(Dispatchers.Default) {
-                        runCatching {
-                            val plain = crypto.decryptData(dlCipher, fpChars)
-                            VaultJson.decodeFromString(SettingsJson.serializer(), plain)
-                        }.getOrNull()
-                    }
-                    if (decryptedSettings != null) {
-                        settings = decryptedSettings
-                        settingsCipher = dlCipher
-                    } else {
-                        // Only tolerate unreadable settings.json when duplicate config.json copies
-                        // exist and another opened key decrypts settings.json without TOTP enabled.
-                        val matchedNonTotpOther = withContext(Dispatchers.Default) {
-                            loaded.otherOpenedKeys.any { otherKey ->
-                                val otherChars = otherKey.toCharArray()
-                                try {
-                                    val plain = crypto.decryptData(dlCipher, otherChars)
-                                    val parsed = VaultJson.decodeFromString(SettingsJson.serializer(), plain)
-                                    parsed.totp?.enabled != true
-                                } catch (_: Exception) {
-                                    false
-                                } finally {
-                                    Arrays.fill(otherChars, '\u0000')
-                                }
-                            }
-                        }
-                        if (matchedNonTotpOther) {
-                            settings = SettingsJson()
-                            settingsCipher = null
-                        } else {
-                            Arrays.fill(fpChars, '\u0000')
-                            throw IllegalStateException("SETTINGS_LOAD_FAILED")
-                        }
-                    }
-                }
-
-                val totpCfg = settings.totp
-                if (totpCfg != null && totpCfg.enabled) {
-                    if (totpCfg.secret.isBlank()) {
-                        Arrays.fill(fpChars, '\u0000')
-                        _uiState.update {
-                            it.copy(
-                                busyMessage = null,
-                                inlineError = "Two-Factor Authentication settings are invalid. Please use a recovery code to restore access.",
-                            )
-                        }
-                        return@launch
-                    }
-                    clearPendingUnlockContexts()
-                    onlineTotpFailedAttempts = 0
-                    pendingOnlineUnlock = PendingOnlineUnlockContext(
-                        filePassword = fpChars,
-                        configCipher = loaded.configCipher,
-                        settingsCipher = settingsCipher,
-                        settings = settings,
-                        trustDevice = trustDevice,
-                    )
-                    _uiState.update {
-                        it.copy(
-                            busyMessage = null,
-                            pendingTotpChallenge = PendingTotpChallenge(
-                                isOffline = false,
-                                forReconnect = false,
-                                remainingAttempts = LocalVaultRepository.MAX_FAILED_TOTP_ATTEMPTS,
-                            ),
-                        )
-                    }
-                    return@launch
-                }
-
-                finalizeOnlineUnlock(
-                    filePassword = fpChars,
+                continueOnlineUnlockWithFilePassword(
+                    folders = folders,
+                    fpChars = fpChars,
                     configCipher = loaded.configCipher,
-                    settingsCipher = settingsCipher,
-                    settings = settings,
+                    otherOpenedKeys = loaded.otherOpenedKeys,
                     trustDevice = trustDevice,
-                    totpVerified = false,
                 )
             } catch (e: Exception) {
                 if (e.message == "DECRYPT_FAILED") {
@@ -1185,6 +1278,104 @@ class VaultViewModel(
                 Arrays.fill(masterChars, '\u0000')
             }
         }
+    }
+
+    private suspend fun continueOnlineUnlockWithFilePassword(
+        folders: VaultFolders,
+        fpChars: CharArray,
+        configCipher: String,
+        otherOpenedKeys: List<String>,
+        trustDevice: Boolean,
+    ) {
+        // Fail-closed settings.json loading so TOTP can never be silently dropped.
+        val settingsFile = driveApi.findChild(folders.config, SETTINGS_FILE_NAME)
+        var settings = SettingsJson()
+        var settingsCipher: String? = null
+        if (settingsFile != null) {
+            val dlCipher = try {
+                driveApi.downloadText(settingsFile.id)
+            } catch (e: Exception) {
+                Arrays.fill(fpChars, '\u0000')
+                throw IllegalStateException("SETTINGS_LOAD_FAILED", e)
+            }
+            val decryptedSettings = withContext(Dispatchers.Default) {
+                runCatching {
+                    val plain = crypto.decryptData(dlCipher, fpChars)
+                    VaultJson.decodeFromString(SettingsJson.serializer(), plain)
+                }.getOrNull()
+            }
+            if (decryptedSettings != null) {
+                settings = decryptedSettings
+                settingsCipher = dlCipher
+            } else {
+                // Only tolerate unreadable settings.json when duplicate config.json copies
+                // exist and another opened key decrypts settings.json without TOTP enabled.
+                val matchedNonTotpOther = withContext(Dispatchers.Default) {
+                    otherOpenedKeys.any { otherKey ->
+                        val otherChars = otherKey.toCharArray()
+                        try {
+                            val plain = crypto.decryptData(dlCipher, otherChars)
+                            val parsed = VaultJson.decodeFromString(SettingsJson.serializer(), plain)
+                            parsed.totp?.enabled != true
+                        } catch (_: Exception) {
+                            false
+                        } finally {
+                            Arrays.fill(otherChars, '\u0000')
+                        }
+                    }
+                }
+                if (matchedNonTotpOther) {
+                    settings = SettingsJson()
+                    settingsCipher = null
+                } else {
+                    Arrays.fill(fpChars, '\u0000')
+                    throw IllegalStateException("SETTINGS_LOAD_FAILED")
+                }
+            }
+        }
+
+        val totpCfg = settings.totp
+        if (totpCfg != null && totpCfg.enabled) {
+            if (totpCfg.secret.isBlank()) {
+                Arrays.fill(fpChars, '\u0000')
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = "Two-Factor Authentication settings are invalid. Please use a recovery code to restore access.",
+                    )
+                }
+                return
+            }
+            clearPendingUnlockContexts()
+            onlineTotpFailedAttempts = 0
+            pendingOnlineUnlock = PendingOnlineUnlockContext(
+                filePassword = fpChars,
+                configCipher = configCipher,
+                settingsCipher = settingsCipher,
+                settings = settings,
+                trustDevice = trustDevice,
+            )
+            _uiState.update {
+                it.copy(
+                    busyMessage = null,
+                    pendingTotpChallenge = PendingTotpChallenge(
+                        isOffline = false,
+                        forReconnect = false,
+                        remainingAttempts = LocalVaultRepository.MAX_FAILED_TOTP_ATTEMPTS,
+                    ),
+                )
+            }
+            return
+        }
+
+        finalizeOnlineUnlock(
+            filePassword = fpChars,
+            configCipher = configCipher,
+            settingsCipher = settingsCipher,
+            settings = settings,
+            trustDevice = trustDevice,
+            totpVerified = false,
+        )
     }
 
     private suspend fun finalizeOnlineUnlock(
@@ -1221,6 +1412,9 @@ class VaultViewModel(
 
         // Clear active lockout counters while preserving failedEvents for Intrusion Alert Banner!
         val clearedLockout = clearActiveLockoutPreservingEvents(isOnline = true, folders = folders)
+        if (resolvedAccountKey != null || trustDevice) {
+            activeLockoutScopeOverride = null
+        }
 
         val existingMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
         val browserDeviceId = runCatching { localVault.getOrCreateBrowserDeviceId() }.getOrNull()
@@ -1336,7 +1530,7 @@ class VaultViewModel(
         cachedBiometricIvB64 = if (bioEnrolled) updatedMeta?.biometricIv else null
         val trustedAccounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
         val pendingOutbox = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }.getOrDefault(0)
-        val hasDuress = !runCatching { localVault.getDuressCipher(activeAccountKey) }.getOrNull().isNullOrBlank()
+        val hasDuress = !runCatching { localVault.getDuressCipher(effectiveLockoutScope()) }.getOrNull().isNullOrBlank()
         val lockoutUi = buildLockoutUiState(
             record = clearedLockout,
             isOnline = true,
@@ -1509,6 +1703,17 @@ class VaultViewModel(
                             displayCopy = copy,
                         ),
                         inlineError = copy.cooldownBanner ?: copy.body,
+                    )
+                }
+                return@launch
+            }
+
+            // 3. Strict 2-factor local unlock enforcement: refuse single-factor Master Password bypass!
+            if (isMasterAndBiometricRequiredNow()) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = TWO_FACTOR_UNLOCK_REQUIRED_ERROR,
                     )
                 }
                 return@launch
@@ -2145,28 +2350,267 @@ class VaultViewModel(
         logout(forceLogin = true)
     }
 
-    // ---- Hardware Biometric Quick-Unlock & Enrollment -----------------------
+    // ---- Hardware Biometric Quick-Unlock, 3-Option Unlock Mode & Enrollment --
+
+    private suspend fun isMasterAndBiometricRequiredNow(): Boolean {
+        val localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+            .getOrDefault(_uiState.value.localSecurityPrefs)
+        if (localPrefs.unlockMode != VaultUnlockMode.MASTER_AND_BIOMETRICS) {
+            return false
+        }
+        val bioAvailable = biometricAvailabilityChecker()
+        if (!bioAvailable) {
+            return false
+        }
+        val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+        if (meta == null || LocalVaultRepository.isTrustedVaultExpired(meta)) {
+            return false
+        }
+        val hasBio = hasValidBiometricEnrollment(meta)
+        if (!hasBio) {
+            if (!meta.biometricWrappedFilePassword.isNullOrBlank() || !meta.biometricIv.isNullOrBlank()) {
+                handleBiometricKeyInvalidated()
+            }
+            return false
+        }
+        cachedBiometricIvB64 = meta.biometricIv
+        return true
+    }
+
+    /**
+     * Step 1 of the hardened 2-Factor (`MASTER_AND_BIOMETRICS`) unlock flow for BOTH online and
+     * offline vaults.
+     *
+     * Verifies device integrity, Panic/Duress silent wipe, 16-digit Recovery Code escape hatch
+     * (online), progressive lockout/cooldown, and Master Password decryption against `configCipher`
+     * (incrementing lockout on wrong password). Returns `true` ONLY when Master Password verified
+     * and the caller should immediately launch Class-3 `BiometricPrompt` -> [completeBiometricUnlock].
+     */
+    suspend fun prepareMasterAndBiometricUnlock(
+        masterPassword: CharArray,
+        trustDevice: Boolean = _uiState.value.defaultTrustDeviceChecked,
+    ): Boolean {
+        if (masterPassword.isEmpty()) return false
+        val candidateChars = masterPassword.copyOf()
+        try {
+            if (!enforceIntegrityBeforeUnlock()) return false
+
+            // 1. Panic / Duress Master Password ALWAYS executes silent local wipe immediately.
+            if (checkAndExecuteDuressIfMatched(candidateChars)) {
+                return false
+            }
+
+            val isOffline = _uiState.value.mode == VaultMode.OFFLINE
+            val candidateStr = String(candidateChars)
+
+            if (!isOffline) {
+                val folders = vaultFolders
+                if (folders == null) {
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            inlineError = "Google Drive session is not ready. Please sign in again.",
+                        )
+                    }
+                    return false
+                }
+
+                val nowMs = clock()
+                val remainingCooldownMs = LockoutManager.getRemainingCooldownMs(cachedLockoutRecord, nowMs)
+                if (remainingCooldownMs > 0L) {
+                    val copy = LockoutManager.buildPrivacySafeMessage(cachedLockoutRecord, isOnline = true, nowMs = nowMs)
+                    startLockoutCooldownTicker(cachedLockoutRecord, isOnline = true)
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            lockout = it.lockout.copy(
+                                cooldownRemainingMs = remainingCooldownMs,
+                                displayCopy = copy,
+                            ),
+                            inlineError = copy.cooldownBanner ?: copy.body,
+                        )
+                    }
+                    return false
+                }
+
+                // 16-digit Recovery Codes ALWAYS work online even when 2-factor local unlock is enabled.
+                if (PasswordRules.isRecoveryCodeFormat(candidateStr)) {
+                    startRecoveryCodeUnlock(candidateStr, folders)
+                    return false
+                }
+
+                if (cachedLockoutRecord.locked) {
+                    val copy = LockoutManager.buildPrivacySafeMessage(cachedLockoutRecord, isOnline = true, nowMs = nowMs)
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            lockout = it.lockout.copy(locked = true, displayCopy = copy),
+                            inlineError = copy.body,
+                        )
+                    }
+                    return false
+                }
+
+                _uiState.update { it.copy(busyMessage = "Verifying Master Password...", inlineError = null) }
+                try {
+                    loadConfigJsonSafe(folders, candidateChars)
+                } catch (e: Exception) {
+                    if (e.message == "DECRYPT_FAILED") {
+                        val existingMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+                        val threshold = LockoutManager.resolveMaxFailedAttempts(existingMeta?.maxFailedAttempts)
+                        handleMasterPasswordFailure(
+                            isOffline = false,
+                            threshold = threshold,
+                            folders = folders,
+                            source = "online",
+                        )
+                    } else {
+                        val msg = when (e.message) {
+                            "NO_CONFIG" -> "Your config file is missing. Enter one of your recovery codes to restore access to your notes."
+                            else -> "Something went wrong. Please try again."
+                        }
+                        _uiState.update { it.copy(busyMessage = null, inlineError = msg) }
+                    }
+                    return false
+                }
+
+                val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+                if (!hasValidBiometricEnrollment(meta)) {
+                    handleBiometricKeyInvalidated()
+                    return false
+                }
+                cachedBiometricIvB64 = meta?.biometricIv
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = null,
+                        defaultTrustDeviceChecked = trustDevice,
+                    )
+                }
+                return true
+            }
+
+            // OFFLINE 2-factor Step 1
+            if (PasswordRules.isRecoveryCodeFormat(candidateStr)) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = "Recovery codes require an internet connection. Tap Sign in with Google first.",
+                    )
+                }
+                return false
+            }
+
+            val nowMs = clock()
+            val currentLockout = loadLocalLockoutRecord(activeAccountKey)
+            cachedLockoutRecord = currentLockout
+            if (currentLockout.locked) {
+                val copy = LockoutManager.buildPrivacySafeMessage(currentLockout, isOnline = false, nowMs = nowMs)
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        lockout = it.lockout.copy(locked = true, displayCopy = copy),
+                        inlineError = copy.body,
+                    )
+                }
+                return false
+            }
+            val remainingCooldownMs = LockoutManager.getRemainingCooldownMs(currentLockout, nowMs)
+            if (remainingCooldownMs > 0L) {
+                val copy = LockoutManager.buildPrivacySafeMessage(currentLockout, isOnline = false, nowMs = nowMs)
+                startLockoutCooldownTicker(currentLockout, isOnline = false)
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        lockout = it.lockout.copy(
+                            cooldownRemainingMs = remainingCooldownMs,
+                            displayCopy = copy,
+                        ),
+                        inlineError = copy.cooldownBanner ?: copy.body,
+                    )
+                }
+                return false
+            }
+
+            _uiState.update { it.copy(busyMessage = "Verifying Master Password...", inlineError = null) }
+            val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+            if (meta == null || meta.configCipher.isBlank()) {
+                val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        screen = VaultScreen.LOGIN,
+                        trustedAccounts = accounts,
+                        hasTrustedDeviceMeta = accounts.isNotEmpty(),
+                    )
+                }
+                return false
+            }
+            if (LocalVaultRepository.isTrustedVaultExpired(meta)) {
+                val ttlDays = meta.ttlDays
+                runCatching { localVault.forgetDevice(accountKey = activeAccountKey) }
+                cachedBiometricIvB64 = null
+                val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        screen = VaultScreen.LOGIN,
+                        trustedAccounts = accounts,
+                        hasTrustedDeviceMeta = accounts.isNotEmpty(),
+                        trustedDevice = false,
+                        biometricEnrolled = false,
+                        loginNotice = "Offline access on this device expired after $ttlDays days without Google sign-in. Please sign in with Google.",
+                    )
+                }
+                return false
+            }
+
+            val masterValid = withContext(Dispatchers.Default) {
+                runCatching {
+                    val plain = crypto.decryptData(meta.configCipher, candidateChars)
+                    val cfg = VaultJson.decodeFromString(ConfigJson.serializer(), plain)
+                    cfg.file_password.isNotBlank()
+                }.getOrDefault(false)
+            }
+            if (!masterValid) {
+                val threshold = LockoutManager.resolveMaxFailedAttempts(meta.maxFailedAttempts)
+                handleMasterPasswordFailure(
+                    isOffline = true,
+                    threshold = threshold,
+                    folders = null,
+                    source = "offline",
+                )
+                return false
+            }
+
+            if (!hasValidBiometricEnrollment(meta)) {
+                handleBiometricKeyInvalidated()
+                return false
+            }
+            cachedBiometricIvB64 = meta.biometricIv
+            _uiState.update { it.copy(busyMessage = null, inlineError = null) }
+            return true
+        } finally {
+            Arrays.fill(candidateChars, '\u0000')
+        }
+    }
 
     /**
      * Prepares a Class-3 biometric decryption [Cipher] for `BiometricPrompt.CryptoObject`.
      * If Android permanently invalidated the Keystore key (e.g., new fingerprint enrolled),
-     * wipes the stale key & wrapped blob and prompts the user to unlock with their Master Password.
+     * wipes the stale key & wrapped blob, resets unlock mode to [VaultUnlockMode.MASTER_PASSWORD_ONLY],
+     * and prompts the user to unlock with their Master Password.
      */
     fun prepareBiometricUnlockCipher(): Cipher? {
         val ivB64 = cachedBiometricIvB64
         if (ivB64.isNullOrBlank()) {
-            _uiState.update {
-                it.copy(
-                    biometricEnrolled = false,
-                    inlineError = "Biometric unlock is not enabled on this device. Please use your Master Password.",
-                )
-            }
+            handleBiometricKeyInvalidated()
             return null
         }
 
         return try {
             val iv = Base64.getDecoder().decode(ivB64)
-            keystore.prepareBiometricDecryptCipher(iv)
+            biometricDecryptCipherPreparer(iv)
         } catch (_: BiometricKeyInvalidatedException) {
             handleBiometricKeyInvalidated()
             null
@@ -2179,33 +2623,51 @@ class VaultViewModel(
         }
     }
 
-    private fun handleBiometricKeyInvalidated() {
-        runCatching { keystore.deleteBiometricKey() }
+    fun handleBiometricKeyInvalidated() {
+        biometricKeyDeleter()
         cachedBiometricIvB64 = null
+        val optimisticPrefs = _uiState.value.localSecurityPrefs.withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+        _uiState.update { cur ->
+            cur.copy(
+                busyMessage = null,
+                biometricEnrolled = false,
+                localSecurityPrefs = optimisticPrefs,
+                hygiene = cur.hygiene.copy(biometricEnrolled = false),
+                inlineError = BIOMETRIC_KEY_INVALIDATED_WARNING,
+            )
+        }
         viewModelScope.launch {
             runCatching { localVault.clearBiometricWrappedFilePassword(activeAccountKey) }
-        }
-        _uiState.update {
-            it.copy(
-                biometricEnrolled = false,
-                inlineError = "Biometric unlock was reset because device fingerprints or lock screen changed. Please unlock with your Master Password.",
-            )
+            val currentPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(optimisticPrefs)
+            val resetPrefs = currentPrefs.withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+            runCatching { localVault.saveLocalSecurityPrefs(resetPrefs) }
+            _uiState.update { cur ->
+                cur.copy(
+                    biometricEnrolled = false,
+                    localSecurityPrefs = resetPrefs,
+                    hygiene = cur.hygiene.copy(biometricEnrolled = false),
+                )
+            }
         }
     }
 
     fun completeBiometricUnlock(
         authenticatedCipher: Cipher,
         masterPasswordInput: String? = null,
+        trustDevice: Boolean = _uiState.value.defaultTrustDeviceChecked,
     ) {
         viewModelScope.launch {
             if (!enforceIntegrityBeforeUnlock()) return@launch
             if (!masterPasswordInput.isNullOrEmpty() && checkAndExecuteDuressIfMatched(masterPasswordInput)) {
                 return@launch
             }
-            val currentLockout = loadLocalLockoutRecord(activeAccountKey)
+            val isOnlineMode = _uiState.value.mode == VaultMode.ONLINE && vaultFolders != null
+            val nowMs = clock()
+            val currentLockout = if (isOnlineMode) cachedLockoutRecord else loadLocalLockoutRecord(activeAccountKey)
             cachedLockoutRecord = currentLockout
             if (currentLockout.locked) {
-                val copy = LockoutManager.buildPrivacySafeMessage(currentLockout, isOnline = false, nowMs = clock())
+                val copy = LockoutManager.buildPrivacySafeMessage(currentLockout, isOnline = isOnlineMode, nowMs = nowMs)
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
@@ -2215,6 +2677,35 @@ class VaultViewModel(
                 }
                 return@launch
             }
+            val remainingCooldownMs = LockoutManager.getRemainingCooldownMs(currentLockout, nowMs)
+            if (remainingCooldownMs > 0L) {
+                val copy = LockoutManager.buildPrivacySafeMessage(currentLockout, isOnline = isOnlineMode, nowMs = nowMs)
+                startLockoutCooldownTicker(currentLockout, isOnline = isOnlineMode)
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        lockout = it.lockout.copy(
+                            cooldownRemainingMs = remainingCooldownMs,
+                            displayCopy = copy,
+                        ),
+                        inlineError = copy.cooldownBanner ?: copy.body,
+                    )
+                }
+                return@launch
+            }
+
+            val localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+            if (localPrefs.unlockMode == VaultUnlockMode.MASTER_PASSWORD_ONLY) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = "Biometric unlock is disabled. Please unlock with your Master Password.",
+                    )
+                }
+                return@launch
+            }
+
             _uiState.update { it.copy(busyMessage = "Unlocking with biometrics...", inlineError = null) }
             val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
             if (meta == null || meta.configCipher.isBlank()) {
@@ -2252,16 +2743,14 @@ class VaultViewModel(
             val wrappedB64 = meta.biometricWrappedFilePassword
             if (wrappedB64.isNullOrBlank()) {
                 handleBiometricKeyInvalidated()
-                _uiState.update { it.copy(busyMessage = null) }
                 return@launch
             }
 
             val decryptedBytes: ByteArray = try {
                 val wrappedBytes = Base64.getDecoder().decode(wrappedB64)
-                keystore.decryptWithCipher(authenticatedCipher, wrappedBytes)
+                biometricDecryptExecutor(authenticatedCipher, wrappedBytes)
             } catch (_: Exception) {
                 handleBiometricKeyInvalidated()
-                _uiState.update { it.copy(busyMessage = null) }
                 return@launch
             }
 
@@ -2271,16 +2760,102 @@ class VaultViewModel(
                 Arrays.fill(decryptedBytes, 0.toByte())
             }
 
-            // Optional hardened 2-factor local unlock: require Master Password alongside biometrics.
-            val localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
-                .getOrDefault(_uiState.value.localSecurityPrefs)
-            if (localPrefs.requireMasterWithBiometrics) {
+            val folders = vaultFolders
+            if (isOnlineMode && folders != null) {
+                if (localPrefs.unlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS) {
+                    if (masterPasswordInput.isNullOrEmpty()) {
+                        Arrays.fill(fpChars, '\u0000')
+                        _uiState.update {
+                            it.copy(
+                                busyMessage = null,
+                                inlineError = TWO_FACTOR_UNLOCK_REQUIRED_ERROR,
+                            )
+                        }
+                        return@launch
+                    }
+                    val mpChars = masterPasswordInput.toCharArray()
+                    try {
+                        val loaded = loadConfigJsonSafe(folders, mpChars)
+                        val cfgChars = loaded.config.file_password.toCharArray()
+                        val matches = try {
+                            constantTimeEquals(cfgChars, fpChars)
+                        } finally {
+                            Arrays.fill(cfgChars, '\u0000')
+                        }
+                        if (!matches) {
+                            Arrays.fill(fpChars, '\u0000')
+                            val threshold = LockoutManager.resolveMaxFailedAttempts(meta.maxFailedAttempts)
+                            handleMasterPasswordFailure(
+                                isOffline = false,
+                                threshold = threshold,
+                                folders = folders,
+                                source = "biometric",
+                            )
+                            return@launch
+                        }
+                        continueOnlineUnlockWithFilePassword(
+                            folders = folders,
+                            fpChars = fpChars,
+                            configCipher = loaded.configCipher,
+                            otherOpenedKeys = loaded.otherOpenedKeys,
+                            trustDevice = trustDevice,
+                        )
+                    } catch (e: Exception) {
+                        Arrays.fill(fpChars, '\u0000')
+                        if (e.message == "DECRYPT_FAILED") {
+                            val threshold = LockoutManager.resolveMaxFailedAttempts(meta.maxFailedAttempts)
+                            handleMasterPasswordFailure(
+                                isOffline = false,
+                                threshold = threshold,
+                                folders = folders,
+                                source = "biometric",
+                            )
+                        } else {
+                            val msg = when (e.message) {
+                                "NO_CONFIG" -> "Your config file is missing. Enter one of your recovery codes to restore access to your notes."
+                                "SETTINGS_LOAD_FAILED" -> "Could not load your encrypted settings from Google Drive. Please try again."
+                                else -> "Something went wrong. Please try again."
+                            }
+                            _uiState.update { it.copy(busyMessage = null, inlineError = msg) }
+                        }
+                    } finally {
+                        Arrays.fill(mpChars, '\u0000')
+                    }
+                    return@launch
+                }
+
+                // Online BIOMETRICS-only quick unlock
+                try {
+                    val remoteConfigFile = driveApi.findChild(folders.config, CONFIG_FILE_NAME)
+                    val remoteConfigCipher = remoteConfigFile?.let {
+                        runCatching { driveApi.downloadText(it.id) }.getOrNull()
+                    } ?: meta.configCipher
+                    continueOnlineUnlockWithFilePassword(
+                        folders = folders,
+                        fpChars = fpChars,
+                        configCipher = remoteConfigCipher,
+                        otherOpenedKeys = emptyList(),
+                        trustDevice = trustDevice,
+                    )
+                } catch (e: Exception) {
+                    Arrays.fill(fpChars, '\u0000')
+                    val msg = when (e.message) {
+                        "SETTINGS_LOAD_FAILED" -> "Biometric key did not match your cloud vault. Please unlock with your Master Password."
+                        else -> "Could not unlock online vault with biometrics. Please unlock with your Master Password."
+                    }
+                    _uiState.update { it.copy(busyMessage = null, inlineError = msg) }
+                }
+                return@launch
+            }
+
+            // OFFLINE mode
+            if (localPrefs.unlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS) {
                 if (masterPasswordInput.isNullOrEmpty()) {
                     Arrays.fill(fpChars, '\u0000')
                     _uiState.update {
                         it.copy(
                             busyMessage = null,
-                            inlineError = "Enter your Master Password along with biometric verification.",
+                            inlineError = TWO_FACTOR_UNLOCK_REQUIRED_ERROR,
                         )
                     }
                     return@launch
@@ -2293,7 +2868,7 @@ class VaultViewModel(
                             val cfg = VaultJson.decodeFromString(ConfigJson.serializer(), plain)
                             val cfgChars = cfg.file_password.toCharArray()
                             try {
-                                cfgChars.contentEquals(fpChars)
+                                constantTimeEquals(cfgChars, fpChars)
                             } finally {
                                 Arrays.fill(cfgChars, '\u0000')
                             }
@@ -2321,11 +2896,61 @@ class VaultViewModel(
         }
     }
 
+    fun setUnlockMode(mode: VaultUnlockMode) {
+        onUserActivity()
+        when (mode) {
+            VaultUnlockMode.MASTER_PASSWORD_ONLY -> {
+                disableBiometricUnlock()
+            }
+            VaultUnlockMode.BIOMETRICS,
+            VaultUnlockMode.MASTER_AND_BIOMETRICS,
+            -> {
+                viewModelScope.launch {
+                    val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+                    if (!hasValidBiometricEnrollment(meta)) {
+                        _uiState.update {
+                            it.copy(
+                                biometricEnrolled = false,
+                                toastMessage = "Enroll biometrics to switch unlock method.",
+                            )
+                        }
+                        return@launch
+                    }
+                    val currentPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                        .getOrDefault(_uiState.value.localSecurityPrefs)
+                    val updatedPrefs = currentPrefs.withUnlockMode(mode)
+                    runCatching { localVault.saveLocalSecurityPrefs(updatedPrefs) }
+                    val bioAvailable = biometricAvailabilityChecker()
+                    _uiState.update { cur ->
+                        cur.copy(
+                            localSecurityPrefs = updatedPrefs,
+                            biometricAvailable = bioAvailable,
+                            biometricEnrolled = true,
+                            hygiene = cur.hygiene.copy(
+                                biometricAvailable = bioAvailable,
+                                biometricEnrolled = true,
+                            ),
+                            toastMessage = "Unlock method set to ${mode.displayLabel}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun prepareBiometricEnrollCipher(): Cipher {
         return keystore.prepareBiometricEncryptCipher()
     }
 
-    fun completeBiometricEnroll(authenticatedCipher: Cipher) {
+    fun completeBiometricEnroll(
+        authenticatedCipher: Cipher,
+        targetMode: VaultUnlockMode = VaultUnlockMode.BIOMETRICS,
+    ) {
+        val resolvedTarget = if (targetMode == VaultUnlockMode.MASTER_PASSWORD_ONLY) {
+            VaultUnlockMode.BIOMETRICS
+        } else {
+            targetMode
+        }
         viewModelScope.launch {
             val fp = filePasswordChars
             if (fp == null) {
@@ -2338,7 +2963,7 @@ class VaultViewModel(
                     it.copy(
                         alertDialog = AlertDialogState(
                             title = "Trusted device required",
-                            message = "Enable \"Trust this device & Sync\" first before activating Biometric Quick-Unlock.",
+                            message = "Enable \"Trust this device & Sync\" first before activating Biometric unlock.",
                         ),
                     )
                 }
@@ -2347,17 +2972,28 @@ class VaultViewModel(
 
             val fpBytes = charArrayToUtf8Bytes(fp)
             try {
-                val (iv, ciphertext) = keystore.encryptWithCipher(authenticatedCipher, fpBytes)
+                val (iv, ciphertext) = biometricEncryptExecutor(authenticatedCipher, fpBytes)
                 val encoder = Base64.getEncoder()
                 val ivB64 = encoder.encodeToString(iv)
                 val wrappedB64 = encoder.encodeToString(ciphertext)
                 val saved = localVault.saveBiometricWrappedFilePassword(wrappedB64, ivB64, activeAccountKey)
                 if (saved) {
                     cachedBiometricIvB64 = ivB64
-                    _uiState.update {
-                        it.copy(
+                    val currentPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                        .getOrDefault(_uiState.value.localSecurityPrefs)
+                    val updatedPrefs = currentPrefs.withUnlockMode(resolvedTarget)
+                    runCatching { localVault.saveLocalSecurityPrefs(updatedPrefs) }
+                    val bioAvailable = biometricAvailabilityChecker()
+                    _uiState.update { cur ->
+                        cur.copy(
+                            biometricAvailable = bioAvailable,
                             biometricEnrolled = true,
-                            toastMessage = "Biometric Quick-Unlock enabled",
+                            localSecurityPrefs = updatedPrefs,
+                            hygiene = cur.hygiene.copy(
+                                biometricAvailable = bioAvailable,
+                                biometricEnrolled = true,
+                            ),
+                            toastMessage = "Unlock method set to ${resolvedTarget.displayLabel}",
                         )
                     }
                     refreshHygieneStats()
@@ -2379,17 +3015,39 @@ class VaultViewModel(
 
     fun disableBiometricUnlock() {
         viewModelScope.launch {
-            runCatching { keystore.deleteBiometricKey() }
+            biometricKeyDeleter()
             runCatching { localVault.clearBiometricWrappedFilePassword(activeAccountKey) }
             cachedBiometricIvB64 = null
-            _uiState.update {
-                it.copy(
+            val currentPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+            val resetPrefs = currentPrefs.withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+            runCatching { localVault.saveLocalSecurityPrefs(resetPrefs) }
+            val bioAvailable = biometricAvailabilityChecker()
+            _uiState.update { cur ->
+                cur.copy(
+                    biometricAvailable = bioAvailable,
                     biometricEnrolled = false,
-                    toastMessage = "Biometric Quick-Unlock disabled",
+                    localSecurityPrefs = resetPrefs,
+                    hygiene = cur.hygiene.copy(
+                        biometricAvailable = bioAvailable,
+                        biometricEnrolled = false,
+                    ),
+                    toastMessage = "Unlock method set to Master Password only",
                 )
             }
             refreshHygieneStats()
         }
+    }
+
+    private fun constantTimeEquals(a: CharArray, b: CharArray): Boolean {
+        var diff = a.size xor b.size
+        val maxLen = maxOf(a.size, b.size)
+        for (i in 0 until maxLen) {
+            val ca = if (i < a.size) a[i].code else 0
+            val cb = if (i < b.size) b[i].code else 0
+            diff = diff or (ca xor cb)
+        }
+        return diff == 0 && a.isNotEmpty()
     }
 
     // ---- Automatic Silent Reconnect & Online Sync ---------------------------
@@ -2412,8 +3070,12 @@ class VaultViewModel(
                     )
                 }
                 sessionSecurity.suspendTimers()
+                val expectedAccount = _uiState.value.userEmail.trim().takeIf { it.isNotEmpty() }?.let {
+                    Account(it, GoogleDriveAuthManager.GOOGLE_ACCOUNT_TYPE)
+                }
                 val authResult = try {
-                    authManager.authorize(context)
+                    authManagerAuthorizeOverride?.invoke(context, expectedAccount)
+                        ?: authManager.authorize(context, expectedAccount)
                 } finally {
                     sessionSecurity.resumeTimers()
                 }
@@ -2437,15 +3099,24 @@ class VaultViewModel(
                         }
                     }
                     is AuthResult.Failed -> {
+                        val toastText = if (!silentOnly) {
+                            if (authResult.statusCode == CommonStatusCodes.CANCELED) {
+                                "Google sign-in was cancelled. Staying in offline mode."
+                            } else {
+                                formatGoogleAuthFailureMessage(
+                                    context = context,
+                                    statusCode = authResult.statusCode,
+                                    rawMessage = authResult.message,
+                                )
+                            }
+                        } else {
+                            null
+                        }
                         _uiState.update {
                             it.copy(
                                 busyMessage = null,
                                 isSyncing = false,
-                                toastMessage = if (!silentOnly) {
-                                    "Could not connect to Google Drive. Staying in offline mode."
-                                } else {
-                                    it.toastMessage
-                                },
+                                toastMessage = toastText ?: it.toastMessage,
                             )
                         }
                     }
@@ -2945,6 +3616,7 @@ class VaultViewModel(
             val resolvedKey = runCatching { localVault.resolveAccountKeyByEmail(state.userEmail) }.getOrNull()
                 ?: localVault.createAccountKey(state.userEmail)
             activeAccountKey = localVault.setActiveAccountKey(resolvedKey)
+            activeLockoutScopeOverride = null
             val existingMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
 
             // Flush any pending outbox ops for this account first.
@@ -4410,10 +5082,101 @@ class VaultViewModel(
     private fun insertBlocksAfterFocus(newItems: List<NoteBlock>) {
         val open = _uiState.value.openNote ?: return
         val current = open.blocks.toMutableList()
+        val cursorIdx = editorCursorBlockIndex
+        if (cursorIdx in current.indices) {
+            val target = current[cursorIdx]
+            val targetSegments: List<StyledSegment>? = when (target) {
+                is NoteBlock.ParagraphBlock -> if (target.isDivider) null else target.segments
+                is NoteBlock.BulletBlock -> target.segments
+                is NoteBlock.ChecklistBlock -> target.segments
+                is NoteBlock.ImageEmbedBlock,
+                is NoteBlock.AudioEmbedBlock,
+                -> null
+            }
+            if (targetSegments != null) {
+                val totalLen = targetSegments.sumOf { it.text.length }
+                val offset = editorCursorCharOffset.coerceIn(0, totalLen)
+                when {
+                    offset == 0 -> {
+                        current.addAll(cursorIdx, newItems)
+                        editorCursorBlockIndex = cursorIdx + newItems.size
+                        editorCursorCharOffset = 0
+                    }
+                    offset >= totalLen -> {
+                        current.addAll(cursorIdx + 1, newItems)
+                        editorCursorBlockIndex = cursorIdx + 1 + newItems.size
+                        editorCursorCharOffset = 0
+                    }
+                    else -> {
+                        val (beforeSegs, afterSegs) = splitStyledSegmentsAtOffset(targetSegments, offset)
+                        val beforeBlock = rebuildTextBlock(target, beforeSegs, keepId = true)
+                        val afterBlock = rebuildTextBlock(target, afterSegs, keepId = false)
+                        current[cursorIdx] = beforeBlock
+                        val inserted = buildList {
+                            addAll(newItems)
+                            add(afterBlock)
+                        }
+                        current.addAll(cursorIdx + 1, inserted)
+                        editorCursorBlockIndex = cursorIdx + 1 + newItems.size
+                        editorCursorCharOffset = 0
+                    }
+                }
+                updateBlocks(current)
+                return
+            }
+            current.addAll(cursorIdx + 1, newItems)
+            editorCursorBlockIndex = cursorIdx + newItems.size
+            editorCursorCharOffset = 0
+            updateBlocks(current)
+            return
+        }
         val focusIdx = current.indexOfFirst { it.id == open.focusedBlockId }
         val insertAt = if (focusIdx >= 0) focusIdx + 1 else current.size
         current.addAll(insertAt, newItems)
         updateBlocks(current)
+    }
+
+    private fun splitStyledSegmentsAtOffset(
+        segments: List<StyledSegment>,
+        offset: Int,
+    ): Pair<List<StyledSegment>, List<StyledSegment>> {
+        val before = ArrayList<StyledSegment>()
+        val after = ArrayList<StyledSegment>()
+        var remaining = offset.coerceAtLeast(0)
+        for (seg in segments) {
+            if (seg.text.isEmpty()) continue
+            when {
+                remaining <= 0 -> after.add(seg)
+                remaining >= seg.text.length -> {
+                    before.add(seg)
+                    remaining -= seg.text.length
+                }
+                else -> {
+                    val left = seg.text.substring(0, remaining)
+                    val right = seg.text.substring(remaining)
+                    if (left.isNotEmpty()) before.add(seg.copy(text = left))
+                    if (right.isNotEmpty()) after.add(seg.copy(text = right))
+                    remaining = 0
+                }
+            }
+        }
+        return before to after
+    }
+
+    private fun rebuildTextBlock(
+        template: NoteBlock,
+        segments: List<StyledSegment>,
+        keepId: Boolean,
+    ): NoteBlock {
+        val id = if (keepId) template.id else newBlockId()
+        return when (template) {
+            is NoteBlock.ParagraphBlock -> template.copy(id = id, segments = segments)
+            is NoteBlock.BulletBlock -> template.copy(id = id, segments = segments)
+            is NoteBlock.ChecklistBlock -> template.copy(id = id, segments = segments)
+            is NoteBlock.ImageEmbedBlock,
+            is NoteBlock.AudioEmbedBlock,
+            -> NoteBlock.ParagraphBlock(id = id, segments = segments)
+        }
     }
 
     fun toggleQuickCopyMode() {
@@ -4501,14 +5264,25 @@ class VaultViewModel(
 
     fun revealSecretTemporarily(key: String) {
         onUserActivity()
-        val open = _uiState.value.openNote ?: return
+        val state = _uiState.value
+        val open = state.openNote ?: return
+        if (state.shoulderSurfingMode) {
+            cancelSecretRevealTimers()
+            _uiState.update { cur ->
+                cur.copy(
+                    openNote = cur.openNote?.copy(revealedSecretKeys = emptySet()),
+                    toastMessage = "Turn off Shoulder-Surfing Mode to reveal secrets (use Copy instead).",
+                )
+            }
+            return
+        }
         val captureState = screenProtection.state.value
         if (captureState.isScreenCaptured) {
             cancelSecretRevealTimers()
-            _uiState.update { state ->
-                val cur = state.openNote
-                state.copy(
-                    openNote = cur?.copy(revealedSecretKeys = emptySet()),
+            _uiState.update { cur ->
+                val openCur = cur.openNote
+                cur.copy(
+                    openNote = openCur?.copy(revealedSecretKeys = emptySet()),
                     toastMessage = "Secret reveal blocked: ${captureState.captureReason ?: "Screen capture active"}.",
                 )
             }
@@ -4976,6 +5750,19 @@ class VaultViewModel(
         return exported
     }
 
+    fun exportImageDataUrl(dataUrl: String, baseName: String = "image"): ExportedNote? {
+        onUserActivity()
+        val exported = MediaCaptureHelper.buildImageExport(dataUri = dataUrl, baseName = baseName)
+        if (exported == null) {
+            _uiState.update {
+                it.copy(toastMessage = "Could not export image (unsupported or invalid image data).")
+            }
+            return null
+        }
+        _uiState.update { it.copy(exportedNoteEvent = exported) }
+        return exported
+    }
+
     fun consumeExportedNote() {
         _uiState.update { it.copy(exportedNoteEvent = null) }
     }
@@ -5054,7 +5841,7 @@ class VaultViewModel(
         sensitiveRelockSeconds: Int,
         backgroundLockSeconds: Int?,
         blurOnWindowBlur: Boolean,
-        requireMasterWithBiometrics: Boolean,
+        requireMasterWithBiometrics: Boolean = _uiState.value.localSecurityPrefs.requireMasterWithBiometrics,
         blockOnRootTamper: Boolean,
         offlineCacheScope: String? = null,
         offlineSelectedIds: List<String>? = null,
@@ -5065,6 +5852,7 @@ class VaultViewModel(
         requireOverrideOnNewDevice: Boolean? = null,
         offlineEditOutbox: Boolean? = null,
         autofillSavePromptEnabled: Boolean? = null,
+        unlockMode: VaultUnlockMode? = null,
     ) {
         onUserActivity()
         if (
@@ -5080,11 +5868,25 @@ class VaultViewModel(
         }
 
         viewModelScope.launch {
+            val currentLocalPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+            val resolvedUnlockMode = when {
+                unlockMode != null -> unlockMode
+                requireMasterWithBiometrics == currentLocalPrefs.requireMasterWithBiometrics -> currentLocalPrefs.unlockMode
+                requireMasterWithBiometrics -> VaultUnlockMode.MASTER_AND_BIOMETRICS
+                else -> if (_uiState.value.biometricEnrolled) {
+                    VaultUnlockMode.BIOMETRICS
+                } else {
+                    VaultUnlockMode.MASTER_PASSWORD_ONLY
+                }
+            }
             val newLocalPrefs = LocalSecurityPrefs(
-                requireMasterWithBiometrics = requireMasterWithBiometrics,
+                requireMasterWithBiometrics = resolvedUnlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS,
                 blockOnRootTamper = blockOnRootTamper,
                 autofillSavePromptEnabled = autofillSavePromptEnabled
-                    ?: _uiState.value.localSecurityPrefs.autofillSavePromptEnabled,
+                    ?: currentLocalPrefs.autofillSavePromptEnabled,
+                blockScreenshots = currentLocalPrefs.blockScreenshots,
+                unlockMode = resolvedUnlockMode,
             )
             runCatching { localVault.saveLocalSecurityPrefs(newLocalPrefs) }
             val assessment = evaluateDeviceIntegrity(blockOnRootTamper)
@@ -5697,9 +6499,15 @@ class VaultViewModel(
 
             runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
             cachedBiometricIvB64 = null
+            val wipedPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+                .withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+            runCatching { localVault.saveLocalSecurityPrefs(wipedPrefs) }
             _uiState.update {
                 it.copy(
                     busyMessage = null,
+                    localSecurityPrefs = wipedPrefs,
+                    biometricEnrolled = false,
                     alertDialog = AlertDialogState(
                         title = "App data wiped",
                         message = "You have to setup your eNotes Manager again.",
@@ -5727,9 +6535,19 @@ class VaultViewModel(
                 localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false)
                 cachedBiometricIvB64 = null
                 val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
+                val updatedPrefs = if (accounts.isEmpty()) {
+                    val reset = runCatching { localVault.getLocalSecurityPrefs() }
+                        .getOrDefault(_uiState.value.localSecurityPrefs)
+                        .withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+                    runCatching { localVault.saveLocalSecurityPrefs(reset) }
+                    reset
+                } else {
+                    _uiState.value.localSecurityPrefs
+                }
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
+                        localSecurityPrefs = updatedPrefs,
                         trustedAccounts = accounts,
                         trustedDevice = false,
                         hasTrustedDeviceMeta = accounts.isNotEmpty(),
@@ -5768,6 +6586,7 @@ class VaultViewModel(
         forceLogin: Boolean = false,
         notice: String? = null,
         overrideScreen: VaultScreen? = null,
+        openAccountPicker: Boolean = false,
     ) {
         ramSearchJob?.cancel()
         ramSearchJob = null
@@ -5791,6 +6610,9 @@ class VaultViewModel(
         clearEditorHistory()
         clearPendingUnlockContexts()
         activeLoginMapper = null
+        activeLockoutScopeOverride = null
+        editorCursorBlockIndex = -1
+        editorCursorCharOffset = 0
         wipeCharArray(pendingBackupFilePassword)
         pendingBackupFilePassword = null
 
@@ -5920,6 +6742,7 @@ class VaultViewModel(
                         threatAssessment = cur.threatAssessment,
                         integrityBannerDismissed = if (overrideScreen == VaultScreen.ROOT_BLOCKED) false else cur.integrityBannerDismissed,
                         lockout = lockoutUi,
+                        pendingAccountPicker = openAccountPicker,
                     )
                 }
             }
@@ -5949,6 +6772,40 @@ class VaultViewModel(
     }
 
     // ---- Vault Hygiene Stats & Beyond-Bitwarden Security Controls -----------
+
+    fun setBlockScreenshots(enabled: Boolean) {
+        onUserActivity()
+        screenProtection.setBlockScreenshots(enabled)
+        val updatedProtection = screenProtection.state.value
+        val optimisticPrefs = _uiState.value.localSecurityPrefs.copy(blockScreenshots = enabled)
+        val toast = when {
+            updatedProtection.isScreenCaptured ->
+                "Screen capture active — FLAG_SECURE and Privacy Curtain stay enforced."
+            enabled ->
+                "Screenshot blocking enabled (FLAG_SECURE ON)."
+            else ->
+                "Screenshots temporarily allowed for feedback (recording & cast shields remain active)."
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                localSecurityPrefs = optimisticPrefs,
+                screenProtection = updatedProtection,
+                toastMessage = toast,
+            )
+        }
+        viewModelScope.launch {
+            val currentPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(optimisticPrefs)
+            val persisted = currentPrefs.copy(blockScreenshots = enabled)
+            runCatching { localVault.saveLocalSecurityPrefs(persisted) }
+            _uiState.update { cur ->
+                cur.copy(
+                    localSecurityPrefs = persisted,
+                    screenProtection = screenProtection.state.value,
+                )
+            }
+        }
+    }
 
     fun setTemporaryScreenshotsAllowed(enabled: Boolean): Boolean {
         onUserActivity()
@@ -6043,15 +6900,10 @@ class VaultViewModel(
             val keystoreDesc = withContext(Dispatchers.Default) {
                 runCatching { keystore.hardwareBackingDescription() }.getOrDefault("Software Keystore")
             }
-            val localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
-                .getOrDefault(state.localSecurityPrefs)
-            val assessment = evaluateDeviceIntegrity(localPrefs.blockOnRootTamper)
-            val report = assessment.toLegacyIntegrityReport()
-            val bioAvailable = BiometricAuthHelper.isStrongBiometricAvailable(appContext)
-            val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
-            val bioEnrolled = hasValidBiometricEnrollment(meta)
-            cachedBiometricIvB64 = if (bioEnrolled) meta?.biometricIv else null
 
+            // Perform potentially slow Drive network call BEFORE reading local security prefs so
+            // concurrent toggles (e.g. setHardBlockRootAndUsb / setUnlockMode) are never overwritten
+            // by a stale pre-network snapshot!
             val recoveryCount: Int?
             val recoveryStatus: String
             val folders = vaultFolders
@@ -6064,9 +6916,19 @@ class VaultViewModel(
                 recoveryStatus = "Available online"
             }
 
+            val localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+            val assessment = evaluateDeviceIntegrity(localPrefs.blockOnRootTamper)
+            val report = assessment.toLegacyIntegrityReport()
+            val bioAvailable = biometricAvailabilityChecker()
+            val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+            val bioEnrolled = hasValidBiometricEnrollment(meta)
+            cachedBiometricIvB64 = if (bioEnrolled) meta?.biometricIv else null
+
             if (assessment.hardBlockFindings.isNotEmpty()) {
                 _uiState.update { cur ->
                     cur.copy(
+                        localSecurityPrefs = localPrefs,
                         threatAssessment = assessment,
                         integrityReport = report,
                         integrityBannerDismissed = false,
@@ -6107,7 +6969,13 @@ class VaultViewModel(
 
     fun copySecret(text: String, label: String = "Copied", seconds: Int = 30): Boolean {
         onUserActivity()
-        return clipboard.copySecret(text = text, label = label, seconds = seconds)
+        val shoulder = _uiState.value.shoulderSurfingMode
+        val effectiveLabel = if (shoulder) "Copied" else label
+        val copied = clipboard.copySecret(text = text, label = effectiveLabel, seconds = seconds)
+        if (copied && shoulder) {
+            _uiState.update { it.copy(toastMessage = "Copied") }
+        }
+        return copied
     }
 
     fun clearClipboardNow() {
@@ -6130,6 +6998,12 @@ class VaultViewModel(
         _uiState.update { it.copy(toastMessage = null) }
     }
 
+    fun showToast(message: String) {
+        if (message.isNotBlank()) {
+            _uiState.update { it.copy(toastMessage = message) }
+        }
+    }
+
     fun clearInlineError() {
         _uiState.update { it.copy(inlineError = null) }
     }
@@ -6138,7 +7012,8 @@ class VaultViewModel(
 
     fun copyLoginRelayStep(stepIndex: Int): Boolean {
         onUserActivity()
-        val open = _uiState.value.openNote ?: return false
+        val state = _uiState.value
+        val open = state.openNote ?: return false
         val steps = open.loginRelay.steps
         if (stepIndex !in steps.indices) return false
         val step = steps[stepIndex]
@@ -6154,11 +7029,18 @@ class VaultViewModel(
             RelayRole.PASSWORD -> "Password"
             RelayRole.TOTP -> "2FA code"
         }
-        val copied = clipboard.copySecret(text = secretText, label = label, seconds = 30)
+        val shoulder = state.shoulderSurfingMode
+        val copied = clipboard.copySecret(
+            text = secretText,
+            label = if (shoulder) "Copied" else label,
+            seconds = 30,
+        )
         if (copied) {
             val nextIdx = (stepIndex + 1).coerceAtMost(steps.size)
             val nextStep = steps.getOrNull(nextIdx)
-            val nextPrompt = if (nextStep != null) {
+            val nextPrompt = if (shoulder) {
+                "Copied"
+            } else if (nextStep != null) {
                 val nextRoleName = when (nextStep.role) {
                     RelayRole.USERNAME -> "Username"
                     RelayRole.PASSWORD -> "Password"
@@ -6180,7 +7062,8 @@ class VaultViewModel(
 
     fun copyQuickCopySlot(slot1Based: Int): Boolean {
         onUserActivity()
-        val open = _uiState.value.openNote ?: return false
+        val state = _uiState.value
+        val open = state.openNote ?: return false
         val idx = slot1Based - 1
         val field = open.quickCopyFields.getOrNull(idx) ?: return false
         val valueToCopy = if (field.totpSpec != null) {
@@ -6189,17 +7072,23 @@ class VaultViewModel(
             field.value
         }
         if (valueToCopy.isBlank()) return false
+        val shoulder = state.shoulderSurfingMode
         val label = field.label.ifBlank { "Slot $slot1Based" }
-        val copied = clipboard.copySecret(text = valueToCopy, label = label, seconds = 30)
+        val copied = clipboard.copySecret(
+            text = valueToCopy,
+            label = if (shoulder) "Copied" else label,
+            seconds = 30,
+        )
         if (copied) {
-            _uiState.update { it.copy(toastMessage = "$label copied") }
+            _uiState.update { it.copy(toastMessage = if (shoulder) "Copied" else "$label copied") }
         }
         return copied
     }
 
     fun copyPrimarySecret(): Boolean {
         onUserActivity()
-        val open = _uiState.value.openNote ?: return false
+        val state = _uiState.value
+        val open = state.openNote ?: return false
         val preferred = open.quickCopyFields.firstOrNull {
             !it.isPreviousPassword && it.fieldType == SmartFieldType.PASSWORD
         } ?: open.quickCopyFields.firstOrNull {
@@ -6218,10 +7107,15 @@ class VaultViewModel(
             preferred.value
         }
         if (valueToCopy.isBlank()) return false
+        val shoulder = state.shoulderSurfingMode
         val label = preferred.label.ifBlank { "Secret" }
-        val copied = clipboard.copySecret(text = valueToCopy, label = label, seconds = 30)
+        val copied = clipboard.copySecret(
+            text = valueToCopy,
+            label = if (shoulder) "Copied" else label,
+            seconds = 30,
+        )
         if (copied) {
-            _uiState.update { it.copy(toastMessage = "$label copied") }
+            _uiState.update { it.copy(toastMessage = if (shoulder) "Copied" else "$label copied") }
         }
         return copied
     }
@@ -6242,16 +7136,48 @@ class VaultViewModel(
         if (cells.isEmpty()) return
 
         characterGridJob?.cancel()
+        characterGridJob = null
         val totalSeconds = characterGridTimeoutSeconds.coerceIn(1, 60)
+        val gatedByShoulderSurfing = _uiState.value.shoulderSurfingMode
         _uiState.update {
             it.copy(
                 characterGrid = CharacterGridState(
                     label = label.ifBlank { "Secret" },
                     cells = cells,
                     remainingSeconds = totalSeconds,
+                    countdownStarted = !gatedByShoulderSurfing,
                 ),
             )
         }
+        if (!gatedByShoulderSurfing) {
+            startCharacterGridCountdown(totalSeconds)
+        }
+    }
+
+    fun confirmCharacterGridPeek() {
+        onUserActivity()
+        val captureState = screenProtection.state.value
+        if (sessionSecurity.isPrivacyCurtainVisible.value || captureState.isScreenCaptured) {
+            closeCharacterGrid()
+            return
+        }
+        val existing = _uiState.value.characterGrid ?: return
+        if (existing.countdownStarted && characterGridJob?.isActive == true) return
+        val totalSeconds = characterGridTimeoutSeconds.coerceIn(1, 60)
+        _uiState.update { cur ->
+            val grid = cur.characterGrid ?: return@update cur
+            cur.copy(
+                characterGrid = grid.copy(
+                    remainingSeconds = totalSeconds,
+                    countdownStarted = true,
+                ),
+            )
+        }
+        startCharacterGridCountdown(totalSeconds)
+    }
+
+    private fun startCharacterGridCountdown(totalSeconds: Int) {
+        characterGridJob?.cancel()
         characterGridJob = viewModelScope.launch {
             var remaining = totalSeconds
             while (remaining > 0) {
@@ -6536,6 +7462,28 @@ class VaultViewModel(
             splitTitle = finalTitle,
             extractedHtml = splitResult.extractedHtml,
             remainingSourceHtml = splitResult.sourceHtml,
+        )
+    }
+
+    fun splitSelectionHtmlIntoNewNote(
+        extractedHtml: String,
+        remainingSourceHtml: String,
+        newTitle: String,
+    ) {
+        onUserActivity()
+        val state = _uiState.value
+        val open = state.openNote ?: return
+        if (state.mode == VaultMode.OFFLINE || open.viewMode != NoteViewMode.RICH_TEXT) return
+        val sanitizedExtracted = HtmlCodec.sanitizeHtml(extractedHtml)
+        if (HtmlCodec.extractPlainText(sanitizedExtracted).isBlank()) {
+            _uiState.update { it.copy(toastMessage = "Select text first to split into a new note.") }
+            return
+        }
+        val sanitizedRemaining = HtmlCodec.sanitizeHtml(remainingSourceHtml)
+        commitSplitNoteResult(
+            splitTitle = newTitle,
+            extractedHtml = sanitizedExtracted,
+            remainingSourceHtml = sanitizedRemaining,
         )
     }
 
@@ -7714,18 +8662,35 @@ class VaultViewModel(
         }
     }
 
+    internal fun resolveScratchpadEntry(
+        entries: List<DriveFileEntry>,
+        designatedId: String?,
+    ): DriveFileEntry? {
+        if (!designatedId.isNullOrBlank()) {
+            entries.firstOrNull { it.id == designatedId }?.let { return it }
+        }
+        entries.firstOrNull {
+            it.appProperties["Sensitive"] != "yes" &&
+                it.name.equals("Scratchpad", ignoreCase = true)
+        }?.let { return it }
+        // Legacy fallback for vaults that created "Quick Scratchpad" on older Android builds
+        return entries.firstOrNull {
+            it.appProperties["Sensitive"] != "yes" &&
+                it.name.equals("Quick Scratchpad", ignoreCase = true)
+        }
+    }
+
     fun openScratchpad() {
         onUserActivity()
         val state = _uiState.value
-        val designatedId = state.settings.scratchpadNoteId
-        val entry = designatedId?.let { id -> state.entries.firstOrNull { it.id == id } }
+        val entry = resolveScratchpadEntry(state.entries, state.settings.scratchpadNoteId)
         if (entry == null) {
             _uiState.update {
                 it.copy(
                     scratchpadState = ScratchpadSheetState(
                         isOpen = true,
                         noteId = null,
-                        noteName = "Quick Scratchpad",
+                        noteName = "Scratchpad",
                         previewText = "",
                         isLoading = false,
                     ),
@@ -7796,8 +8761,11 @@ class VaultViewModel(
             try {
                 val stamp = LocalDateTime.now().format(SCRATCHPAD_TIME_FMT)
                 val entryLine = "[$stamp] $trimmed"
-                val existingId = _uiState.value.settings.scratchpadNoteId
-                val existingEntry = existingId?.let { id -> _uiState.value.entries.firstOrNull { it.id == id } }
+                val curState = _uiState.value
+                val existingEntry = resolveScratchpadEntry(
+                    entries = curState.entries,
+                    designatedId = curState.settings.scratchpadNoteId,
+                )
 
                 if (existingEntry != null && existingEntry.appProperties["Sensitive"] == "yes") {
                     _uiState.update {
@@ -7812,10 +8780,10 @@ class VaultViewModel(
                 val targetEntry: DriveFileEntry
                 val newHtml: String
                 if (existingEntry == null) {
-                    val baseName = if (_uiState.value.entries.any { it.name.equals("Quick Scratchpad", ignoreCase = true) }) {
-                        SmartNoteParser.buildDuplicateNoteName("Quick Scratchpad", _uiState.value.entries.map { it.name })
+                    val baseName = if (curState.entries.any { it.name.equals("Scratchpad", ignoreCase = true) }) {
+                        SmartNoteParser.buildDuplicateNoteName("Scratchpad", curState.entries.map { it.name })
                     } else {
-                        "Quick Scratchpad"
+                        "Scratchpad"
                     }
                     val blocks = listOf(
                         NoteBlock.ParagraphBlock(
@@ -7876,6 +8844,13 @@ class VaultViewModel(
                         cached = true,
                     )
                     targetEntry = writeThroughUpsert(baseTarget, outerCipher)
+                    if (curState.settings.scratchpadNoteId != targetEntry.id) {
+                        runCatching {
+                            persistMergedSettingsToDriveAndCache { remote ->
+                                remote.copy(scratchpadNoteId = targetEntry.id)
+                            }
+                        }
+                    }
                     _uiState.update { cur ->
                         cur.copy(entries = cur.entries.map { if (it.id == targetEntry.id) targetEntry else it })
                     }
@@ -8360,6 +9335,7 @@ class VaultViewModel(
                 return@launch
             }
             activeAccountKey = localVault.setActiveAccountKey(targetKey)
+            activeLockoutScopeOverride = null
             // Scrub ALL in-RAM keys, plaintext, autofill bridge, and Escape Hatch session before switching vaults.
             autofillBridge.clearAll()
             logout(forceLogin = false, notice = "Switched to ${targetMeta.accountEmail}. Unlock to open vault.")
@@ -8368,11 +9344,12 @@ class VaultViewModel(
 
     fun addAnotherAccount() {
         onUserActivity()
-        // Scrub ALL in-RAM keys, plaintext, autofill bridge, and Escape Hatch session and prompt Google Sign-In.
+        // Scrub ALL in-RAM keys, plaintext, autofill bridge, and Escape Hatch session and open Google Account Picker.
         autofillBridge.clearAll()
         logout(
             forceLogin = true,
-            notice = "Sign in with Google to open or trust another account.",
+            notice = "Choose or add a Google account to open or trust another vault.",
+            openAccountPicker = true,
         )
     }
 
@@ -9478,7 +10455,18 @@ class VaultViewModel(
 
     private suspend fun checkAndExecuteDuressIfMatched(candidate: String): Boolean {
         if (candidate.isEmpty()) return false
-        val duressCipher = runCatching { localVault.getDuressCipher(activeAccountKey) }.getOrNull()
+        val chars = candidate.toCharArray()
+        return try {
+            checkAndExecuteDuressIfMatched(chars)
+        } finally {
+            Arrays.fill(chars, '\u0000')
+        }
+    }
+
+    private suspend fun checkAndExecuteDuressIfMatched(candidate: CharArray): Boolean {
+        if (candidate.isEmpty()) return false
+        val lockoutScope = effectiveLockoutScope()
+        val duressCipher = runCatching { localVault.getDuressCipher(lockoutScope) }.getOrNull()
         if (duressCipher.isNullOrBlank()) return false
         val matched = withContext(Dispatchers.Default) {
             LockoutManager.verifyDuressPassword(duressCipher, candidate, crypto)
@@ -9490,7 +10478,12 @@ class VaultViewModel(
         val result = LockoutManager.executeDuressSilentWipe(
             wipeLocalVault = {
                 localVault.forgetAllDevices(clearLockout = true)
-                runCatching { keystore.deleteBiometricKey() }
+                biometricKeyDeleter()
+                val currentPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                    .getOrDefault(_uiState.value.localSecurityPrefs)
+                val resetPrefs = currentPrefs.withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+                runCatching { localVault.saveLocalSecurityPrefs(resetPrefs) }
+                _uiState.update { it.copy(localSecurityPrefs = resetPrefs, biometricEnrolled = false) }
             },
             clearLockoutStates = {
                 cachedLockoutRecord = LockoutManager.createEmptyLockoutRecord()
@@ -9514,7 +10507,8 @@ class VaultViewModel(
         source: String,
     ) {
         val nowMs = clock()
-        val localBefore = loadLocalLockoutRecord(activeAccountKey)
+        val lockoutScope = effectiveLockoutScope()
+        val localBefore = loadLocalLockoutRecord(lockoutScope)
         var base = LockoutManager.mergeLockoutRecords(cachedLockoutRecord, localBefore)
         if (!isOffline && folders != null) {
             val remoteFile = runCatching { driveApi.readLockoutFile(folders.config) }.getOrNull()
@@ -9532,7 +10526,7 @@ class VaultViewModel(
             deviceHint = currentAndroidDeviceDescriptor().label,
         )
         cachedLockoutRecord = outcome.record
-        persistLocalLockoutRecord(outcome.record, activeAccountKey)
+        persistLocalLockoutRecord(outcome.record, lockoutScope)
 
         if (!isOffline && folders != null) {
             runCatching {
@@ -9549,7 +10543,7 @@ class VaultViewModel(
         }
 
         var localVaultWiped = false
-        if (outcome.shouldWipeLocalVault) {
+        if (outcome.shouldWipeLocalVault && activeLockoutScopeOverride == null) {
             runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
             cachedBiometricIvB64 = null
             localVaultWiped = true
@@ -9564,7 +10558,7 @@ class VaultViewModel(
             startLockoutCooldownTicker(outcome.record, isOnline = !isOffline)
         }
         val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
-        val hasDuress = !runCatching { localVault.getDuressCipher(activeAccountKey) }.getOrNull().isNullOrBlank()
+        val hasDuress = !runCatching { localVault.getDuressCipher(lockoutScope) }.getOrNull().isNullOrBlank()
         val lockoutUi = buildLockoutUiState(
             record = outcome.record,
             isOnline = !isOffline,
@@ -9598,9 +10592,10 @@ class VaultViewModel(
     ): LockoutRecord {
         lockoutCooldownJob?.cancel()
         lockoutCooldownJob = null
+        val lockoutScope = effectiveLockoutScope()
         val cleared = LockoutManager.clearLockoutPreservingEvents(cachedLockoutRecord, nowMs = clock())
         cachedLockoutRecord = cleared
-        persistLocalLockoutRecord(cleared, activeAccountKey)
+        persistLocalLockoutRecord(cleared, lockoutScope)
         if (isOnline && folders != null) {
             if (cleared.failedEvents.isNotEmpty()) {
                 runCatching {
@@ -9627,7 +10622,7 @@ class VaultViewModel(
         viewModelScope.launch {
             val dismissed = LockoutManager.dismissIntrusionEvents(cachedLockoutRecord, nowMs = clock())
             cachedLockoutRecord = dismissed
-            persistLocalLockoutRecord(dismissed, activeAccountKey)
+            persistLocalLockoutRecord(dismissed, effectiveLockoutScope())
             val folders = vaultFolders
             if (_uiState.value.mode == VaultMode.ONLINE && folders != null && !dismissed.locked) {
                 runCatching { driveApi.deleteLockoutFile(folders.config) }
@@ -9782,16 +10777,17 @@ class VaultViewModel(
             cachedOverrideVerifier = verifier
             val cleared = clearActiveLockoutPreservingEvents(isOnline = folders != null, folders = folders)
             val acctEmail = _uiState.value.userEmail.ifBlank { _uiState.value.trustedAccountEmail.orEmpty() }
+            val lockoutScope = effectiveLockoutScope()
             if (acctEmail.isNotBlank()) {
                 runCatching {
                     localVault.setOverrideAuthorized(
                         authorized = true,
-                        accountKey = activeAccountKey,
+                        accountKey = lockoutScope,
                         email = acctEmail,
                     )
                 }
             }
-            val hasDuress = !runCatching { localVault.getDuressCipher(activeAccountKey) }.getOrNull().isNullOrBlank()
+            val hasDuress = !runCatching { localVault.getDuressCipher(lockoutScope) }.getOrNull().isNullOrBlank()
             val lockoutUi = buildLockoutUiState(
                 record = cleared,
                 isOnline = _uiState.value.mode == VaultMode.ONLINE,
@@ -10938,8 +11934,14 @@ class VaultViewModel(
 
     private fun installAccountVerifiedRefreshHandler() {
         driveApi.setAuthRefreshHandler {
-            val freshToken = authManager.silentRefreshAccessToken(appContext) ?: return@setAuthRefreshHandler null
-            val expectedEmail = _uiState.value.userEmail
+            val expectedEmail = _uiState.value.userEmail.trim()
+            val expectedAccount = expectedEmail.takeIf { it.isNotEmpty() }?.let {
+                Account(it, GoogleDriveAuthManager.GOOGLE_ACCOUNT_TYPE)
+            }
+            val freshToken = (
+                authManagerSilentRefreshOverride?.invoke(appContext, expectedAccount)
+                    ?: authManager.silentRefreshAccessToken(appContext, expectedAccount)
+                ) ?: return@setAuthRefreshHandler null
             if (expectedEmail.isNotBlank()) {
                 val info = runCatching { driveApi.getUserInfoWithToken(freshToken) }.getOrNull()
                     ?: return@setAuthRefreshHandler null
@@ -11205,7 +12207,7 @@ class VaultViewModel(
         meta != null &&
             !meta.biometricWrappedFilePassword.isNullOrBlank() &&
             !meta.biometricIv.isNullOrBlank() &&
-            runCatching { keystore.hasBiometricKey() }.getOrDefault(false)
+            biometricKeyExistsChecker()
 
     // ---- Wave 4: Native Autofill Bridge, Share Target (#1) & App Shortcuts (#11) ----
 
@@ -11297,7 +12299,11 @@ class VaultViewModel(
         _uiState.update { it.copy(pendingSharePrompt = null) }
     }
 
-    fun saveIncomingShareAsNewNote(rawTitle: String) {
+    fun saveIncomingShareAsNewNote(
+        rawTitle: String,
+        sensitive: Boolean = false,
+        notePassword: String? = null,
+    ) {
         onUserActivity()
         val payload = queuedIncomingShare ?: return
         val state = _uiState.value
@@ -11310,30 +12316,50 @@ class VaultViewModel(
         val folders = vaultFolders
         if (!isOffline && folders == null) return
 
-        val cleanedTitle = stripExtension(rawTitle.trim()).ifEmpty {
-            buildSharePromptState(payload).suggestedTitle
+        val cleanedTitle = stripExtension(rawTitle.trim())
+        if (cleanedTitle.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "Please enter a title for the new note.") }
+            return
         }
+        if (sensitive) {
+            val pwdErr = SensitiveNote.validateNotePassword(notePassword.orEmpty())
+            if (pwdErr != null) {
+                _uiState.update { it.copy(alertDialog = AlertDialogState("Invalid password", pwdErr)) }
+                return
+            }
+        }
+        if (payload is IncomingSharePayload.PdfDocument && isOffline) {
+            payload.wipe()
+            queuedIncomingShare = null
+            _uiState.update {
+                it.copy(
+                    pendingSharePrompt = null,
+                    toastMessage = "Uploading PDF notes requires an online connection.",
+                )
+            }
+            return
+        }
+
         val uniqueTitle = deduplicateNoteTitle(cleanedTitle, state.entries.map { it.name })
 
         queuedIncomingShare = null
         _uiState.update { it.copy(pendingSharePrompt = null) }
 
         if (payload is IncomingSharePayload.PdfDocument) {
-            if (isOffline) {
-                payload.wipe()
-                _uiState.update {
-                    it.copy(toastMessage = "Uploading PDF notes requires an online connection.")
-                }
-                return
-            }
             val finalFileName = if (uniqueTitle.endsWith(".pdf", ignoreCase = true)) uniqueTitle else "$uniqueTitle.pdf"
             val pdfBytesCopy = payload.bytes.copyOf()
             payload.wipe()
-            uploadFile(fileName = finalFileName, bytes = pdfBytesCopy, sensitive = false)
+            uploadFile(
+                fileName = finalFileName,
+                bytes = pdfBytesCopy,
+                sensitive = sensitive,
+                notePassword = if (sensitive) notePassword else null,
+            )
             return
         }
 
         val htmlBody = buildHtmlFromSharePayload(payload)
+        val notePwdChars = if (sensitive) notePassword!!.toCharArray() else null
         viewModelScope.launch {
             _uiState.update { it.copy(busyMessage = "Saving shared note...") }
             try {
@@ -11343,19 +12369,25 @@ class VaultViewModel(
                     filePassword = fp,
                     isOffline = isOffline,
                     folders = folders,
+                    sensitive = sensitive,
+                    notePasswordChars = notePwdChars,
                 )
                 applyLoadedNoteToState(
                     entry = createdEntry,
                     decryptedContent = htmlBody,
-                    isSensitive = false,
-                    notePassword = null,
+                    isSensitive = sensitive,
+                    notePassword = notePwdChars?.copyOf(),
                     approxBytes = createdEntry.size,
                     openInEditMode = false,
                 )
                 _uiState.update {
                     it.copy(
                         busyMessage = null,
-                        toastMessage = "Saved shared content to \"${createdEntry.name}\"",
+                        toastMessage = if (sensitive) {
+                            "Saved shared content to Sensitive Note \"${createdEntry.name}\""
+                        } else {
+                            "Saved shared content to \"${createdEntry.name}\""
+                        },
                     )
                 }
             } catch (_: Exception) {
@@ -11365,6 +12397,8 @@ class VaultViewModel(
                         alertDialog = AlertDialogState("Error", "Could not save shared content."),
                     )
                 }
+            } finally {
+                wipeCharArray(notePwdChars)
             }
         }
     }
@@ -11793,10 +12827,17 @@ class VaultViewModel(
         filePassword: CharArray,
         isOffline: Boolean,
         folders: VaultFolders?,
+        sensitive: Boolean = false,
+        notePasswordChars: CharArray? = null,
     ): DriveFileEntry {
-        val meta = NoteExport.newNoteMeta(sensitive = false)
+        val meta = NoteExport.newNoteMeta(sensitive = sensitive)
         val outerCipher = withContext(Dispatchers.Default) {
-            crypto.encryptData(htmlBody, filePassword)
+            val innerPayload = if (sensitive && notePasswordChars != null) {
+                SensitiveNote.wrapSensitive(crypto.encryptVerified(htmlBody, notePasswordChars))
+            } else {
+                htmlBody
+            }
+            crypto.encryptData(innerPayload, filePassword)
         }
         val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
         val entry: DriveFileEntry
@@ -11859,7 +12900,7 @@ class VaultViewModel(
                 pendingOutboxCount = pendingOutboxCountNow,
             )
         }
-        upsertNoteInAutofillBridge(entry = entry, decryptedHtml = htmlBody, isSensitive = false)
+        upsertNoteInAutofillBridge(entry = entry, decryptedHtml = htmlBody, isSensitive = sensitive)
         return entry
     }
 
@@ -12123,6 +13164,11 @@ class VaultViewModel(
         private const val SECRET_REVEAL_TIMEOUT_MS: Long = 10_000L
         internal const val DEFAULT_CHAR_GRID_TIMEOUT_SECONDS: Int = 10
         internal const val DEFAULT_DRAFT_DEBOUNCE_MS: Long = 600L
+        internal const val TWO_FACTOR_UNLOCK_REQUIRED_ERROR: String =
+            "Both Master Password and Biometrics are required to unlock."
+        internal const val BIOMETRIC_KEY_INVALIDATED_WARNING: String =
+            "Biometric unlock was reset because device fingerprints or lock screen changed. " +
+                "Unlock method reverted to Master Password only — please unlock with your Master Password."
         private val SCRATCHPAD_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
         private val EXTENSION_RE = Regex("\\.[^.]+$")
 

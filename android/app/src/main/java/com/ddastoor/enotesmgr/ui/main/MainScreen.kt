@@ -8,11 +8,20 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -69,6 +79,7 @@ import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
@@ -165,6 +176,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -172,10 +184,12 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -193,8 +207,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -205,6 +221,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PlatformImeOptions
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -216,19 +233,22 @@ import androidx.compose.ui.window.DialogProperties
 import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
 import com.ddastoor.enotesmgr.core.diff.DiffLineType
 import com.ddastoor.enotesmgr.core.export.ExportedNote
-import com.ddastoor.enotesmgr.core.export.NoteExport
+import com.ddastoor.enotesmgr.core.media.CapturedImageResult
+import com.ddastoor.enotesmgr.core.media.MediaCaptureHelper
 import com.ddastoor.enotesmgr.core.media.VoiceMemoPlayer
 import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
-import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
-import com.ddastoor.enotesmgr.core.richtext.EmbeddedMediaItem
-import com.ddastoor.enotesmgr.core.richtext.EmbeddedMediaKind
 import com.ddastoor.enotesmgr.core.richtext.FindMatch
-import com.ddastoor.enotesmgr.core.richtext.FreeFlowingTextCodec
 import com.ddastoor.enotesmgr.core.richtext.HtmlCodec
+import com.ddastoor.enotesmgr.core.richtext.InlineFormat
+import com.ddastoor.enotesmgr.core.richtext.LineBlockKind
 import com.ddastoor.enotesmgr.core.richtext.NoteBlock
 import com.ddastoor.enotesmgr.core.richtext.QuickCopyLine
+import com.ddastoor.enotesmgr.core.richtext.RichSpan
+import com.ddastoor.enotesmgr.core.richtext.RichTextSpanCodec
+import com.ddastoor.enotesmgr.core.richtext.RichTextSpanDocument
+import com.ddastoor.enotesmgr.core.richtext.SpanEditResult
 import com.ddastoor.enotesmgr.core.richtext.StyledSegment
-import com.ddastoor.enotesmgr.core.richtext.TextEditResult
+import com.ddastoor.enotesmgr.core.richtext.newBlockId
 import com.ddastoor.enotesmgr.core.smart.LineActionType
 import com.ddastoor.enotesmgr.core.smart.NoteHeading
 import com.ddastoor.enotesmgr.core.smart.NoteSortMode
@@ -285,11 +305,32 @@ private data class LocalGuardedPrompt(
     val action: () -> Unit,
 )
 
+internal sealed interface PendingEditorInsertion {
+    val nonce: Int
+
+    data class PlainText(
+        override val nonce: Int,
+        val text: String,
+    ) : PendingEditorInsertion
+
+    data class RichHtml(
+        override val nonce: Int,
+        val html: String,
+        val focusFirstPlaceholder: Boolean = true,
+    ) : PendingEditorInsertion
+}
+
+internal sealed interface ClipboardPayload {
+    data object Empty : ClipboardPayload
+    data class PlainText(val text: String) : ClipboardPayload
+    data class RichHtml(val sanitizedHtml: String) : ClipboardPayload
+    data class ImageUri(val uri: Uri) : ClipboardPayload
+    data class ImageDataUrl(val dataUrl: String, val alt: String = "Pasted image") : ClipboardPayload
+}
+
 private data class PendingSplitSelection(
-    val sourceText: String,
-    val selectionStart: Int,
-    val selectionEnd: Int,
-    val embeds: List<EmbeddedMediaItem>,
+    val extractedHtml: String,
+    val remainingSourceHtml: String,
     val suggestedTitle: String,
 )
 
@@ -305,6 +346,7 @@ private class MainScreenModalState {
     var showWipeDataDialog by mutableStateOf(false)
     var showForgetDeviceDialog by mutableStateOf(false)
     var showRecoveryConfirmDialog by mutableStateOf(false)
+    var showTrustAndSyncDialog by mutableStateOf(false)
     var fullscreenZoomDataUrl by mutableStateOf<String?>(null)
 
     // Wave 2 modals & sheets (strictly volatile RAM-only — ZERO rememberSaveable)
@@ -331,21 +373,21 @@ private class MainScreenModalState {
     // Local unsaved-changes guard & pending editor insertion
     var localGuardedPrompt by mutableStateOf<LocalGuardedPrompt?>(null)
     var pendingPostSaveAction by mutableStateOf<(() -> Unit)?>(null)
-    var pendingEditorInsertion by mutableStateOf<Pair<Int, String>?>(null)
+    var pendingEditorInsertion by mutableStateOf<PendingEditorInsertion?>(null)
     var editorInsertionNonce by mutableIntStateOf(0)
 
     fun hasAnyLocalModalOpen(): Boolean =
         showSearchDialog || showNewNoteDialog || showRenameDialog || showDeleteDialog ||
             showInfoSheet || showPasswordGenerator || showTemplatePicker || showWipeDataDialog ||
-            showForgetDeviceDialog || showRecoveryConfirmDialog || showTocSheet ||
-            showRotatePasswordDialog || pendingSplitSelection != null || showSaveTemplateDialog ||
-            showVoiceRecorderDialog || showWifiQrDialog || showExpiryEditorDialog ||
-            showDeadDropDialog || showPrintEmergencyDialog || showBulkTagDialog ||
-            showScanChooserDialog || activePdfSheet != null || showIdCardViewer ||
-            showAccountSwitcherDialog || showConflictResolverDialog
+            showForgetDeviceDialog || showRecoveryConfirmDialog || showTrustAndSyncDialog ||
+            showTocSheet || showRotatePasswordDialog || pendingSplitSelection != null ||
+            showSaveTemplateDialog || showVoiceRecorderDialog || showWifiQrDialog ||
+            showExpiryEditorDialog || showDeadDropDialog || showPrintEmergencyDialog ||
+            showBulkTagDialog || showScanChooserDialog || activePdfSheet != null ||
+            showIdCardViewer || showAccountSwitcherDialog || showConflictResolverDialog
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(
     uiState: VaultUiState,
@@ -625,6 +667,13 @@ fun MainScreen(
                             .weight(1f)
                             .fillMaxHeight(),
                     ) {
+                        // Active Shoulder-Surfing Mode Banner (clickable to toggle off)
+                        if (uiState.shoulderSurfingMode) {
+                            ShoulderSurfingModeBanner(
+                                onTurnOff = { viewModel.toggleShoulderSurfingMode() },
+                            )
+                        }
+
                         // Offline / Sync Banner
                         if (uiState.isOffline) {
                             OfflineSyncBanner(
@@ -709,18 +758,22 @@ fun MainScreen(
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
+                                FlowRow(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Text(
                                         text = "${uiState.pendingOutboxCount} offline change(s) queued to sync",
                                         style = MaterialTheme.typography.labelMedium,
+                                        modifier = Modifier.align(Alignment.CenterVertically),
                                     )
-                                    TextButton(onClick = onConnectSync) {
+                                    TextButton(
+                                        onClick = onConnectSync,
+                                        modifier = Modifier.align(Alignment.CenterVertically),
+                                    ) {
                                         Text("Sync Now")
                                     }
                                 }
@@ -750,6 +803,13 @@ fun MainScreen(
                                     onPickUploadFile(sensitive)
                                 }
                             },
+                            onSyncOffline = {
+                                if (uiState.isOffline || uiState.trustedDevice) {
+                                    onConnectSync()
+                                } else {
+                                    modals.showTrustAndSyncDialog = true
+                                }
+                            },
                             onExport = { exportCurrentNote() },
                             onSave = { viewModel.saveCurrentNote() },
                             onRename = { modals.showRenameDialog = true },
@@ -764,26 +824,30 @@ fun MainScreen(
                                 contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
                                         text = "Unsaved encrypted draft found from ${formatTimestamp(recoverableDraft.savedAtMs)}",
                                         style = MaterialTheme.typography.bodySmall,
-                                        modifier = Modifier.weight(1f),
                                     )
-                                    TextButton(onClick = { viewModel.discardPendingDraft() }) {
-                                        Text("Discard")
-                                    }
-                                    FilledTonalButton(
-                                        onClick = { viewModel.recoverPendingDraft() },
-                                        enabled = isOnlineMode,
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        Text("Recover")
+                                        TextButton(onClick = { viewModel.discardPendingDraft() }) {
+                                            Text("Discard")
+                                        }
+                                        FilledTonalButton(
+                                            onClick = { viewModel.recoverPendingDraft() },
+                                            enabled = isOnlineMode,
+                                        ) {
+                                            Text("Recover")
+                                        }
                                     }
                                 }
                             }
@@ -922,6 +986,10 @@ fun MainScreen(
                                         pendingInsertion = modals.pendingEditorInsertion,
                                         onConsumePendingInsertion = { modals.pendingEditorInsertion = null },
                                         onUpdateBlocks = { blocks -> viewModel.updateBlocks(blocks) },
+                                        onCursorBlockPositionChange = { blockIdx, charOffset ->
+                                            viewModel.updateEditorCursorPosition(blockIdx, charOffset)
+                                        },
+                                        onShowEditorMessage = { msg -> viewModel.showToast(msg) },
                                         onUndo = { viewModel.undo() },
                                         onRedo = { viewModel.redo() },
                                         onInsertImage = onPickInlineImage,
@@ -934,28 +1002,25 @@ fun MainScreen(
                                         onOpenTemplates = { modals.showTemplatePicker = true },
                                         onOpenPasswordGen = { modals.showPasswordGenerator = true },
                                         onOpenRotatePassword = { modals.showRotatePasswordDialog = true },
-                                        onRequestSplitSelection = { text, start, end, embeds ->
-                                            val preview = SmartNoteParser.splitNoteSelection(
-                                                sourceText = text,
-                                                selectionStart = start,
-                                                selectionEnd = end,
+                                        onRequestSplitSelection = { spanDoc, start, end ->
+                                            val preview = SmartNoteParser.splitRichDocumentSelection(
+                                                doc = spanDoc,
+                                                start = start,
+                                                end = end,
                                                 sourceTitle = openNote.name,
                                                 existingNames = uiState.entries.map { it.name },
-                                                embeds = embeds,
                                             )
                                             if (preview != null) {
                                                 modals.pendingSplitSelection = PendingSplitSelection(
-                                                    sourceText = text,
-                                                    selectionStart = start,
-                                                    selectionEnd = end,
-                                                    embeds = embeds,
+                                                    extractedHtml = preview.extractedHtml,
+                                                    remainingSourceHtml = preview.sourceHtml,
                                                     suggestedTitle = preview.suggestedTitle,
                                                 )
                                             }
                                         },
                                         onOpenEmbeddedPdf = { pdf -> modals.activePdfSheet = pdf.label to pdf.dataUri },
                                         onOpenIdCardViewer = { modals.showIdCardViewer = true },
-                                        onReadClipboard = { readSanitizedClipboardText(context) },
+                                        onReadClipboard = { readSanitizedClipboardPayload(context) },
                                         onZoomImage = { dataUrl -> modals.fullscreenZoomDataUrl = dataUrl },
                                     )
                                 }
@@ -990,6 +1055,7 @@ fun MainScreen(
         isEditing = isEditing,
         isPrivacyCurtainActive = isPrivacyCurtainActive,
         onExportCurrentNote = exportCurrentNote,
+        onConnectSync = onConnectSync,
         onScanDocumentCamera = onScanDocumentCamera,
         onScanDocumentGallery = onScanDocumentGallery,
         onPickBackupFile = onPickBackupFile,
@@ -1016,10 +1082,17 @@ private fun MainScreenDrawerContent(
                 .verticalScroll(rememberScrollState())
                 .padding(vertical = 12.dp),
         ) {
-            // Drawer header
+            // Drawer account header (clickable to open Multi-Vault Account Switcher / Add Google Account)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .clickable {
+                        onCloseDrawer()
+                        onGuardUnsaved("You have unsaved changes. Save before switching vault accounts?") {
+                            viewModel.refreshTrustedAccounts()
+                            modals.showAccountSwitcherDialog = true
+                        }
+                    }
                     .padding(horizontal = 20.dp, vertical = 12.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1052,6 +1125,11 @@ private fun MainScreenDrawerContent(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "Switch / Add Google Account",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 if (uiState.userEmail.isNotBlank()) {
                     Spacer(modifier = Modifier.height(6.dp))
@@ -1102,20 +1180,23 @@ private fun MainScreenDrawerContent(
             NavigationDrawerItem(
                 label = {
                     Column {
-                        Text("Switch Vault Account")
-                        if (uiState.trustedAccounts.size > 1) {
-                            Text(
-                                text = "${uiState.trustedAccounts.size} trusted accounts on device",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        Text("Switch / Add Google Account")
+                        Text(
+                            text = if (uiState.trustedAccounts.size > 1) {
+                                "${uiState.trustedAccounts.size} trusted accounts on device"
+                            } else {
+                                "Switch vaults or sign in with another Google account"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 },
                 selected = false,
                 onClick = {
                     onCloseDrawer()
                     onGuardUnsaved("You have unsaved changes. Save before switching vault accounts?") {
+                        viewModel.refreshTrustedAccounts()
                         modals.showAccountSwitcherDialog = true
                     }
                 },
@@ -1374,6 +1455,7 @@ private fun MainScreenDrawerContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MainScreenModals(
     uiState: VaultUiState,
@@ -1385,6 +1467,7 @@ private fun MainScreenModals(
     isEditing: Boolean,
     isPrivacyCurtainActive: Boolean,
     onExportCurrentNote: () -> Unit,
+    onConnectSync: () -> Unit,
     onScanDocumentCamera: () -> Unit,
     onScanDocumentGallery: () -> Unit,
     onPickBackupFile: () -> Unit,
@@ -1586,7 +1669,10 @@ private fun MainScreenModals(
             onInsert = { pwd ->
                 if (isRichText && isEditing) {
                     modals.editorInsertionNonce += 1
-                    modals.pendingEditorInsertion = modals.editorInsertionNonce to pwd
+                    modals.pendingEditorInsertion = PendingEditorInsertion.PlainText(
+                        nonce = modals.editorInsertionNonce,
+                        text = pwd,
+                    )
                 } else {
                     viewModel.insertTextIntoCurrentBlock(pwd)
                 }
@@ -1602,15 +1688,12 @@ private fun MainScreenModals(
             onDeleteCustomTemplate = if (isOnlineMode) { id -> viewModel.deleteCustomTemplate(id) } else null,
             onSelect = { templateHtml ->
                 if (isRichText && isEditing) {
-                    val draft = FreeFlowingTextCodec.documentToFreeFlowingText(
-                        HtmlCodec.parseHtml(templateHtml),
+                    modals.editorInsertionNonce += 1
+                    modals.pendingEditorInsertion = PendingEditorInsertion.RichHtml(
+                        nonce = modals.editorInsertionNonce,
+                        html = templateHtml,
+                        focusFirstPlaceholder = true,
                     )
-                    if (draft.text.isNotEmpty()) {
-                        modals.editorInsertionNonce += 1
-                        modals.pendingEditorInsertion = modals.editorInsertionNonce to draft.text
-                    } else {
-                        viewModel.insertTemplate(templateHtml)
-                    }
                 } else {
                     viewModel.insertTemplate(templateHtml)
                 }
@@ -1626,6 +1709,7 @@ private fun MainScreenModals(
             state = gridState,
             shoulderSurfingMode = uiState.shoulderSurfingMode,
             onDismiss = { viewModel.closeCharacterGrid() },
+            onConfirmPeek = { viewModel.confirmCharacterGridPeek() },
         )
     }
 
@@ -1660,12 +1744,10 @@ private fun MainScreenModals(
         SplitNoteConfirmDialog(
             suggestedTitle = split.suggestedTitle,
             onConfirm = { title ->
-                viewModel.splitSelectionIntoNewNote(
-                    sourceText = split.sourceText,
-                    selectionStart = split.selectionStart,
-                    selectionEnd = split.selectionEnd,
-                    embeds = split.embeds,
-                    customTitle = title,
+                viewModel.splitSelectionHtmlIntoNewNote(
+                    extractedHtml = split.extractedHtml,
+                    remainingSourceHtml = split.remainingSourceHtml,
+                    newTitle = title,
                 )
             },
             onDismiss = { modals.pendingSplitSelection = null },
@@ -1699,6 +1781,7 @@ private fun MainScreenModals(
                 viewModel.copySecret(openNote.wifiBlock.password, label = "Wi-Fi password", seconds = 30)
             },
             onDismiss = { modals.showWifiQrDialog = false },
+            shoulderSurfingMode = uiState.shoulderSurfingMode,
         )
     }
 
@@ -1736,39 +1819,78 @@ private fun MainScreenModals(
     }
 
     if (modals.showScanChooserDialog) {
-        AlertDialog(
+        Dialog(
             onDismissRequest = { modals.showScanChooserDialog = false },
-            icon = { Icon(Icons.Rounded.DocumentScanner, contentDescription = null) },
-            title = { Text("Scan Document") },
-            text = {
-                Text("Capture a photo with your camera or choose an image from Gallery. All GPS & camera EXIF metadata is stripped automatically.")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        modals.showScanChooserDialog = false
-                        onScanDocumentCamera()
-                    },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                modifier = Modifier
+                    .imePadding()
+                    .fillMaxWidth(0.94f)
+                    .widthIn(max = 460.dp),
+                shape = RoundedCornerShape(26.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text("Camera")
-                }
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DocumentScanner,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = "Scan Document",
+                            style = MaterialTheme.typography.headlineSmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Text(
+                        text = "Capture a photo with your camera or choose an image from Gallery. All GPS & camera EXIF metadata is stripped automatically.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = {
+                            modals.showScanChooserDialog = false
+                            onScanDocumentCamera()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text("Camera")
+                    }
                     OutlinedButton(
                         onClick = {
                             modals.showScanChooserDialog = false
                             onScanDocumentGallery()
                         },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
                     ) {
                         Text("Gallery (Strip EXIF)")
                     }
-                    TextButton(onClick = { modals.showScanChooserDialog = false }) {
-                        Text("Cancel")
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TextButton(onClick = { modals.showScanChooserDialog = false }) {
+                            Text("Cancel")
+                        }
                     }
                 }
-            },
-        )
+            }
+        }
     }
 
     if (uiState.trashState.isOpen) {
@@ -1859,6 +1981,39 @@ private fun MainScreenModals(
             noteName = openNote.name,
             isPrivacyCurtainActive = isPrivacyCurtainActive,
             onDismiss = { modals.showIdCardViewer = false },
+            isSensitiveNote = openNote.isSensitive,
+            onSaveImage = { dataUrl, baseName ->
+                viewModel.exportImageDataUrl(dataUrl = dataUrl, baseName = baseName)
+            },
+        )
+    }
+
+    if (modals.showTrustAndSyncDialog) {
+        AlertDialog(
+            onDismissRequest = { modals.showTrustAndSyncDialog = false },
+            icon = { Icon(Icons.Rounded.CloudSync, contentDescription = null) },
+            title = { Text("Trust Device & Sync Offline?") },
+            text = {
+                Text(
+                    "Syncing offline caches your encrypted notes on this device so you can access and edit them without internet. " +
+                        "This marks your phone as a trusted device (revocable anytime from Settings).",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        modals.showTrustAndSyncDialog = false
+                        onConnectSync()
+                    },
+                ) {
+                    Text("Trust & Sync")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { modals.showTrustAndSyncDialog = false }) {
+                    Text("Cancel")
+                }
+            },
         )
     }
 
@@ -1932,6 +2087,14 @@ private fun MainScreenModals(
     modals.fullscreenZoomDataUrl?.let { dataUrl ->
         FullscreenImageZoomDialog(
             dataUrl = dataUrl,
+            isSensitiveNote = openNote?.isSensitive == true,
+            isPrivacyCurtainActive = isPrivacyCurtainActive,
+            onSaveImage = {
+                viewModel.exportImageDataUrl(
+                    dataUrl = dataUrl,
+                    baseName = openNote?.name?.ifBlank { "image" } ?: "image",
+                )
+            },
             onDismiss = { modals.fullscreenZoomDataUrl = null },
         )
     }
@@ -2017,7 +2180,13 @@ private fun MainScreenModals(
             entries = uiState.entries,
             isOnline = isOnlineMode,
             canEditInCurrentMode = uiState.canEditInCurrentMode,
-            onSaveAsNewNote = { title -> viewModel.saveIncomingShareAsNewNote(title) },
+            onSaveAsNewNote = { title, sensitive, pwd ->
+                viewModel.saveIncomingShareAsNewNote(
+                    rawTitle = title,
+                    sensitive = sensitive,
+                    notePassword = pwd,
+                )
+            },
             onAppendToNote = { noteId -> viewModel.appendIncomingShareToNote(noteId) },
             onAppendToScratchpad = { viewModel.appendIncomingShareToScratchpad() },
             onDismiss = { viewModel.dismissIncomingShare() },
@@ -2133,7 +2302,7 @@ private fun TabletNotesSidebar(
                 singleLine = true,
             )
 
-            if (uiState.allTags.isNotEmpty()) {
+            if (uiState.allTags.isNotEmpty() && !uiState.shoulderSurfingMode) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     item(key = "__sidebar_all__") {
                         FilterChip(
@@ -2189,6 +2358,7 @@ private fun TabletNotesSidebar(
                     val isPinned = entry.id in uiState.pinnedIds
                     val isSensitive = entry.appProperties["Sensitive"] == "yes"
                     val isBulkChecked = entry.id in bulkMode.selectedIds
+                    val displayName = if (uiState.shoulderSurfingMode && !isOpen) "••••••" else entry.name
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2232,7 +2402,7 @@ private fun TabletNotesSidebar(
                                 Spacer(Modifier.width(4.dp))
                             }
                             Text(
-                                text = if (isSensitive) "🔒 ${entry.name}" else entry.name,
+                                text = if (isSensitive) "🔒 $displayName" else displayName,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = if (isOpen) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1,
@@ -2258,9 +2428,43 @@ private fun TabletNotesSidebar(
 }
 
 // ============================================================================
-// Offline Banner & Note Toolbar
+// Shoulder-Surfing Banner, Offline Banner & Note Toolbar
 // ============================================================================
 
+@Composable
+internal fun ShoulderSurfingModeBanner(
+    onTurnOff: () -> Unit,
+) {
+    val extended = LocalENotesExtendedColors.current
+    Surface(
+        onClick = onTurnOff,
+        modifier = Modifier.fillMaxWidth(),
+        color = extended.sensitiveContainer,
+        contentColor = extended.onSensitiveContainer,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.VisibilityOff,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = "Shoulder-Surfing Mode ON · Tap to turn off",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OfflineSyncBanner(
     isOnline: Boolean,
@@ -2285,36 +2489,38 @@ private fun OfflineSyncBanner(
         color = container,
         contentColor = content,
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(
-                imageVector = if (isOnline) Icons.Rounded.Sync else Icons.Rounded.CloudOff,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = if (isOnline) {
-                    "Back online — tap Connect & Sync"
-                } else {
-                    "Offline (no internet) · Last synced ${formatTimestamp(lastSyncAt)}"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                modifier = Modifier.align(Alignment.CenterVertically),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = if (isOnline) Icons.Rounded.Sync else Icons.Rounded.CloudOff,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = if (isOnline) {
+                        "Back online — tap Connect & Sync"
+                    } else {
+                        "Offline (no internet) · Last synced ${formatTimestamp(lastSyncAt)}"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
             if (isOnline) {
-                Spacer(modifier = Modifier.width(8.dp))
                 FilledTonalButton(
                     onClick = onConnectSync,
                     enabled = !isSyncing,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    modifier = Modifier.height(34.dp),
+                    modifier = Modifier.heightIn(min = 34.dp),
                 ) {
                     Text(
                         text = if (isSyncing) "Syncing..." else "Connect & Sync",
@@ -2328,7 +2534,7 @@ private fun OfflineSyncBanner(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NoteToolbarSection(
+internal fun NoteToolbarSection(
     uiState: VaultUiState,
     sortedEntries: List<DriveFileEntry>,
     openNote: OpenNoteState?,
@@ -2341,6 +2547,7 @@ private fun NoteToolbarSection(
     onRefresh: () -> Unit,
     onNewNote: (sensitive: Boolean) -> Unit,
     onUploadFile: (sensitive: Boolean) -> Unit,
+    onSyncOffline: () -> Unit = {},
     onExport: () -> Unit,
     onSave: () -> Unit,
     onRename: () -> Unit,
@@ -2357,6 +2564,13 @@ private fun NoteToolbarSection(
     val canSave = canEditHere && isRichText && isEditing
     val canRename = canEditHere && hasNote && (isMedia || isEditing)
     val canDelete = canEditHere && hasNote && (isMedia || isEditing)
+    val canSyncOffline = !uiState.isSyncing && (!uiState.isOffline || uiState.isOnline)
+    val syncOfflineLabel = when {
+        uiState.isSyncing && uiState.syncProgress != null ->
+            "Syncing ${uiState.syncProgress.done}/${uiState.syncProgress.total}"
+        uiState.isSyncing -> "Syncing..."
+        else -> "Sync Offline"
+    }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -2417,6 +2631,12 @@ private fun NoteToolbarSection(
                             sortedEntries.forEach { entry ->
                                 val isPinned = entry.id in uiState.pinnedIds
                                 val isSensitive = entry.appProperties["Sensitive"] == "yes"
+                                val isActiveEntry = openNote?.id == entry.id
+                                val maskedName = if (uiState.shoulderSurfingMode && !isActiveEntry) {
+                                    "••••••"
+                                } else {
+                                    entry.name
+                                }
                                 DropdownMenuItem(
                                     text = {
                                         Row(
@@ -2431,11 +2651,11 @@ private fun NoteToolbarSection(
                                                 )
                                             }
                                             Text(
-                                                text = entry.name,
+                                                text = maskedName,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f),
-                                                fontWeight = if (openNote?.id == entry.id) {
+                                                fontWeight = if (isActiveEntry) {
                                                     FontWeight.Bold
                                                 } else {
                                                     FontWeight.Normal
@@ -2492,7 +2712,7 @@ private fun NoteToolbarSection(
                     onClick = { onUploadFile(false) },
                 )
                 ToolbarActionChip(
-                    label = "🔒 New",
+                    label = "Sensitive",
                     icon = Icons.Rounded.Lock,
                     enabled = canEditHere,
                     accentContainer = extended.sensitiveContainer,
@@ -2500,12 +2720,24 @@ private fun NoteToolbarSection(
                     onClick = { onNewNote(true) },
                 )
                 ToolbarActionChip(
-                    label = "🔒 Upload",
-                    icon = Icons.Rounded.UploadFile,
+                    label = "Sensitive Upload",
+                    icon = Icons.Rounded.Lock,
                     enabled = isOnlineMode,
                     accentContainer = extended.sensitiveContainer,
                     accentContent = extended.onSensitiveContainer,
                     onClick = { onUploadFile(true) },
+                )
+                ToolbarActionChip(
+                    label = syncOfflineLabel,
+                    icon = Icons.Rounded.CloudSync,
+                    enabled = canSyncOffline,
+                    accentContainer = if (uiState.isSyncing || uiState.pendingOutboxCount > 0) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else null,
+                    accentContent = if (uiState.isSyncing || uiState.pendingOutboxCount > 0) {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                    } else null,
+                    onClick = onSyncOffline,
                 )
                 ToolbarActionChip(
                     label = "Export",
@@ -2908,7 +3140,7 @@ private fun QuickCopyLinesView(
         item(key = "qc_hint") {
             Text(
                 text = if (shoulderSurfingMode) {
-                    "Shoulder-Surfing Mode ON: sensitive values are hidden. Tap Copy directly or tap the eye to peek."
+                    "Shoulder-Surfing Mode ON: all values and links are hidden. Tap any card to copy silently."
                 } else {
                     "Tap any card to copy (clipboard auto-clears in 30s). Press C or 1–9 on a hardware keyboard."
                 },
@@ -2934,19 +3166,21 @@ private fun QuickCopyLinesView(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
                                 text = "Mobile Login Relay",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
+                                modifier = Modifier.align(Alignment.CenterVertically),
                             )
                             Text(
                                 text = "Step ${activeIdx + 1} of ${steps.size}",
                                 style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.align(Alignment.CenterVertically),
                             )
                         }
                         FlowRow(
@@ -2966,13 +3200,13 @@ private fun QuickCopyLinesView(
                                 )
                             }
                         }
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Button(
                                 onClick = { onCopyRelayStep(activeIdx) },
-                                modifier = Modifier.weight(1f),
                             ) {
                                 Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -2983,7 +3217,7 @@ private fun QuickCopyLinesView(
                                 }
                                 Text(cta)
                             }
-                            if (openNote.loginCombo != null) {
+                            if (openNote.loginCombo != null && !shoulderSurfingMode) {
                                 OutlinedButton(
                                     onClick = {
                                         onCopyValue(openNote.loginCombo.password, "Copied password")
@@ -3019,7 +3253,7 @@ private fun QuickCopyLinesView(
                         Icon(Icons.Rounded.Wifi, contentDescription = null)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Wi-Fi: ${openNote.wifiBlock.ssid}",
+                                text = if (shoulderSurfingMode) "Wi-Fi: ••••••" else "Wi-Fi: ${openNote.wifiBlock.ssid}",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -3037,8 +3271,8 @@ private fun QuickCopyLinesView(
             itemsIndexed(fields, key = { idx, f -> "qcf_${idx}_${f.lineIndex}_${f.label}" }) { idx, field ->
                 val isSensitiveField = isQuickCopyFieldSensitive(field)
                 val fieldKey = "qcf_$idx"
-                val isPeeked = fieldKey in peekedKeys
-                val shouldMaskValue = field.isMasked || (shoulderSurfingMode && isSensitiveField && !isPeeked)
+                val isPeeked = !shoulderSurfingMode && (fieldKey in peekedKeys)
+                val shouldMaskValue = shoulderSurfingMode || (field.isMasked && !isPeeked)
                 val showCharGridButton = isCharGridEligible(field)
                 val slotBadge = if (idx < 9) "${idx + 1}" else null
 
@@ -3050,9 +3284,10 @@ private fun QuickCopyLinesView(
                     SmartNoteParser.remainingTotpSeconds(totpSpec.period, nowMs)
                 } else 0
                 val copyPayload = liveTotpCode ?: field.value
+                val copyLabel = if (shoulderSurfingMode) "Copied" else "Copied ${field.label}"
                 val formattedDisplay = when {
                     totpSpec != null && liveTotpCode != null -> {
-                        if (shoulderSurfingMode && !isPeeked) {
+                        if (shoulderSurfingMode) {
                             "••• ••• (${liveTotpRemaining}s)"
                         } else {
                             val grouped = if (liveTotpCode.length == 6) {
@@ -3075,7 +3310,7 @@ private fun QuickCopyLinesView(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onCopyValue(copyPayload, "Copied ${field.label}") }
+                            .clickable { onCopyValue(copyPayload, copyLabel) }
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -3084,12 +3319,13 @@ private fun QuickCopyLinesView(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
+                                FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     if (slotBadge != null) {
                                         Surface(
+                                            modifier = Modifier.align(Alignment.CenterVertically),
                                             shape = RoundedCornerShape(6.dp),
                                             color = MaterialTheme.colorScheme.surfaceVariant,
                                         ) {
@@ -3097,6 +3333,8 @@ private fun QuickCopyLinesView(
                                                 text = slotBadge,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontFamily = FontFamily.Monospace,
+                                                maxLines = 1,
+                                                softWrap = false,
                                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                                             )
                                         }
@@ -3106,6 +3344,7 @@ private fun QuickCopyLinesView(
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.align(Alignment.CenterVertically),
                                     )
                                     if (field.card != null) {
                                         Text(
@@ -3129,7 +3368,7 @@ private fun QuickCopyLinesView(
                                 )
                             }
 
-                            if (isSensitiveField) {
+                            if (isSensitiveField && !shoulderSurfingMode) {
                                 IconButton(
                                     onClick = {
                                         peekedKeys = if (isPeeked) peekedKeys - fieldKey else peekedKeys + fieldKey
@@ -3159,7 +3398,7 @@ private fun QuickCopyLinesView(
                             }
 
                             FilledTonalButton(
-                                onClick = { onCopyValue(copyPayload, "Copied ${field.label}") },
+                                onClick = { onCopyValue(copyPayload, copyLabel) },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
                                 Icon(
@@ -3172,8 +3411,12 @@ private fun QuickCopyLinesView(
                             }
                         }
 
-                        // Contextual safe line actions (Open URL / Mail / Call / UPI / Maps)
-                        val externalActions = field.actions.filter { it.type != LineActionType.TOTP && it.href.isNotBlank() }
+                        // Contextual safe line actions (Open URL / Mail / Call / UPI / Maps) — hidden in Shoulder-Surfing Mode
+                        val externalActions = if (shoulderSurfingMode) {
+                            emptyList()
+                        } else {
+                            field.actions.filter { it.type != LineActionType.TOTP && it.href.isNotBlank() }
+                        }
                         if (externalActions.isNotEmpty()) {
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3210,10 +3453,12 @@ private fun QuickCopyLinesView(
                 ) {
                     when (line) {
                         is QuickCopyLine.KeyValue -> {
+                            val masked = line.valueMasked || shoulderSurfingMode
+                            val kvCopyLabel = if (shoulderSurfingMode) "Copied" else "Copied ${line.label}"
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onCopyValue(line.value, "Copied ${line.label}") }
+                                    .clickable { onCopyValue(line.value, kvCopyLabel) }
                                     .padding(horizontal = 14.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -3226,15 +3471,15 @@ private fun QuickCopyLinesView(
                                     )
                                     Spacer(modifier = Modifier.height(3.dp))
                                     Text(
-                                        text = if (line.valueMasked || shoulderSurfingMode) "••••••••" else line.valueDisplay,
+                                        text = if (masked) "••••••••" else line.valueDisplay,
                                         style = MaterialTheme.typography.bodyLarge.copy(
-                                            fontFamily = if (line.valueMasked) FontFamily.Monospace else FontFamily.SansSerif,
+                                            fontFamily = if (masked) FontFamily.Monospace else FontFamily.SansSerif,
                                         ),
-                                        color = if (line.valueMasked) extended.hintAccent else MaterialTheme.colorScheme.onSurface,
+                                        color = if (masked) extended.hintAccent else MaterialTheme.colorScheme.onSurface,
                                     )
                                 }
                                 FilledTonalButton(
-                                    onClick = { onCopyValue(line.value, "Copied ${line.label}") },
+                                    onClick = { onCopyValue(line.value, kvCopyLabel) },
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 ) {
                                     Text("Copy")
@@ -3249,6 +3494,7 @@ private fun QuickCopyLinesView(
                         }
 
                         is QuickCopyLine.Plain -> {
+                            val masked = shoulderSurfingMode
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -3257,10 +3503,11 @@ private fun QuickCopyLinesView(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = if (line.hasSecret && shoulderSurfingMode) "••••••••" else line.displayText,
+                                    text = if (masked) "••••••••" else line.displayText,
                                     style = MaterialTheme.typography.bodyLarge.copy(
-                                        fontFamily = if (line.hasSecret) FontFamily.Monospace else FontFamily.SansSerif,
+                                        fontFamily = if (line.hasSecret || masked) FontFamily.Monospace else FontFamily.SansSerif,
                                     ),
+                                    color = if (masked) extended.hintAccent else MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.weight(1f),
                                 )
                                 FilledTonalButton(
@@ -3502,7 +3749,7 @@ private fun NativeRichTextReadOnlyView(
                                     leadingIcon = {
                                         Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(15.dp))
                                     },
-                                    label = { Text(ref.name) },
+                                    label = { Text(if (shoulderSurfingMode) "••••••" else ref.name) },
                                 )
                             }
                         }
@@ -3840,7 +4087,7 @@ private fun RichSegmentsReadOnlyContent(
             if (seg.isMasked) {
                 flushNormalRun(runStart)
                 val secretKey = "$blockId:$segIndex"
-                val isRevealed = !isPrivacyCurtainActive && (secretKey in revealedSecretKeys)
+                val isRevealed = !isPrivacyCurtainActive && !shoulderSurfingMode && (secretKey in revealedSecretKeys)
                 SecretSegmentChip(
                     secretText = seg.text,
                     segment = seg,
@@ -3864,7 +4111,7 @@ private fun RichSegmentsReadOnlyContent(
                             flushNormalRun(runStart)
                             val secret = tok.secretValue.orEmpty()
                             val secretKey = "$blockId:$segIndex:tok:$tokIndex"
-                            val isRevealed = !isPrivacyCurtainActive && (secretKey in revealedSecretKeys)
+                            val isRevealed = !isPrivacyCurtainActive && !shoulderSurfingMode && (secretKey in revealedSecretKeys)
                             SecretSegmentChip(
                                 secretText = secret,
                                 segment = seg,
@@ -4047,16 +4294,24 @@ private fun SecretSegmentChip(
                 modifier = Modifier.size(15.dp),
             )
             Spacer(modifier = Modifier.width(5.dp))
-            Text(
-                text = if (isRevealed) secretText else "••••••••",
-                style = textStyle.copy(
-                    fontFamily = if (segment.mono || !isRevealed) FontFamily.Monospace else textStyle.fontFamily,
-                    fontWeight = if (segment.bold) FontWeight.Bold else textStyle.fontWeight,
-                    fontStyle = if (segment.italic) FontStyle.Italic else FontStyle.Normal,
-                    textDecoration = if (segment.underline) TextDecoration.Underline else null,
-                ),
-                color = MaterialTheme.colorScheme.onSurface,
-            )
+            Box(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .horizontalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = if (isRevealed) secretText else "••••••••",
+                    style = textStyle.copy(
+                        fontFamily = if (segment.mono || !isRevealed) FontFamily.Monospace else textStyle.fontFamily,
+                        fontWeight = if (segment.bold) FontWeight.Bold else textStyle.fontWeight,
+                        fontStyle = if (segment.italic) FontStyle.Italic else FontStyle.Normal,
+                        textDecoration = if (segment.underline) TextDecoration.Underline else null,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
             Spacer(modifier = Modifier.width(2.dp))
             IconButton(
                 onClick = onOpenCharGrid,
@@ -4098,130 +4353,796 @@ private fun segmentToSpanStyle(
 )
 
 // ============================================================================
-// Pure Native Compose Free-Flowing Rich-Text Editor (Edit Mode)
+// Pure Native Compose Free-Flowing WYSIWYG Rich-Text Editor (Edit Mode)
 // ============================================================================
 
+/**
+ * Ordered WYSIWYG editor segment inside the unified scrollable note paper:
+ * alternating [TextSegment]s and inline [ImageSegment] / [AudioSegment] embeds so images render
+ * full-width at their exact document position (zero bottom image attachment chips!).
+ */
+internal sealed interface EditorSegment {
+    val id: String
+
+    data class TextSegment(
+        override val id: String,
+        val spanDoc: RichTextSpanDocument,
+        val textFieldValue: TextFieldValue,
+    ) : EditorSegment
+
+    data class ImageSegment(
+        override val id: String,
+        val dataUrl: String,
+        val alt: String,
+    ) : EditorSegment
+
+    data class AudioSegment(
+        override val id: String,
+        val dataUrl: String,
+    ) : EditorSegment
+}
+
+private fun makeTextSegment(
+    textSlotIndex: Int,
+    doc: RichTextSpanDocument,
+    cursorOffset: Int = doc.text.length,
+): EditorSegment.TextSegment {
+    val cleanDoc = RichTextSpanCodec.normalize(
+        text = doc.text,
+        rawSpans = doc.spans,
+        rawLineKinds = doc.lineKinds,
+        embeds = emptyList(),
+    )
+    val clamped = cursorOffset.coerceIn(0, cleanDoc.text.length)
+    return EditorSegment.TextSegment(
+        id = "text_$textSlotIndex",
+        spanDoc = cleanDoc,
+        textFieldValue = TextFieldValue(
+            text = cleanDoc.text,
+            selection = TextRange(clamped),
+        ),
+    )
+}
+
+private fun reindexTextSegments(rawSegments: List<EditorSegment>): List<EditorSegment> {
+    var textSlot = 0
+    return rawSegments.map { seg ->
+        when (seg) {
+            is EditorSegment.TextSegment -> seg.copy(id = "text_${textSlot++}")
+            is EditorSegment.ImageSegment -> seg
+            is EditorSegment.AudioSegment -> seg
+        }
+    }
+}
+
+/**
+ * Partition [NoteBlock]s into alternating `[TextSegment, MediaSegment, TextSegment, ...]`
+ * segments. Notes with zero media embeds return a single `[TextSegment]`; notes with media
+ * always have a tappable [TextSegment] before, between, and after every media embed without
+ * creating phantom empty blocks on save.
+ */
+internal fun partitionBlocksToEditorSegments(blocks: List<NoteBlock>): List<EditorSegment> {
+    val segments = ArrayList<EditorSegment>()
+    val pendingTextBlocks = ArrayList<NoteBlock>()
+    var textSlot = 0
+
+    fun flushTextRun() {
+        val doc = if (pendingTextBlocks.isEmpty()) {
+            RichTextSpanDocument()
+        } else {
+            RichTextSpanCodec.blocksToSpanDocument(pendingTextBlocks).copy(embeds = emptyList())
+        }
+        pendingTextBlocks.clear()
+        segments.add(makeTextSegment(textSlot++, doc))
+    }
+
+    for (block in blocks) {
+        when (block) {
+            is NoteBlock.ImageEmbedBlock -> {
+                if (HtmlCodec.isSafeImageDataUrl(block.dataUrl)) {
+                    flushTextRun()
+                    segments.add(
+                        EditorSegment.ImageSegment(
+                            id = block.id,
+                            dataUrl = block.dataUrl.trim(),
+                            alt = block.alt,
+                        ),
+                    )
+                }
+            }
+            is NoteBlock.AudioEmbedBlock -> {
+                if (HtmlCodec.isSafeAudioDataUrl(block.dataUrl)) {
+                    flushTextRun()
+                    segments.add(
+                        EditorSegment.AudioSegment(
+                            id = block.id,
+                            dataUrl = block.dataUrl.trim(),
+                        ),
+                    )
+                }
+            }
+            else -> pendingTextBlocks.add(block)
+        }
+    }
+    flushTextRun()
+    return segments
+}
+
+/**
+ * Losslessly reassemble ordered [EditorSegment]s back into [NoteBlock]s.
+ */
+internal fun editorSegmentsToBlocks(segments: List<EditorSegment>): List<NoteBlock> {
+    val blocks = ArrayList<NoteBlock>()
+    for (seg in segments) {
+        when (seg) {
+            is EditorSegment.TextSegment -> {
+                blocks.addAll(RichTextSpanCodec.spanDocumentToBlocks(seg.spanDoc.copy(embeds = emptyList())))
+            }
+            is EditorSegment.ImageSegment -> {
+                if (HtmlCodec.isSafeImageDataUrl(seg.dataUrl)) {
+                    blocks.add(
+                        NoteBlock.ImageEmbedBlock(
+                            id = seg.id,
+                            dataUrl = seg.dataUrl.trim(),
+                            alt = seg.alt,
+                        ),
+                    )
+                }
+            }
+            is EditorSegment.AudioSegment -> {
+                if (HtmlCodec.isSafeAudioDataUrl(seg.dataUrl)) {
+                    blocks.add(
+                        NoteBlock.AudioEmbedBlock(
+                            id = seg.id,
+                            dataUrl = seg.dataUrl.trim(),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    return blocks
+}
+
+internal fun splitSpanDocumentAtRange(
+    doc: RichTextSpanDocument,
+    start: Int,
+    end: Int,
+): Pair<RichTextSpanDocument, RichTextSpanDocument> {
+    val normalized = RichTextSpanCodec.normalize(doc.copy(embeds = emptyList()))
+    val cutStart = minOf(start, end).coerceIn(0, normalized.text.length)
+    val cutEnd = maxOf(start, end).coerceIn(cutStart, normalized.text.length)
+
+    val beforeText = normalized.text.substring(0, cutStart)
+    val afterText = normalized.text.substring(cutEnd)
+
+    val beforeLineCount = beforeText.count { it == '\n' } + 1
+    val beforeLineKinds = normalized.lineKinds
+        .take(beforeLineCount)
+        .ifEmpty { listOf(LineBlockKind.Paragraph) }
+
+    val afterStartLineIdx = normalized.text.substring(0, cutEnd).count { it == '\n' }
+    val afterLineCount = afterText.count { it == '\n' } + 1
+    val afterLineKinds = normalized.lineKinds
+        .drop(afterStartLineIdx)
+        .take(afterLineCount)
+        .ifEmpty { listOf(LineBlockKind.Paragraph) }
+
+    val beforeSpans = normalized.spans.mapNotNull { sp ->
+        val s = sp.start.coerceAtMost(cutStart)
+        val e = sp.end.coerceAtMost(cutStart)
+        if (s < e) RichSpan(s, e, sp.format) else null
+    }
+    val afterSpans = normalized.spans.mapNotNull { sp ->
+        val s = (sp.start - cutEnd).coerceAtLeast(0)
+        val e = (sp.end - cutEnd).coerceAtLeast(0)
+        if (s < e) RichSpan(s, e, sp.format) else null
+    }
+
+    val beforeDoc = RichTextSpanCodec.normalize(
+        text = beforeText,
+        rawSpans = beforeSpans,
+        rawLineKinds = beforeLineKinds,
+        embeds = emptyList(),
+    )
+    val afterDoc = RichTextSpanCodec.normalize(
+        text = afterText,
+        rawSpans = afterSpans,
+        rawLineKinds = afterLineKinds,
+        embeds = emptyList(),
+    )
+    return beforeDoc to afterDoc
+}
+
+internal fun mergeSpanDocuments(
+    before: RichTextSpanDocument,
+    after: RichTextSpanDocument,
+): Pair<RichTextSpanDocument, Int> {
+    val cleanBefore = RichTextSpanCodec.normalize(before.copy(embeds = emptyList()))
+    val cleanAfter = RichTextSpanCodec.normalize(after.copy(embeds = emptyList()))
+    val beforeEmpty = cleanBefore.text.isEmpty() &&
+        cleanBefore.lineKinds.size == 1 &&
+        cleanBefore.lineKinds[0] == LineBlockKind.Paragraph
+    val afterEmpty = cleanAfter.text.isEmpty() &&
+        cleanAfter.lineKinds.size == 1 &&
+        cleanAfter.lineKinds[0] == LineBlockKind.Paragraph
+
+    return when {
+        beforeEmpty && afterEmpty -> RichTextSpanDocument() to 0
+        beforeEmpty -> cleanAfter to 0
+        afterEmpty -> cleanBefore to cleanBefore.text.length
+        else -> {
+            val joinOffset = cleanBefore.text.length + 1
+            val combinedText = cleanBefore.text + "\n" + cleanAfter.text
+            val combinedSpans = ArrayList<RichSpan>(cleanBefore.spans.size + cleanAfter.spans.size).apply {
+                addAll(cleanBefore.spans)
+                for (sp in cleanAfter.spans) {
+                    add(sp.copy(start = sp.start + joinOffset, end = sp.end + joinOffset))
+                }
+            }
+            val combinedLineKinds = cleanBefore.lineKinds + cleanAfter.lineKinds
+            val merged = RichTextSpanCodec.normalize(
+                text = combinedText,
+                rawSpans = combinedSpans,
+                rawLineKinds = combinedLineKinds,
+                embeds = emptyList(),
+            )
+            merged to cleanBefore.text.length
+        }
+    }
+}
+
+/**
+ * Splice one or more inline media segments ([EditorSegment.ImageSegment] / [EditorSegment.AudioSegment])
+ * right at `[selStart, selEnd]` inside the active [EditorSegment.TextSegment], returning the
+ * updated segment list and the index of the trailing [EditorSegment.TextSegment] to focus next.
+ */
+internal fun spliceMediaIntoEditorSegments(
+    segments: List<EditorSegment>,
+    activeSegmentIndex: Int,
+    selStart: Int,
+    selEnd: Int,
+    mediaToInsert: List<EditorSegment>,
+): Pair<List<EditorSegment>, Int> {
+    val validMedia = mediaToInsert.filter { seg ->
+        when (seg) {
+            is EditorSegment.ImageSegment -> HtmlCodec.isSafeImageDataUrl(seg.dataUrl)
+            is EditorSegment.AudioSegment -> HtmlCodec.isSafeAudioDataUrl(seg.dataUrl)
+            is EditorSegment.TextSegment -> false
+        }
+    }
+    if (validMedia.isEmpty()) return segments to activeSegmentIndex
+
+    val base = if (segments.isEmpty()) listOf(makeTextSegment(0, RichTextSpanDocument())) else segments
+    val targetIdx = activeSegmentIndex.takeIf { it in base.indices && base[it] is EditorSegment.TextSegment }
+        ?: base.indexOfLast { it is EditorSegment.TextSegment }.takeIf { it >= 0 }
+        ?: 0
+    val targetSeg = base[targetIdx] as EditorSegment.TextSegment
+    val (beforeDoc, afterDoc) = splitSpanDocumentAtRange(targetSeg.spanDoc, selStart, selEnd)
+
+    val out = ArrayList<EditorSegment>(base.size + validMedia.size * 2)
+    for (i in 0 until targetIdx) {
+        out.add(base[i])
+    }
+    out.add(makeTextSegment(0, beforeDoc, beforeDoc.text.length))
+    validMedia.forEachIndexed { mediaIdx, mediaSeg ->
+        if (mediaIdx > 0) {
+            out.add(makeTextSegment(0, RichTextSpanDocument(), 0))
+        }
+        out.add(mediaSeg)
+    }
+    val nextActiveIdx = out.size
+    out.add(makeTextSegment(0, afterDoc, 0))
+    for (i in (targetIdx + 1) until base.size) {
+        out.add(base[i])
+    }
+    return reindexTextSegments(out) to nextActiveIdx
+}
+
+/**
+ * Splice arbitrary parsed [NoteBlock]s (e.g. mixed rich HTML + inline images from clipboard)
+ * into the active [EditorSegment.TextSegment] at `[selStart, selEnd]`.
+ */
+internal fun spliceBlocksIntoEditorSegments(
+    segments: List<EditorSegment>,
+    activeSegmentIndex: Int,
+    selStart: Int,
+    selEnd: Int,
+    insertedBlocks: List<NoteBlock>,
+): Pair<List<EditorSegment>, Int> {
+    if (insertedBlocks.isEmpty()) return segments to activeSegmentIndex
+    val base = if (segments.isEmpty()) listOf(makeTextSegment(0, RichTextSpanDocument())) else segments
+    val targetIdx = activeSegmentIndex.takeIf { it in base.indices && base[it] is EditorSegment.TextSegment }
+        ?: base.indexOfLast { it is EditorSegment.TextSegment }.takeIf { it >= 0 }
+        ?: 0
+    val targetSeg = base[targetIdx] as EditorSegment.TextSegment
+    val (beforeDoc, afterDoc) = splitSpanDocumentAtRange(targetSeg.spanDoc, selStart, selEnd)
+
+    val beforeBlocks = ArrayList<NoteBlock>()
+    for (i in 0 until targetIdx) {
+        beforeBlocks.addAll(editorSegmentsToBlocks(listOf(base[i])))
+    }
+    beforeBlocks.addAll(RichTextSpanCodec.spanDocumentToBlocks(beforeDoc))
+
+    val afterBlocks = ArrayList<NoteBlock>()
+    afterBlocks.addAll(RichTextSpanCodec.spanDocumentToBlocks(afterDoc))
+    for (i in (targetIdx + 1) until base.size) {
+        afterBlocks.addAll(editorSegmentsToBlocks(listOf(base[i])))
+    }
+
+    val combined = ArrayList<NoteBlock>(beforeBlocks.size + insertedBlocks.size + afterBlocks.size).apply {
+        addAll(beforeBlocks)
+        addAll(insertedBlocks)
+        addAll(afterBlocks)
+    }
+    val nextSegments = partitionBlocksToEditorSegments(combined)
+    val lastInsertedMediaId = insertedBlocks.lastOrNull {
+        it is NoteBlock.ImageEmbedBlock || it is NoteBlock.AudioEmbedBlock
+    }?.id
+    val nextActiveIdx = if (lastInsertedMediaId != null) {
+        val mediaIdx = nextSegments.indexOfFirst { it.id == lastInsertedMediaId }
+        if (mediaIdx >= 0 && mediaIdx + 1 < nextSegments.size && nextSegments[mediaIdx + 1] is EditorSegment.TextSegment) {
+            mediaIdx + 1
+        } else {
+            nextSegments.indexOfLast { it is EditorSegment.TextSegment }.coerceAtLeast(0)
+        }
+    } else {
+        targetIdx.coerceIn(0, nextSegments.lastIndex)
+    }
+    return nextSegments to nextActiveIdx
+}
+
+/**
+ * Remove a media segment by [mediaId] and coalesce its neighboring [EditorSegment.TextSegment]s.
+ */
+internal fun removeMediaFromEditorSegments(
+    segments: List<EditorSegment>,
+    mediaId: String,
+): Pair<List<EditorSegment>, Int> {
+    val mediaIdx = segments.indexOfFirst {
+        it.id == mediaId && (it is EditorSegment.ImageSegment || it is EditorSegment.AudioSegment)
+    }
+    if (mediaIdx < 0) return segments to 0
+
+    val out = ArrayList<EditorSegment>(segments.size)
+    val prevSeg = segments.getOrNull(mediaIdx - 1) as? EditorSegment.TextSegment
+    val nextSeg = segments.getOrNull(mediaIdx + 1) as? EditorSegment.TextSegment
+    val focusIdx: Int
+
+    if (prevSeg != null && nextSeg != null) {
+        for (i in 0 until mediaIdx - 1) {
+            out.add(segments[i])
+        }
+        val (mergedDoc, cursorAtJoin) = mergeSpanDocuments(prevSeg.spanDoc, nextSeg.spanDoc)
+        focusIdx = out.size
+        out.add(makeTextSegment(0, mergedDoc, cursorAtJoin))
+        for (i in (mediaIdx + 2) until segments.size) {
+            out.add(segments[i])
+        }
+    } else {
+        for (i in segments.indices) {
+            if (i != mediaIdx) out.add(segments[i])
+        }
+        if (out.isEmpty()) {
+            out.add(makeTextSegment(0, RichTextSpanDocument(), 0))
+        }
+        focusIdx = (mediaIdx - 1).coerceIn(0, out.lastIndex)
+    }
+    return reindexTextSegments(out) to focusIdx
+}
+
+/**
+ * Map `(activeSegmentIndex, cursorOffsetInSegment)` into the flattened `(blockIndex, charOffsetInBlock)`
+ * coordinates used by [VaultViewModel.insertBlocksAfterFocus].
+ */
+internal fun computeBlockCursorForSegment(
+    segments: List<EditorSegment>,
+    activeSegmentIndex: Int,
+    cursorOffsetInSegment: Int,
+): Pair<Int, Int> {
+    var blockOffset = 0
+    val clampedSegIdx = activeSegmentIndex.coerceIn(0, (segments.size - 1).coerceAtLeast(0))
+    for (i in 0 until clampedSegIdx) {
+        blockOffset += when (val seg = segments[i]) {
+            is EditorSegment.TextSegment -> RichTextSpanCodec.spanDocumentToBlocks(seg.spanDoc).size
+            is EditorSegment.ImageSegment,
+            is EditorSegment.AudioSegment,
+            -> 1
+        }
+    }
+    val active = segments.getOrNull(clampedSegIdx) as? EditorSegment.TextSegment
+        ?: return (blockOffset - 1).coerceAtLeast(0) to Int.MAX_VALUE
+    val doc = active.spanDoc
+    val isEmptyParagraphDoc = doc.text.isEmpty() &&
+        doc.lineKinds.size == 1 &&
+        doc.lineKinds[0] == LineBlockKind.Paragraph
+    if (isEmptyParagraphDoc) {
+        return if (blockOffset > 0) (blockOffset - 1) to Int.MAX_VALUE else 0 to 0
+    }
+    val clampedOffset = cursorOffsetInSegment.coerceIn(0, doc.text.length)
+    val (lineIdx, col) = lineIndexAndColumnAtOffset(doc.text, clampedOffset)
+    val lines = doc.text.split('\n')
+    val lineText = lines.getOrElse(lineIdx) { "" }
+    val hasListPrefix = lineText.startsWith(RichTextSpanCodec.BULLET_PREFIX) ||
+        lineText.startsWith(RichTextSpanCodec.CHECKBOX_UNCHECKED_PREFIX) ||
+        lineText.startsWith(RichTextSpanCodec.CHECKBOX_CHECKED_PREFIX)
+    val charInBlock = if (hasListPrefix) (col - 2).coerceAtLeast(0) else col
+    return (blockOffset + lineIdx) to charInBlock
+}
+
+/**
+ * Volatile RAM-only state holder for [RichTextEditorPane] (ZERO rememberSaveable, ZERO Bundle
+ * persistence of decrypted note plaintext, inline spans, or embedded images).
+ */
+@Stable
+private class WysiwygEditorState(
+    initialSegments: List<EditorSegment>,
+    initialBlocks: List<NoteBlock>,
+) {
+    var segments by mutableStateOf(initialSegments)
+    var activeSegmentIndex by mutableIntStateOf(
+        initialSegments.indexOfLast { it is EditorSegment.TextSegment }.coerceAtLeast(0),
+    )
+    var activeTypingFormat by mutableStateOf<InlineFormat?>(null)
+    var lastEmittedBlocks by mutableStateOf<List<NoteBlock>?>(initialBlocks)
+    var textLayouts by mutableStateOf<Map<String, TextLayoutResult>>(emptyMap())
+    var horizontalScrollEnabled by mutableStateOf(false)
+
+    fun currentTextSegmentIndex(): Int {
+        val idx = activeSegmentIndex
+        if (idx in segments.indices && segments[idx] is EditorSegment.TextSegment) return idx
+        return segments.indexOfLast { it is EditorSegment.TextSegment }.coerceAtLeast(0)
+    }
+
+    fun currentTextSegment(): EditorSegment.TextSegment {
+        val idx = currentTextSegmentIndex()
+        return segments.getOrNull(idx) as? EditorSegment.TextSegment
+            ?: makeTextSegment(0, RichTextSpanDocument())
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun RichTextEditorPane(
+internal fun RichTextEditorPane(
     openNote: OpenNoteState,
     fontScale: NoteFontScale,
     isPrivacyCurtainActive: Boolean,
-    pendingInsertion: Pair<Int, String>?,
+    pendingInsertion: PendingEditorInsertion?,
     onConsumePendingInsertion: () -> Unit,
     onUpdateBlocks: (List<NoteBlock>) -> Unit,
-    onUndo: () -> Unit,
-    onRedo: () -> Unit,
-    onInsertImage: () -> Unit,
-    onScanDocument: () -> Unit,
-    onRecordVoiceMemo: () -> Unit,
-    onAttachPdf: () -> Unit,
-    onInsertAudio: () -> Unit,
-    onOpenTemplates: () -> Unit,
-    onOpenPasswordGen: () -> Unit,
-    onOpenRotatePassword: () -> Unit,
-    onRequestSplitSelection: (text: String, start: Int, end: Int, embeds: List<EmbeddedMediaItem>) -> Unit,
-    onOpenEmbeddedPdf: (EmbeddedPdfItem) -> Unit,
-    onOpenIdCardViewer: () -> Unit,
-    onReadClipboard: () -> String,
-    onZoomImage: (String) -> Unit,
+    onCursorBlockPositionChange: (blockIndex: Int, charOffsetInBlock: Int) -> Unit = { _, _ -> },
+    onShowEditorMessage: (String) -> Unit = {},
+    onUndo: () -> Unit = {},
+    onRedo: () -> Unit = {},
+    onInsertImage: () -> Unit = {},
+    onScanDocument: () -> Unit = {},
+    onRecordVoiceMemo: () -> Unit = {},
+    onAttachPdf: () -> Unit = {},
+    onInsertAudio: () -> Unit = {},
+    onOpenTemplates: () -> Unit = {},
+    onOpenPasswordGen: () -> Unit = {},
+    onOpenRotatePassword: () -> Unit = {},
+    onRequestSplitSelection: (doc: RichTextSpanDocument, start: Int, end: Int) -> Unit = { _, _, _ -> },
+    onOpenEmbeddedPdf: (EmbeddedPdfItem) -> Unit = {},
+    onOpenIdCardViewer: () -> Unit = {},
+    onReadClipboard: () -> ClipboardPayload = { ClipboardPayload.Empty },
+    onDecodeClipboardImageUri: (suspend (Uri) -> CapturedImageResult?)? = null,
+    onZoomImage: (String) -> Unit = {},
 ) {
-    val initialDraft = remember(openNote.id) {
-        FreeFlowingTextCodec.blocksToFreeFlowingDraft(openNote.blocks)
-    }
-    // Keep decrypted note plaintext strictly in volatile RAM (never rememberSaveable / Bundle).
-    var textFieldValue by remember(openNote.id) {
-        mutableStateOf(
-            TextFieldValue(
-                text = initialDraft.text,
-                selection = TextRange(initialDraft.text.length),
-            ),
-        )
-    }
-    var embeds by remember(openNote.id) { mutableStateOf(initialDraft.embeds) }
-    var lastEmittedBlocks by remember(openNote.id) { mutableStateOf<List<NoteBlock>?>(openNote.blocks) }
-    var horizontalScrollEnabled by remember(openNote.id) { mutableStateOf(false) }
-    var previewAudioEmbed by remember { mutableStateOf<EmbeddedMediaItem?>(null) }
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val latestOnUpdateBlocks by rememberUpdatedState(onUpdateBlocks)
+    val latestOnCursorChange by rememberUpdatedState(onCursorBlockPositionChange)
+    val latestOnShowMessage by rememberUpdatedState(onShowEditorMessage)
+    val latestOnDecodeClipboardImageUri by rememberUpdatedState(onDecodeClipboardImageUri)
 
+    // Keep decrypted note plaintext, rich spans & inline images strictly in volatile RAM (never rememberSaveable).
+    val editor = remember(openNote.id) {
+        val initialSegments = partitionBlocksToEditorSegments(openNote.blocks)
+        WysiwygEditorState(initialSegments = initialSegments, initialBlocks = openNote.blocks)
+    }
+
+    val palette = rememberWysiwygPalette(fontScale)
     val verticalScrollState = rememberScrollState()
     val horizontalScrollState = rememberScrollState()
-    val hasSelection = textFieldValue.selection.start != textFieldValue.selection.end
 
-    fun emitDocument(nextText: String, nextEmbeds: List<EmbeddedMediaItem>) {
-        val nextBlocks = FreeFlowingTextCodec.freeFlowingTextToBlocks(nextText, nextEmbeds)
-        lastEmittedBlocks = nextBlocks
-        onUpdateBlocks(nextBlocks)
-    }
+    val activeSegIdx = editor.currentTextSegmentIndex()
+    val activeTextSeg = editor.currentTextSegment()
+    val selStart = activeTextSeg.textFieldValue.selection.start
+    val selEnd = activeTextSeg.textFieldValue.selection.end
+    val hasSelection = selStart != selEnd
 
-    fun applyTextEdit(result: TextEditResult) {
-        val sanitized = sanitizeEditorInput(result.text)
-        val clampedStart = result.selectionStart.coerceIn(0, sanitized.length)
-        val clampedEnd = result.selectionEnd.coerceIn(0, sanitized.length)
-        val textChanged = sanitized != textFieldValue.text
-        textFieldValue = TextFieldValue(
-            text = sanitized,
-            selection = TextRange(clampedStart, clampedEnd),
+    val selectionFormat = remember(activeTextSeg.spanDoc, selStart, selEnd, editor.activeTypingFormat) {
+        RichTextSpanCodec.querySelectionFormat(
+            doc = activeTextSeg.spanDoc,
+            selStart = selStart,
+            selEnd = selEnd,
+            activeTypingFormat = editor.activeTypingFormat,
         )
-        if (textChanged) {
-            emitDocument(sanitized, embeds)
+    }
+    val lineInfo = remember(activeTextSeg.spanDoc, selStart, selEnd) {
+        RichTextSpanCodec.queryLineBlockInfo(
+            doc = activeTextSeg.spanDoc,
+            selStart = selStart,
+            selEnd = selEnd,
+        )
+    }
+
+    fun reportCursor(segs: List<EditorSegment>, segIdx: Int, cursorOffset: Int) {
+        val (blockIdx, charOffset) = computeBlockCursorForSegment(segs, segIdx, cursorOffset)
+        latestOnCursorChange(blockIdx, charOffset)
+    }
+
+    fun emitSegments(nextSegments: List<EditorSegment>, nextActiveIdx: Int) {
+        val safeActive = nextActiveIdx.coerceIn(0, (nextSegments.size - 1).coerceAtLeast(0))
+        editor.segments = nextSegments
+        editor.activeSegmentIndex = safeActive
+        val nextBlocks = editorSegmentsToBlocks(nextSegments)
+        editor.lastEmittedBlocks = nextBlocks
+        latestOnUpdateBlocks(nextBlocks)
+        val activeTf = (nextSegments.getOrNull(safeActive) as? EditorSegment.TextSegment)?.textFieldValue
+        if (activeTf != null) {
+            reportCursor(nextSegments, safeActive, activeTf.selection.end)
         }
     }
 
-    // Sync external mutations (Undo, Redo, Discard, Revision Restore, Image/Audio embed inserts, Rotate PW, Split)
-    // without clobbering the user's live cursor or partial typing during local edits.
-    LaunchedEffect(openNote.id, openNote.blocks) {
-        if (openNote.blocks === lastEmittedBlocks || openNote.blocks == lastEmittedBlocks) {
-            return@LaunchedEffect
+    fun updateTextSegment(segIdx: Int, nextDoc: RichTextSpanDocument, nextTfv: TextFieldValue, emit: Boolean) {
+        val currentSeg = editor.segments.getOrNull(segIdx) as? EditorSegment.TextSegment ?: return
+        val updatedList = editor.segments.toMutableList()
+        updatedList[segIdx] = currentSeg.copy(spanDoc = nextDoc, textFieldValue = nextTfv)
+        editor.segments = updatedList
+        editor.activeSegmentIndex = segIdx
+        reportCursor(updatedList, segIdx, nextTfv.selection.end)
+        if (emit) {
+            val nextBlocks = editorSegmentsToBlocks(updatedList)
+            editor.lastEmittedBlocks = nextBlocks
+            latestOnUpdateBlocks(nextBlocks)
         }
-        val externalDraft = FreeFlowingTextCodec.blocksToFreeFlowingDraft(openNote.blocks)
-        embeds = externalDraft.embeds
-        if (externalDraft.text != textFieldValue.text) {
-            val clampedCursor = textFieldValue.selection.end.coerceIn(0, externalDraft.text.length)
-            textFieldValue = TextFieldValue(
-                text = externalDraft.text,
-                selection = TextRange(clampedCursor),
-            )
-        }
-        lastEmittedBlocks = openNote.blocks
     }
 
-    // Apply cursor-targeted insertions from Template Picker or Password Generator
-    LaunchedEffect(pendingInsertion) {
-        val insertion = pendingInsertion ?: return@LaunchedEffect
-        val raw = sanitizeEditorInput(insertion.second)
-        onConsumePendingInsertion()
-        if (raw.isEmpty()) return@LaunchedEffect
+    fun applySpanEdit(result: SpanEditResult) {
+        val segIdx = editor.currentTextSegmentIndex()
+        val currentSeg = editor.segments.getOrNull(segIdx) as? EditorSegment.TextSegment ?: return
+        val prevDoc = currentSeg.spanDoc
+        val nextDoc = result.document.copy(embeds = emptyList())
+        val clampedStart = result.selectionStart.coerceIn(0, nextDoc.text.length)
+        val clampedEnd = result.selectionEnd.coerceIn(0, nextDoc.text.length)
+        editor.activeTypingFormat = result.nextTypingFormat
+        updateTextSegment(
+            segIdx = segIdx,
+            nextDoc = nextDoc,
+            nextTfv = TextFieldValue(
+                text = nextDoc.text,
+                selection = TextRange(clampedStart, clampedEnd),
+            ),
+            emit = nextDoc != prevDoc,
+        )
+    }
 
-        val selStart = minOf(textFieldValue.selection.start, textFieldValue.selection.end)
-            .coerceIn(0, textFieldValue.text.length)
-        val selEnd = maxOf(textFieldValue.selection.start, textFieldValue.selection.end)
-            .coerceIn(0, textFieldValue.text.length)
-        val isMultiline = raw.contains('\n')
-        val prefixNewline = if (
-            isMultiline &&
-            selStart > 0 &&
-            textFieldValue.text[selStart - 1] != '\n'
-        ) {
-            "\n"
-        } else {
-            ""
+    fun insertImageDataUrlInline(dataUrl: String, alt: String = "Pasted image") {
+        if (!HtmlCodec.isSafeImageDataUrl(dataUrl)) {
+            latestOnShowMessage("Unsupported or blocked image format.")
+            return
         }
-        val suffixNewline = if (
-            isMultiline &&
-            selEnd < textFieldValue.text.length &&
-            textFieldValue.text[selEnd] != '\n'
-        ) {
-            "\n"
-        } else {
-            ""
-        }
-        applyTextEdit(
-            FreeFlowingTextCodec.insertAtCursor(
-                text = textFieldValue.text,
-                selectionStart = selStart,
-                selectionEnd = selEnd,
-                insertion = prefixNewline + raw + suffixNewline,
+        val segIdx = editor.currentTextSegmentIndex()
+        val currentSeg = editor.segments.getOrNull(segIdx) as? EditorSegment.TextSegment ?: return
+        val (nextSegments, nextFocusIdx) = spliceMediaIntoEditorSegments(
+            segments = editor.segments,
+            activeSegmentIndex = segIdx,
+            selStart = currentSeg.textFieldValue.selection.start,
+            selEnd = currentSeg.textFieldValue.selection.end,
+            mediaToInsert = listOf(
+                EditorSegment.ImageSegment(
+                    id = newBlockId(),
+                    dataUrl = dataUrl.trim(),
+                    alt = alt,
+                ),
             ),
         )
+        editor.activeTypingFormat = null
+        emitSegments(nextSegments, nextFocusIdx)
+    }
+
+    fun pasteImageUrisInline(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        coroutineScope.launch {
+            val decodedMedia = ArrayList<EditorSegment>()
+            var rejectedCount = 0
+            for (uri in uris) {
+                val captured = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val overrideDecoder = latestOnDecodeClipboardImageUri
+                        if (overrideDecoder != null) {
+                            overrideDecoder(uri)
+                        } else {
+                            MediaCaptureHelper.decodeAndStripImageFromUri(context = context, uri = uri)
+                        }
+                    }.getOrNull()
+                }
+                if (captured != null && HtmlCodec.isSafeImageDataUrl(captured.dataUrl)) {
+                    decodedMedia.add(
+                        EditorSegment.ImageSegment(
+                            id = newBlockId(),
+                            dataUrl = captured.dataUrl,
+                            alt = "Pasted image",
+                        ),
+                    )
+                } else {
+                    rejectedCount++
+                }
+            }
+            if (decodedMedia.isNotEmpty()) {
+                val segIdx = editor.currentTextSegmentIndex()
+                val currentSeg = editor.segments.getOrNull(segIdx) as? EditorSegment.TextSegment
+                if (currentSeg != null) {
+                    val (nextSegments, nextFocusIdx) = spliceMediaIntoEditorSegments(
+                        segments = editor.segments,
+                        activeSegmentIndex = segIdx,
+                        selStart = currentSeg.textFieldValue.selection.start,
+                        selEnd = currentSeg.textFieldValue.selection.end,
+                        mediaToInsert = decodedMedia,
+                    )
+                    editor.activeTypingFormat = null
+                    emitSegments(nextSegments, nextFocusIdx)
+                }
+            } else if (rejectedCount > 0) {
+                latestOnShowMessage("Could not paste image (unsupported format or too large).")
+            }
+        }
+    }
+
+    val receiveContentListener = remember(editor, coroutineScope, context) {
+        ReceiveContentListener { transferableContent ->
+            if (!transferableContent.hasMediaType(MediaType.Image)) {
+                transferableContent
+            } else {
+                val imageUris = ArrayList<Uri>()
+                val remaining = transferableContent.consume { item ->
+                    val uri = item.uri
+                    if (uri != null) {
+                        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                        val isSvg = mime.equals("image/svg+xml", ignoreCase = true)
+                        if (!isSvg && (mime == null || mime.startsWith("image/", ignoreCase = true))) {
+                            imageUris.add(uri)
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                if (imageUris.isNotEmpty()) {
+                    pasteImageUrisInline(imageUris)
+                }
+                remaining
+            }
+        }
+    }
+
+    // Report initial cursor position once when editor opens
+    LaunchedEffect(openNote.id) {
+        val segIdx = editor.currentTextSegmentIndex()
+        val seg = editor.currentTextSegment()
+        reportCursor(editor.segments, segIdx, seg.textFieldValue.selection.end)
+    }
+
+    // Sync external mutations (Undo, Redo, Discard, Revision Restore, Toolbar Insert Image/Scan/Audio,
+    // Rotate PW, Split) — preserves per-segment selection on formatting-only updates and focuses the
+    // text slot right after any newly inserted inline media block!
+    LaunchedEffect(openNote.id, openNote.blocks) {
+        if (openNote.blocks === editor.lastEmittedBlocks || openNote.blocks == editor.lastEmittedBlocks) {
+            return@LaunchedEffect
+        }
+        val prevSegments = editor.segments
+        val prevMediaIds = prevSegments
+            .filter { it is EditorSegment.ImageSegment || it is EditorSegment.AudioSegment }
+            .map { it.id }
+            .toSet()
+
+        val freshSegments = partitionBlocksToEditorSegments(openNote.blocks)
+        val sameMediaShape = prevSegments.size == freshSegments.size &&
+            prevSegments.indices.all { i ->
+                val a = prevSegments[i]
+                val b = freshSegments[i]
+                (a is EditorSegment.TextSegment && b is EditorSegment.TextSegment) ||
+                    (a.id == b.id && a::class == b::class)
+            }
+
+        val mergedSegments = if (sameMediaShape) {
+            freshSegments.mapIndexed { idx, seg ->
+                if (seg is EditorSegment.TextSegment) {
+                    val prevText = prevSegments[idx] as EditorSegment.TextSegment
+                    val nextTfv = if (seg.spanDoc.text == prevText.textFieldValue.text) {
+                        prevText.textFieldValue
+                    } else {
+                        val clamped = prevText.textFieldValue.selection.end.coerceIn(0, seg.spanDoc.text.length)
+                        TextFieldValue(text = seg.spanDoc.text, selection = TextRange(clamped))
+                    }
+                    seg.copy(textFieldValue = nextTfv)
+                } else {
+                    seg
+                }
+            }
+        } else {
+            freshSegments
+        }
+
+        val newlyInsertedMediaIdx = mergedSegments.indexOfLast {
+            (it is EditorSegment.ImageSegment || it is EditorSegment.AudioSegment) && it.id !in prevMediaIds
+        }
+        val nextActive = when {
+            newlyInsertedMediaIdx >= 0 && newlyInsertedMediaIdx + 1 < mergedSegments.size ->
+                newlyInsertedMediaIdx + 1
+            editor.activeSegmentIndex in mergedSegments.indices &&
+                mergedSegments[editor.activeSegmentIndex] is EditorSegment.TextSegment ->
+                editor.activeSegmentIndex
+            else -> mergedSegments.indexOfLast { it is EditorSegment.TextSegment }.coerceAtLeast(0)
+        }
+
+        editor.segments = mergedSegments
+        editor.activeSegmentIndex = nextActive
+        editor.activeTypingFormat = null
+        editor.lastEmittedBlocks = openNote.blocks
+        val activeTf = (mergedSegments.getOrNull(nextActive) as? EditorSegment.TextSegment)?.textFieldValue
+        if (activeTf != null) {
+            reportCursor(mergedSegments, nextActive, activeTf.selection.end)
+        }
+    }
+
+    // Apply cursor-targeted insertions from Template Picker (RichHtml) or Password Generator (PlainText)
+    LaunchedEffect(pendingInsertion) {
+        val insertion = pendingInsertion ?: return@LaunchedEffect
+        onConsumePendingInsertion()
+        val segIdx = editor.currentTextSegmentIndex()
+        val currentSeg = editor.segments.getOrNull(segIdx) as? EditorSegment.TextSegment ?: return@LaunchedEffect
+        val curStart = currentSeg.textFieldValue.selection.start
+        val curEnd = currentSeg.textFieldValue.selection.end
+        when (insertion) {
+            is PendingEditorInsertion.PlainText -> {
+                val cleaned = sanitizeEditorInput(insertion.text)
+                if (cleaned.isNotEmpty()) {
+                    applySpanEdit(
+                        RichTextSpanCodec.insertPlainTextAt(
+                            doc = currentSeg.spanDoc,
+                            selStart = curStart,
+                            selEnd = curEnd,
+                            text = cleaned,
+                            activeTypingFormat = editor.activeTypingFormat,
+                        ),
+                    )
+                }
+            }
+            is PendingEditorInsertion.RichHtml -> {
+                if (insertion.html.isNotBlank()) {
+                    val parsedBlocks = HtmlCodec.parseHtml(insertion.html).blocks
+                    val hasMedia = parsedBlocks.any {
+                        it is NoteBlock.ImageEmbedBlock || it is NoteBlock.AudioEmbedBlock
+                    }
+                    if (hasMedia) {
+                        val (nextSegments, nextFocusIdx) = spliceBlocksIntoEditorSegments(
+                            segments = editor.segments,
+                            activeSegmentIndex = segIdx,
+                            selStart = curStart,
+                            selEnd = curEnd,
+                            insertedBlocks = parsedBlocks,
+                        )
+                        editor.activeTypingFormat = null
+                        emitSegments(nextSegments, nextFocusIdx)
+                    } else {
+                        applySpanEdit(
+                            RichTextSpanCodec.insertHtmlAt(
+                                doc = currentSeg.spanDoc,
+                                selStart = curStart,
+                                selEnd = curEnd,
+                                html = insertion.html,
+                                focusFirstPlaceholder = insertion.focusFirstPlaceholder,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
     }
 
     Column(
@@ -4229,7 +5150,7 @@ private fun RichTextEditorPane(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface),
     ) {
-        // Single Compact Horizontal-Scrolling Formatting & Capture Ribbon
+        // Single Compact Horizontal-Scrolling WYSIWYG Formatting & Capture Ribbon
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainer,
             tonalElevation = 2.dp,
@@ -4259,14 +5180,14 @@ private fun RichTextEditorPane(
                 FormatIconButton(
                     icon = Icons.Rounded.FormatBold,
                     contentDescription = "Bold",
+                    active = selectionFormat.bold,
                     onClick = {
-                        applyTextEdit(
-                            FreeFlowingTextCodec.applyInlineWrap(
-                                text = textFieldValue.text,
-                                selectionStart = textFieldValue.selection.start,
-                                selectionEnd = textFieldValue.selection.end,
-                                prefix = "**",
-                                placeholder = "bold",
+                        applySpanEdit(
+                            RichTextSpanCodec.toggleBold(
+                                doc = activeTextSeg.spanDoc,
+                                selStart = selStart,
+                                selEnd = selEnd,
+                                activeTypingFormat = editor.activeTypingFormat,
                             ),
                         )
                     },
@@ -4274,14 +5195,14 @@ private fun RichTextEditorPane(
                 FormatIconButton(
                     icon = Icons.Rounded.FormatItalic,
                     contentDescription = "Italic",
+                    active = selectionFormat.italic,
                     onClick = {
-                        applyTextEdit(
-                            FreeFlowingTextCodec.applyInlineWrap(
-                                text = textFieldValue.text,
-                                selectionStart = textFieldValue.selection.start,
-                                selectionEnd = textFieldValue.selection.end,
-                                prefix = "*",
-                                placeholder = "italic",
+                        applySpanEdit(
+                            RichTextSpanCodec.toggleItalic(
+                                doc = activeTextSeg.spanDoc,
+                                selStart = selStart,
+                                selEnd = selEnd,
+                                activeTypingFormat = editor.activeTypingFormat,
                             ),
                         )
                     },
@@ -4289,14 +5210,14 @@ private fun RichTextEditorPane(
                 FormatIconButton(
                     icon = Icons.Rounded.FormatUnderlined,
                     contentDescription = "Underline",
+                    active = selectionFormat.underline,
                     onClick = {
-                        applyTextEdit(
-                            FreeFlowingTextCodec.applyInlineWrap(
-                                text = textFieldValue.text,
-                                selectionStart = textFieldValue.selection.start,
-                                selectionEnd = textFieldValue.selection.end,
-                                prefix = "__",
-                                placeholder = "underline",
+                        applySpanEdit(
+                            RichTextSpanCodec.toggleUnderline(
+                                doc = activeTextSeg.spanDoc,
+                                selStart = selStart,
+                                selEnd = selEnd,
+                                activeTypingFormat = editor.activeTypingFormat,
                             ),
                         )
                     },
@@ -4304,14 +5225,27 @@ private fun RichTextEditorPane(
                 FormatIconButton(
                     icon = Icons.Rounded.Code,
                     contentDescription = "Monospace",
+                    active = selectionFormat.mono,
                     onClick = {
-                        applyTextEdit(
-                            FreeFlowingTextCodec.applyInlineWrap(
-                                text = textFieldValue.text,
-                                selectionStart = textFieldValue.selection.start,
-                                selectionEnd = textFieldValue.selection.end,
-                                prefix = "`",
-                                placeholder = "code",
+                        applySpanEdit(
+                            RichTextSpanCodec.toggleMono(
+                                doc = activeTextSeg.spanDoc,
+                                selStart = selStart,
+                                selEnd = selEnd,
+                                activeTypingFormat = editor.activeTypingFormat,
+                            ),
+                        )
+                    },
+                )
+                FormatTextButton(
+                    label = if (lineInfo.headingLevel in 1..6) "H${lineInfo.headingLevel}" else "H",
+                    active = lineInfo.headingLevel > 0,
+                    onClick = {
+                        applySpanEdit(
+                            RichTextSpanCodec.cycleHeading(
+                                doc = activeTextSeg.spanDoc,
+                                selStart = selStart,
+                                selEnd = selEnd,
                             ),
                         )
                     },
@@ -4320,13 +5254,13 @@ private fun RichTextEditorPane(
                 FormatIconButton(
                     icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
                     contentDescription = "Bullet list",
+                    active = lineInfo.isAllBullets,
                     onClick = {
-                        applyTextEdit(
-                            FreeFlowingTextCodec.toggleLinePrefix(
-                                text = textFieldValue.text,
-                                selectionStart = textFieldValue.selection.start,
-                                selectionEnd = textFieldValue.selection.end,
-                                prefix = "• ",
+                        applySpanEdit(
+                            RichTextSpanCodec.toggleBulletList(
+                                doc = activeTextSeg.spanDoc,
+                                selStart = selStart,
+                                selEnd = selEnd,
                             ),
                         )
                     },
@@ -4334,43 +5268,77 @@ private fun RichTextEditorPane(
                 FormatIconButton(
                     icon = Icons.Rounded.CheckBox,
                     contentDescription = "Checklist",
+                    active = lineInfo.isAllChecklists,
                     onClick = {
-                        applyTextEdit(
-                            FreeFlowingTextCodec.toggleLinePrefix(
-                                text = textFieldValue.text,
-                                selectionStart = textFieldValue.selection.start,
-                                selectionEnd = textFieldValue.selection.end,
-                                prefix = "[ ] ",
+                        applySpanEdit(
+                            RichTextSpanCodec.toggleChecklist(
+                                doc = activeTextSeg.spanDoc,
+                                selStart = selStart,
+                                selEnd = selEnd,
+                            ),
+                        )
+                    },
+                )
+                if (lineInfo.isOnChecklistLine) {
+                    FormatTextButton(
+                        label = "☑ Done",
+                        active = lineInfo.isCurrentChecklistChecked,
+                        onClick = {
+                            val toggled = RichTextSpanCodec.toggleChecklistCheckedAtCursor(
+                                doc = activeTextSeg.spanDoc,
+                                cursorOffset = selStart,
+                            )
+                            if (toggled != activeTextSeg.spanDoc) {
+                                updateTextSegment(
+                                    segIdx = activeSegIdx,
+                                    nextDoc = toggled,
+                                    nextTfv = TextFieldValue(
+                                        text = toggled.text,
+                                        selection = TextRange(
+                                            selStart.coerceIn(0, toggled.text.length),
+                                            selEnd.coerceIn(0, toggled.text.length),
+                                        ),
+                                    ),
+                                    emit = true,
+                                )
+                            }
+                        },
+                    )
+                }
+                FormatTextButton(
+                    label = "— Divider",
+                    active = lineInfo.isOnDivider,
+                    onClick = {
+                        applySpanEdit(
+                            RichTextSpanCodec.insertDividerAt(
+                                doc = activeTextSeg.spanDoc,
+                                selStart = selStart,
+                                selEnd = selEnd,
                             ),
                         )
                     },
                 )
                 FormatTextButton(
                     label = "🙈 Mask",
+                    active = selectionFormat.isMasked,
                     onClick = {
-                        applyTextEdit(
-                            FreeFlowingTextCodec.applyInlineWrap(
-                                text = textFieldValue.text,
-                                selectionStart = textFieldValue.selection.start,
-                                selectionEnd = textFieldValue.selection.end,
-                                prefix = "||",
-                                placeholder = "secret",
+                        applySpanEdit(
+                            RichTextSpanCodec.toggleSecretMask(
+                                doc = activeTextSeg.spanDoc,
+                                selStart = selStart,
+                                selEnd = selEnd,
+                                activeTypingFormat = editor.activeTypingFormat,
                             ),
                         )
                     },
                 )
-                if (hasSelection) {
+                if (hasSelection && editor.segments.size == 1) {
                     FormatTextButton(
                         label = "Split",
                         icon = Icons.Rounded.ContentCut,
                         active = true,
                         onClick = {
-                            onRequestSplitSelection(
-                                textFieldValue.text,
-                                textFieldValue.selection.start,
-                                textFieldValue.selection.end,
-                                embeds,
-                            )
+                            onRequestSplitSelection(activeTextSeg.spanDoc, selStart, selEnd)
                         },
                     )
                 }
@@ -4379,12 +5347,13 @@ private fun RichTextEditorPane(
                     label = "YYYY-MM-DD",
                     icon = Icons.Rounded.CalendarToday,
                     onClick = {
-                        applyTextEdit(
-                            FreeFlowingTextCodec.insertAtCursor(
-                                text = textFieldValue.text,
-                                selectionStart = textFieldValue.selection.start,
-                                selectionEnd = textFieldValue.selection.end,
-                                insertion = LocalDate.now().toString(),
+                        applySpanEdit(
+                            RichTextSpanCodec.insertPlainTextAt(
+                                doc = activeTextSeg.spanDoc,
+                                selStart = selStart,
+                                selEnd = selEnd,
+                                text = LocalDate.now().toString(),
+                                activeTypingFormat = editor.activeTypingFormat,
                             ),
                         )
                     },
@@ -4406,9 +5375,9 @@ private fun RichTextEditorPane(
                     )
                 }
                 FormatTextButton(
-                    label = if (horizontalScrollEnabled) "↔ Wrap" else "↔ Scroll",
-                    active = horizontalScrollEnabled,
-                    onClick = { horizontalScrollEnabled = !horizontalScrollEnabled },
+                    label = if (editor.horizontalScrollEnabled) "↔ Wrap" else "↔ Scroll",
+                    active = editor.horizontalScrollEnabled,
+                    onClick = { editor.horizontalScrollEnabled = !editor.horizontalScrollEnabled },
                 )
                 FormatDivider()
                 FormatIconButton(
@@ -4440,16 +5409,54 @@ private fun RichTextEditorPane(
                     label = "Paste",
                     icon = Icons.Rounded.ContentPaste,
                     onClick = {
-                        val pasted = onReadClipboard()
-                        if (pasted.isNotEmpty()) {
-                            applyTextEdit(
-                                FreeFlowingTextCodec.insertAtCursor(
-                                    text = textFieldValue.text,
-                                    selectionStart = textFieldValue.selection.start,
-                                    selectionEnd = textFieldValue.selection.end,
-                                    insertion = pasted,
-                                ),
-                            )
+                        when (val payload = onReadClipboard()) {
+                            ClipboardPayload.Empty -> Unit
+                            is ClipboardPayload.ImageUri -> {
+                                pasteImageUrisInline(listOf(payload.uri))
+                            }
+                            is ClipboardPayload.ImageDataUrl -> {
+                                insertImageDataUrlInline(payload.dataUrl, payload.alt)
+                            }
+                            is ClipboardPayload.RichHtml -> {
+                                val parsedBlocks = HtmlCodec.parseHtml(payload.sanitizedHtml).blocks
+                                val hasMedia = parsedBlocks.any {
+                                    it is NoteBlock.ImageEmbedBlock || it is NoteBlock.AudioEmbedBlock
+                                }
+                                if (hasMedia) {
+                                    val (nextSegments, nextFocusIdx) = spliceBlocksIntoEditorSegments(
+                                        segments = editor.segments,
+                                        activeSegmentIndex = activeSegIdx,
+                                        selStart = selStart,
+                                        selEnd = selEnd,
+                                        insertedBlocks = parsedBlocks,
+                                    )
+                                    editor.activeTypingFormat = null
+                                    emitSegments(nextSegments, nextFocusIdx)
+                                } else {
+                                    applySpanEdit(
+                                        RichTextSpanCodec.insertHtmlAt(
+                                            doc = activeTextSeg.spanDoc,
+                                            selStart = selStart,
+                                            selEnd = selEnd,
+                                            html = payload.sanitizedHtml,
+                                            focusFirstPlaceholder = false,
+                                        ),
+                                    )
+                                }
+                            }
+                            is ClipboardPayload.PlainText -> {
+                                if (payload.text.isNotEmpty()) {
+                                    applySpanEdit(
+                                        RichTextSpanCodec.insertPlainTextAt(
+                                            doc = activeTextSeg.spanDoc,
+                                            selStart = selStart,
+                                            selEnd = selEnd,
+                                            text = payload.text,
+                                            activeTypingFormat = editor.activeTypingFormat,
+                                        ),
+                                    )
+                                }
+                            }
                         }
                     },
                 )
@@ -4457,12 +5464,13 @@ private fun RichTextEditorPane(
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        // Single Generous Free-Flowing Multiline Editor
+        // Unified Scrollable Free-Flowing WYSIWYG Editor Paper (with true inline full-width images & audio)
         Surface(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .testTag("wysiwyg_editor_paper"),
             shape = RoundedCornerShape(16.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -4471,7 +5479,10 @@ private fun RichTextEditorPane(
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val minFieldWidth = (maxWidth - 28.dp).coerceAtLeast(200.dp)
                     val minFieldHeight = (maxHeight - 24.dp).coerceAtLeast(240.dp)
-                    val scrollContainerModifier = if (horizontalScrollEnabled) {
+                    val isSingleTextOnly = editor.segments.size == 1 &&
+                        editor.segments[0] is EditorSegment.TextSegment
+
+                    val scrollContainerModifier = if (editor.horizontalScrollEnabled) {
                         Modifier
                             .fillMaxSize()
                             .verticalScroll(verticalScrollState)
@@ -4483,128 +5494,276 @@ private fun RichTextEditorPane(
                             .verticalScroll(verticalScrollState)
                             .padding(horizontal = 14.dp, vertical = 12.dp)
                     }
-                    val fieldModifier = if (horizontalScrollEnabled) {
-                        Modifier
-                            .widthIn(min = minFieldWidth)
-                            .heightIn(min = minFieldHeight)
-                    } else {
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = minFieldHeight)
-                    }
 
-                    Box(modifier = scrollContainerModifier) {
-                        BasicTextField(
-                            value = textFieldValue,
-                            onValueChange = { incoming ->
-                                val sanitized = sanitizeEditorInput(incoming.text)
-                                val nextValue = if (sanitized == incoming.text) {
-                                    incoming
-                                } else {
-                                    incoming.copy(
-                                        text = sanitized,
-                                        selection = TextRange(
-                                            incoming.selection.start.coerceIn(0, sanitized.length),
-                                            incoming.selection.end.coerceIn(0, sanitized.length),
-                                        ),
-                                    )
-                                }
-                                val textChanged = nextValue.text != textFieldValue.text
-                                textFieldValue = nextValue
-                                if (textChanged) {
-                                    emitDocument(nextValue.text, embeds)
-                                }
-                            },
-                            modifier = fieldModifier,
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                fontSize = fontScale.bodySp,
-                                lineHeight = fontScale.lineHeightSp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                            singleLine = false,
-                            minLines = 14,
-                            maxLines = Int.MAX_VALUE,
-                            keyboardOptions = KeyboardOptions(
-                                capitalization = KeyboardCapitalization.Sentences,
-                                autoCorrectEnabled = false,
-                                keyboardType = KeyboardType.Text,
-                                imeAction = ImeAction.Default,
-                                platformImeOptions = PlatformImeOptions(privateImeOptions = "nm"),
-                            ),
-                            decorationBox = { innerTextField ->
-                                Box(modifier = Modifier.fillMaxWidth()) {
-                                    if (textFieldValue.text.isEmpty()) {
-                                        Text(
-                                            text = "Start writing your note…\nWrap ||secret|| to mask sensitive values, [[Title]] to link notes, or #tag to categorize.",
-                                            style = MaterialTheme.typography.bodyLarge.copy(
-                                                fontSize = fontScale.bodySp,
-                                                lineHeight = fontScale.lineHeightSp,
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                    Column(
+                        modifier = scrollContainerModifier,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        editor.segments.forEachIndexed { segIndex, segment ->
+                            when (segment) {
+                                is EditorSegment.TextSegment -> {
+                                    val segVisualTransformation = remember(
+                                        segment.spanDoc,
+                                        palette,
+                                        openNote.findQuery,
+                                    ) {
+                                        WysiwygVisualTransformation(
+                                            document = segment.spanDoc,
+                                            palette = palette,
+                                            findQuery = openNote.findQuery,
                                         )
                                     }
-                                    innerTextField()
+                                    val baseFieldMod = if (editor.horizontalScrollEnabled) {
+                                        Modifier.widthIn(min = minFieldWidth)
+                                    } else {
+                                        Modifier.fillMaxWidth()
+                                    }
+                                    val sizedMod = if (isSingleTextOnly) {
+                                        baseFieldMod.heightIn(min = minFieldHeight)
+                                    } else {
+                                        baseFieldMod
+                                    }
+                                    val fieldModifier = sizedMod
+                                        .onFocusChanged { focusState ->
+                                            if (focusState.isFocused) {
+                                                editor.activeSegmentIndex = segIndex
+                                                editor.activeTypingFormat = null
+                                                reportCursor(
+                                                    editor.segments,
+                                                    segIndex,
+                                                    segment.textFieldValue.selection.end,
+                                                )
+                                            }
+                                        }
+                                        .contentReceiver(receiveContentListener)
+                                        .pointerInput(segment.id) {
+                                            // Non-consuming direct tap detector: flips ☐ / ☑ when tapping column 0..1
+                                            // without interfering with BasicTextField focus or drag selection.
+                                            awaitEachGesture {
+                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                val up = waitForUpOrCancellation()
+                                                if (up != null && !up.isConsumed) {
+                                                    val dist = (up.position - down.position).getDistance()
+                                                    if (dist < viewConfiguration.touchSlop) {
+                                                        val currentSeg = editor.segments.getOrNull(segIndex) as? EditorSegment.TextSegment
+                                                        val layout = editor.textLayouts[segment.id]
+                                                        if (currentSeg != null && layout != null) {
+                                                            val offset = layout.getOffsetForPosition(up.position)
+                                                            val (lineIdx, col) = lineIndexAndColumnAtOffset(
+                                                                currentSeg.spanDoc.text,
+                                                                offset,
+                                                            )
+                                                            if (col in 0..1) {
+                                                                val toggled = RichTextSpanCodec.toggleChecklistCheckedAtLine(
+                                                                    doc = currentSeg.spanDoc,
+                                                                    lineIndex = lineIdx,
+                                                                )
+                                                                if (toggled != currentSeg.spanDoc) {
+                                                                    updateTextSegment(
+                                                                        segIdx = segIndex,
+                                                                        nextDoc = toggled,
+                                                                        nextTfv = TextFieldValue(
+                                                                            text = toggled.text,
+                                                                            selection = TextRange(
+                                                                                currentSeg.textFieldValue.selection.start.coerceIn(0, toggled.text.length),
+                                                                                currentSeg.textFieldValue.selection.end.coerceIn(0, toggled.text.length),
+                                                                            ),
+                                                                        ),
+                                                                        emit = true,
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                    BasicTextField(
+                                        value = segment.textFieldValue,
+                                        onValueChange = { incoming ->
+                                            val currentSeg = editor.segments.getOrNull(segIndex) as? EditorSegment.TextSegment
+                                                ?: return@BasicTextField
+                                            val sanitized = sanitizeEditorInput(incoming.text)
+                                            val nextValue = if (sanitized == incoming.text) {
+                                                incoming
+                                            } else {
+                                                incoming.copy(
+                                                    text = sanitized,
+                                                    selection = TextRange(
+                                                        incoming.selection.start.coerceIn(0, sanitized.length),
+                                                        incoming.selection.end.coerceIn(0, sanitized.length),
+                                                    ),
+                                                    composition = incoming.composition?.let { comp ->
+                                                        val cs = comp.start.coerceIn(0, sanitized.length)
+                                                        val ce = comp.end.coerceIn(0, sanitized.length)
+                                                        if (cs < ce) TextRange(cs, ce) else null
+                                                    },
+                                                )
+                                            }
+                                            val prevValue = currentSeg.textFieldValue
+                                            if (nextValue.text == prevValue.text) {
+                                                if (nextValue.selection != prevValue.selection) {
+                                                    editor.activeTypingFormat = null
+                                                }
+                                                updateTextSegment(
+                                                    segIdx = segIndex,
+                                                    nextDoc = currentSeg.spanDoc,
+                                                    nextTfv = nextValue,
+                                                    emit = false,
+                                                )
+                                            } else {
+                                                val editResult = RichTextSpanCodec.applyPlainTextChange(
+                                                    oldDoc = currentSeg.spanDoc,
+                                                    oldSelectionStart = prevValue.selection.start,
+                                                    oldSelectionEnd = prevValue.selection.end,
+                                                    newText = nextValue.text,
+                                                    newSelectionStart = nextValue.selection.start,
+                                                    newSelectionEnd = nextValue.selection.end,
+                                                    activeTypingFormat = editor.activeTypingFormat,
+                                                    oldCompositionStart = prevValue.composition?.min,
+                                                    newCompositionActive = nextValue.composition != null,
+                                                )
+                                                val updatedDoc = editResult.document.copy(embeds = emptyList())
+                                                editor.activeTypingFormat = editResult.nextTypingFormat
+                                                val clampedStart = editResult.selectionStart.coerceIn(0, updatedDoc.text.length)
+                                                val clampedEnd = editResult.selectionEnd.coerceIn(0, updatedDoc.text.length)
+                                                val finalTfv = if (updatedDoc.text == nextValue.text) {
+                                                    nextValue.copy(
+                                                        text = updatedDoc.text,
+                                                        selection = TextRange(clampedStart, clampedEnd),
+                                                    )
+                                                } else {
+                                                    TextFieldValue(
+                                                        text = updatedDoc.text,
+                                                        selection = TextRange(clampedStart, clampedEnd),
+                                                    )
+                                                }
+                                                updateTextSegment(
+                                                    segIdx = segIndex,
+                                                    nextDoc = updatedDoc,
+                                                    nextTfv = finalTfv,
+                                                    emit = true,
+                                                )
+                                            }
+                                        },
+                                        modifier = fieldModifier,
+                                        visualTransformation = segVisualTransformation,
+                                        onTextLayout = { layout ->
+                                            editor.textLayouts = editor.textLayouts + (segment.id to layout)
+                                        },
+                                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                            fontSize = fontScale.bodySp,
+                                            lineHeight = fontScale.lineHeightSp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        ),
+                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                        singleLine = false,
+                                        minLines = when {
+                                            isSingleTextOnly -> 14
+                                            segIndex == editor.segments.lastIndex -> 5
+                                            else -> 1
+                                        },
+                                        maxLines = Int.MAX_VALUE,
+                                        keyboardOptions = KeyboardOptions(
+                                            capitalization = KeyboardCapitalization.Sentences,
+                                            autoCorrectEnabled = false,
+                                            keyboardType = KeyboardType.Text,
+                                            imeAction = ImeAction.Default,
+                                            platformImeOptions = PlatformImeOptions(privateImeOptions = "nm"),
+                                        ),
+                                        decorationBox = { innerTextField ->
+                                            Box(modifier = Modifier.fillMaxWidth()) {
+                                                if (segment.textFieldValue.text.isEmpty()) {
+                                                    val placeholderText = when {
+                                                        isSingleTextOnly ->
+                                                            "Start writing your note…\nUse the toolbar above to format text, add checklists or headings, or mask secrets. Type [[Title]] to link notes or #tag to categorize."
+                                                        segIndex == editor.segments.lastIndex ->
+                                                            "Continue writing…"
+                                                        else -> null
+                                                    }
+                                                    if (placeholderText != null) {
+                                                        Text(
+                                                            text = placeholderText,
+                                                            style = MaterialTheme.typography.bodyLarge.copy(
+                                                                fontSize = fontScale.bodySp,
+                                                                lineHeight = fontScale.lineHeightSp,
+                                                            ),
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                                        )
+                                                    }
+                                                }
+                                                innerTextField()
+                                            }
+                                        },
+                                    )
                                 }
-                            },
-                        )
+
+                                is EditorSegment.ImageSegment -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("inline_editor_image_${segment.id}"),
+                                    ) {
+                                        InlineImageCard(
+                                            dataUrl = segment.dataUrl,
+                                            alt = segment.alt,
+                                            showDelete = true,
+                                            onDelete = {
+                                                val (nextSegments, nextFocusIdx) = removeMediaFromEditorSegments(
+                                                    segments = editor.segments,
+                                                    mediaId = segment.id,
+                                                )
+                                                editor.activeTypingFormat = null
+                                                emitSegments(nextSegments, nextFocusIdx)
+                                            },
+                                            onTapZoom = { onZoomImage(segment.dataUrl) },
+                                        )
+                                    }
+                                }
+
+                                is EditorSegment.AudioSegment -> {
+                                    NativeAudioPlayerCard(
+                                        dataUrl = segment.dataUrl,
+                                        title = "Embedded Audio",
+                                        isPrivacyCurtainActive = isPrivacyCurtainActive,
+                                        showDelete = true,
+                                        onDelete = {
+                                            val (nextSegments, nextFocusIdx) = removeMediaFromEditorSegments(
+                                                segments = editor.segments,
+                                                mediaId = segment.id,
+                                            )
+                                            editor.activeTypingFormat = null
+                                            emitSegments(nextSegments, nextFocusIdx)
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Compact Embedded Media / PDF / ID Flip Strip
-        if (embeds.isNotEmpty() || openNote.embeddedPdfs.isNotEmpty() || openNote.pairedIdImages.size >= 2) {
+        // Compact Strip for Embedded PDFs / Paired ID Flip ONLY (images & audio render inline above!)
+        if (openNote.embeddedPdfs.isNotEmpty() || openNote.pairedIdImages.size >= 2) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            EmbeddedMediaStrip(
-                embeds = embeds,
+            EmbeddedDocumentsStrip(
                 embeddedPdfs = openNote.embeddedPdfs,
                 showIdFlipChip = openNote.pairedIdImages.size >= 2,
-                onPreviewImage = onZoomImage,
-                onPreviewAudio = { item -> previewAudioEmbed = item },
                 onOpenEmbeddedPdf = onOpenEmbeddedPdf,
                 onOpenIdCardViewer = onOpenIdCardViewer,
-                onRemoveEmbed = { item ->
-                    val nextEmbeds = embeds.filterNot { it.id == item.id }
-                    embeds = nextEmbeds
-                    emitDocument(textFieldValue.text, nextEmbeds)
-                },
             )
         }
-    }
-
-    previewAudioEmbed?.let { audioItem ->
-        AlertDialog(
-            onDismissRequest = { previewAudioEmbed = null },
-            title = { Text("Embedded Audio") },
-            text = {
-                NativeAudioPlayerCard(
-                    dataUrl = audioItem.dataUrl,
-                    title = "Audio Memo",
-                    isPrivacyCurtainActive = isPrivacyCurtainActive,
-                    showDelete = false,
-                    onDelete = {},
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { previewAudioEmbed = null }) {
-                    Text("Close")
-                }
-            },
-        )
     }
 }
 
 @Composable
-private fun EmbeddedMediaStrip(
-    embeds: List<EmbeddedMediaItem>,
+private fun EmbeddedDocumentsStrip(
     embeddedPdfs: List<EmbeddedPdfItem> = emptyList(),
     showIdFlipChip: Boolean = false,
-    onPreviewImage: (String) -> Unit,
-    onPreviewAudio: (EmbeddedMediaItem) -> Unit,
     onOpenEmbeddedPdf: (EmbeddedPdfItem) -> Unit = {},
     onOpenIdCardViewer: () -> Unit = {},
-    onRemoveEmbed: (EmbeddedMediaItem) -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -4635,99 +5794,6 @@ private fun EmbeddedMediaStrip(
                         Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
                     },
                     label = { Text(pdf.label.ifBlank { "PDF" }) },
-                )
-            }
-            items(embeds, key = { it.id }) { item ->
-                EmbeddedMediaChip(
-                    item = item,
-                    onPreview = {
-                        when (item.kind) {
-                            EmbeddedMediaKind.IMAGE -> onPreviewImage(item.dataUrl)
-                            EmbeddedMediaKind.AUDIO -> onPreviewAudio(item)
-                        }
-                    },
-                    onRemove = { onRemoveEmbed(item) },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun EmbeddedMediaChip(
-    item: EmbeddedMediaItem,
-    onPreview: () -> Unit,
-    onRemove: () -> Unit,
-) {
-    var thumbnail by remember(item.dataUrl) { mutableStateOf<ImageBitmap?>(null) }
-    if (item.kind == EmbeddedMediaKind.IMAGE) {
-        LaunchedEffect(item.dataUrl) {
-            thumbnail = withContext(Dispatchers.Default) { decodeDataUrlBitmap(item.dataUrl) }
-        }
-    }
-
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-    ) {
-        Row(
-            modifier = Modifier
-                .clickable(onClick = onPreview)
-                .padding(start = 6.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (item.kind == EmbeddedMediaKind.IMAGE && thumbnail != null) {
-                Image(
-                    bitmap = thumbnail!!,
-                    contentDescription = item.alt.ifBlank { "Embedded photo" },
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(RoundedCornerShape(8.dp)),
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.secondaryContainer),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (item.kind == EmbeddedMediaKind.IMAGE) {
-                            Icons.Rounded.Image
-                        } else {
-                            Icons.Rounded.GraphicEq
-                        },
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = when (item.kind) {
-                    EmbeddedMediaKind.IMAGE -> item.alt.ifBlank { "Photo" }
-                    EmbeddedMediaKind.AUDIO -> "Audio"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 110.dp),
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            IconButton(
-                onClick = onRemove,
-                modifier = Modifier.size(26.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Remove attachment",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp),
                 )
             }
         }
@@ -4814,6 +5880,7 @@ private fun FormatDivider() {
 // Uploaded Media Viewer, Pinch-to-Zoom Images & Native MediaPlayer Audio
 // ============================================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun UploadedMediaViewer(
     openNote: OpenNoteState,
@@ -4828,17 +5895,17 @@ private fun UploadedMediaViewer(
     val extended = LocalENotesExtendedColors.current
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Media top bar with Info & Actions at top-right
+        // Media top bar with Info & Actions
         Surface(
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 0.dp,
         ) {
-            Row(
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val badgeText = when (openNote.viewMode) {
                     NoteViewMode.IMAGE -> "Image"
@@ -4848,6 +5915,7 @@ private fun UploadedMediaViewer(
                     else -> openNote.mediaMimeType ?: "File"
                 }
                 Surface(
+                    modifier = Modifier.align(Alignment.CenterVertically),
                     shape = RoundedCornerShape(10.dp),
                     color = if (openNote.isSensitive) {
                         extended.sensitiveContainer
@@ -4863,10 +5931,11 @@ private fun UploadedMediaViewer(
                         } else {
                             MaterialTheme.colorScheme.onSecondaryContainer
                         },
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
-                Spacer(modifier = Modifier.weight(1f))
                 if (openNote.viewMode == NoteViewMode.PDF && !openNote.mediaDataUrl.isNullOrBlank()) {
                     AssistChip(
                         onClick = { onOpenFullscreenPdf(openNote.name, openNote.mediaDataUrl) },
@@ -4908,7 +5977,9 @@ private fun UploadedMediaViewer(
                     PinchToZoomImageCanvas(
                         dataUrl = dataUrl,
                         modifier = Modifier.fillMaxSize(),
+                        isPrivacyCurtainActive = isPrivacyCurtainActive,
                         onOpenFullscreen = { onZoomImage(dataUrl) },
+                        onLongPressImage = onExport,
                     )
                 }
 
@@ -4939,86 +6010,115 @@ private fun UploadedMediaViewer(
                         "This file exceeds the $maxOfflineMb MB offline cache limit. " +
                             "Tap Connect & Sync Google to view or download it."
                         )
-                    Surface(
-                        shape = RoundedCornerShape(22.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth(),
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Column(
-                            modifier = Modifier.padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
+                        Surface(
+                            shape = RoundedCornerShape(22.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CloudOff,
-                                contentDescription = null,
-                                tint = extended.sensitive,
-                                modifier = Modifier.size(44.dp),
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Text(
-                                text = openNote.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = notice,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Spacer(modifier = Modifier.height(16.dp))
-                            Button(onClick = onConnectSync) {
-                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Connect & Sync Google")
+                            Column(
+                                modifier = Modifier.padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudOff,
+                                    contentDescription = null,
+                                    tint = extended.sensitive,
+                                    modifier = Modifier.size(44.dp),
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text(
+                                    text = openNote.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = notice,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Spacer(modifier = Modifier.height(16.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Button(onClick = onConnectSync) {
+                                        Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Connect & Sync Google")
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
                 else -> {
-                    Surface(
-                        shape = RoundedCornerShape(22.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth(),
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Column(
-                            modifier = Modifier.padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
+                        Surface(
+                            shape = RoundedCornerShape(22.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(48.dp),
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Text(
-                                text = openNote.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Download this note to view",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            if (!openNote.mediaMimeType.isNullOrBlank()) {
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = "${openNote.mediaMimeType} · ${formatByteSize(openNote.approxBytes)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Column(
+                                modifier = Modifier.padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(48.dp),
                                 )
-                            }
-                            Spacer(modifier = Modifier.height(16.dp))
-                            Button(onClick = onExport) {
-                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Export / Download")
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text(
+                                    text = openNote.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Download this note to view",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                )
+                                if (!openNote.mediaMimeType.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "${openNote.mediaMimeType} · ${formatByteSize(openNote.approxBytes)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(16.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Button(onClick = onExport) {
+                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Export / Download")
+                                    }
+                                }
                             }
                         }
                     }
@@ -5134,12 +6234,26 @@ private fun InlineImageCard(
 private fun PinchToZoomImageCanvas(
     dataUrl: String,
     modifier: Modifier = Modifier,
+    isPrivacyCurtainActive: Boolean = false,
     onOpenFullscreen: (() -> Unit)? = null,
+    onTapImage: (() -> Unit)? = null,
+    onLongPressImage: (() -> Unit)? = null,
 ) {
     var bitmap by remember(dataUrl) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(dataUrl) {
-        bitmap = withContext(Dispatchers.Default) { decodeDataUrlBitmap(dataUrl) }
+    val latestOnTap by rememberUpdatedState(onTapImage)
+    val latestOnLongPress by rememberUpdatedState(onLongPressImage)
+
+    LaunchedEffect(dataUrl, isPrivacyCurtainActive) {
+        if (isPrivacyCurtainActive) {
+            bitmap = null
+        } else {
+            bitmap = withContext(Dispatchers.Default) { decodeDataUrlBitmap(dataUrl) }
+        }
     }
+    DisposableEffect(dataUrl) {
+        onDispose { bitmap = null }
+    }
+
     var scale by remember(dataUrl) { mutableFloatStateOf(1f) }
     var offset by remember(dataUrl) { mutableStateOf(Offset.Zero) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
@@ -5168,6 +6282,8 @@ private fun PinchToZoomImageCanvas(
             }
             .pointerInput(dataUrl) {
                 detectTapGestures(
+                    onTap = { latestOnTap?.invoke() },
+                    onLongPress = { latestOnLongPress?.invoke() },
                     onDoubleTap = {
                         if (scale > 1.05f) {
                             scale = 1f
@@ -5180,7 +6296,25 @@ private fun PinchToZoomImageCanvas(
             },
         contentAlignment = Alignment.Center,
     ) {
-        if (bitmap != null) {
+        if (isPrivacyCurtainActive) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(24.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(32.dp),
+                )
+                Text(
+                    text = "Image hidden for privacy",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else if (bitmap != null) {
             Image(
                 bitmap = bitmap!!,
                 contentDescription = "Zoomable image",
@@ -5228,10 +6362,25 @@ private fun PinchToZoomImageCanvas(
 }
 
 @Composable
-private fun FullscreenImageZoomDialog(
+internal fun FullscreenImageZoomDialog(
     dataUrl: String,
+    isSensitiveNote: Boolean = false,
+    isPrivacyCurtainActive: Boolean = false,
+    onSaveImage: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
+    var showControls by remember { mutableStateOf(true) }
+    var showSensitiveExportConfirm by remember { mutableStateOf(false) }
+
+    fun requestSave() {
+        val callback = onSaveImage ?: return
+        if (isSensitiveNote) {
+            showSensitiveExportConfirm = true
+        } else {
+            callback()
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -5243,20 +6392,73 @@ private fun FullscreenImageZoomDialog(
             Box(modifier = Modifier.fillMaxSize()) {
                 PinchToZoomImageCanvas(
                     dataUrl = dataUrl,
+                    isPrivacyCurtainActive = isPrivacyCurtainActive,
+                    onTapImage = { showControls = !showControls },
+                    onLongPressImage = if (onSaveImage != null && !isPrivacyCurtainActive) {
+                        { requestSave() }
+                    } else null,
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(12.dp),
+                        .padding(12.dp)
+                        .testTag("fullscreen_zoom_canvas"),
                 )
-                FilledTonalIconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(16.dp),
-                ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close fullscreen viewer")
+                if (showControls) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (onSaveImage != null && !isPrivacyCurtainActive) {
+                            FilledTonalButton(
+                                onClick = { requestSave() },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Save", maxLines = 1, softWrap = false)
+                            }
+                        }
+                        FilledTonalIconButton(onClick = onDismiss) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close fullscreen viewer")
+                        }
+                    }
                 }
             }
         }
+    }
+
+    if (showSensitiveExportConfirm) {
+        AlertDialog(
+            onDismissRequest = { showSensitiveExportConfirm = false },
+            icon = { Icon(Icons.Rounded.WarningAmber, contentDescription = null) },
+            title = { Text("Export unencrypted image to device?") },
+            text = {
+                Text(
+                    "This image belongs to a Sensitive Note. Saving it writes an unencrypted copy to your device storage outside eNotesMgr.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showSensitiveExportConfirm = false
+                        onSaveImage?.invoke()
+                    },
+                ) {
+                    Text("Save Unencrypted")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSensitiveExportConfirm = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 
@@ -5513,6 +6715,7 @@ private fun NoteInfoActionsModal(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
@@ -5788,7 +6991,7 @@ private fun NoteInfoActionsModal(
                                 AssistChip(
                                     onClick = { onOpenBacklink(ref.id) },
                                     leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                                    label = { Text(ref.name) },
+                                    label = { Text(if (uiState.shoulderSurfingMode) "••••••" else ref.name) },
                                 )
                             }
                         }
@@ -5809,14 +7012,14 @@ private fun NoteInfoActionsModal(
             }
 
             // Export & Previous Versions Actions
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
                     onClick = onExport,
                     enabled = (!isOffline || openNote.cached) && openNote.viewMode != NoteViewMode.OFFLINE_NOT_CACHED,
-                    modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -5825,7 +7028,6 @@ private fun NoteInfoActionsModal(
                 FilledTonalButton(
                     onClick = onOpenRevisions,
                     enabled = !isOffline,
-                    modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Rounded.History, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -5841,6 +7043,7 @@ private fun MetadataRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
     ) {
         Text(
             text = label,
@@ -5853,12 +7056,15 @@ private fun MetadataRow(label: String, value: String) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurface,
             fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.End,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RevisionsDialog(
     state: RevisionsDialogState,
@@ -5877,6 +7083,7 @@ private fun RevisionsDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
                 .fillMaxWidth(0.94f)
                 .heightIn(min = 320.dp, max = 660.dp),
             shape = RoundedCornerShape(26.dp),
@@ -5938,21 +7145,22 @@ private fun RevisionsDialog(
                 } else if (state.preview != null) {
                     val preview = state.preview
                     val diff = preview.diffAgainstCurrent
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
                             text = "Revision · ${preview.revision.modifiedTime ?: preview.revision.id}",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (preview.isRichText && diff != null) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 FilterChip(
                                     selected = showDiffView,
                                     onClick = { showDiffView = true },
@@ -5991,6 +7199,7 @@ private fun RevisionsDialog(
                                     )
                                 }
                             } else {
+                                val diffHorizontalScroll = rememberScrollState()
                                 SelectionContainer {
                                     LazyColumn(
                                         modifier = Modifier
@@ -6013,17 +7222,23 @@ private fun RevisionsDialog(
                                                 DiffLineType.REMOVED -> MaterialTheme.colorScheme.error
                                                 DiffLineType.UNCHANGED -> MaterialTheme.colorScheme.onSurface
                                             }
-                                            Text(
-                                                text = "$prefix${line.text}",
-                                                style = MaterialTheme.typography.bodySmall.copy(
-                                                    fontFamily = FontFamily.Monospace,
-                                                ),
-                                                color = fg,
+                                            Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .background(bg)
+                                                    .horizontalScroll(diffHorizontalScroll)
                                                     .padding(horizontal = 10.dp, vertical = 2.dp),
-                                            )
+                                            ) {
+                                                Text(
+                                                    text = "$prefix${line.text}",
+                                                    style = MaterialTheme.typography.bodySmall.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                    ),
+                                                    color = fg,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -6064,14 +7279,14 @@ private fun RevisionsDialog(
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (preview.isRichText) {
+                    if (preview.isRichText) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             OutlinedButton(
                                 onClick = { onCopyRevision(preview.html) },
-                                modifier = Modifier.weight(1f),
                             ) {
                                 Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -6080,7 +7295,6 @@ private fun RevisionsDialog(
                             if (canRestoreToEditor) {
                                 Button(
                                     onClick = { onRestoreToEditor(preview.html) },
-                                    modifier = Modifier.weight(1f),
                                 ) {
                                     Text("Restore to Editor")
                                 }
@@ -6144,6 +7358,7 @@ private fun RevisionsDialog(
 // Standard Workspace Dialogs
 // ============================================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EmptyWorkspaceView(
     entryCount: Int,
@@ -6157,7 +7372,12 @@ private fun EmptyWorkspaceView(
             .padding(28.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
             Surface(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.primaryContainer,
@@ -6177,6 +7397,7 @@ private fun EmptyWorkspaceView(
                 text = if (entryCount == 0) "Your vault is ready" else "Select a note to view",
                 style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
@@ -6187,9 +7408,13 @@ private fun EmptyWorkspaceView(
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
             )
             Spacer(modifier = Modifier.height(18.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 if (entryCount > 0) {
                     FilledTonalButton(onClick = onOpenSearch) {
                         Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -6209,6 +7434,7 @@ private fun EmptyWorkspaceView(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NewNoteDialog(
     sensitive: Boolean,
@@ -6242,22 +7468,46 @@ private fun NewNoteDialog(
         onConfirm(trimmed, if (sensitive) password else null)
     }
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        icon = {
-            Icon(
-                imageVector = if (sensitive) Icons.Rounded.Lock else Icons.Rounded.Add,
-                contentDescription = null,
-                tint = if (sensitive) extended.sensitive else MaterialTheme.colorScheme.primary,
-            )
-        },
-        title = { Text(if (sensitive) "New Sensitive Note" else "New Note") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 460.dp),
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = if (sensitive) Icons.Rounded.Lock else Icons.Rounded.Add,
+                        contentDescription = null,
+                        tint = if (sensitive) extended.sensitive else MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = if (sensitive) "New Sensitive Note" else "New Note",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 if (sensitive) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = extended.sensitiveContainer,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
                             text = "Locked with its own extra password (min 8 chars). Cannot be recovered if forgotten.",
@@ -6318,21 +7568,24 @@ private fun NewNoteDialog(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel")
+                    }
+                    Button(onClick = { submit() }) {
+                        Text("Create")
+                    }
+                }
             }
-        },
-        confirmButton = {
-            Button(onClick = { submit() }) {
-                Text("Create")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        },
-    )
+        }
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SensitiveNoteUnlockDialog(
     noteName: String,
@@ -6344,18 +7597,41 @@ private fun SensitiveNoteUnlockDialog(
     var visible by remember { mutableStateOf(false) }
     val extended = LocalENotesExtendedColors.current
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = onCancel,
-        icon = {
-            Icon(
-                imageVector = Icons.Rounded.Lock,
-                contentDescription = null,
-                tint = extended.sensitive,
-            )
-        },
-        title = { Text("Unlock Sensitive Note") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 460.dp),
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = extended.sensitive,
+                    )
+                    Text(
+                        text = "Unlock Sensitive Note",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 Text(
                     text = "Enter the note password for \"$noteName\".",
                     style = MaterialTheme.typography.bodyMedium,
@@ -6382,24 +7658,27 @@ private fun SensitiveNoteUnlockDialog(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(onClick = onCancel) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = { onUnlock(password) },
+                        enabled = password.isNotEmpty(),
+                    ) {
+                        Text("Unlock")
+                    }
+                }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onUnlock(password) },
-                enabled = password.isNotEmpty(),
-            ) {
-                Text("Unlock")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onCancel) {
-                Text("Cancel")
-            }
-        },
-    )
+        }
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RenameNoteDialog(
     currentName: String,
@@ -6408,40 +7687,70 @@ private fun RenameNoteDialog(
 ) {
     var newName by remember(currentName) { mutableStateOf(currentName) }
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        icon = { Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null) },
-        title = { Text("Rename Note") },
-        text = {
-            SecureOutlinedTextField(
-                value = newName,
-                onValueChange = { newName = it },
-                label = { Text("New name") },
-                isPassword = false,
-                singleLine = true,
-                imeAction = ImeAction.Done,
-                keyboardActions = KeyboardActions(
-                    onDone = { if (newName.trim().isNotEmpty()) onRename(newName.trim()) },
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = { onRename(newName.trim()) },
-                enabled = newName.trim().isNotEmpty() && newName.trim() != currentName,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 460.dp),
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("Rename")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null)
+                    Text(
+                        text = "Rename Note",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                SecureOutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("New name") },
+                    isPassword = false,
+                    singleLine = true,
+                    imeAction = ImeAction.Done,
+                    keyboardActions = KeyboardActions(
+                        onDone = { if (newName.trim().isNotEmpty()) onRename(newName.trim()) },
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = { onRename(newName.trim()) },
+                        enabled = newName.trim().isNotEmpty() && newName.trim() != currentName,
+                    ) {
+                        Text("Rename")
+                    }
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        },
-    )
+        }
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun UnsavedChangesDialog(
     message: String,
@@ -6449,34 +7758,67 @@ private fun UnsavedChangesDialog(
     onDiscard: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    AlertDialog(
+    Dialog(
         onDismissRequest = onCancel,
-        icon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
-        title = { Text("Unsaved changes") },
-        text = { Text(message) },
-        confirmButton = {
-            Button(onClick = onSave) {
-                Text("Save")
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onCancel) {
-                    Text("Cancel")
-                }
-                TextButton(
-                    onClick = onDiscard,
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = MaterialTheme.colorScheme.error,
-                    ),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 460.dp),
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("Discard")
+                    Icon(Icons.Rounded.Edit, contentDescription = null)
+                    Text(
+                        text = "Unsaved changes",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(onClick = onCancel) {
+                        Text("Cancel")
+                    }
+                    TextButton(
+                        onClick = onDiscard,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Text("Discard")
+                    }
+                    Button(onClick = onSave) {
+                        Text("Save")
+                    }
                 }
             }
-        },
-    )
+        }
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WipeAppDataDialog(
     onConfirm: (String) -> Unit,
@@ -6485,18 +7827,41 @@ private fun WipeAppDataDialog(
     var masterPassword by remember { mutableStateOf("") }
     var visible by remember { mutableStateOf(false) }
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        icon = {
-            Icon(
-                imageVector = Icons.Rounded.DeleteForever,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.error,
-            )
-        },
-        title = { Text("Wipe all App Data?") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 460.dp),
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteForever,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                    Text(
+                        text = "Wipe all App Data?",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 Text(
                     text = "This permanently deletes your entire eNotes Manager folder (all notes, config, settings, and recovery codes) from Google Drive AND clears this device's offline vault. This cannot be undone!",
                     style = MaterialTheme.typography.bodySmall,
@@ -6516,26 +7881,28 @@ private fun WipeAppDataDialog(
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = { onConfirm(masterPassword) },
+                        enabled = masterPassword.isNotEmpty(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                    ) {
+                        Text("Wipe Everything")
+                    }
+                }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(masterPassword) },
-                enabled = masterPassword.isNotEmpty(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.error,
-                    contentColor = MaterialTheme.colorScheme.onError,
-                ),
-            ) {
-                Text("Wipe Everything")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        },
-    )
+        }
+    }
 }
 
 // ============================================================================
@@ -6547,25 +7914,77 @@ private fun sanitizeEditorInput(input: String): String =
         .replace('\r', '\n')
         .filter { ch -> ch == '\n' || ch == '\t' || !ch.isISOControl() }
 
-private fun readSanitizedClipboardText(context: Context): String {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
-    val clip = cm.primaryClip ?: return ""
-    if (clip.itemCount <= 0) return ""
+internal fun classifyClipboardHtml(rawHtml: String): ClipboardPayload {
+    if (rawHtml.isBlank()) return ClipboardPayload.Empty
+    val sanitizedHtml = HtmlCodec.sanitizeHtml(rawHtml)
+    val parsedBlocks = HtmlCodec.parseHtml(sanitizedHtml).blocks
+    val safeImages = parsedBlocks
+        .filterIsInstance<NoteBlock.ImageEmbedBlock>()
+        .filter { HtmlCodec.isSafeImageDataUrl(it.dataUrl) }
+    val plainText = HtmlCodec.extractPlainText(sanitizedHtml).trim()
+    return when {
+        plainText.isEmpty() && safeImages.size == 1 -> ClipboardPayload.ImageDataUrl(
+            dataUrl = safeImages[0].dataUrl,
+            alt = safeImages[0].alt.ifBlank { "Pasted image" },
+        )
+        plainText.isNotEmpty() || safeImages.isNotEmpty() -> ClipboardPayload.RichHtml(sanitizedHtml)
+        else -> ClipboardPayload.Empty
+    }
+}
+
+private fun readSanitizedClipboardPayload(context: Context): ClipboardPayload {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        ?: return ClipboardPayload.Empty
+    val clip = cm.primaryClip ?: return ClipboardPayload.Empty
+    if (clip.itemCount <= 0) return ClipboardPayload.Empty
+
+    val descHasImage = clip.description?.hasMimeType("image/*") == true
+    val descIsSvg = clip.description?.hasMimeType("image/svg+xml") == true
+    for (i in 0 until clip.itemCount) {
+        val uri = clip.getItemAt(i).uri ?: continue
+        val resolvedMime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        val isAllowedImage = when {
+            resolvedMime != null -> resolvedMime.startsWith("image/", ignoreCase = true) &&
+                !resolvedMime.equals("image/svg+xml", ignoreCase = true)
+            else -> descHasImage && !descIsSvg
+        }
+        if (isAllowedImage) {
+            return ClipboardPayload.ImageUri(uri)
+        }
+    }
+
     val item = clip.getItemAt(0)
+
+    val rawHtml = item.htmlText?.takeIf { it.isNotBlank() }
+    if (rawHtml != null) {
+        val htmlPayload = classifyClipboardHtml(rawHtml)
+        if (htmlPayload != ClipboardPayload.Empty) {
+            return htmlPayload
+        }
+    }
+
     val raw = item.coerceToText(context)?.toString().orEmpty()
-    if (raw.isEmpty()) return ""
+    if (raw.isEmpty()) return ClipboardPayload.Empty
+    val trimmed = raw.trim()
+    if (HtmlCodec.isSafeImageDataUrl(trimmed)) {
+        return ClipboardPayload.ImageDataUrl(trimmed)
+    }
     val stripped = if (raw.contains('<') && raw.contains('>')) {
         HtmlCodec.extractPlainText(raw).ifBlank { raw }
     } else {
         raw
     }
-    return sanitizeEditorInput(stripped)
+    val cleaned = sanitizeEditorInput(stripped)
+    return if (cleaned.isEmpty()) ClipboardPayload.Empty else ClipboardPayload.PlainText(cleaned)
 }
 
 private fun decodeDataUrlBitmap(dataUrl: String): ImageBitmap? {
-    val (_, bytes) = NoteExport.dataUrlToBytes(dataUrl) ?: return null
-    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-    return bmp.asImageBitmap()
+    val parsed = MediaCaptureHelper.parseAndValidateImageDataUri(dataUrl) ?: return null
+    return try {
+        BitmapFactory.decodeByteArray(parsed.bytes, 0, parsed.bytes.size)?.asImageBitmap()
+    } finally {
+        parsed.wipe()
+    }
 }
 
 private fun formatDurationMs(ms: Int): String {

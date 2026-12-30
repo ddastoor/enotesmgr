@@ -5,6 +5,8 @@ import com.ddastoor.enotesmgr.core.richtext.EmbeddedMediaItem
 import com.ddastoor.enotesmgr.core.richtext.FreeFlowingTextCodec
 import com.ddastoor.enotesmgr.core.richtext.HtmlCodec
 import com.ddastoor.enotesmgr.core.richtext.QuickCopyLine
+import com.ddastoor.enotesmgr.core.richtext.RichTextSpanCodec
+import com.ddastoor.enotesmgr.core.richtext.RichTextSpanDocument
 import com.ddastoor.enotesmgr.core.totp.QrGenerator
 import com.ddastoor.enotesmgr.core.totp.TotpEngine
 import com.ddastoor.enotesmgr.data.model.DriveFileEntry
@@ -2408,6 +2410,36 @@ object SmartNoteParser {
         val sourceDoc = FreeFlowingTextCodec.freeFlowingTextToDocument(remainingRaw, embeds)
         val sourceHtml = HtmlCodec.sanitizeHtml(HtmlCodec.toCanonicalHtml(sourceDoc))
 
+        val suggested = deriveSplitTitle(extractedPlain, sourceTitle, existingNames)
+        return SplitNoteResult(
+            sourceHtml = sourceHtml,
+            extractedHtml = extractedHtml,
+            extractedPlainText = extractedPlain,
+            suggestedTitle = suggested,
+        )
+    }
+
+    /**
+     * Split a selected character range from a WYSIWYG [RichTextSpanDocument] into a new
+     * canonical HTML note plus the trimmed source HTML note, preserving full rich formatting
+     * (bold, italic, underline, monospace, `.secret-mask`, headings, links, bullets, checklists,
+     * dividers, and source media embeds).
+     * Returns `null` if the selection is collapsed, out of bounds, or whitespace-only.
+     */
+    fun splitRichDocumentSelection(
+        doc: RichTextSpanDocument,
+        start: Int,
+        end: Int,
+        sourceTitle: String = "",
+        existingNames: Collection<String> = emptyList(),
+    ): SplitNoteResult? {
+        val (extractedDoc, remainingDoc) = RichTextSpanCodec.splitSelection(doc, start, end)
+            ?: return null
+        val extractedHtml = HtmlCodec.sanitizeHtml(HtmlCodec.toCanonicalHtml(extractedDoc))
+        val extractedPlain = HtmlCodec.extractPlainText(extractedHtml)
+        if (extractedPlain.isBlank()) return null
+
+        val sourceHtml = HtmlCodec.sanitizeHtml(HtmlCodec.toCanonicalHtml(remainingDoc))
         val suggested = deriveSplitTitle(extractedPlain, sourceTitle, existingNames)
         return SplitNoteResult(
             sourceHtml = sourceHtml,

@@ -13,6 +13,8 @@ import com.ddastoor.enotesmgr.core.richtext.HtmlCodec
 import com.ddastoor.enotesmgr.core.richtext.NoteBlock
 import com.ddastoor.enotesmgr.core.richtext.StyledSegment
 import com.ddastoor.enotesmgr.core.richtext.newBlockId
+import com.ddastoor.enotesmgr.core.share.IncomingSharePayload
+import com.ddastoor.enotesmgr.core.share.ShareParseResult
 import com.ddastoor.enotesmgr.core.totp.TotpEngine
 import com.ddastoor.enotesmgr.data.auth.GoogleDriveAuthManager
 import com.ddastoor.enotesmgr.data.drive.DriveApiClient
@@ -22,6 +24,7 @@ import com.ddastoor.enotesmgr.data.model.CONFIG_FILE_NAME
 import com.ddastoor.enotesmgr.data.model.CONFIG_FOLDER_NAME
 import com.ddastoor.enotesmgr.data.model.ConfigJson
 import com.ddastoor.enotesmgr.data.model.CustomTemplateEntry
+import com.ddastoor.enotesmgr.data.model.DriveFileEntry
 import com.ddastoor.enotesmgr.data.model.ENTRIES_FOLDER_NAME
 import com.ddastoor.enotesmgr.data.model.MANAGER_FOLDER_NAME
 import com.ddastoor.enotesmgr.data.model.NoteExpiryMeta
@@ -31,8 +34,10 @@ import com.ddastoor.enotesmgr.data.model.SettingsJson
 import com.ddastoor.enotesmgr.data.model.TrashedNoteMeta
 import com.ddastoor.enotesmgr.data.model.TrustedDeviceEntry
 import com.ddastoor.enotesmgr.data.model.VaultJson
+import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
 import com.ddastoor.enotesmgr.data.network.NetworkMonitor
 import com.ddastoor.enotesmgr.security.AndroidKeystoreManager
+import com.ddastoor.enotesmgr.security.BiometricKeyInvalidatedException
 import com.ddastoor.enotesmgr.security.BlobProtector
 import com.ddastoor.enotesmgr.security.ClipboardCountdown
 import com.ddastoor.enotesmgr.security.IntegrityChecker
@@ -88,12 +93,17 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.time.Instant
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlin.time.Duration.Companion.seconds
@@ -1873,14 +1883,111 @@ class VaultViewModelFlowTest {
                 val vm = harness.vm
                 setupNewVaultAndConfirmRecoveryCodes(harness, masterPwd, trustDevice = true, token = "tok-t6")
 
-                // Default: FLAG_SECURE ON, no temporary screenshot window, no privacy curtain.
+                // Part A: Default (temporary UI-testing default): blockScreenshots == false ->
+                // static screenshots are allowed, no temp window, no privacy curtain.
                 testScheduler.runCurrent()
-                assertTrue(vm.uiState.value.screenProtection.shouldFlagSecure)
+                assertFalse(vm.uiState.value.localSecurityPrefs.blockScreenshots)
+                assertFalse(vm.uiState.value.screenProtection.blockScreenshots)
+                assertFalse(vm.uiState.value.screenProtection.shouldFlagSecure)
                 assertFalse(vm.uiState.value.isTempScreenshotsActive)
                 assertEquals(0, vm.uiState.value.remainingTempScreenshotSeconds)
                 assertFalse(vm.uiState.value.isPrivacyCurtainVisible)
 
-                // Toggle ON -> 5-minute (300s) temporary window starts and disables FLAG_SECURE.
+                // Open a note containing a masked ||secret|| and reveal it while blockScreenshots == false.
+                vm.createNewNote("API Keys", sensitive = false)
+                awaitState(harness, description = "API Keys note created") {
+                    it.openNote?.name == "API Keys" && it.busyMessage == null
+                }
+                val maskedBlock = NoteBlock.ParagraphBlock(
+                    id = "blk-secret",
+                    segments = listOf(
+                        StyledSegment(text = "Token: "),
+                        StyledSegment(text = "sk-live-999", secret = true, pipeSecret = true),
+                    ),
+                )
+                vm.updateBlocks(listOf(maskedBlock))
+                vm.consumeToast()
+                vm.saveCurrentNote()
+                awaitState(harness, description = "API Keys note saved") { it.toastMessage == "Saved" }
+                vm.toggleEditMode()
+
+                vm.revealSecretTemporarily("blk-secret:1")
+                assertTrue("blk-secret:1" in vm.uiState.value.openNote!!.revealedSecretKeys)
+
+                // Even when blockScreenshots == false, live screen recording STILL engages FLAG_SECURE +
+                // Privacy Curtain + immediately scrubs revealed secrets + blocks new reveals!
+                harness.screenProtectionMonitor.updateScreenRecordingActive(true)
+                testScheduler.runCurrent()
+                val recordingWhileAllowed = vm.uiState.value
+                assertTrue(recordingWhileAllowed.isScreenCaptured)
+                assertFalse(recordingWhileAllowed.screenProtection.blockScreenshots)
+                assertTrue(recordingWhileAllowed.screenProtection.shouldFlagSecure)
+                assertTrue(recordingWhileAllowed.screenProtection.shouldForcePrivacyCurtain)
+                assertTrue(recordingWhileAllowed.isPrivacyCurtainVisible)
+                assertEquals(
+                    ScreenProtectionPolicy.REASON_SCREEN_RECORDING,
+                    recordingWhileAllowed.screenProtection.captureReason,
+                )
+                assertTrue(
+                    "Already-revealed secrets must be re-masked immediately when recording starts (even when blockScreenshots=false)",
+                    recordingWhileAllowed.openNote!!.revealedSecretKeys.isEmpty(),
+                )
+                vm.revealSecretTemporarily("blk-secret:1")
+                assertTrue(vm.uiState.value.openNote!!.revealedSecretKeys.isEmpty())
+
+                harness.screenProtectionMonitor.updateScreenRecordingActive(false)
+                testScheduler.runCurrent()
+                assertFalse(vm.uiState.value.isScreenCaptured)
+                assertFalse(vm.uiState.value.isPrivacyCurtainVisible)
+                assertFalse(vm.uiState.value.screenProtection.shouldFlagSecure)
+
+                // External / cast display ALSO unconditionally forces FLAG_SECURE + Privacy Curtain when blockScreenshots == false.
+                harness.screenProtectionMonitor.updateExternalDisplayActive(true)
+                testScheduler.runCurrent()
+                assertTrue(vm.uiState.value.isScreenCaptured)
+                assertTrue(vm.uiState.value.screenProtection.shouldFlagSecure)
+                assertTrue(vm.uiState.value.isPrivacyCurtainVisible)
+                assertEquals(
+                    ScreenProtectionPolicy.REASON_EXTERNAL_CAST_DISPLAY,
+                    vm.uiState.value.screenProtection.captureReason,
+                )
+                harness.screenProtectionMonitor.updateExternalDisplayActive(false)
+                testScheduler.runCurrent()
+                assertFalse(vm.uiState.value.isScreenCaptured)
+                assertFalse(vm.uiState.value.isPrivacyCurtainVisible)
+                assertFalse(vm.uiState.value.screenProtection.shouldFlagSecure)
+
+                // Part B: Enable strict Block Screenshots (FLAG_SECURE) -> persists locally & engages FLAG_SECURE!
+                vm.setBlockScreenshots(true)
+                testScheduler.runCurrent()
+                assertTrue(vm.uiState.value.localSecurityPrefs.blockScreenshots)
+                assertTrue(vm.uiState.value.screenProtection.blockScreenshots)
+                assertTrue(vm.uiState.value.screenProtection.shouldFlagSecure)
+                assertFalse(vm.uiState.value.isTempScreenshotsActive)
+                assertTrue(harness.localVault.getLocalSecurityPrefs().blockScreenshots)
+
+                // Saving general settings preserves blockScreenshots == true.
+                vm.consumeToast()
+                vm.saveSettings(
+                    timeoutSeconds = 300,
+                    theme = "Light",
+                    fontSize = "Normal",
+                    offlineTtlDays = 30,
+                    offlineMaxFileMb = 25,
+                    sensitiveRelockSeconds = 30,
+                    backgroundLockSeconds = null,
+                    blurOnWindowBlur = false,
+                    requireMasterWithBiometrics = false,
+                    blockOnRootTamper = false,
+                )
+                awaitState(harness, description = "settings saved preserving blockScreenshots") {
+                    it.toastMessage == "Settings saved" && it.busyMessage == null
+                }
+                assertTrue(vm.uiState.value.localSecurityPrefs.blockScreenshots)
+                assertTrue(harness.localVault.getLocalSecurityPrefs().blockScreenshots)
+                assertTrue(vm.uiState.value.screenProtection.shouldFlagSecure)
+
+                // Toggle 5-min temporary window ON -> disables FLAG_SECURE for 300s.
                 assertTrue(vm.setTemporaryScreenshotsAllowed(true))
                 testScheduler.runCurrent()
                 assertFalse(vm.uiState.value.screenProtection.shouldFlagSecure)
@@ -1927,24 +2034,7 @@ class VaultViewModelFlowTest {
                 assertFalse(vm.uiState.value.isPrivacyCurtainVisible)
                 assertTrue(vm.uiState.value.screenProtection.shouldFlagSecure)
 
-                // Open a note containing a masked ||secret||, reveal it, and enable temp screenshots.
-                vm.createNewNote("API Keys", sensitive = false)
-                awaitState(harness, description = "API Keys note created") {
-                    it.openNote?.name == "API Keys" && it.busyMessage == null
-                }
-                val maskedBlock = NoteBlock.ParagraphBlock(
-                    id = "blk-secret",
-                    segments = listOf(
-                        StyledSegment(text = "Token: "),
-                        StyledSegment(text = "sk-live-999", secret = true, pipeSecret = true),
-                    ),
-                )
-                vm.updateBlocks(listOf(maskedBlock))
-                vm.consumeToast()
-                vm.saveCurrentNote()
-                awaitState(harness, description = "API Keys note saved") { it.toastMessage == "Saved" }
-                vm.toggleEditMode()
-
+                // Active screen recording during active 5-min temp window -> revokes window, forces curtain & scrubs secret!
                 vm.revealSecretTemporarily("blk-secret:1")
                 assertTrue("blk-secret:1" in vm.uiState.value.openNote!!.revealedSecretKeys)
 
@@ -1952,8 +2042,6 @@ class VaultViewModelFlowTest {
                 testScheduler.runCurrent()
                 assertFalse(vm.uiState.value.screenProtection.shouldFlagSecure)
 
-                // Active screen recording starts -> immediately revokes temp screenshots, forces Privacy Curtain,
-                // scrubs already-revealed secrets, and blocks new reveals / temp-screenshot toggles!
                 harness.screenProtectionMonitor.updateScreenRecordingActive(true)
                 testScheduler.runCurrent()
                 val recordingState = vm.uiState.value
@@ -1978,26 +2066,12 @@ class VaultViewModelFlowTest {
                     vm.uiState.value.openNote!!.revealedSecretKeys.isEmpty(),
                 )
 
-                // Stop recording -> Privacy Curtain clears, temp screenshots remain revoked.
+                // Stop recording -> Privacy Curtain clears, temp screenshots remain revoked and FLAG_SECURE stays ON.
                 harness.screenProtectionMonitor.updateScreenRecordingActive(false)
                 testScheduler.runCurrent()
                 assertFalse(vm.uiState.value.isScreenCaptured)
                 assertFalse(vm.uiState.value.isPrivacyCurtainVisible)
                 assertTrue(vm.uiState.value.screenProtection.shouldFlagSecure)
-
-                // External / cast display detection also engages Privacy Curtain with cast reason.
-                harness.screenProtectionMonitor.updateExternalDisplayActive(true)
-                testScheduler.runCurrent()
-                assertTrue(vm.uiState.value.isScreenCaptured)
-                assertTrue(vm.uiState.value.isPrivacyCurtainVisible)
-                assertEquals(
-                    ScreenProtectionPolicy.REASON_EXTERNAL_CAST_DISPLAY,
-                    vm.uiState.value.screenProtection.captureReason,
-                )
-                harness.screenProtectionMonitor.updateExternalDisplayActive(false)
-                testScheduler.runCurrent()
-                assertFalse(vm.uiState.value.isScreenCaptured)
-                assertFalse(vm.uiState.value.isPrivacyCurtainVisible)
 
                 // Re-enable temp screenshots, then lockNow() -> IMMEDIATELY reverts FLAG_SECURE!
                 assertTrue(vm.setTemporaryScreenshotsAllowed(true))
@@ -2317,6 +2391,727 @@ class VaultViewModelFlowTest {
                 assertFalse(revokedState.hasTrustedDeviceMeta)
                 assertNull(harness.store.getDeviceMeta())
                 assertTrue(harness.blobProtector.isDestroyed)
+
+                harness.assertNoUnexpectedCoroutineErrors()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Software AES-256-GCM Biometric Keystore Test Double (Real Cryptography)
+    // -------------------------------------------------------------------------
+
+    private class TestSoftwareBiometricKeystore {
+        var hardwareAvailable: Boolean = true
+        var secretKey: SecretKey? = null
+        var deleteCount: Int = 0
+
+        fun ensureKey(): SecretKey {
+            secretKey?.let { return it }
+            val gen = KeyGenerator.getInstance("AES")
+            gen.init(256, SecureRandom())
+            val key = gen.generateKey()
+            secretKey = key
+            return key
+        }
+
+        fun prepareEncryptCipher(): Cipher {
+            val key = ensureKey()
+            val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+            return Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+            }
+        }
+
+        fun prepareDecryptCipher(iv: ByteArray): Cipher {
+            val key = secretKey ?: throw BiometricKeyInvalidatedException("Test biometric key missing")
+            return Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            }
+        }
+
+        fun wireInto(vm: VaultViewModel) {
+            vm.biometricAvailabilityChecker = { hardwareAvailable }
+            vm.biometricKeyExistsChecker = { secretKey != null }
+            vm.biometricKeyDeleter = {
+                deleteCount++
+                secretKey = null
+            }
+            vm.biometricEncryptExecutor = { cipher, plaintext ->
+                val ct = cipher.doFinal(plaintext)
+                cipher.iv.copyOf() to ct
+            }
+            vm.biometricDecryptExecutor = { cipher, ciphertext ->
+                cipher.doFinal(ciphertext)
+            }
+            vm.biometricDecryptCipherPreparer = { iv -> prepareDecryptCipher(iv) }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 9: 3-Option Unlock Mode (BIOMETRICS, MASTER_PASSWORD_ONLY & saveSettings preservation)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test9_unlockMode_biometricsAndMasterPasswordOnlyFlowsAndSaveSettingsPreservation() = runViewModelTest {
+        FakeDriveServer().use { drive ->
+            ViewModelHarness(drive, tempFolder.newFolder("blobs_t9")).use { harness ->
+                val bioStore = TestSoftwareBiometricKeystore()
+                val vm = harness.vm
+                bioStore.wireInto(vm)
+                vm.graduatedIntegrityEvaluator = { hardBlock ->
+                    IntegrityChecker.evaluateThreatPolicy(ThreatSignals(), hardBlockRootAndUsb = hardBlock)
+                }
+
+                val masterPwd = "UnlockMode#99"
+                setupNewVaultAndConfirmRecoveryCodes(harness, masterPwd, trustDevice = true)
+
+                // Enroll directly into BIOMETRICS mode
+                vm.completeBiometricEnroll(bioStore.prepareEncryptCipher(), targetMode = VaultUnlockMode.BIOMETRICS)
+                val enrolledState = awaitState(harness, description = "BIOMETRICS enrolled") {
+                    it.biometricEnrolled && it.localSecurityPrefs.unlockMode == VaultUnlockMode.BIOMETRICS
+                }
+                assertFalse(enrolledState.localSecurityPrefs.requireMasterWithBiometrics)
+                assertEquals(VaultUnlockMode.BIOMETRICS, enrolledState.effectiveUnlockMode)
+                assertEquals(VaultUnlockMode.BIOMETRICS, harness.localVault.getLocalSecurityPrefs().unlockMode)
+
+                // Saving unrelated settings MUST preserve unlockMode == BIOMETRICS!
+                vm.saveSettings(
+                    timeoutSeconds = 420,
+                    theme = "Dark",
+                    fontSize = "Normal",
+                    offlineTtlDays = 30,
+                    offlineMaxFileMb = 25,
+                    sensitiveRelockSeconds = 30,
+                    backgroundLockSeconds = null,
+                    blurOnWindowBlur = false,
+                    requireMasterWithBiometrics = false,
+                    blockOnRootTamper = false,
+                )
+                awaitState(harness, description = "settings saved preserving BIOMETRICS") {
+                    it.settings.session_timeout_seconds == 420 && it.busyMessage == null
+                }
+                assertEquals(VaultUnlockMode.BIOMETRICS, harness.localVault.getLocalSecurityPrefs().unlockMode)
+                assertEquals(VaultUnlockMode.BIOMETRICS, vm.uiState.value.localSecurityPrefs.unlockMode)
+
+                // Lock -> unlock with Biometrics succeeds!
+                vm.lockNow()
+                awaitState(harness, description = "locked in BIOMETRICS mode") {
+                    it.screen == VaultScreen.UNLOCK && it.effectiveUnlockMode == VaultUnlockMode.BIOMETRICS
+                }
+                val decCipher = vm.prepareBiometricUnlockCipher()
+                assertNotNull("Expected valid biometric decrypt cipher", decCipher)
+                vm.completeBiometricUnlock(decCipher!!)
+                awaitState(harness, description = "unlocked via BIOMETRICS") {
+                    it.screen == VaultScreen.MAIN && it.busyMessage == null
+                }
+
+                // Lock -> Master Password recovery fallback ALSO works in BIOMETRICS mode!
+                vm.lockNow()
+                awaitState(harness, description = "locked before Master Password fallback") {
+                    it.screen == VaultScreen.UNLOCK
+                }
+                vm.unlockWithMasterPassword(masterPwd)
+                awaitState(harness, description = "unlocked via Master Password fallback in BIOMETRICS mode") {
+                    it.screen == VaultScreen.MAIN && it.busyMessage == null
+                }
+
+                // Switching to MASTER_PASSWORD_ONLY clears biometric enrollment & keystore key
+                vm.setUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+                val masterOnlyState = awaitState(harness, description = "switched to MASTER_PASSWORD_ONLY") {
+                    !it.biometricEnrolled && it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_PASSWORD_ONLY
+                }
+                assertEquals(VaultUnlockMode.MASTER_PASSWORD_ONLY, masterOnlyState.effectiveUnlockMode)
+                assertFalse(masterOnlyState.localSecurityPrefs.requireMasterWithBiometrics)
+                assertNull(bioStore.secretKey)
+                assertNull(harness.localVault.getTrustedDeviceMeta()?.biometricWrappedFilePassword)
+
+                // Lock -> biometric unlock attempt in MASTER_PASSWORD_ONLY mode is refused
+                vm.lockNow()
+                awaitState(harness, description = "locked in MASTER_PASSWORD_ONLY mode") {
+                    it.screen == VaultScreen.UNLOCK && it.effectiveUnlockMode == VaultUnlockMode.MASTER_PASSWORD_ONLY
+                }
+                val dummyKey = bioStore.prepareEncryptCipher()
+                vm.completeBiometricUnlock(dummyKey)
+                val refused = awaitState(harness, description = "biometric refused in MASTER_PASSWORD_ONLY") {
+                    it.inlineError?.contains("Biometric unlock is disabled", ignoreCase = true) == true
+                }
+                assertEquals(VaultScreen.UNLOCK, refused.screen)
+
+                harness.assertNoUnexpectedCoroutineErrors()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 10: MASTER_AND_BIOMETRICS Bypass #1 Closure (Offline + Online),
+    //          Lockout Increment, Recovery Code, Panic/Duress Silent Wipe
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test10_unlockMode_masterAndBiometricsStrictlyBlocksBypassEnforcesLockoutAndAllowsDuressAndSuccess() = runViewModelTest {
+        FakeDriveServer().use { drive ->
+            ViewModelHarness(drive, tempFolder.newFolder("blobs_t10")).use { harness ->
+                val bioStore = TestSoftwareBiometricKeystore()
+                val vm = harness.vm
+                bioStore.wireInto(vm)
+                vm.graduatedIntegrityEvaluator = { hardBlock ->
+                    IntegrityChecker.evaluateThreatPolicy(ThreatSignals(), hardBlockRootAndUsb = hardBlock)
+                }
+
+                val masterPwd = "TwoFactor#2026"
+                val duressPwd = "PanicShred#99"
+                val recoveryCodes = setupNewVaultAndConfirmRecoveryCodes(harness, masterPwd, trustDevice = true)
+
+                // Configure Panic / Duress password
+                vm.setDuressPassword(duressPassword = duressPwd, currentMasterPassword = masterPwd)
+                awaitState(harness, description = "duress configured") {
+                    it.lockout.hasDuressPasswordConfigured && it.busyMessage == null
+                }
+
+                // Enroll directly into MASTER_AND_BIOMETRICS (one smooth Class-3 enrollment)
+                vm.completeBiometricEnroll(
+                    authenticatedCipher = bioStore.prepareEncryptCipher(),
+                    targetMode = VaultUnlockMode.MASTER_AND_BIOMETRICS,
+                )
+                val twoFactorState = awaitState(harness, description = "MASTER_AND_BIOMETRICS enrolled") {
+                    it.biometricEnrolled && it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
+                }
+                assertTrue(twoFactorState.localSecurityPrefs.requireMasterWithBiometrics)
+                assertEquals(VaultUnlockMode.MASTER_AND_BIOMETRICS, twoFactorState.effectiveUnlockMode)
+
+                // Lock -> Offline UNLOCK
+                vm.lockNow()
+                awaitState(harness, description = "offline UNLOCK in MASTER_AND_BIOMETRICS") {
+                    it.screen == VaultScreen.UNLOCK &&
+                        it.mode == VaultMode.OFFLINE &&
+                        it.effectiveUnlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
+                }
+
+                // BYPASS #1A: Direct single-factor unlockWithMasterPassword MUST be refused!
+                vm.unlockWithMasterPassword(masterPwd)
+                val blockedMaster = awaitState(harness, description = "single-factor Master Password refused") {
+                    it.inlineError == VaultViewModel.TWO_FACTOR_UNLOCK_REQUIRED_ERROR
+                }
+                assertEquals(VaultScreen.UNLOCK, blockedMaster.screen)
+
+                // BYPASS #1B: Direct single-factor completeBiometricUnlock without Master Password MUST be refused!
+                val bioCipher1 = vm.prepareBiometricUnlockCipher()!!
+                vm.completeBiometricUnlock(bioCipher1, masterPasswordInput = null)
+                val blockedBio = awaitState(harness, description = "single-factor Biometrics refused") {
+                    it.busyMessage == null && it.inlineError == VaultViewModel.TWO_FACTOR_UNLOCK_REQUIRED_ERROR
+                }
+                assertEquals(VaultScreen.UNLOCK, blockedBio.screen)
+
+                // Wrong Master Password in Step 1 MUST return false and increment lockout counter!
+                val wrongStep1 = vm.prepareMasterAndBiometricUnlock("WrongPass99".toCharArray())
+                assertFalse("Wrong Master Password must fail Step 1", wrongStep1)
+                val afterWrong = awaitState(harness, description = "lockout incremented on wrong password") {
+                    it.lockout.failedAttempts >= 1 && it.busyMessage == null
+                }
+                assertEquals(VaultScreen.UNLOCK, afterWrong.screen)
+
+                // Valid 2-step flow OFFLINE: Step 1 verifies Master Password -> Step 2 verifies Biometrics!
+                val validOfflineStep1 = vm.prepareMasterAndBiometricUnlock(masterPwd.toCharArray())
+                assertTrue("Valid Master Password must pass Step 1", validOfflineStep1)
+                val offlineBioCipher = vm.prepareBiometricUnlockCipher()!!
+                vm.completeBiometricUnlock(offlineBioCipher, masterPasswordInput = masterPwd)
+                awaitState(harness, description = "MAIN unlocked offline with Master + Biometrics") {
+                    it.screen == VaultScreen.MAIN && it.mode == VaultMode.OFFLINE && it.busyMessage == null
+                }
+
+                // ONLINE 2-factor flow: sign in online -> single-factor refused, 2-step succeeds!
+                vm.lockNow()
+                awaitState(harness, description = "locked before online sign-in") {
+                    it.screen == VaultScreen.UNLOCK
+                }
+                vm.onGoogleTokenAcquired("tok-t10-online")
+                awaitState(harness, description = "online UNLOCK with MASTER_AND_BIOMETRICS") {
+                    it.screen == VaultScreen.UNLOCK &&
+                        it.mode == VaultMode.ONLINE &&
+                        it.busyMessage == null &&
+                        it.effectiveUnlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
+                }
+
+                vm.unlockWithMasterPassword(masterPwd)
+                awaitState(harness, description = "online single-factor Master Password refused") {
+                    it.inlineError == VaultViewModel.TWO_FACTOR_UNLOCK_REQUIRED_ERROR && it.screen == VaultScreen.UNLOCK
+                }
+
+                val validOnlineStep1 = vm.prepareMasterAndBiometricUnlock(masterPwd.toCharArray(), trustDevice = true)
+                assertTrue("Valid online Master Password must pass Step 1", validOnlineStep1)
+                val onlineBioCipher = vm.prepareBiometricUnlockCipher()!!
+                vm.completeBiometricUnlock(onlineBioCipher, masterPasswordInput = masterPwd, trustDevice = true)
+                awaitState(harness, description = "MAIN unlocked ONLINE with Master + Biometrics") {
+                    it.screen == VaultScreen.MAIN && it.mode == VaultMode.ONLINE && it.busyMessage == null
+                }
+
+                // 16-digit Recovery Code MUST still work immediately online in MASTER_AND_BIOMETRICS mode!
+                vm.lockNow()
+                awaitState(harness, description = "locked before recovery test") {
+                    it.screen == VaultScreen.UNLOCK
+                }
+                vm.onGoogleTokenAcquired("tok-t10-recovery")
+                awaitState(harness, description = "online UNLOCK before recovery code") {
+                    it.screen == VaultScreen.UNLOCK && it.mode == VaultMode.ONLINE && it.busyMessage == null
+                }
+                vm.unlockWithMasterPassword(recoveryCodes.first())
+                awaitState(harness, description = "recovery reset dialog opened in MASTER_AND_BIOMETRICS mode") {
+                    it.pendingRecoveryReset != null && it.busyMessage == null
+                }
+                vm.cancelRecoveryReset()
+                awaitState(harness, description = "returned to LOGIN after cancelling recovery reset") {
+                    it.screen == VaultScreen.LOGIN
+                }
+
+                // Panic / Duress password MUST still execute silent local wipe immediately!
+                vm.switchToOfflineUnlock()
+                awaitState(harness, description = "offline UNLOCK before duress wipe") {
+                    it.screen == VaultScreen.UNLOCK && it.effectiveUnlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
+                }
+                vm.unlockWithMasterPassword(duressPwd)
+                val afterDuress = awaitState(harness, description = "silently wiped to LOGIN on duress") {
+                    it.screen == VaultScreen.LOGIN && !it.hasTrustedDeviceMeta
+                }
+                assertNull(harness.localVault.getTrustedDeviceMeta())
+                assertNull(bioStore.secretKey)
+                assertEquals(VaultUnlockMode.MASTER_PASSWORD_ONLY, afterDuress.localSecurityPrefs.unlockMode)
+                assertEquals(VaultUnlockMode.MASTER_PASSWORD_ONLY, harness.localVault.getLocalSecurityPrefs().unlockMode)
+
+                harness.assertNoUnexpectedCoroutineErrors()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 11: Biometric Key Invalidation, Offline Switching & Startup Auto-Reset
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test11_unlockMode_keyInvalidatedDisableAndOfflineSwitchNeverLeaveStaleTwoFactor() = runViewModelTest {
+        FakeDriveServer().use { drive ->
+            ViewModelHarness(drive, tempFolder.newFolder("blobs_t11")).use { harness ->
+                val bioStore = TestSoftwareBiometricKeystore()
+                val vm = harness.vm
+                bioStore.wireInto(vm)
+                vm.graduatedIntegrityEvaluator = { hardBlock ->
+                    IntegrityChecker.evaluateThreatPolicy(ThreatSignals(), hardBlockRootAndUsb = hardBlock)
+                }
+
+                val masterPwd = "RecoverMode#88"
+                setupNewVaultAndConfirmRecoveryCodes(harness, masterPwd, trustDevice = true)
+
+                // Enroll MASTER_AND_BIOMETRICS
+                vm.completeBiometricEnroll(
+                    authenticatedCipher = bioStore.prepareEncryptCipher(),
+                    targetMode = VaultUnlockMode.MASTER_AND_BIOMETRICS,
+                )
+                awaitState(harness, description = "enrolled MASTER_AND_BIOMETRICS") {
+                    it.biometricEnrolled && it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
+                }
+
+                // Lock -> Unlock offline with 2FA -> switch between BIOMETRICS and MASTER_AND_BIOMETRICS OFFLINE!
+                vm.lockNow()
+                awaitState(harness, description = "locked offline") { it.screen == VaultScreen.UNLOCK }
+                harness.networkOnlineFlow.value = false
+                assertTrue(vm.prepareMasterAndBiometricUnlock(masterPwd.toCharArray()))
+                vm.completeBiometricUnlock(vm.prepareBiometricUnlockCipher()!!, masterPasswordInput = masterPwd)
+                awaitState(harness, description = "unlocked offline") {
+                    it.screen == VaultScreen.MAIN && it.mode == VaultMode.OFFLINE
+                }
+
+                vm.setUnlockMode(VaultUnlockMode.BIOMETRICS)
+                awaitState(harness, description = "switched to BIOMETRICS offline") {
+                    it.localSecurityPrefs.unlockMode == VaultUnlockMode.BIOMETRICS
+                }
+                assertFalse(harness.localVault.getLocalSecurityPrefs().requireMasterWithBiometrics)
+
+                vm.setUnlockMode(VaultUnlockMode.MASTER_AND_BIOMETRICS)
+                awaitState(harness, description = "switched back to MASTER_AND_BIOMETRICS offline") {
+                    it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
+                }
+                assertTrue(harness.localVault.getLocalSecurityPrefs().requireMasterWithBiometrics)
+
+                // Simulate KeyPermanentlyInvalidated on lock screen -> handleBiometricKeyInvalidated resets cleanly!
+                vm.lockNow()
+                awaitState(harness, description = "locked before key invalidation") {
+                    it.screen == VaultScreen.UNLOCK && it.effectiveUnlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
+                }
+                bioStore.secretKey = null
+                val nullCipher = vm.prepareBiometricUnlockCipher()
+                assertNull("Invalidated key must return null cipher", nullCipher)
+                val invalidatedState = awaitState(harness, description = "key invalidated reset to MASTER_PASSWORD_ONLY") {
+                    !it.biometricEnrolled &&
+                        it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_PASSWORD_ONLY &&
+                        !it.localSecurityPrefs.requireMasterWithBiometrics &&
+                        it.inlineError == VaultViewModel.BIOMETRIC_KEY_INVALIDATED_WARNING
+                }
+                assertEquals(VaultUnlockMode.MASTER_PASSWORD_ONLY, invalidatedState.effectiveUnlockMode)
+                assertEquals(VaultUnlockMode.MASTER_PASSWORD_ONLY, harness.localVault.getLocalSecurityPrefs().unlockMode)
+                assertNull(harness.localVault.getTrustedDeviceMeta()?.biometricWrappedFilePassword)
+
+                // User recovers immediately via Master Password!
+                vm.unlockWithMasterPassword(masterPwd)
+                awaitState(harness, description = "recovered via Master Password after key invalidation") {
+                    it.screen == VaultScreen.MAIN && it.busyMessage == null
+                }
+
+                // Re-enroll MASTER_AND_BIOMETRICS, then disableBiometricUnlock() clears stale mode cleanly
+                vm.completeBiometricEnroll(
+                    authenticatedCipher = bioStore.prepareEncryptCipher(),
+                    targetMode = VaultUnlockMode.MASTER_AND_BIOMETRICS,
+                )
+                awaitState(harness, description = "re-enrolled MASTER_AND_BIOMETRICS") {
+                    it.biometricEnrolled && it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
+                }
+                vm.disableBiometricUnlock()
+                awaitState(harness, description = "disabled biometric unlock") {
+                    !it.biometricEnrolled &&
+                        it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_PASSWORD_ONLY &&
+                        !it.localSecurityPrefs.requireMasterWithBiometrics
+                }
+                assertEquals(VaultUnlockMode.MASTER_PASSWORD_ONLY, harness.localVault.getLocalSecurityPrefs().unlockMode)
+                assertFalse(harness.localVault.getLocalSecurityPrefs().requireMasterWithBiometrics)
+
+                // Startup auto-detection: re-enroll, wipe keystore key externally, then re-initialize!
+                vm.completeBiometricEnroll(
+                    authenticatedCipher = bioStore.prepareEncryptCipher(),
+                    targetMode = VaultUnlockMode.MASTER_AND_BIOMETRICS,
+                )
+                awaitState(harness, description = "re-enrolled before startup invalidation check") {
+                    it.biometricEnrolled && it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
+                }
+                bioStore.secretKey = null
+                vm.initialize(force = true)
+                val reinitState = awaitState(harness, description = "initialize auto-reset invalidated biometric key") {
+                    !it.isInitializing &&
+                        it.screen == VaultScreen.UNLOCK &&
+                        !it.biometricEnrolled &&
+                        it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_PASSWORD_ONLY
+                }
+                assertFalse(reinitState.localSecurityPrefs.requireMasterWithBiometrics)
+                assertTrue(reinitState.loginNotice?.contains("Biometric unlock was reset", ignoreCase = true) == true)
+
+                harness.assertNoUnexpectedCoroutineErrors()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 12: Multi-Account Account #2 Lockout & Duress Isolation + Picker Trigger
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test12_multiAccount_untrustedAccountTwoLockoutIsIsolatedAndAddAnotherAccountOpensPicker() = runViewModelTest {
+        FakeDriveServer(userEmail = "alice@example.com").use { drive ->
+            ViewModelHarness(drive, tempFolder.newFolder("blobs_t12")).use { harness ->
+                val vm = harness.vm
+                val alicePwd = "AliceVault#2026"
+                val aliceDuress = "AliceDuress#99"
+                setupNewVaultAndConfirmRecoveryCodes(harness, alicePwd, trustDevice = true)
+
+                // Set Account A duress password on primary trusted account
+                vm.setDuressPassword(duressPassword = aliceDuress, currentMasterPassword = alicePwd)
+                awaitState(harness, description = "duress password saved for Alice") {
+                    it.busyMessage == null && it.lockout.hasDuressPasswordConfigured
+                }
+
+                // Trigger "Add Another Google Account" -> emits pendingAccountPicker = true!
+                vm.addAnotherAccount()
+                val pickerState = awaitState(harness, description = "pendingAccountPicker emitted") {
+                    it.screen == VaultScreen.LOGIN && it.pendingAccountPicker
+                }
+                assertTrue(pickerState.pendingAccountPicker)
+                vm.consumePendingAccountPicker()
+                assertFalse(vm.uiState.value.pendingAccountPicker)
+
+                // Switch Google Drive identity to untrusted Account B ("bob@example.com")
+                drive.userEmail = "bob@example.com"
+                drive.displayName = "Bob Secondary"
+                vm.onGoogleTokenAcquired("tok-bob-1")
+                val bobUnlock = awaitState(harness, description = "Bob on online UNLOCK screen") {
+                    it.screen == VaultScreen.UNLOCK &&
+                        it.mode == VaultMode.ONLINE &&
+                        it.userEmail == "bob@example.com" &&
+                        it.busyMessage == null
+                }
+                assertEquals("online:bob@example.com", vm.effectiveLockoutScope())
+                assertEquals("bob@example.com", bobUnlock.userEmail)
+
+                // Entering Alice's duress password on Bob's untrusted login MUST NOT wipe Alice's vault!
+                vm.unlockWithMasterPassword(aliceDuress)
+                val afterDuressAttempt = awaitState(harness, description = "Bob wrong attempt counted in Bob scope") {
+                    it.busyMessage == null && !it.inlineError.isNullOrBlank()
+                }
+                assertEquals(VaultScreen.UNLOCK, afterDuressAttempt.screen)
+                assertNotNull(
+                    "Alice's trusted device metadata MUST remain intact when Bob types Alice's duress password!",
+                    harness.localVault.getTrustedDeviceMeta("primary"),
+                )
+                assertEquals(
+                    "Alice's primary lockout failedCount MUST stay 0!",
+                    0,
+                    harness.localVault.getLockoutState("primary").failedCount,
+                )
+                assertEquals(
+                    "Bob's isolated scope MUST record the failed attempt",
+                    1,
+                    harness.localVault.getLockoutState("online:bob@example.com").failedCount,
+                )
+
+                harness.assertNoUnexpectedCoroutineErrors()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 13: Share Target -> Sensitive Note Double-Encryption & Autofill Exclusion
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test13_shareTarget_sensitiveNoteDoubleEncryptionValidationAndAutofillExclusion() = runViewModelTest {
+        FakeDriveServer().use { drive ->
+            ViewModelHarness(drive, tempFolder.newFolder("blobs_t13")).use { harness ->
+                val vm = harness.vm
+                val masterPwd = "ShareVault#2026"
+                setupNewVaultAndConfirmRecoveryCodes(harness, masterPwd, trustDevice = true)
+
+                val sharedText = "Website: https://secretbank.example\nUsername: alice@secretbank.example\nPassword: SharePassword!88"
+                vm.handleIncomingShareResult(
+                    ShareParseResult.Success(
+                        IncomingSharePayload.PlainText(
+                            text = sharedText,
+                            subject = "Bank Info",
+                        ),
+                    ),
+                )
+                awaitState(harness, description = "share prompt shown") { it.pendingSharePrompt != null }
+
+                // Blank title rejected WITHOUT discarding the queued share!
+                vm.saveIncomingShareAsNewNote(rawTitle = "   ", sensitive = true, notePassword = "ExtraNote!99")
+                assertNotNull(
+                    "Queued share prompt MUST remain intact after blank-title rejection",
+                    vm.uiState.value.pendingSharePrompt,
+                )
+
+                // Weak Sensitive password rejected WITHOUT discarding the queued share!
+                vm.saveIncomingShareAsNewNote(rawTitle = "Secret Bank Share", sensitive = true, notePassword = "short")
+                assertNotNull(
+                    "Queued share prompt MUST remain intact after weak-password rejection",
+                    vm.uiState.value.pendingSharePrompt,
+                )
+                vm.dismissAlert()
+
+                // Valid Sensitive Note save double-encrypts content & excludes from Autofill!
+                val notePwd = "ExtraNote!99"
+                vm.saveIncomingShareAsNewNote(
+                    rawTitle = "Secret Bank Share",
+                    sensitive = true,
+                    notePassword = notePwd,
+                )
+                val savedState = awaitState(harness, description = "sensitive shared note saved") {
+                    it.busyMessage == null &&
+                        it.pendingSharePrompt == null &&
+                        it.entries.any { e -> e.name == "Secret Bank Share" }
+                }
+                val entry = savedState.entries.first { it.name == "Secret Bank Share" }
+                assertEquals("yes", entry.appProperties["Sensitive"])
+
+                // Verify ciphertext on Drive is genuinely double-encrypted (outer file_password -> SensitiveNote envelope -> inner notePwd)
+                val driveFile = drive.getById(entry.id)!!
+                val cfgItem = drive.findByName(CONFIG_FILE_NAME)!!
+                val cfgPlain = sharedCrypto.decryptData(cfgItem.content, masterPwd.toCharArray())
+                val filePassword = VaultJson.decodeFromString(ConfigJson.serializer(), cfgPlain).file_password
+
+                val outerDecrypted = sharedCrypto.decryptData(driveFile.content, filePassword.toCharArray())
+                assertTrue(
+                    "Saved Sensitive Share MUST be wrapped in SensitiveNote envelope",
+                    SensitiveNote.isSensitiveContent(outerDecrypted),
+                )
+                val innerCipher = SensitiveNote.unwrapSensitive(outerDecrypted)!!
+                val innerPlain = sharedCrypto.decryptData(innerCipher, notePwd.toCharArray())
+                assertTrue("Expected shared secret content inside inner layer", innerPlain.contains("SharePassword!88"))
+
+                // Sensitive shared note MUST NEVER enter AutofillSessionBridge!
+                assertTrue(
+                    "Sensitive shared note MUST be excluded from AutofillSessionBridge",
+                    harness.container.autofillSessionBridge.snapshotEntries().none { it.entryId == entry.id },
+                )
+
+                // Also test Sensitive PDF share double-encryption
+                val pdfBytes = "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF".toByteArray(StandardCharsets.UTF_8)
+                vm.handleIncomingShareResult(
+                    ShareParseResult.Success(
+                        IncomingSharePayload.PdfDocument(
+                            fileName = "statement.pdf",
+                            bytes = pdfBytes,
+                            subject = "Statement",
+                        ),
+                    ),
+                )
+                awaitState(harness, description = "PDF share prompt shown") { it.pendingSharePrompt != null }
+                vm.saveIncomingShareAsNewNote(
+                    rawTitle = "Tax Statement",
+                    sensitive = true,
+                    notePassword = notePwd,
+                )
+                val afterPdf = awaitState(harness, description = "sensitive PDF shared note saved") {
+                    it.busyMessage == null &&
+                        it.pendingSharePrompt == null &&
+                        it.entries.any { e -> e.name == "Tax Statement.pdf" }
+                }
+                val pdfEntry = afterPdf.entries.first { it.name == "Tax Statement.pdf" }
+                assertEquals("yes", pdfEntry.appProperties["Sensitive"])
+                val pdfDriveFile = drive.getById(pdfEntry.id)!!
+                val pdfOuter = sharedCrypto.decryptData(pdfDriveFile.content, filePassword.toCharArray())
+                assertTrue(SensitiveNote.isSensitiveContent(pdfOuter))
+
+                harness.assertNoUnexpectedCoroutineErrors()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 14: Quick Scratchpad "Scratchpad" Naming Parity (Zero Duplicates!)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test14_scratchpad_namingParityReusesExistingAndNeverDuplicates() = runViewModelTest {
+        FakeDriveServer().use { drive ->
+            ViewModelHarness(drive, tempFolder.newFolder("blobs_t14")).use { harness ->
+                val vm = harness.vm
+                val masterPwd = "ScratchVault#2026"
+                setupNewVaultAndConfirmRecoveryCodes(harness, masterPwd, trustDevice = true)
+
+                // Unit check on resolveScratchpadEntry priority: designatedId > regular "Scratchpad" > legacy "Quick Scratchpad"
+                val sensitiveScratch = DriveFileEntry(id = "s1", name = "Scratchpad", appProperties = mapOf("Sensitive" to "yes"))
+                val regularScratch = DriveFileEntry(id = "r1", name = "scratchpad")
+                val legacyScratch = DriveFileEntry(id = "l1", name = "Quick Scratchpad")
+                val designated = DriveFileEntry(id = "d1", name = "My Inbox")
+                assertEquals(
+                    designated,
+                    vm.resolveScratchpadEntry(listOf(sensitiveScratch, regularScratch, legacyScratch, designated), "d1"),
+                )
+                assertEquals(
+                    regularScratch,
+                    vm.resolveScratchpadEntry(listOf(sensitiveScratch, legacyScratch, regularScratch), null),
+                )
+                assertEquals(
+                    legacyScratch,
+                    vm.resolveScratchpadEntry(listOf(sensitiveScratch, legacyScratch), null),
+                )
+                assertNull(vm.resolveScratchpadEntry(listOf(sensitiveScratch), null))
+
+                // First append creates "Scratchpad" (NOT "Quick Scratchpad"!) and persists scratchpadNoteId
+                vm.appendToScratchpad("First quick thought")
+                val afterFirst = awaitState(harness, description = "created Scratchpad on first append") {
+                    it.busyMessage == null &&
+                        it.entries.any { e -> e.name == "Scratchpad" } &&
+                        !it.settings.scratchpadNoteId.isNullOrBlank()
+                }
+                val scratchEntry = afterFirst.entries.first { it.name == "Scratchpad" }
+                assertEquals(scratchEntry.id, afterFirst.settings.scratchpadNoteId)
+                assertTrue(
+                    "Must NOT create legacy 'Quick Scratchpad' note",
+                    afterFirst.entries.none { it.name == "Quick Scratchpad" },
+                )
+
+                // Second append reuses the exact same "Scratchpad" note (zero duplicates!)
+                vm.appendToScratchpad("Second quick thought")
+                val afterSecond = awaitState(harness, description = "appended second line to same Scratchpad") {
+                    it.busyMessage == null && it.scratchpadState.previewText.contains("Second quick thought")
+                }
+                assertEquals(1, afterSecond.entries.count { it.name.equals("Scratchpad", ignoreCase = true) })
+                assertTrue(afterSecond.scratchpadState.previewText.contains("First quick thought"))
+                assertTrue(afterSecond.scratchpadState.previewText.contains("Second quick thought"))
+
+                harness.assertNoUnexpectedCoroutineErrors()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 15: Shoulder-Surfing Mode ViewModel Enforcement
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test15_shoulderSurfingMode_blocksSecretRevealGenericCopyAndDefersCharGridCountdown() = runViewModelTest {
+        FakeDriveServer().use { drive ->
+            ViewModelHarness(drive, tempFolder.newFolder("blobs_t15")).use { harness ->
+                val vm = harness.vm
+                harness.container.clipboardManager.testClipboardWriter = { true }
+                val masterPwd = "ShoulderVault#2026"
+                setupNewVaultAndConfirmRecoveryCodes(harness, masterPwd, trustDevice = true)
+
+                vm.createNewNote(name = "Banking Note", sensitive = false)
+                awaitState(harness, description = "created Banking Note") {
+                    it.busyMessage == null && it.openNote?.name == "Banking Note"
+                }
+
+                // Turn Shoulder-Surfing Mode ON
+                vm.toggleShoulderSurfingMode()
+                assertTrue(vm.uiState.value.shoulderSurfingMode)
+
+                // 1. Tap-to-reveal masked secret MUST be blocked
+                vm.revealSecretTemporarily("b0:0")
+                assertTrue(
+                    "revealedSecretKeys MUST stay empty while Shoulder-Surfing Mode is ON",
+                    vm.uiState.value.openNote?.revealedSecretKeys.orEmpty().isEmpty(),
+                )
+                assertTrue(
+                    vm.uiState.value.toastMessage?.contains("Shoulder-Surfing Mode", ignoreCase = true) == true,
+                )
+
+                // 2. Copy secret MUST emit generic "Copied" toast AND countdown label (never leaking field label!)
+                assertTrue(vm.copySecret("TopSecretPin99", label = "Copied Bank PIN"))
+                assertEquals("Copied", vm.uiState.value.toastMessage)
+                assertEquals("Copied", harness.container.clipboardManager.countdown.value?.label)
+
+                // 3. Character Grid #123 MUST defer 10s countdown until user taps Peek!
+                vm.openCharacterGrid(label = "Bank PIN", secret = "987654")
+                val waitingGrid = vm.uiState.value.characterGrid
+                assertNotNull(waitingGrid)
+                assertFalse("Countdown must NOT start automatically in Shoulder-Surfing Mode", waitingGrid!!.countdownStarted)
+                assertEquals(10, waitingGrid.remainingSeconds)
+
+                // Confirm peek -> starts countdown!
+                vm.confirmCharacterGridPeek()
+                val activeGrid = vm.uiState.value.characterGrid
+                assertNotNull(activeGrid)
+                assertTrue("Countdown MUST start after confirmCharacterGridPeek()", activeGrid!!.countdownStarted)
+                vm.closeCharacterGrid()
+
+                harness.assertNoUnexpectedCoroutineErrors()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 16: Full-Screen Image Export Validation (PNG Succeeds, SVG Rejected)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test16_exportImageDataUrl_validPngSucceedsAndSvgRejected() = runViewModelTest {
+        FakeDriveServer().use { drive ->
+            ViewModelHarness(drive, tempFolder.newFolder("blobs_t16")).use { harness ->
+                val vm = harness.vm
+                val tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+                val exported = vm.exportImageDataUrl(tinyPng, baseName = "My Receipt.jpg")
+                assertNotNull(exported)
+                assertEquals("My Receipt.png", exported!!.fileName)
+                assertEquals("image/png", exported.mimeType)
+                assertEquals(exported, vm.uiState.value.exportedNoteEvent)
+                vm.consumeExportedNote()
+                assertNull(vm.uiState.value.exportedNoteEvent)
+
+                // SVG MUST be rejected strictly!
+                val blocked = vm.exportImageDataUrl(
+                    dataUrl = "data:image/svg+xml;base64,PHN2Zz48c2NyaXB0PmFsZXJ0KDEpPC9zY3JpcHQ+PC9zdmc+",
+                    baseName = "evil",
+                )
+                assertNull(blocked)
+                assertNull(vm.uiState.value.exportedNoteEvent)
+                assertTrue(vm.uiState.value.toastMessage?.contains("Could not export", ignoreCase = true) == true)
 
                 harness.assertNoUnexpectedCoroutineErrors()
             }

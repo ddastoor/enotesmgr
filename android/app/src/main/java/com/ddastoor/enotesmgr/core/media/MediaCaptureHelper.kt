@@ -13,6 +13,7 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
+import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.richtext.EmbeddedMediaItem
 import com.ddastoor.enotesmgr.core.richtext.EmbeddedMediaKind
 import java.io.ByteArrayInputStream
@@ -357,6 +358,46 @@ object MediaCaptureHelper {
             else -> 0L
         }
         return ((compactBase64.length.toLong() * 3L) / 4L) - padding
+    }
+
+    /**
+     * Map an allowlisted raster image MIME type to a clean lowercase filename extension.
+     */
+    fun imageExtensionForMime(mime: String?): String = when (stripCodecParams(mime, fallback = "")) {
+        "image/jpeg", "image/jpg" -> "jpg"
+        "image/png" -> "png"
+        "image/webp" -> "webp"
+        "image/gif" -> "gif"
+        "image/bmp" -> "bmp"
+        "image/avif" -> "avif"
+        "image/heic" -> "heic"
+        else -> "img"
+    }
+
+    /**
+     * Validate and decode a raster `data:image/...` URI into an [ExportedNote] ready for SAF
+     * `CreateDocument` export (strictly rejects SVG/malformed/oversized inputs and zero-wipes
+     * decoded buffers on any error).
+     */
+    fun buildImageExport(dataUri: String, baseName: String = "image"): ExportedNote? {
+        val parsed = parseAndValidateImageDataUri(dataUri) ?: return null
+        return try {
+            val ext = imageExtensionForMime(parsed.mimeType)
+            val cleanedBase = baseName.trim()
+                .replace(Regex("[/\\\\:*?\"<>|\\u0000-\\u001f]"), "_")
+                .replace(Regex("\\.(?:jpe?g|png|webp|gif|bmp|avif|heic)$", RegexOption.IGNORE_CASE), "")
+                .trim('.', ' ', '_')
+                .take(80)
+                .ifEmpty { "image" }
+            ExportedNote(
+                fileName = "$cleanedBase.$ext",
+                mimeType = parsed.mimeType,
+                bytes = parsed.bytes,
+            )
+        } catch (_: Throwable) {
+            parsed.wipe()
+            null
+        }
     }
 
     /**

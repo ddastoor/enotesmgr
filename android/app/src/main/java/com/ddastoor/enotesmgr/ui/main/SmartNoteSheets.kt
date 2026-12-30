@@ -8,14 +8,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -24,9 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
@@ -59,6 +60,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -114,9 +116,13 @@ fun CharacterGridDialog(
     state: CharacterGridState,
     shoulderSurfingMode: Boolean,
     onDismiss: () -> Unit,
+    onConfirmPeek: () -> Unit = {},
 ) {
     val extended = LocalENotesExtendedColors.current
-    var peekConfirmed by remember(state.label, state.cells.size) { mutableStateOf(!shoulderSurfingMode) }
+    var localPeekConfirmed by remember(state.label, state.cells.size, shoulderSurfingMode) {
+        mutableStateOf(!shoulderSurfingMode && state.countdownStarted)
+    }
+    val peekConfirmed = if (shoulderSurfingMode) localPeekConfirmed else true
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -124,8 +130,11 @@ fun CharacterGridDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp),
+                .padding(horizontal = 16.dp, vertical = 16.dp)
+                .widthIn(max = 520.dp),
             shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 6.dp,
@@ -140,7 +149,7 @@ fun CharacterGridDialog(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -149,7 +158,11 @@ fun CharacterGridDialog(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = "${state.label} • ${state.cells.size} chars",
+                            text = if (shoulderSurfingMode && !peekConfirmed) {
+                                "Protected Secret • ${state.cells.size} chars"
+                            } else {
+                                "${state.label} • ${state.cells.size} chars"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -157,15 +170,25 @@ fun CharacterGridDialog(
                         )
                     }
                     Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
+                        color = if (peekConfirmed) {
+                            MaterialTheme.colorScheme.errorContainer
+                        } else {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        },
                         shape = RoundedCornerShape(10.dp),
                     ) {
                         Text(
-                            text = "${state.remainingSeconds}s",
+                            text = if (peekConfirmed) "${state.remainingSeconds}s" else "Waiting",
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            color = if (peekConfirmed) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
@@ -198,11 +221,17 @@ fun CharacterGridDialog(
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                text = "Shoulder-Surfing Mode is ON. Tap below when nobody is looking.",
+                                text = "Shoulder-Surfing Mode is ON. Tap below when nobody is looking — the 10-second timer starts after you confirm.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Button(onClick = { peekConfirmed = true }) {
+                            Button(
+                                onClick = {
+                                    localPeekConfirmed = true
+                                    onConfirmPeek()
+                                },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            ) {
                                 Icon(Icons.Filled.Visibility, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Peek Characters")
@@ -295,6 +324,11 @@ fun TableOfContentsSheet(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Jump to Section") },
         text = {
             if (headings.isEmpty()) {
@@ -369,6 +403,20 @@ fun TableOfContentsSheet(
     )
 }
 
+@Stable
+private class RotatePasswordDialogHolder(initialOccurrence: Int) {
+    var selectedOccurrence by mutableIntStateOf(initialOccurrence)
+    var length by mutableIntStateOf(20)
+    var useUpper by mutableStateOf(true)
+    var useLower by mutableStateOf(true)
+    var useDigits by mutableStateOf(true)
+    var useSymbols by mutableStateOf(true)
+    var regenNonce by mutableIntStateOf(0)
+    var customPassword by mutableStateOf("")
+    var useCustom by mutableStateOf(false)
+    var customVisible by mutableStateOf(false)
+}
+
 /**
  * One-Tap Rotate Password dialog (#30 + v17 multi-login target selector).
  */
@@ -380,32 +428,36 @@ fun RotatePasswordDialog(
     onDismiss: () -> Unit,
 ) {
     val extended = LocalENotesExtendedColors.current
-    var selectedOccurrence by remember(candidates) {
-        mutableIntStateOf(candidates.firstOrNull()?.occurrenceIndex ?: 0)
+    val holder = remember(candidates) {
+        RotatePasswordDialogHolder(candidates.firstOrNull()?.occurrenceIndex ?: 0)
     }
-    var length by remember { mutableIntStateOf(20) }
-    var useUpper by remember { mutableStateOf(true) }
-    var useLower by remember { mutableStateOf(true) }
-    var useDigits by remember { mutableStateOf(true) }
-    var useSymbols by remember { mutableStateOf(true) }
-    var regenNonce by remember { mutableIntStateOf(0) }
-    var customPassword by remember { mutableStateOf("") }
-    var useCustom by remember { mutableStateOf(false) }
 
-    val generated = remember(length, useUpper, useLower, useDigits, useSymbols, regenNonce) {
+    val generated = remember(
+        holder.length,
+        holder.useUpper,
+        holder.useLower,
+        holder.useDigits,
+        holder.useSymbols,
+        holder.regenNonce,
+    ) {
         PasswordGenerator.generateRandomPassword(
-            length = length,
-            upper = useUpper,
-            lower = useLower,
-            digits = useDigits,
-            symbols = useSymbols,
+            length = holder.length,
+            upper = holder.useUpper,
+            lower = holder.useLower,
+            digits = holder.useDigits,
+            symbols = holder.useSymbols,
             excludeAmbiguous = false,
         )
     }
-    val activePassword = if (useCustom) customPassword else generated.value
+    val activePassword = if (holder.useCustom) holder.customPassword else generated.value
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Rotate Password") },
         text = {
             Column(
@@ -431,13 +483,13 @@ fun RotatePasswordDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { selectedOccurrence = cand.occurrenceIndex }
+                                .clickable { holder.selectedOccurrence = cand.occurrenceIndex }
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             RadioButton(
-                                selected = selectedOccurrence == cand.occurrenceIndex,
-                                onClick = { selectedOccurrence = cand.occurrenceIndex },
+                                selected = holder.selectedOccurrence == cand.occurrenceIndex,
+                                onClick = { holder.selectedOccurrence = cand.occurrenceIndex },
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -456,7 +508,7 @@ fun RotatePasswordDialog(
                     HorizontalDivider()
                 }
 
-                if (!useCustom) {
+                if (!holder.useCustom) {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
@@ -473,18 +525,18 @@ fun RotatePasswordDialog(
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
-                            IconButton(onClick = { regenNonce++ }) {
+                            IconButton(onClick = { holder.regenNonce++ }) {
                                 Icon(Icons.Filled.Refresh, contentDescription = "Regenerate password")
                             }
                         }
                     }
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text("Length: $length", style = MaterialTheme.typography.labelMedium)
+                        Text("Length: ${holder.length}", style = MaterialTheme.typography.labelMedium)
                         Text(
                             text = "${PasswordGenerator.strengthLabel(generated.entropyBits)} (${generated.entropyBits} bits)",
                             style = MaterialTheme.typography.labelSmall,
@@ -493,69 +545,89 @@ fun RotatePasswordDialog(
                         )
                     }
                     Slider(
-                        value = length.toFloat(),
-                        onValueChange = { length = it.roundToInt().coerceIn(12, 48) },
+                        value = holder.length.toFloat(),
+                        onValueChange = { holder.length = it.roundToInt().coerceIn(12, 48) },
                         valueRange = 12f..48f,
                     )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        val enabledCount = listOf(useUpper, useLower, useDigits, useSymbols).count { it }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val enabledCount = listOf(
+                            holder.useUpper,
+                            holder.useLower,
+                            holder.useDigits,
+                            holder.useSymbols,
+                        ).count { it }
                         FilterChip(
-                            selected = useUpper,
-                            onClick = { if (!useUpper || enabledCount > 1) useUpper = !useUpper },
+                            selected = holder.useUpper,
+                            onClick = { if (!holder.useUpper || enabledCount > 1) holder.useUpper = !holder.useUpper },
                             label = { Text("A-Z") },
                         )
                         FilterChip(
-                            selected = useLower,
-                            onClick = { if (!useLower || enabledCount > 1) useLower = !useLower },
+                            selected = holder.useLower,
+                            onClick = { if (!holder.useLower || enabledCount > 1) holder.useLower = !holder.useLower },
                             label = { Text("a-z") },
                         )
                         FilterChip(
-                            selected = useDigits,
-                            onClick = { if (!useDigits || enabledCount > 1) useDigits = !useDigits },
+                            selected = holder.useDigits,
+                            onClick = { if (!holder.useDigits || enabledCount > 1) holder.useDigits = !holder.useDigits },
                             label = { Text("0-9") },
                         )
                         FilterChip(
-                            selected = useSymbols,
-                            onClick = { if (!useSymbols || enabledCount > 1) useSymbols = !useSymbols },
+                            selected = holder.useSymbols,
+                            onClick = { if (!holder.useSymbols || enabledCount > 1) holder.useSymbols = !holder.useSymbols },
                             label = { Text("!@#") },
                         )
                     }
                 } else {
-                    var visible by remember { mutableStateOf(false) }
                     SecureOutlinedTextField(
-                        value = customPassword,
-                        onValueChange = { customPassword = it },
+                        value = holder.customPassword,
+                        onValueChange = { holder.customPassword = it },
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text("Custom new password") },
                         isPassword = true,
-                        passwordVisible = visible,
-                        onTogglePasswordVisibility = { visible = !visible },
+                        passwordVisible = holder.customVisible,
+                        onTogglePasswordVisibility = { holder.customVisible = !holder.customVisible },
                     )
                 }
 
-                TextButton(onClick = { useCustom = !useCustom }) {
-                    Text(if (useCustom) "Use generated password" else "Enter custom password instead")
+                TextButton(
+                    onClick = { holder.useCustom = !holder.useCustom },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text(if (holder.useCustom) "Use generated password" else "Enter custom password instead")
                 }
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    if (activePassword.isNotBlank()) {
-                        onConfirmRotate(
-                            activePassword,
-                            if (candidates.size > 1) selectedOccurrence else null,
-                        )
-                        onDismiss()
-                    }
-                },
-                enabled = activePassword.isNotBlank(),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Rotate & Save")
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        if (activePassword.isNotBlank()) {
+                            onConfirmRotate(
+                                activePassword,
+                                if (candidates.size > 1) holder.selectedOccurrence else null,
+                            )
+                            onDismiss()
+                        }
+                    },
+                    enabled = activePassword.isNotBlank(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Rotate & Save")
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }
@@ -563,6 +635,7 @@ fun RotatePasswordDialog(
 /**
  * Confirm title before splitting highlighted text into a new encrypted note (#26).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SplitNoteConfirmDialog(
     suggestedTitle: String,
@@ -572,9 +645,19 @@ fun SplitNoteConfirmDialog(
     var title by remember(suggestedTitle) { mutableStateOf(suggestedTitle) }
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Split Selection to New Note") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
                     text = "The selected text will be moved into a new encrypted note and trimmed from this note.",
                     style = MaterialTheme.typography.bodySmall,
@@ -590,20 +673,30 @@ fun SplitNoteConfirmDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    if (title.isNotBlank()) {
-                        onConfirm(title.trim())
-                        onDismiss()
-                    }
-                },
-                enabled = title.isNotBlank(),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Split Note")
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        if (title.isNotBlank()) {
+                            onConfirm(title.trim())
+                            onDismiss()
+                        }
+                    },
+                    enabled = title.isNotBlank(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Split Note")
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }
@@ -611,6 +704,7 @@ fun SplitNoteConfirmDialog(
 /**
  * Save current note as a reusable Custom Template (#34) with automatic secret detection & stripping.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SaveCustomTemplateDialog(
     defaultName: String,
@@ -625,9 +719,19 @@ fun SaveCustomTemplateDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Save as Custom Template") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 SecureOutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -692,20 +796,30 @@ fun SaveCustomTemplateDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    if (name.isNotBlank()) {
-                        onConfirm(name.trim(), stripSecrets)
-                        onDismiss()
-                    }
-                },
-                enabled = name.isNotBlank(),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Save Template")
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        if (name.isNotBlank()) {
+                            onConfirm(name.trim(), stripSecrets)
+                            onDismiss()
+                        }
+                    },
+                    enabled = name.isNotBlank(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Save Template")
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }
@@ -714,6 +828,7 @@ fun SaveCustomTemplateDialog(
  * In-app Voice Memo Recorder (#10) with live elapsed timer (max 2:00 / 5 MB) and guaranteed
  * zero-overwrite ephemeral cleanup on cancel, Privacy Curtain, `ON_STOP`, or dispose.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VoiceMemoRecorderDialog(
     isPrivacyCurtainActive: Boolean,
@@ -783,6 +898,11 @@ fun VoiceMemoRecorderDialog(
 
     AlertDialog(
         onDismissRequest = { if (!isFinalizing) cancelAndClose() },
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         icon = {
             Icon(
                 imageVector = if (isRecording) Icons.Filled.GraphicEq else Icons.Filled.Mic,
@@ -793,7 +913,9 @@ fun VoiceMemoRecorderDialog(
         title = { Text("Voice Memo") },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -830,38 +952,48 @@ fun VoiceMemoRecorderDialog(
             }
         },
         confirmButton = {
-            if (isFinalizing) {
-                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-            } else if (!isRecording) {
-                Button(
-                    onClick = {
-                        errorText = null
-                        runCatching {
-                            recorder.start(onLimitReached = { finishAndAttach() })
-                            isRecording = true
-                        }.onFailure { err ->
-                            errorText = err.message ?: "Could not start microphone."
-                        }
-                    },
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TextButton(
+                    onClick = { cancelAndClose() },
+                    enabled = !isFinalizing,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                    Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Start")
+                    Text("Cancel")
                 }
-            } else {
-                Button(
-                    onClick = { finishAndAttach() },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) {
-                    Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Stop & Attach")
+                if (isFinalizing) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                } else if (!isRecording) {
+                    Button(
+                        onClick = {
+                            errorText = null
+                            runCatching {
+                                recorder.start(onLimitReached = { finishAndAttach() })
+                                isRecording = true
+                            }.onFailure { err ->
+                                errorText = err.message ?: "Could not start microphone."
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Start")
+                    }
+                } else {
+                    Button(
+                        onClick = { finishAndAttach() },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Stop & Attach")
+                    }
                 }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = { cancelAndClose() }, enabled = !isFinalizing) {
-                Text("Cancel")
             }
         },
     )
@@ -875,22 +1007,34 @@ fun WifiQrDialog(
     wifi: WifiBlock,
     onCopyPassword: () -> Unit,
     onDismiss: () -> Unit,
+    shoulderSurfingMode: Boolean = false,
 ) {
     val matrix = remember(wifi.payload) {
         runCatching { QrGenerator.encodeQrMatrix(wifi.payload) }.getOrNull()
     }
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         icon = { Icon(Icons.Filled.Wifi, contentDescription = null) },
         title = { Text("Wi-Fi QR Code") },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "Network: ${wifi.ssid} (${wifi.security})",
+                    text = if (shoulderSurfingMode) {
+                        "Network: ••••••"
+                    } else {
+                        "Network: ${wifi.ssid} (${wifi.security})"
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -907,7 +1051,10 @@ fun WifiQrDialog(
                     )
                 }
                 if (wifi.password.isNotBlank()) {
-                    OutlinedButton(onClick = onCopyPassword) {
+                    OutlinedButton(
+                        onClick = onCopyPassword,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
                         Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Copy Wi-Fi Password")
@@ -916,7 +1063,12 @@ fun WifiQrDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
+            TextButton(
+                onClick = onDismiss,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Text("Close")
+            }
         },
     )
 }
@@ -924,6 +1076,7 @@ fun WifiQrDialog(
 /**
  * Quick Scratchpad modal (#32) for 1-tap timestamped line append into the designated scratchpad note.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ScratchpadSheetDialog(
     state: ScratchpadSheetState,
@@ -936,6 +1089,11 @@ fun ScratchpadSheetDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -943,7 +1101,7 @@ fun ScratchpadSheetDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = state.noteName.ifBlank { "Quick Scratchpad" },
+                    text = state.noteName.ifBlank { "Scratchpad" },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -962,7 +1120,9 @@ fun ScratchpadSheetDialog(
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (state.isLoading) {
@@ -978,21 +1138,19 @@ fun ScratchpadSheetDialog(
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 80.dp, max = 200.dp),
+                            .heightIn(min = 80.dp),
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                     ) {
                         Text(
                             text = state.previewText.ifBlank {
                                 if (state.noteId == null) {
-                                    "No scratchpad note designated yet. Adding a line below will automatically create & pin \"Quick Scratchpad\"."
+                                    "No scratchpad note designated yet. Adding a line below will automatically create & link \"Scratchpad\"."
                                 } else {
                                     "Scratchpad is empty."
                                 }
                             },
-                            modifier = Modifier
-                                .padding(12.dp)
-                                .verticalScroll(rememberScrollState()),
+                            modifier = Modifier.padding(12.dp),
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -1019,24 +1177,34 @@ fun ScratchpadSheetDialog(
             }
         },
         confirmButton = {
-            if (!isOffline) {
-                Button(
-                    onClick = {
-                        if (lineInput.isNotBlank()) {
-                            onAppendLine(lineInput)
-                            lineInput = ""
-                        }
-                    },
-                    enabled = lineInput.isNotBlank() && !state.isLoading,
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Append")
+                    Text("Close")
+                }
+                if (!isOffline) {
+                    Button(
+                        onClick = {
+                            if (lineInput.isNotBlank()) {
+                                onAppendLine(lineInput)
+                                lineInput = ""
+                            }
+                        },
+                        enabled = lineInput.isNotBlank() && !state.isLoading,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Append")
+                    }
                 }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
         },
     )
 }
@@ -1044,6 +1212,7 @@ fun ScratchpadSheetDialog(
 /**
  * Per-note Expiry Date manager (#4) with 1-tap safe `.ics` calendar export (zero secrets!).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun NoteExpiryEditorDialog(
     noteName: String,
@@ -1059,6 +1228,11 @@ fun NoteExpiryEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         icon = { Icon(Icons.Filled.CalendarMonth, contentDescription = null) },
         title = { Text("Expiry & Renewal Dates") },
         text = {
@@ -1125,36 +1299,46 @@ fun NoteExpiryEditorDialog(
                         value = dateInput,
                         onValueChange = { dateInput = it },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Expiry Date (YYYY-MM-DD or MM/YY)") },
+                        label = { Text("Expiry Date (YYYY-MM-DD / MM/YY)") },
                         isPassword = false,
                     )
                     SecureOutlinedTextField(
                         value = labelInput,
                         onValueChange = { labelInput = it },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Label (e.g. Passport, Card, License)") },
+                        label = { Text("Label (Passport, Card, License)") },
                         isPassword = false,
                     )
                 }
             }
         },
         confirmButton = {
-            if (!isOffline) {
-                Button(
-                    onClick = {
-                        if (dateInput.isNotBlank()) {
-                            onAddExpiry(dateInput.trim(), labelInput.trim().ifEmpty { "Expiry" })
-                            dateInput = ""
-                        }
-                    },
-                    enabled = dateInput.isNotBlank(),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                    Text("Add Date")
+                    Text("Close")
+                }
+                if (!isOffline) {
+                    Button(
+                        onClick = {
+                            if (dateInput.isNotBlank()) {
+                                onAddExpiry(dateInput.trim(), labelInput.trim().ifEmpty { "Expiry" })
+                                dateInput = ""
+                            }
+                        },
+                        enabled = dateInput.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Text("Add Date")
+                    }
                 }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
         },
     )
 }
@@ -1162,6 +1346,7 @@ fun NoteExpiryEditorDialog(
 /**
  * Bulk Tag input modal (#27).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BulkTagDialog(
     selectedCount: Int,
@@ -1173,9 +1358,19 @@ fun BulkTagDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Tag $selectedCount Selected Notes") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 SecureOutlinedTextField(
                     value = tagInput,
                     onValueChange = { tagInput = it },
@@ -1185,7 +1380,6 @@ fun BulkTagDialog(
                     isPassword = false,
                 )
                 if (existingTags.isNotEmpty()) {
-                    @OptIn(ExperimentalLayoutApi::class)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1202,20 +1396,30 @@ fun BulkTagDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    if (tagInput.isNotBlank()) {
-                        onConfirmTag(tagInput.trim())
-                        onDismiss()
-                    }
-                },
-                enabled = tagInput.isNotBlank(),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Apply Tag")
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        if (tagInput.isNotBlank()) {
+                            onConfirmTag(tagInput.trim())
+                            onDismiss()
+                        }
+                    },
+                    enabled = tagInput.isNotBlank(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Apply Tag")
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }

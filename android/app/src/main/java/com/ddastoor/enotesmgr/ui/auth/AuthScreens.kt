@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Fingerprint
@@ -60,6 +63,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,6 +91,7 @@ import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material3.FilterChip
 import com.ddastoor.enotesmgr.core.crypto.PasswordRules
 import com.ddastoor.enotesmgr.core.lockout.LockoutManager
+import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
 import com.ddastoor.enotesmgr.security.GraduatedThreatAssessment
 import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
@@ -111,6 +116,7 @@ fun LoginScreen(
     onUnlockOffline: () -> Unit,
     onDismissNotice: () -> Unit,
     onSelectOfflineAccount: (String) -> Unit = {},
+    onOpenAccountSwitcher: () -> Unit = {},
 ) {
     val isBusy = uiState.busyMessage != null || uiState.isInitializing
 
@@ -168,7 +174,7 @@ fun LoginScreen(
             }
         }
 
-        if (uiState.hasTrustedDeviceMeta) {
+        if (uiState.hasTrustedDeviceMeta || uiState.trustedAccounts.isNotEmpty()) {
             Spacer(modifier = Modifier.height(12.dp))
             FilledTonalButton(
                 onClick = onUnlockOffline,
@@ -222,6 +228,26 @@ fun LoginScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onOpenAccountSwitcher,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Devices,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Switch Vault Account / Add Google Account",
+                    textAlign = TextAlign.Center,
+                )
             }
         }
 
@@ -374,6 +400,7 @@ fun SetupScreen(
     }
 }
 
+@Stable
 private class UnlockScreenInputHolder(defaultTrust: Boolean) {
     var passwordInput by mutableStateOf("")
     var overrideKeyInput by mutableStateOf("")
@@ -395,6 +422,8 @@ fun UnlockScreen(
     onUnlockWithOverrideKey: (String) -> Unit = {},
     onPickOverrideKeyFile: () -> Unit = {},
     onSelectOfflineAccount: (String) -> Unit = {},
+    onOpenAccountSwitcher: () -> Unit = {},
+    onUnlockMasterAndBiometric: ((input: String, trustDevice: Boolean) -> Unit)? = null,
 ) {
     val focusManager = LocalFocusManager.current
     val extended = LocalENotesExtendedColors.current
@@ -409,13 +438,22 @@ fun UnlockScreen(
         UnlockScreenInputHolder(uiState.defaultTrustDeviceChecked)
     }
 
-    val showBiometricButton = !isLockedOut && !cooldownActive && biometricAvailable && uiState.biometricEnrolled
-    val requireBoth = uiState.localSecurityPrefs.requireMasterWithBiometrics
+    val effectiveUnlockMode = if (biometricAvailable && uiState.biometricEnrolled) {
+        uiState.localSecurityPrefs.unlockMode
+    } else {
+        VaultUnlockMode.MASTER_PASSWORD_ONLY
+    }
+    val isBiometricPrimaryMode = !isLockedOut && !cooldownActive && effectiveUnlockMode == VaultUnlockMode.BIOMETRICS
+    val isTwoFactorMode = !isLockedOut && !cooldownActive && effectiveUnlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
 
     val submit: () -> Unit = {
         if (!isBusy && !cooldownActive && inputs.passwordInput.isNotEmpty()) {
             focusManager.clearFocus()
-            onUnlockPassword(inputs.passwordInput, inputs.trustDevice)
+            if (isTwoFactorMode && onUnlockMasterAndBiometric != null) {
+                onUnlockMasterAndBiometric(inputs.passwordInput, inputs.trustDevice)
+            } else {
+                onUnlockPassword(inputs.passwordInput, inputs.trustDevice)
+            }
         }
     }
 
@@ -455,6 +493,8 @@ fun UnlockScreen(
                         text = "Offline Trusted Vault",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
@@ -569,15 +609,16 @@ fun UnlockScreen(
                 ),
             )
             Spacer(modifier = Modifier.height(8.dp))
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
                     onClick = onPickOverrideKeyFile,
                     enabled = !isBusy,
-                    modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -586,13 +627,86 @@ fun UnlockScreen(
                 FilledTonalButton(
                     onClick = { onUnlockWithOverrideKey(inputs.overrideKeyInput) },
                     enabled = !isBusy && inputs.overrideKeyInput.isNotBlank(),
-                    modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Text("Clear Lockout")
                 }
             }
         } else {
+            if (isBiometricPrimaryMode) {
+                Button(
+                    onClick = onBiometricClick,
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Fingerprint,
+                        contentDescription = null,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Unlock with Biometrics",
+                        style = MaterialTheme.typography.labelLarge,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    HorizontalDivider(
+                        modifier = Modifier.weight(1f),
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                    Text(
+                        text = "or Master Password",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.weight(1f),
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            if (isTwoFactorMode) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Security,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "2-Factor Unlock: Master Password + Biometrics required",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
             SecureOutlinedTextField(
                 value = inputs.passwordInput,
                 onValueChange = { inputs.passwordInput = it },
@@ -604,10 +718,15 @@ fun UnlockScreen(
                 },
                 supportingText = {
                     Text(
-                        if (isOffline) {
-                            "Offline access — edits queue locally and sync automatically when online."
-                        } else {
-                            "Enter your Master Password, or a 16-digit recovery code to reset it."
+                        when {
+                            isTwoFactorMode && isOffline ->
+                                "Enter your Master Password, then confirm with Class-3 biometrics."
+                            isTwoFactorMode ->
+                                "Enter your Master Password to continue to biometrics, or a 16-digit recovery code to reset."
+                            isOffline ->
+                                "Offline access — edits queue locally and sync automatically when online."
+                            else ->
+                                "Enter your Master Password, or a 16-digit recovery code to reset it."
                         },
                     )
                 },
@@ -633,86 +752,81 @@ fun UnlockScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            Button(
-                onClick = submit,
-                enabled = !isBusy && !cooldownActive && inputs.passwordInput.isNotEmpty(),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 52.dp),
-                shape = RoundedCornerShape(16.dp),
-            ) {
-                if (isBusy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = uiState.busyMessage ?: "Unlocking...",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else if (cooldownActive) {
-                    Text(
-                        text = "Wait ${LockoutManager.formatCooldown(lockout.cooldownRemainingMs)}",
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                } else {
-                    Text(
-                        text = "Unlock",
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                }
-            }
-        }
-
-        if (showBiometricButton) {
-            Spacer(modifier = Modifier.height(12.dp))
-            if (requireBoth) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            if (isBiometricPrimaryMode) {
+                FilledTonalButton(
+                    onClick = submit,
+                    enabled = !isBusy && !cooldownActive && inputs.passwordInput.isNotEmpty(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Security,
-                            contentDescription = null,
+                    if (isBusy) {
+                        CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
                         )
+                        Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = "2-Factor Local Unlock enabled: both your Master Password and Biometrics are required.",
-                            style = MaterialTheme.typography.bodySmall,
+                            text = uiState.busyMessage ?: "Unlocking...",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        Text(
+                            text = "Unlock",
+                            style = MaterialTheme.typography.labelLarge,
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-
-            FilledTonalButton(
-                onClick = onBiometricClick,
-                enabled = !isBusy,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 52.dp),
-                shape = RoundedCornerShape(16.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Fingerprint,
-                    contentDescription = null,
-                    modifier = Modifier.size(22.dp),
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = "Unlock with Biometrics",
-                    style = MaterialTheme.typography.labelLarge,
-                )
+            } else {
+                Button(
+                    onClick = submit,
+                    enabled = !isBusy && !cooldownActive && inputs.passwordInput.isNotEmpty(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                ) {
+                    if (isBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = uiState.busyMessage ?: "Unlocking...",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else if (cooldownActive) {
+                        Text(
+                            text = "Wait ${LockoutManager.formatCooldown(lockout.cooldownRemainingMs)}",
+                            style = MaterialTheme.typography.labelLarge,
+                            textAlign = TextAlign.Center,
+                        )
+                    } else if (isTwoFactorMode) {
+                        Icon(
+                            imageVector = Icons.Rounded.Fingerprint,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Verify & Continue to Biometrics",
+                            style = MaterialTheme.typography.labelLarge,
+                            textAlign = TextAlign.Center,
+                        )
+                    } else {
+                        Text(
+                            text = "Unlock",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                }
             }
         }
 
@@ -720,12 +834,35 @@ fun UnlockScreen(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Spacer(modifier = Modifier.height(10.dp))
 
+        if (!isLockedOut) {
+            OutlinedButton(
+                onClick = onOpenAccountSwitcher,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Devices,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Switch Vault Account / Add Google Account",
+                    textAlign = TextAlign.Center,
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
         if (isOffline) {
             OutlinedButton(
                 onClick = onSignInWithGoogle,
                 enabled = !isBusy,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.Login,
@@ -768,6 +905,11 @@ fun UnlockScreen(
     if (inputs.showForgetConfirm) {
         AlertDialog(
             onDismissRequest = { inputs.showForgetConfirm = false },
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 520.dp),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             icon = {
                 Icon(
                     imageVector = Icons.Rounded.DeleteForever,
@@ -777,28 +919,38 @@ fun UnlockScreen(
             },
             title = { Text("Forget this device?") },
             text = {
-                Text(
-                    "This clears all locally cached notes, offline settings, and biometric unlock keys on this device. " +
-                        "Your encrypted notes on Google Drive will NOT be affected.",
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        inputs.showForgetConfirm = false
-                        onForgetDevice()
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError,
-                    ),
-                ) {
-                    Text("Forget device")
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "This clears all locally cached notes, offline settings, and biometric unlock keys on this device. " +
+                            "Your encrypted notes on Google Drive will NOT be affected.",
+                    )
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { inputs.showForgetConfirm = false }) {
-                    Text("Cancel")
+            confirmButton = {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(
+                        onClick = { inputs.showForgetConfirm = false },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = {
+                            inputs.showForgetConfirm = false
+                            onForgetDevice()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Text("Forget device")
+                    }
                 }
             },
         )
@@ -1017,6 +1169,7 @@ fun AuthDialogsHost(
 
 // ---- Auth Dialog Implementations --------------------------------------------
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TotpChallengeDialog(
     challenge: PendingTotpChallenge,
@@ -1035,9 +1188,14 @@ private fun TotpChallengeDialog(
 
     AlertDialog(
         onDismissRequest = { if (!isBusy) onCancel() },
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
         properties = DialogProperties(
             dismissOnClickOutside = false,
             dismissOnBackPress = !isBusy,
+            usePlatformDefaultWidth = false,
         ),
         icon = {
             Icon(
@@ -1056,7 +1214,12 @@ private fun TotpChallengeDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text(
                     text = when {
                         challenge.forReconnect ->
@@ -1095,24 +1258,31 @@ private fun TotpChallengeDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = submit,
-                enabled = !isBusy && digitsOnly.length == 6,
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Verify")
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onCancel,
-                enabled = !isBusy,
-            ) {
-                Text("Cancel")
+                TextButton(
+                    onClick = onCancel,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = submit,
+                    enabled = !isBusy && digitsOnly.length == 6,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Verify")
+                }
             }
         },
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RecoveryPasswordResetDialog(
     reset: PendingRecoveryReset,
@@ -1144,8 +1314,10 @@ private fun RecoveryPasswordResetDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
+                .padding(horizontal = 16.dp, vertical = 16.dp)
                 .widthIn(max = 460.dp),
             shape = RoundedCornerShape(26.dp),
             tonalElevation = 6.dp,
@@ -1251,21 +1423,22 @@ private fun RecoveryPasswordResetDialog(
                     }
                 }
 
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     TextButton(
                         onClick = onCancel,
                         enabled = !isBusy,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text("Cancel")
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
                     Button(
                         onClick = submit,
                         enabled = !isBusy && newMaster.isNotEmpty() && confirmMaster.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         if (isBusy) {
                             CircularProgressIndicator(
@@ -1341,6 +1514,7 @@ private fun TotpResetChoiceCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReconnectMasterVerifyDialog(
     verify: PendingReconnectMasterVerify,
@@ -1359,14 +1533,24 @@ private fun ReconnectMasterVerifyDialog(
 
     AlertDialog(
         onDismissRequest = { if (!isBusy) onCancel() },
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
         properties = DialogProperties(
             dismissOnClickOutside = false,
             dismissOnBackPress = !isBusy,
+            usePlatformDefaultWidth = false,
         ),
         icon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
         title = { Text("Verify Master Password") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text(
                     text = "Your Master Password changed on Google Drive since this device last synced. " +
                         "Enter your current Master Password to verify and continue syncing.",
@@ -1391,24 +1575,31 @@ private fun ReconnectMasterVerifyDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = submit,
-                enabled = !isBusy && password.isNotEmpty(),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Verify & Sync")
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onCancel,
-                enabled = !isBusy,
-            ) {
-                Text("Stay Offline")
+                TextButton(
+                    onClick = onCancel,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Stay Offline")
+                }
+                Button(
+                    onClick = submit,
+                    enabled = !isBusy && password.isNotEmpty(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Verify & Sync")
+                }
             }
         },
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MissingConfigDecisionDialog(
     decision: PendingMissingConfigDecision,
@@ -1418,9 +1609,14 @@ private fun MissingConfigDecisionDialog(
     val extended = LocalENotesExtendedColors.current
     AlertDialog(
         onDismissRequest = {},
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
         properties = DialogProperties(
             dismissOnClickOutside = false,
             dismissOnBackPress = false,
+            usePlatformDefaultWidth = false,
         ),
         icon = {
             Icon(
@@ -1431,7 +1627,12 @@ private fun MissingConfigDecisionDialog(
         },
         title = { Text("Config File Missing") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text(
                     text = "Found ${decision.noteCount} existing encrypted note(s) in your Google Drive, " +
                         "but your config file (config.json) is missing and no recovery codes were found.",
@@ -1446,23 +1647,32 @@ private fun MissingConfigDecisionDialog(
             }
         },
         confirmButton = {
-            Button(onClick = onLogout) {
-                Text("Log out")
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onSetupNew,
-                colors = ButtonDefaults.textButtonColors(
-                    contentColor = MaterialTheme.colorScheme.error,
-                ),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Set up a new account")
+                TextButton(
+                    onClick = onSetupNew,
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Set up a new account")
+                }
+                Button(
+                    onClick = onLogout,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Log out")
+                }
             }
         },
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReplaceTrustedAccountDialog(
     pending: PendingReplaceTrustedAccount,
@@ -1471,27 +1681,45 @@ private fun ReplaceTrustedAccountDialog(
 ) {
     AlertDialog(
         onDismissRequest = onKeepExisting,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         icon = { Icon(Icons.Rounded.WarningAmber, contentDescription = null) },
         title = { Text("Replace Offline Account?") },
         text = {
-            Text(
-                "This device currently holds an offline vault for ${pending.existingEmail}. " +
-                    "Replace it with ${pending.newEmail}? The previous account's local offline cache will be wiped.",
-            )
-        },
-        confirmButton = {
-            Button(onClick = onReplace) {
-                Text("Replace & Sync")
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    "This device currently holds an offline vault for ${pending.existingEmail}. " +
+                        "Replace it with ${pending.newEmail}? The previous account's local offline cache will be wiped.",
+                )
             }
         },
-        dismissButton = {
-            TextButton(onClick = onKeepExisting) {
-                Text("Keep Existing")
+        confirmButton = {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TextButton(
+                    onClick = onKeepExisting,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Keep Existing")
+                }
+                Button(
+                    onClick = onReplace,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Replace & Sync")
+                }
             }
         },
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MandatoryRecoveryReminderDialog(
     reminder: MandatoryRecoveryReminder,
@@ -1516,9 +1744,14 @@ private fun MandatoryRecoveryReminderDialog(
 
     AlertDialog(
         onDismissRequest = {},
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
         properties = DialogProperties(
             dismissOnClickOutside = false,
             dismissOnBackPress = false,
+            usePlatformDefaultWidth = false,
         ),
         icon = {
             Icon(
@@ -1528,36 +1761,47 @@ private fun MandatoryRecoveryReminderDialog(
             )
         },
         title = { Text(title) },
-        text = { Text(body, style = MaterialTheme.typography.bodyMedium) },
-        confirmButton = {
-            Button(
-                onClick = onGenerateNow,
-                enabled = !isBusy,
-            ) {
-                if (isBusy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                }
-                Text("Generate 10 New Codes")
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(body, style = MaterialTheme.typography.bodyMedium)
             }
         },
-        dismissButton = {
-            TextButton(
-                onClick = onLogout,
-                enabled = !isBusy,
+        confirmButton = {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Log out")
+                TextButton(
+                    onClick = onLogout,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Log out")
+                }
+                Button(
+                    onClick = onGenerateNow,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    if (isBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text("Generate 10 New Codes")
+                }
             }
         },
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GeneratedRecoveryCodesDialog(
+internal fun GeneratedRecoveryCodesDialog(
     flow: RecoveryCodesFlowState,
     isBusy: Boolean,
     onSaveToFile: () -> Unit,
@@ -1576,8 +1820,10 @@ private fun GeneratedRecoveryCodesDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 24.dp)
+                .padding(horizontal = 16.dp, vertical = 20.dp)
                 .widthIn(max = 520.dp),
             shape = RoundedCornerShape(26.dp),
             tonalElevation = 6.dp,
@@ -1646,9 +1892,10 @@ private fun GeneratedRecoveryCodesDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FilledTonalButton(
                         onClick = {
@@ -1656,8 +1903,8 @@ private fun GeneratedRecoveryCodesDialog(
                             onSaveToFile()
                         },
                         enabled = !isBusy,
-                        modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Download,
@@ -1665,7 +1912,7 @@ private fun GeneratedRecoveryCodesDialog(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Save to File", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Save to File")
                     }
 
                     OutlinedButton(
@@ -1674,8 +1921,8 @@ private fun GeneratedRecoveryCodesDialog(
                             onCopyAll()
                         },
                         enabled = !isBusy,
-                        modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ContentCopy,
@@ -1683,7 +1930,7 @@ private fun GeneratedRecoveryCodesDialog(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Copy All (30s)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Copy All (30s)")
                     }
                 }
 

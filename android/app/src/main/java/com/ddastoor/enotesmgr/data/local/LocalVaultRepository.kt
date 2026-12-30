@@ -16,7 +16,9 @@ import com.ddastoor.enotesmgr.data.model.TrustedAccountSummary
 import com.ddastoor.enotesmgr.data.model.TrustedDeviceMeta
 import com.ddastoor.enotesmgr.data.model.VaultJson
 import com.ddastoor.enotesmgr.data.model.VaultManifest
+import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
 import com.ddastoor.enotesmgr.security.BlobProtector
+import com.ddastoor.enotesmgr.security.ScreenProtectionPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
@@ -2452,27 +2454,70 @@ class LocalVaultRepository(
         val entity = store.getLocalPrefs()
         val savePromptPref = store.getPref(PREF_AUTOFILL_SAVE_PROMPT)?.prefValue
         val savePromptEnabled = savePromptPref?.trim()?.equals("false", ignoreCase = true) != true
+        val blockScreenshotsPref = store.getPref(PREF_BLOCK_SCREENSHOTS)?.prefValue?.trim()
+        val blockScreenshots = when {
+            blockScreenshotsPref.equals("true", ignoreCase = true) -> true
+            blockScreenshotsPref.equals("false", ignoreCase = true) -> false
+            else -> ScreenProtectionPolicy.DEFAULT_BLOCK_SCREENSHOTS
+        }
+        val storedUnlockMode = VaultUnlockMode.fromWireValue(store.getPref(PREF_UNLOCK_MODE)?.prefValue)
+        val unlockMode = if (storedUnlockMode != null) {
+            storedUnlockMode
+        } else if (entity?.requireMasterWithBiometrics == true) {
+            VaultUnlockMode.MASTER_AND_BIOMETRICS
+        } else {
+            val activeKey = getActiveAccountKey()
+            val activeMeta = store.getDeviceMeta(activeKey)
+            if (!activeMeta?.biometricWrappedFilePassword.isNullOrBlank()) {
+                VaultUnlockMode.BIOMETRICS
+            } else {
+                VaultUnlockMode.MASTER_PASSWORD_ONLY
+            }
+        }
         return LocalSecurityPrefs(
-            requireMasterWithBiometrics = entity?.requireMasterWithBiometrics ?: false,
+            requireMasterWithBiometrics = unlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS,
             blockOnRootTamper = entity?.blockOnRootTamper ?: false,
             autofillSavePromptEnabled = savePromptEnabled,
+            blockScreenshots = blockScreenshots,
+            unlockMode = unlockMode,
         )
     }
 
     suspend fun saveLocalSecurityPrefs(prefs: LocalSecurityPrefs) {
         val existing = store.getLocalPrefs()
+        val resolvedMode = if (
+            prefs.unlockMode == VaultUnlockMode.MASTER_PASSWORD_ONLY &&
+            prefs.requireMasterWithBiometrics
+        ) {
+            VaultUnlockMode.MASTER_AND_BIOMETRICS
+        } else {
+            prefs.unlockMode
+        }
+        val resolvedRequireMaster = resolvedMode == VaultUnlockMode.MASTER_AND_BIOMETRICS
         store.saveLocalPrefs(
             LocalPrefsEntity(
                 id = PRIMARY_ROW_ID,
-                requireMasterWithBiometrics = prefs.requireMasterWithBiometrics,
+                requireMasterWithBiometrics = resolvedRequireMaster,
                 blockOnRootTamper = prefs.blockOnRootTamper,
                 prefValue = existing?.prefValue,
             ),
         )
         store.savePref(
             LocalPrefsEntity(
+                id = PREF_UNLOCK_MODE,
+                prefValue = resolvedMode.wireValue,
+            ),
+        )
+        store.savePref(
+            LocalPrefsEntity(
                 id = PREF_AUTOFILL_SAVE_PROMPT,
                 prefValue = if (prefs.autofillSavePromptEnabled) "true" else "false",
+            ),
+        )
+        store.savePref(
+            LocalPrefsEntity(
+                id = PREF_BLOCK_SCREENSHOTS,
+                prefValue = if (prefs.blockScreenshots) "true" else "false",
             ),
         )
     }
@@ -2661,6 +2706,8 @@ class LocalVaultRepository(
         internal const val PREF_DURESS_CIPHER_PREFIX: String = "duress_cipher:"
         internal const val PREF_LOCKOUT_RECORD_PREFIX: String = "lockout_record:"
         internal const val PREF_AUTOFILL_SAVE_PROMPT: String = "autofill_save_prompt_enabled"
+        internal const val PREF_BLOCK_SCREENSHOTS: String = "block_screenshots"
+        internal const val PREF_UNLOCK_MODE: String = "unlock_mode"
 
         private const val MS_PER_DAY: Long = 24L * 60L * 60L * 1000L
         private const val BYTES_PER_MB: Long = 1024L * 1024L

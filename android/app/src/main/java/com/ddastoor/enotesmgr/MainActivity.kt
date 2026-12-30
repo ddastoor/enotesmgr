@@ -1,6 +1,8 @@
 package com.ddastoor.enotesmgr
 
 import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -20,7 +22,6 @@ import android.print.pdf.PrintedPdfDocument
 import android.provider.OpenableColumns
 import android.view.MotionEvent
 import android.view.View
-import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.IntentSenderRequest
@@ -32,21 +33,26 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,6 +74,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -77,6 +85,7 @@ import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.export.NoteExport
 import com.ddastoor.enotesmgr.core.media.MediaCaptureHelper
 import com.ddastoor.enotesmgr.core.share.ShareIntentParser
+import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
 import com.ddastoor.enotesmgr.security.BiometricAuthHelper
 import com.ddastoor.enotesmgr.security.BiometricResult
 import com.ddastoor.enotesmgr.ui.auth.AuthDialogsHost
@@ -93,6 +102,7 @@ import com.ddastoor.enotesmgr.ui.main.MainScreen
 import com.ddastoor.enotesmgr.ui.settings.SettingsScreen
 import com.ddastoor.enotesmgr.ui.theme.ENotesMgrTheme
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
+import com.ddastoor.enotesmgr.ui.tools.AccountSwitcherDialog
 import com.ddastoor.enotesmgr.ui.tools.DecryptSensitiveFileDialog
 import com.ddastoor.enotesmgr.ui.tools.RecoveryCodesScreen
 import com.ddastoor.enotesmgr.viewmodel.EmergencyRecoveryPrintEvent
@@ -147,11 +157,12 @@ class MainActivity : FragmentActivity() {
     // Compose-observable Activity-level transient UI states
     private var showDecryptSensitiveDialog by mutableStateOf(false)
     private var pendingSensitiveUpload by mutableStateOf<PendingSensitiveUpload?>(null)
-    private var showBiometricMasterPrompt by mutableStateOf(false)
+    private var showAuthAccountSwitcher by mutableStateOf(false)
     private var activitySnackbarEvent by mutableStateOf<String?>(null)
     private var hasWindowFocusState by mutableStateOf(true)
 
     private lateinit var authResolutionLauncher: ActivityResultLauncher<IntentSenderRequest>
+    private lateinit var googleAccountPickerLauncher: ActivityResultLauncher<Intent>
     private lateinit var openDocumentLauncher: ActivityResultLauncher<Array<String>>
     private lateinit var exportNoteLauncher: ActivityResultLauncher<String>
     private lateinit var saveRecoveryCodesLauncher: ActivityResultLauncher<String>
@@ -163,9 +174,9 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
 
         // OS-level screen privacy, anti-tapjacking, and autofill exclusion hardening
-        window.setFlags(
-            WindowManager.LayoutParams.FLAG_SECURE,
-            WindowManager.LayoutParams.FLAG_SECURE,
+        container.screenProtectionMonitor.applyWindowFlagSecure(
+            window,
+            container.screenProtectionMonitor.state.value,
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             window.setHideOverlayWindows(true)
@@ -189,12 +200,47 @@ class MainActivity : FragmentActivity() {
             val screenProtectionState by container.screenProtectionMonitor.state.collectAsStateWithLifecycle()
             val snackbarHostState = remember { SnackbarHostState() }
             var dismissedLoginNotice by remember { mutableStateOf<String?>(null) }
+            var autoPromptedUnlockKey by remember { mutableStateOf<String?>(null) }
+
+            // Single-fire biometric auto-prompt when entering UnlockScreen in BIOMETRICS mode
+            LaunchedEffect(
+                uiState.screen,
+                uiState.activeAccountKey,
+                uiState.effectiveUnlockMode,
+                uiState.isInitializing,
+                uiState.lockout.locked,
+                uiState.lockout.cooldownRemainingMs,
+            ) {
+                if (uiState.screen != VaultScreen.UNLOCK) {
+                    autoPromptedUnlockKey = null
+                    return@LaunchedEffect
+                }
+                val sessionKey = "${uiState.activeAccountKey}:${uiState.mode.name}"
+                if (
+                    autoPromptedUnlockKey != sessionKey &&
+                    !uiState.isInitializing &&
+                    uiState.busyMessage == null &&
+                    !uiState.lockout.locked &&
+                    uiState.lockout.cooldownRemainingMs <= 0L &&
+                    uiState.effectiveUnlockMode == VaultUnlockMode.BIOMETRICS
+                ) {
+                    autoPromptedUnlockKey = sessionKey
+                    launchBiometricUnlock(masterPasswordInput = null)
+                }
+            }
 
             // Launch Google Play Services AuthorizationClient consent resolution when requested
             LaunchedEffect(uiState.pendingAuthIntent) {
                 val pendingIntent = uiState.pendingAuthIntent ?: return@LaunchedEffect
                 viewModel.consumePendingAuthIntent()
                 launchGoogleAuthResolution(pendingIntent.intentSender)
+            }
+
+            // Launch system Google Account Picker when ViewModel requests adding/choosing another account
+            LaunchedEffect(uiState.pendingAccountPicker) {
+                if (!uiState.pendingAccountPicker) return@LaunchedEffect
+                viewModel.consumePendingAccountPicker()
+                launchGoogleAccountPicker(selectedEmail = null)
             }
 
             // Launch SAF CreateDocument if ViewModel emits an exported note event
@@ -293,7 +339,7 @@ class MainActivity : FragmentActivity() {
                                                 uiState = displayState,
                                                 onSignInWithGoogle = {
                                                     dismissedLoginNotice = null
-                                                    viewModel.startGoogleSignIn(this@MainActivity)
+                                                    launchGoogleAccountPicker(selectedEmail = null)
                                                 },
                                                 onUnlockOffline = {
                                                     dismissedLoginNotice = null
@@ -305,6 +351,10 @@ class MainActivity : FragmentActivity() {
                                                 onSelectOfflineAccount = { accountKey ->
                                                     dismissedLoginNotice = null
                                                     viewModel.switchToOfflineUnlock(accountKey)
+                                                },
+                                                onOpenAccountSwitcher = {
+                                                    viewModel.refreshTrustedAccounts()
+                                                    showAuthAccountSwitcher = true
                                                 },
                                             )
                                         }
@@ -328,15 +378,16 @@ class MainActivity : FragmentActivity() {
                                                 onUnlockPassword = { input, trustDevice ->
                                                     viewModel.unlockWithMasterPassword(input, trustDevice)
                                                 },
+                                                onUnlockMasterAndBiometric = { input, trustDevice ->
+                                                    launchMasterAndBiometricUnlock(input, trustDevice)
+                                                },
                                                 onBiometricClick = {
-                                                    if (uiState.localSecurityPrefs.requireMasterWithBiometrics) {
-                                                        showBiometricMasterPrompt = true
-                                                    } else {
-                                                        launchBiometricUnlock(masterPasswordInput = null)
-                                                    }
+                                                    launchBiometricUnlock(masterPasswordInput = null)
                                                 },
                                                 onSignInWithGoogle = {
-                                                    viewModel.startGoogleSignIn(this@MainActivity)
+                                                    launchGoogleAccountPicker(
+                                                        selectedEmail = uiState.userEmail.takeIf { it.isNotBlank() },
+                                                    )
                                                 },
                                                 onForgetDevice = {
                                                     viewModel.forgetThisDevice()
@@ -355,6 +406,10 @@ class MainActivity : FragmentActivity() {
                                                 },
                                                 onSelectOfflineAccount = { accountKey ->
                                                     viewModel.switchToOfflineUnlock(accountKey)
+                                                },
+                                                onOpenAccountSwitcher = {
+                                                    viewModel.refreshTrustedAccounts()
+                                                    showAuthAccountSwitcher = true
                                                 },
                                             )
                                         }
@@ -436,7 +491,9 @@ class MainActivity : FragmentActivity() {
                                                 uiState = uiState,
                                                 viewModel = viewModel,
                                                 biometricAvailable = uiState.biometricAvailable,
-                                                onEnableBiometric = { launchBiometricEnrollment() },
+                                                onEnableBiometric = { targetMode ->
+                                                    launchBiometricEnrollment(targetMode)
+                                                },
                                                 onConnectSync = {
                                                     viewModel.connectAndSyncOnline(
                                                         context = this@MainActivity,
@@ -497,6 +554,35 @@ class MainActivity : FragmentActivity() {
                                 },
                             )
 
+                            // Multi-Vault Account Switcher accessible directly from Login & Unlock screens
+                            if (
+                                showAuthAccountSwitcher &&
+                                (uiState.screen == VaultScreen.LOGIN || uiState.screen == VaultScreen.UNLOCK)
+                            ) {
+                                AccountSwitcherDialog(
+                                    accounts = uiState.trustedAccounts,
+                                    activeAccountKey = uiState.activeAccountKey,
+                                    currentEmail = uiState.userEmail.ifBlank { uiState.trustedAccountEmail.orEmpty() },
+                                    onSwitchAccount = { key ->
+                                        showAuthAccountSwitcher = false
+                                        if (uiState.screen == VaultScreen.LOGIN) {
+                                            viewModel.switchToOfflineUnlock(key)
+                                        } else {
+                                            viewModel.switchTrustedAccount(key)
+                                        }
+                                    },
+                                    onRemoveAccount = { key ->
+                                        viewModel.removeTrustedAccount(key)
+                                    },
+                                    onAddAnotherAccount = {
+                                        showAuthAccountSwitcher = false
+                                        launchGoogleAccountPicker(selectedEmail = null)
+                                    },
+                                    onDismiss = { showAuthAccountSwitcher = false },
+                                    allowSelectCurrent = uiState.screen == VaultScreen.LOGIN || !uiState.isOffline,
+                                )
+                            }
+
                             // Local offline .sensitive file decryption dialog
                             if (showDecryptSensitiveDialog) {
                                 DecryptSensitiveFileDialog(
@@ -538,23 +624,18 @@ class MainActivity : FragmentActivity() {
                                 )
                             }
 
-                            // 2-Factor Local Unlock: Master Password + Biometrics dialog
-                            if (showBiometricMasterPrompt) {
-                                BiometricMasterPasswordDialog(
-                                    onProceed = { masterPwd ->
-                                        showBiometricMasterPrompt = false
-                                        launchBiometricUnlock(masterPasswordInput = masterPwd)
-                                    },
-                                    onCancel = { showBiometricMasterPrompt = false },
-                                )
-                            }
-
                             // Global alert dialog
                             uiState.alertDialog?.let { alert ->
                                 AlertDialog(
                                     onDismissRequest = { viewModel.dismissAlert() },
                                     title = { Text(alert.title) },
-                                    text = { Text(alert.message) },
+                                    text = {
+                                        Column(
+                                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                                        ) {
+                                            Text(alert.message)
+                                        }
+                                    },
                                     confirmButton = {
                                         Button(onClick = { viewModel.dismissAlert() }) {
                                             Text("OK")
@@ -676,7 +757,24 @@ class MainActivity : FragmentActivity() {
             ActivityResultContracts.StartIntentSenderForResult(),
         ) { result ->
             container.sessionSecurity.resumeTimers()
-            viewModel.onGoogleResolutionResult(this, result.data)
+            viewModel.onGoogleResolutionResult(
+                context = this,
+                resultCode = result.resultCode,
+                data = result.data,
+            )
+        }
+
+        googleAccountPickerLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult(),
+        ) { result ->
+            container.sessionSecurity.resumeTimers()
+            val chosen = container.googleDriveAuthManager.parseChosenAccountResult(
+                resultCode = result.resultCode,
+                data = result.data,
+            )
+            if (chosen != null) {
+                viewModel.startGoogleSignIn(this, chosen)
+            }
         }
 
         openDocumentLauncher = registerForActivityResult(
@@ -884,14 +982,33 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun launchGoogleAccountPicker(selectedEmail: String? = null) {
+        val pickerIntent = container.googleDriveAuthManager.createChooseGoogleAccountIntent(selectedEmail)
+        container.sessionSecurity.suspendTimers()
+        try {
+            googleAccountPickerLauncher.launch(pickerIntent)
+        } catch (_: ActivityNotFoundException) {
+            container.sessionSecurity.resumeTimers()
+            viewModel.startGoogleSignIn(this, null)
+        } catch (_: Exception) {
+            container.sessionSecurity.resumeTimers()
+            viewModel.startGoogleSignIn(this, null)
+        }
+    }
+
     private fun launchGoogleAuthResolution(intentSender: android.content.IntentSender) {
         container.sessionSecurity.suspendTimers()
         try {
             val request = IntentSenderRequest.Builder(intentSender).build()
             authResolutionLauncher.launch(request)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             container.sessionSecurity.resumeTimers()
-            viewModel.onGoogleResolutionResult(this, null)
+            viewModel.onGoogleResolutionResult(
+                context = this,
+                resultCode = Activity.RESULT_CANCELED,
+                data = null,
+                launchError = e.localizedMessage ?: e.message ?: "Unable to launch Google authorization dialog.",
+            )
         }
     }
 
@@ -1086,6 +1203,52 @@ class MainActivity : FragmentActivity() {
 
     // ---- Biometric Prompt Flows ---------------------------------------------
 
+    private fun launchMasterAndBiometricUnlock(input: String, trustDevice: Boolean) {
+        val masterChars = input.toCharArray()
+        lifecycleScope.launch {
+            try {
+                val readyForBiometrics = viewModel.prepareMasterAndBiometricUnlock(
+                    masterPassword = masterChars,
+                    trustDevice = trustDevice,
+                )
+                if (!readyForBiometrics) return@launch
+
+                val cipher = viewModel.prepareBiometricUnlockCipher() ?: return@launch
+                container.sessionSecurity.suspendTimers()
+                val result = try {
+                    BiometricAuthHelper.authenticate(
+                        activity = this@MainActivity,
+                        title = "Unlock eNotesMgr",
+                        subtitle = "Confirm biometrics to complete 2-factor unlock",
+                        negativeText = "Cancel",
+                        cipher = cipher,
+                    )
+                } finally {
+                    container.sessionSecurity.resumeTimers()
+                }
+
+                when (result) {
+                    is BiometricResult.Success -> {
+                        viewModel.completeBiometricUnlock(
+                            authenticatedCipher = result.cipher,
+                            masterPasswordInput = String(masterChars),
+                            trustDevice = trustDevice,
+                        )
+                    }
+                    BiometricResult.Cancelled -> Unit
+                    BiometricResult.KeyInvalidated -> {
+                        viewModel.handleBiometricKeyInvalidated()
+                    }
+                    is BiometricResult.Error -> {
+                        activitySnackbarEvent = result.message
+                    }
+                }
+            } finally {
+                Arrays.fill(masterChars, '\u0000')
+            }
+        }
+    }
+
     private fun launchBiometricUnlock(masterPasswordInput: String?) {
         val cipher = viewModel.prepareBiometricUnlockCipher() ?: return
         lifecycleScope.launch {
@@ -1111,8 +1274,7 @@ class MainActivity : FragmentActivity() {
                 }
                 BiometricResult.Cancelled -> Unit
                 BiometricResult.KeyInvalidated -> {
-                    viewModel.disableBiometricUnlock()
-                    activitySnackbarEvent = "Biometric key invalidated. Unlock with your Master Password."
+                    viewModel.handleBiometricKeyInvalidated()
                 }
                 is BiometricResult.Error -> {
                     activitySnackbarEvent = result.message
@@ -1121,17 +1283,22 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun launchBiometricEnrollment() {
+    private fun launchBiometricEnrollment(targetMode: VaultUnlockMode = VaultUnlockMode.BIOMETRICS) {
         val cipher = runCatching { viewModel.prepareBiometricEnrollCipher() }.getOrElse { err ->
             activitySnackbarEvent = err.message ?: "Unable to initialize biometric hardware key."
             return
+        }
+        val promptTitle = if (targetMode == VaultUnlockMode.MASTER_AND_BIOMETRICS) {
+            "Enable Master Password + Biometrics"
+        } else {
+            "Enable Biometric Unlock"
         }
         lifecycleScope.launch {
             container.sessionSecurity.suspendTimers()
             val result = try {
                 BiometricAuthHelper.authenticate(
                     activity = this@MainActivity,
-                    title = "Enable Biometric Quick-Unlock",
+                    title = promptTitle,
                     subtitle = "Hardware-backed Android Keystore verification",
                     negativeText = "Cancel",
                     cipher = cipher,
@@ -1142,7 +1309,7 @@ class MainActivity : FragmentActivity() {
 
             when (result) {
                 is BiometricResult.Success -> {
-                    viewModel.completeBiometricEnroll(result.cipher)
+                    viewModel.completeBiometricEnroll(result.cipher, targetMode = targetMode)
                 }
                 BiometricResult.Cancelled -> Unit
                 BiometricResult.KeyInvalidated -> {
@@ -1192,6 +1359,7 @@ private fun BlockingLoadingOverlay(message: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SensitiveUploadPasswordDialog(
     fileName: String,
@@ -1217,18 +1385,41 @@ private fun SensitiveUploadPasswordDialog(
         onConfirm(password)
     }
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = onCancel,
-        icon = {
-            Icon(
-                imageVector = Icons.Rounded.Lock,
-                contentDescription = null,
-                tint = extended.sensitive,
-            )
-        },
-        title = { Text("Encrypt Sensitive Upload") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 460.dp),
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = extended.sensitive,
+                    )
+                    Text(
+                        text = "Encrypt Sensitive Upload",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 Text(
                     text = "Set a note password (min 8 chars) for \"$fileName\". Cannot be recovered if forgotten.",
                     style = MaterialTheme.typography.bodySmall,
@@ -1270,76 +1461,21 @@ private fun SensitiveUploadPasswordDialog(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-            }
-        },
-        confirmButton = {
-            Button(onClick = { submit() }) {
-                Text("Upload")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onCancel) {
-                Text("Cancel")
-            }
-        },
-    )
-}
-
-@Composable
-private fun BiometricMasterPasswordDialog(
-    onProceed: (String) -> Unit,
-    onCancel: () -> Unit,
-) {
-    var masterPassword by remember { mutableStateOf("") }
-    var visible by remember { mutableStateOf(false) }
-
-    AlertDialog(
-        onDismissRequest = onCancel,
-        icon = {
-            Icon(
-                imageVector = Icons.Rounded.Security,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-            )
-        },
-        title = { Text("2-Factor Local Unlock") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Enter your Master Password, then confirm with Biometrics.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                SecureOutlinedTextField(
-                    value = masterPassword,
-                    onValueChange = { masterPassword = it },
-                    label = { Text("Master Password") },
-                    isPassword = true,
-                    passwordVisible = visible,
-                    onTogglePasswordVisibility = { visible = !visible },
-                    singleLine = true,
-                    imeAction = ImeAction.Done,
-                    keyboardActions = KeyboardActions(
-                        onDone = { if (masterPassword.isNotEmpty()) onProceed(masterPassword) },
-                    ),
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                )
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(onClick = onCancel) {
+                        Text("Cancel")
+                    }
+                    Button(onClick = { submit() }) {
+                        Text("Upload")
+                    }
+                }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onProceed(masterPassword) },
-                enabled = masterPassword.isNotEmpty(),
-            ) {
-                Text("Continue to Biometrics")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onCancel) {
-                Text("Cancel")
-            }
-        },
-    )
+        }
+    }
 }
 
 /**

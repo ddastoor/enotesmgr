@@ -882,8 +882,14 @@ class SmartNoteAndAuditTest {
         assertFalse(saved.html.contains("842"))
         assertFalse(saved.html.contains("JBSWY3DPEHPK3PXP"))
         assertFalse(saved.html.contains("7391"))
+        assertFalse("Stripped template must not emit raw || delimiters", saved.html.contains("||"))
+        assertTrue(saved.html.contains("<span class=\"secret-mask\">••••••••••••</span>"))
         assertTrue(saved.html.contains("https://bank.example.com"))
         assertTrue(saved.html.contains("class=\"mono-inline\""))
+
+        val normalizedPlaceholder = NoteTemplates.stripTemplateSecrets("<div><strong>Token:</strong> ||token-placeholder||</div>")
+        assertFalse(normalizedPlaceholder.contains("||"))
+        assertTrue(normalizedPlaceholder.contains("<span class=\"secret-mask\">token-placeholder</span>"))
 
         // Re-scanning stripped template confirms zero remaining live secrets
         assertFalse(NoteTemplates.detectTemplateSecrets(saved.html).hasSecrets)

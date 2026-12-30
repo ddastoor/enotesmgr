@@ -2,20 +2,25 @@ package com.ddastoor.enotesmgr.ui.tools
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -38,16 +43,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -82,7 +85,7 @@ import com.ddastoor.enotesmgr.viewmodel.TrashDialogState
 /**
  * 30-Day Encrypted Trash dialog (#17) supporting Restore, Permanent Delete, and Empty Trash.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TrashDialog(
     state: TrashDialogState,
@@ -100,6 +103,8 @@ fun TrashDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxSize()
                 .padding(16.dp),
             shape = RoundedCornerShape(24.dp),
@@ -109,11 +114,18 @@ fun TrashDialog(
                 TopAppBar(
                     title = {
                         Column {
-                            Text("Encrypted Trash", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Encrypted Trash",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             Text(
                                 text = "Auto-purged after $trashDays days",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     },
@@ -124,7 +136,10 @@ fun TrashDialog(
                     },
                     actions = {
                         if (state.items.isNotEmpty() && !state.isLoading) {
-                            TextButton(onClick = { confirmEmpty = true }) {
+                            TextButton(
+                                onClick = { confirmEmpty = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
                                 Text("Empty", color = MaterialTheme.colorScheme.error)
                             }
                         }
@@ -151,6 +166,9 @@ fun TrashDialog(
                         contentAlignment = Alignment.Center,
                     ) {
                         Column(
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(24.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -224,21 +242,40 @@ fun TrashDialog(
     if (confirmEmpty) {
         AlertDialog(
             onDismissRequest = { confirmEmpty = false },
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 520.dp),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text("Empty Trash?") },
-            text = { Text("Permanently delete all ${state.items.size} note(s) in Trash? This cannot be undone.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        confirmEmpty = false
-                        onEmptyTrash()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) {
-                    Text("Empty Trash")
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Permanently delete all ${state.items.size} note(s) in Trash? This cannot be undone.")
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { confirmEmpty = false }) { Text("Cancel") }
+            confirmButton = {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(
+                        onClick = { confirmEmpty = false },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = {
+                            confirmEmpty = false
+                            onEmptyTrash()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Text("Empty Trash")
+                    }
+                }
             },
         )
     }
@@ -264,6 +301,8 @@ fun ExpiryRadarDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxSize()
                 .padding(16.dp),
             shape = RoundedCornerShape(24.dp),
@@ -271,7 +310,14 @@ fun ExpiryRadarDialog(
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 TopAppBar(
-                    title = { Text("Expiry Radar", style = MaterialTheme.typography.titleMedium) },
+                    title = {
+                        Text(
+                            text = "Expiry Radar",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                     navigationIcon = {
                         IconButton(onClick = onDismiss) {
                             Icon(Icons.Filled.Close, contentDescription = "Close Expiry Radar")
@@ -284,7 +330,8 @@ fun ExpiryRadarDialog(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
+                            .fillMaxWidth()
+                            .padding(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -369,6 +416,7 @@ fun ExpiryRadarDialog(
                                     Row(
                                         modifier = Modifier.padding(12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
@@ -387,6 +435,7 @@ fun ExpiryRadarDialog(
                                         }
                                         OutlinedButton(
                                             onClick = { onExportIcs("${item.noteName} — ${item.label}", item.date) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                         ) {
                                             Icon(Icons.Filled.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
                                             Spacer(Modifier.width(4.dp))
@@ -406,7 +455,7 @@ fun ExpiryRadarDialog(
 /**
  * Security & Hygiene Audit dialog (#13 HIBP k-anonymity + Local Password Audit + #33 Duplicate Safe Merge).
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SecurityAuditDialog(
     state: SecurityAuditDialogState,
@@ -427,6 +476,8 @@ fun SecurityAuditDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxSize()
                 .padding(16.dp),
             shape = RoundedCornerShape(24.dp),
@@ -434,7 +485,14 @@ fun SecurityAuditDialog(
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 TopAppBar(
-                    title = { Text("Security & Hygiene Audit", style = MaterialTheme.typography.titleMedium) },
+                    title = {
+                        Text(
+                            text = "Security & Hygiene Audit",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                     navigationIcon = {
                         IconButton(onClick = onDismiss) {
                             Icon(Icons.Filled.Close, contentDescription = "Close Security Audit")
@@ -442,23 +500,42 @@ fun SecurityAuditDialog(
                     },
                 )
 
-                PrimaryTabRow(selectedTabIndex = selectedTab) {
+                PrimaryScrollableTabRow(
+                    selectedTabIndex = selectedTab,
+                    edgePadding = 8.dp,
+                ) {
                     Tab(
                         selected = selectedTab == 0,
                         onClick = { selectedTab = 0 },
-                        text = { Text("Strength") },
+                        text = {
+                            Text(
+                                text = "Strength",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                     )
                     Tab(
                         selected = selectedTab == 1,
                         onClick = { selectedTab = 1 },
-                        text = { Text("Breaches") },
+                        text = {
+                            Text(
+                                text = "Breaches",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                     )
                     Tab(
                         selected = selectedTab == 2,
                         onClick = { selectedTab = 2 },
                         text = {
                             val dupCount = state.duplicateReport?.clusters?.size ?: 0
-                            Text(if (dupCount > 0) "Duplicates ($dupCount)" else "Duplicates")
+                            Text(
+                                text = if (dupCount > 0) "Duplicates ($dupCount)" else "Duplicates",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         },
                     )
                 }
@@ -468,7 +545,8 @@ fun SecurityAuditDialog(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
+                            .fillMaxWidth()
+                            .padding(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text("Analyzing non-sensitive notes locally in RAM...")
@@ -497,12 +575,11 @@ fun SecurityAuditDialog(
                             LazyColumn(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .fillMaxWidth()
-                                    .padding(16.dp),
+                                    .fillMaxWidth(),
+                                contentPadding = PaddingValues(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 item {
-                                    @OptIn(ExperimentalLayoutApi::class)
                                     FlowRow(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -596,92 +673,100 @@ fun SecurityAuditDialog(
                         }
 
                         1 -> {
-                            Column(
+                            val hibp = state.hibpReport
+                            LazyColumn(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .fillMaxWidth()
-                                    .padding(16.dp),
+                                    .fillMaxWidth(),
+                                contentPadding = PaddingValues(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                item(key = "hibp_header") {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                                     ) {
-                                        Text(
-                                            text = "Privacy-Preserving Breach Check (HIBP k-Anonymity)",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        Text(
-                                            text = "Opt-in only. Sends strictly the first 5 characters of each password's SHA-1 hash with Add-Padding: true. Plaintext passwords never leave your device.",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                        Button(
-                                            onClick = onRunHibp,
-                                            enabled = !state.isCheckingHibp && !isOffline &&
-                                                (state.localReport?.candidates?.isNotEmpty() == true),
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
-                                            Icon(Icons.Filled.Security, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(if (state.isCheckingHibp) "Checking..." else "Check Passwords Against HIBP")
+                                            Text(
+                                                text = "Privacy-Preserving Breach Check (HIBP k-Anonymity)",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                text = "Opt-in only. Sends strictly the first 5 characters of each password's SHA-1 hash with Add-Padding: true. Plaintext passwords never leave your device.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Button(
+                                                onClick = onRunHibp,
+                                                enabled = !state.isCheckingHibp && !isOffline &&
+                                                    (state.localReport?.candidates?.isNotEmpty() == true),
+                                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                            ) {
+                                                Icon(Icons.Filled.Security, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(if (state.isCheckingHibp) "Checking..." else "Check Passwords Against HIBP")
+                                            }
                                         }
                                     }
                                 }
 
                                 if (state.isCheckingHibp) {
-                                    val prog = state.hibpProgress
-                                    if (prog != null && prog.total > 0) {
-                                        LinearProgressIndicator(
-                                            progress = { prog.completed.toFloat() / prog.total.toFloat() },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                        Text(
-                                            text = "Checked ${prog.completed} / ${prog.total} hash prefixes...",
-                                            style = MaterialTheme.typography.labelSmall,
-                                        )
-                                    } else {
-                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    item(key = "hibp_progress") {
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            val prog = state.hibpProgress
+                                            if (prog != null && prog.total > 0) {
+                                                LinearProgressIndicator(
+                                                    progress = { prog.completed.toFloat() / prog.total.toFloat() },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                                Text(
+                                                    text = "Checked ${prog.completed} / ${prog.total} hash prefixes...",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                )
+                                            } else {
+                                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                            }
+                                        }
                                     }
                                 }
 
-                                val hibp = state.hibpReport
                                 if (hibp != null) {
                                     if (hibp.breached.isEmpty()) {
-                                        Text(
-                                            text = "Good news: 0 of ${hibp.checkedCount} checked passwords appeared in known data breaches.",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = extended.success,
-                                        )
+                                        item(key = "hibp_clean") {
+                                            Text(
+                                                text = "Good news: 0 of ${hibp.checkedCount} checked passwords appeared in known data breaches.",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = extended.success,
+                                            )
+                                        }
                                     } else {
-                                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            items(hibp.breached) { b ->
-                                                Surface(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clickable {
-                                                            onDismiss()
-                                                            onOpenNote(b.noteId)
-                                                        },
-                                                    shape = RoundedCornerShape(12.dp),
-                                                    color = MaterialTheme.colorScheme.errorContainer,
-                                                ) {
-                                                    Column(modifier = Modifier.padding(12.dp)) {
-                                                        Text(
-                                                            text = "${b.noteName} • ${b.label}",
-                                                            style = MaterialTheme.typography.titleSmall,
-                                                            color = MaterialTheme.colorScheme.onErrorContainer,
-                                                        )
-                                                        Text(
-                                                            text = "Seen ${b.count} times in public breaches — rotate immediately.",
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            color = MaterialTheme.colorScheme.onErrorContainer,
-                                                        )
-                                                    }
+                                        items(hibp.breached) { b ->
+                                            Surface(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        onDismiss()
+                                                        onOpenNote(b.noteId)
+                                                    },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = MaterialTheme.colorScheme.errorContainer,
+                                            ) {
+                                                Column(modifier = Modifier.padding(12.dp)) {
+                                                    Text(
+                                                        text = "${b.noteName} • ${b.label}",
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                                    )
+                                                    Text(
+                                                        text = "Seen ${b.count} times in public breaches — rotate immediately.",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                                    )
                                                 }
                                             }
                                         }
@@ -696,8 +781,8 @@ fun SecurityAuditDialog(
                             LazyColumn(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .fillMaxWidth()
-                                    .padding(16.dp),
+                                    .fillMaxWidth(),
+                                contentPadding = PaddingValues(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 if (clusters.isEmpty()) {
@@ -731,9 +816,13 @@ fun SecurityAuditDialog(
                                                         style = MaterialTheme.typography.bodySmall,
                                                     )
                                                 }
-                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                FlowRow(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
                                                     OutlinedButton(
                                                         onClick = { onPreviewMerge(cluster, cluster.items.firstOrNull()?.id) },
+                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                                     ) {
                                                         Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = null, modifier = Modifier.size(16.dp))
                                                         Spacer(Modifier.width(4.dp))
@@ -757,6 +846,11 @@ fun SecurityAuditDialog(
         var trashSecondaries by remember(preview) { mutableStateOf(true) }
         AlertDialog(
             onDismissRequest = onClearMergePreview,
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 520.dp),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text("Safe Merge Preview") },
             text = {
                 Column(
@@ -771,20 +865,23 @@ fun SecurityAuditDialog(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 220.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(10.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant,
                     ) {
-                        Text(
-                            text = preview.mergedLines.joinToString("\n"),
+                        Box(
                             modifier = Modifier
-                                .padding(10.dp)
-                                .verticalScroll(rememberScrollState()),
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                        )
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(10.dp),
+                        ) {
+                            Text(
+                                text = preview.mergedLines.joinToString("\n"),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                softWrap = false,
+                            )
+                        }
                     }
                     Row(
                         modifier = Modifier
@@ -801,15 +898,25 @@ fun SecurityAuditDialog(
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = { onApplyMerge(preview, trashSecondaries) },
-                    enabled = !isOffline,
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("Apply Safe Merge")
+                    TextButton(
+                        onClick = onClearMergePreview,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = { onApplyMerge(preview, trashSecondaries) },
+                        enabled = !isOffline,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Text("Apply Safe Merge")
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = onClearMergePreview) { Text("Cancel") }
             },
         )
     }
@@ -837,6 +944,11 @@ fun DeadDropDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Create Encrypted Dead Drop") },
         text = {
             Column(
@@ -879,8 +991,15 @@ fun DeadDropDialog(
                         { Text(validation.reason) }
                     } else null,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { passphrase = DeadDropBuilder.generatePassphrase().value }) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { passphrase = DeadDropBuilder.generatePassphrase().value },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
                         Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Generate")
@@ -888,6 +1007,7 @@ fun DeadDropDialog(
                     OutlinedButton(
                         onClick = { onCopyPassphrase(passphrase) },
                         enabled = passphrase.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -895,7 +1015,10 @@ fun DeadDropDialog(
                     }
                 }
                 Text("Optional expiry notice:", style = MaterialTheme.typography.labelMedium)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     listOf(null to "None", 24 to "24h", 72 to "3 days", 168 to "7 days").forEach { (hrs, lbl) ->
                         FilterChip(
                             selected = expiryHours == hrs,
@@ -907,20 +1030,30 @@ fun DeadDropDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    onCreateAndShare(title.trim(), content, passphrase, expiryHours)
-                    onDismiss()
-                },
-                enabled = validation.ok && content.isNotBlank(),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Encrypt & Share")
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        onCreateAndShare(title.trim(), content, passphrase, expiryHours)
+                        onDismiss()
+                    },
+                    enabled = validation.ok && content.isNotBlank(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Encrypt & Share")
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }
@@ -928,6 +1061,7 @@ fun DeadDropDialog(
 /**
  * Printable Emergency Recovery Sheet prompt (#16) -> native Android PrintManager (zero WebView).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PrintEmergencySheetDialog(
     accountEmail: String,
@@ -941,10 +1075,20 @@ fun PrintEmergencySheetDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         icon = { Icon(Icons.Filled.Print, contentDescription = null) },
         title = { Text("Print Emergency Recovery Sheet") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text(
                     text = "Prints a clean offline Emergency Recovery Sheet for $accountEmail using Android's native print engine (zero WebView, zero network).",
                     style = MaterialTheme.typography.bodySmall,
@@ -991,19 +1135,29 @@ fun PrintEmergencySheetDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    onPrint(masterHint, includeCodes)
-                    onDismiss()
-                },
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Filled.Print, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Print Sheet")
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        onPrint(masterHint, includeCodes)
+                        onDismiss()
+                    },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Icon(Icons.Filled.Print, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Print Sheet")
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }
@@ -1011,6 +1165,7 @@ fun PrintEmergencySheetDialog(
 /**
  * Multi-select note picker for Selective Offline Caching (`offlineCacheScope == "selected"`, #22).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SelectiveOfflinePickerDialog(
     entries: List<DriveFileEntry>,
@@ -1022,6 +1177,11 @@ fun SelectiveOfflinePickerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Select Offline Notes (${selected.size})") },
         text = {
             if (entries.isEmpty()) {
@@ -1062,17 +1222,27 @@ fun SelectiveOfflinePickerDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    onSave(selected.toList())
-                    onDismiss()
-                },
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Save Selection")
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        onSave(selected.toList())
+                        onDismiss()
+                    },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Save Selection")
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }
@@ -1090,6 +1260,8 @@ private fun SummaryPill(text: String, bg: Color, fg: Color) {
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
             color = fg,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }

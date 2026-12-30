@@ -3,19 +3,25 @@ package com.ddastoor.enotesmgr.ui.tools
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -67,6 +73,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -109,9 +116,15 @@ fun AccountSwitcherDialog(
     onRemoveAccount: (String) -> Unit,
     onAddAnotherAccount: () -> Unit,
     onDismiss: () -> Unit,
+    allowSelectCurrent: Boolean = false,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Switch Vault Account") },
         text = {
             Column(
@@ -136,7 +149,11 @@ fun AccountSwitcherDialog(
                     )
                 } else {
                     accounts.forEach { acct ->
-                        val isCurrent = acct.accountKey == activeAccountKey
+                        val isCurrent = if (currentEmail.isNotBlank()) {
+                            acct.accountEmail.equals(currentEmail.trim(), ignoreCase = true)
+                        } else {
+                            acct.accountKey == activeAccountKey
+                        }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(
@@ -152,7 +169,7 @@ fun AccountSwitcherDialog(
                                 .fillMaxWidth()
                                 .clickable {
                                     onDismiss()
-                                    if (!isCurrent) onSwitchAccount(acct.accountKey)
+                                    if (!isCurrent || allowSelectCurrent) onSwitchAccount(acct.accountKey)
                                 },
                         ) {
                             Row(
@@ -200,6 +217,7 @@ fun AccountSwitcherDialog(
                         onAddAnotherAccount()
                     },
                     modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -208,7 +226,12 @@ fun AccountSwitcherDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
+            TextButton(
+                onClick = onDismiss,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Text("Close")
+            }
         },
     )
 }
@@ -233,6 +256,8 @@ fun OfflineConflictResolverDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxSize()
                 .padding(14.dp),
             shape = RoundedCornerShape(24.dp),
@@ -242,11 +267,18 @@ fun OfflineConflictResolverDialog(
                 TopAppBar(
                     title = {
                         Column {
-                            Text("Resolve Sync Conflicts", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Resolve Sync Conflicts",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             Text(
                                 text = "${conflicts.size} note(s) changed both offline and on Drive",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     },
@@ -261,8 +293,8 @@ fun OfflineConflictResolverDialog(
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth()
-                        .padding(16.dp),
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     items(conflicts, key = { it.opId }) { item ->
@@ -305,43 +337,62 @@ fun OfflineConflictResolverDialog(
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                             Spacer(modifier = Modifier.height(4.dp))
-                                            item.diffResult.lines.take(40).forEach { line ->
-                                                val bg = when (line.type) {
-                                                    DiffLineType.ADDED -> extColors.success.copy(alpha = 0.22f)
-                                                    DiffLineType.REMOVED -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
-                                                    DiffLineType.UNCHANGED -> MaterialTheme.colorScheme.surface.copy(alpha = 0f)
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
+                                            ) {
+                                                Column(modifier = Modifier.width(IntrinsicSize.Max)) {
+                                                    item.diffResult.lines.take(40).forEach { line ->
+                                                        val bg = when (line.type) {
+                                                            DiffLineType.ADDED -> extColors.success.copy(alpha = 0.22f)
+                                                            DiffLineType.REMOVED -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                                                            DiffLineType.UNCHANGED -> MaterialTheme.colorScheme.surface.copy(alpha = 0f)
+                                                        }
+                                                        val prefix = when (line.type) {
+                                                            DiffLineType.ADDED -> "+ "
+                                                            DiffLineType.REMOVED -> "- "
+                                                            DiffLineType.UNCHANGED -> "  "
+                                                        }
+                                                        Text(
+                                                            text = prefix + line.text,
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            softWrap = false,
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .background(bg)
+                                                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                                                        )
+                                                    }
                                                 }
-                                                val prefix = when (line.type) {
-                                                    DiffLineType.ADDED -> "+ "
-                                                    DiffLineType.REMOVED -> "- "
-                                                    DiffLineType.UNCHANGED -> "  "
-                                                }
-                                                Text(
-                                                    text = prefix + line.text,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .background(bg)
-                                                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                                                )
                                             }
                                         }
                                     }
                                 }
 
                                 FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Button(onClick = { onResolve(item.opId, ConflictResolutionChoice.KEEP_LOCAL) }) {
+                                    Button(
+                                        onClick = { onResolve(item.opId, ConflictResolutionChoice.KEEP_LOCAL) },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    ) {
                                         Text("Keep Local")
                                     }
-                                    OutlinedButton(onClick = { onResolve(item.opId, ConflictResolutionChoice.KEEP_CLOUD) }) {
+                                    OutlinedButton(
+                                        onClick = { onResolve(item.opId, ConflictResolutionChoice.KEEP_CLOUD) },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    ) {
                                         Text("Keep Cloud")
                                     }
                                     if (!item.localCipher.isNullOrBlank()) {
-                                        OutlinedButton(onClick = { onResolve(item.opId, ConflictResolutionChoice.SAVE_BOTH) }) {
+                                        OutlinedButton(
+                                            onClick = { onResolve(item.opId, ConflictResolutionChoice.SAVE_BOTH) },
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        ) {
                                             Text("Save Both")
                                         }
                                     }
@@ -364,6 +415,7 @@ private class BackupDialogInputHolder {
     var masterPassword by mutableStateOf("")
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EncryptedBackupRestoreDialog(
     state: BackupRestoreDialogState,
@@ -380,6 +432,11 @@ fun EncryptedBackupRestoreDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Encrypted Vault Backup & Restore") },
         text = {
             Column(
@@ -409,13 +466,14 @@ fun EncryptedBackupRestoreDialog(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             OutlinedButton(
                                 onClick = onExportSaveFile,
-                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             ) {
                                 Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
@@ -423,7 +481,7 @@ fun EncryptedBackupRestoreDialog(
                             }
                             OutlinedButton(
                                 onClick = onExportShareSheet,
-                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             ) {
                                 Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
@@ -445,6 +503,7 @@ fun EncryptedBackupRestoreDialog(
                     onClick = onPickBackupFile,
                     enabled = !state.isWorking,
                     modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -484,11 +543,16 @@ fun EncryptedBackupRestoreDialog(
                             onClick = { onVerifyPassword(holder.masterPassword, state.mode) },
                             enabled = holder.masterPassword.isNotEmpty() && !state.isWorking,
                             modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         ) {
                             Text("Verify Backup Password")
                         }
                     } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             FilterChip(
                                 selected = state.mode == BackupRestoreMode.MERGE,
                                 onClick = { onSelectMode(BackupRestoreMode.MERGE) },
@@ -538,18 +602,28 @@ fun EncryptedBackupRestoreDialog(
             }
         },
         confirmButton = {
-            if (state.verified && state.plan != null) {
-                Button(
-                    onClick = onExecuteRestore,
-                    enabled = isOnline && !state.isWorking &&
-                        (state.plan.toCreate.isNotEmpty() || state.plan.toOverwrite.isNotEmpty()),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                    Text("Restore Now")
+                    Text("Close")
+                }
+                if (state.verified && state.plan != null) {
+                    Button(
+                        onClick = onExecuteRestore,
+                        enabled = isOnline && !state.isWorking &&
+                            (state.plan.toCreate.isNotEmpty() || state.plan.toOverwrite.isNotEmpty()),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Text("Restore Now")
+                    }
                 }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
         },
     )
 }
@@ -558,7 +632,7 @@ fun EncryptedBackupRestoreDialog(
 // 4. 4-Dialect Password Manager CSV Importer Dialog (#6)
 // =============================================================================
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun CsvImportDialog(
     state: CsvImportDialogState,
@@ -580,6 +654,8 @@ fun CsvImportDialog(
     ) {
         Surface(
             modifier = Modifier
+                .imePadding()
+                .navigationBarsPadding()
                 .fillMaxSize()
                 .padding(14.dp),
             shape = RoundedCornerShape(24.dp),
@@ -589,11 +665,18 @@ fun CsvImportDialog(
                 TopAppBar(
                     title = {
                         Column {
-                            Text("Import Password Manager CSV", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Import Password Manager CSV",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             Text(
                                 text = "Bitwarden · 1Password · Chrome/Edge · KeePassXC",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     },
@@ -616,6 +699,7 @@ fun CsvImportDialog(
                         onClick = onPickCsvFile,
                         enabled = !state.isImporting,
                         modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -646,15 +730,19 @@ fun CsvImportDialog(
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
                                         text = "Detected: ${preview.dialect.displayName} (${preview.records.size} entries)",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f),
                                     )
-                                    TextButton(onClick = { onSelectAll(!allSelected) }) {
+                                    TextButton(
+                                        onClick = { onSelectAll(!allSelected) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
                                         Text(if (allSelected) "None" else "All")
                                     }
                                 }
@@ -731,17 +819,23 @@ fun CsvImportDialog(
                 }
 
                 HorizontalDivider()
-                Row(
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.End,
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    TextButton(onClick = onDismiss) { Text("Cancel") }
-                    Spacer(modifier = Modifier.width(8.dp))
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("Cancel")
+                    }
                     Button(
                         onClick = onExecuteImport,
                         enabled = selectedCount > 0 && !state.isImporting,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         Text("Import ($selectedCount)")
                     }
@@ -755,6 +849,7 @@ fun CsvImportDialog(
 // 5. 160-Bit Local Override .key Management & Panic/Duress Password Dialogs
 // =============================================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OverrideKeyManagementDialog(
     lockout: LockoutUiState,
@@ -767,6 +862,11 @@ fun OverrideKeyManagementDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("160-Bit Local Override Key") },
         text = {
             Column(
@@ -810,13 +910,23 @@ fun OverrideKeyManagementDialog(
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { onCopyKey(generated) }) {
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onCopyKey(generated) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                ) {
                                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("Copy")
                                 }
-                                Button(onClick = { onShareKeyFile(generated) }) {
+                                Button(
+                                    onClick = { onShareKeyFile(generated) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                ) {
                                     Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("Save .key")
@@ -835,22 +945,34 @@ fun OverrideKeyManagementDialog(
             }
         },
         confirmButton = {
-            Button(onClick = onGenerateOrRotate, enabled = isOnline) {
-                Text(if (lockout.hasOverrideKeyConfigured) "Rotate Key" else "Generate Key")
-            }
-        },
-        dismissButton = {
-            Row {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 if (lockout.hasOverrideKeyConfigured) {
                     TextButton(
                         onClick = onRevoke,
                         enabled = isOnline,
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text("Revoke")
                     }
                 }
-                TextButton(onClick = onDismiss) { Text("Done") }
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Done")
+                }
+                Button(
+                    onClick = onGenerateOrRotate,
+                    enabled = isOnline,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(if (lockout.hasOverrideKeyConfigured) "Rotate Key" else "Generate Key")
+                }
             }
         },
     )
@@ -864,6 +986,7 @@ private class DuressDialogInputHolder {
     var localError by mutableStateOf<String?>(null)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DuressPasswordDialog(
     hasDuressConfigured: Boolean,
@@ -876,6 +999,11 @@ fun DuressPasswordDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Panic / Duress Master Password") },
         text = {
             Column(
@@ -933,22 +1061,11 @@ fun DuressPasswordDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    if (holder.newDuress != holder.confirmDuress) {
-                        holder.localError = "Panic passwords do not match."
-                    } else if (holder.currentMaster.isEmpty() || holder.newDuress.isEmpty()) {
-                        holder.localError = "Fill in both your Master Password and Panic Password."
-                    } else {
-                        onSaveDuress(holder.newDuress, holder.currentMaster)
-                    }
-                },
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(if (hasDuressConfigured) "Update Panic Password" else "Save Panic Password")
-            }
-        },
-        dismissButton = {
-            Row {
                 if (hasDuressConfigured) {
                     TextButton(
                         onClick = {
@@ -956,11 +1073,31 @@ fun DuressPasswordDialog(
                             onDismiss()
                         },
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         Text("Remove")
                     }
                 }
-                TextButton(onClick = onDismiss) { Text("Cancel") }
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        if (holder.newDuress != holder.confirmDuress) {
+                            holder.localError = "Panic passwords do not match."
+                        } else if (holder.currentMaster.isEmpty() || holder.newDuress.isEmpty()) {
+                            holder.localError = "Fill in both your Master Password and Panic Password."
+                        } else {
+                            onSaveDuress(holder.newDuress, holder.currentMaster)
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(if (hasDuressConfigured) "Update Panic Password" else "Save Panic Password")
+                }
             }
         },
     )
@@ -970,6 +1107,7 @@ fun DuressPasswordDialog(
 // 6. Strict PC-Only Trusted Devices Admin Console & Emergency Escape Hatch (v18)
 // =============================================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TrustedDevicesAdminCard(
     console: TrustedDevicesConsoleState,
@@ -1044,6 +1182,7 @@ fun TrustedDevicesAdminCard(
                             onClick = onOpenEscapeHatch,
                             enabled = isOnline,
                             modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         ) {
                             Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
@@ -1063,7 +1202,7 @@ fun TrustedDevicesAdminCard(
                             .fillMaxWidth()
                             .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -1076,7 +1215,10 @@ fun TrustedDevicesAdminCard(
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
-                        TextButton(onClick = onLockEscapeHatch) {
+                        TextButton(
+                            onClick = onLockEscapeHatch,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
                             Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("Lock")
@@ -1105,6 +1247,7 @@ fun TrustedDevicesAdminCard(
                     enabled = isOnline,
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Icon(Icons.Default.Warning, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -1128,28 +1271,46 @@ fun TrustedDevicesAdminCard(
     if (confirmRevokeAll) {
         AlertDialog(
             onDismissRequest = { confirmRevokeAll = false },
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 520.dp),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text("Revoke All Other Devices?") },
             text = {
-                Text("This increments your vault device epoch and marks all other devices revoked so their offline caches wipe on next reconnect.")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        confirmRevokeAll = false
-                        onRevokeAllOthers(true)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) {
-                    Text("Revoke All Others")
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text("This increments your vault device epoch and marks all other devices revoked so their offline caches wipe on next reconnect.")
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { confirmRevokeAll = false }) { Text("Cancel") }
+            confirmButton = {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(
+                        onClick = { confirmRevokeAll = false },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = {
+                            confirmRevokeAll = false
+                            onRevokeAllOthers(true)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        Text("Revoke All Others")
+                    }
+                }
             },
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ConsoleDeviceRow(
     device: ConsoleDeviceItem,
@@ -1161,51 +1322,68 @@ private fun ConsoleDeviceRow(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(
-                imageVector = if (device.isMobile) Icons.Default.PhoneAndroid else Icons.Default.Computer,
-                contentDescription = null,
-                tint = if (device.isRevoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-            )
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = device.label,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = if (device.isMobile) Icons.Default.PhoneAndroid else Icons.Default.Computer,
+                    contentDescription = null,
+                    tint = if (device.isRevoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                 )
-                val metaText = buildString {
-                    if (device.isCurrent) append("This device · ")
-                    if (device.isAdmin) append("PC Admin · ")
-                    if (device.isRevoked) {
-                        append("Revoked ${formatEpochShort(device.revokedAt ?: 0L)}")
-                    } else {
-                        append("Synced ${formatEpochShort(device.lastSyncAt)}")
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = device.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val metaText = buildString {
+                        if (device.isCurrent) append("This device · ")
+                        if (device.isAdmin) append("PC Admin · ")
+                        if (device.isRevoked) {
+                            append("Revoked ${formatEpochShort(device.revokedAt ?: 0L)}")
+                        } else {
+                            append("Synced ${formatEpochShort(device.lastSyncAt)}")
+                        }
                     }
+                    Text(
+                        text = metaText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (device.isRevoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                Text(
-                    text = metaText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (device.isRevoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
             if (!device.isRevoked) {
-                IconButton(onClick = onRename) {
-                    Icon(Icons.Default.Edit, contentDescription = "Rename device")
-                }
-                if (!device.isCurrent) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     TextButton(
-                        onClick = onRevoke,
-                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        onClick = onRename,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     ) {
-                        Text("Revoke")
+                        Icon(Icons.Default.Edit, contentDescription = "Rename device", modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Rename")
+                    }
+                    if (!device.isCurrent) {
+                        TextButton(
+                            onClick = onRevoke,
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("Revoke")
+                        }
                     }
                 }
             }
@@ -1220,7 +1398,7 @@ private class EscapeHatchInputHolder {
     var overrideKey by mutableStateOf("")
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun EscapeHatchDialog(
     error: String?,
@@ -1233,10 +1411,17 @@ fun EscapeHatchDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Emergency Escape Hatch") },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
@@ -1244,17 +1429,40 @@ fun EscapeHatchDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                PrimaryTabRow(selectedTabIndex = holder.selectedTab) {
+                PrimaryTabRow(
+                    selectedTabIndex = holder.selectedTab,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Tab(
                         selected = holder.selectedTab == 0,
                         onClick = { holder.selectedTab = 0 },
-                        text = { Text("Recovery Code") },
-                    )
+                    ) {
+                        Text(
+                            text = "Recovery Code",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 12.dp),
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     Tab(
                         selected = holder.selectedTab == 1,
                         onClick = { holder.selectedTab = 1 },
-                        text = { Text("Override .key") },
-                    )
+                    ) {
+                        Text(
+                            text = "Override .key",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 12.dp),
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 if (holder.selectedTab == 0) {
                     SecureOutlinedTextField(
@@ -1275,6 +1483,7 @@ fun EscapeHatchDialog(
                     OutlinedButton(
                         onClick = onPickOverrideKeyFile,
                         modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         Icon(Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -1291,29 +1500,40 @@ fun EscapeHatchDialog(
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    if (holder.selectedTab == 0) {
-                        onUnlockWithRecoveryCode(holder.recoveryCode)
-                    } else {
-                        onUnlockWithOverrideKey(holder.overrideKey)
-                    }
-                },
-                enabled = if (holder.selectedTab == 0) {
-                    holder.recoveryCode.isNotBlank()
-                } else {
-                    holder.overrideKey.isNotBlank()
-                },
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Unlock Session")
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        if (holder.selectedTab == 0) {
+                            onUnlockWithRecoveryCode(holder.recoveryCode)
+                        } else {
+                            onUnlockWithOverrideKey(holder.overrideKey)
+                        }
+                    },
+                    enabled = if (holder.selectedTab == 0) {
+                        holder.recoveryCode.isNotBlank()
+                    } else {
+                        holder.overrideKey.isNotBlank()
+                    },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Unlock Session")
+                }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RenameTrustedDeviceDialog(
     currentLabel: String,
@@ -1323,27 +1543,48 @@ fun RenameTrustedDeviceDialog(
     var label by remember(currentLabel) { mutableStateOf(currentLabel) }
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier
+            .imePadding()
+            .fillMaxWidth(0.94f)
+            .widthIn(max = 520.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("Rename Device") },
         text = {
-            SecureOutlinedTextField(
-                value = label,
-                onValueChange = { label = it },
-                label = { Text("Device Name (max 48 chars)") },
-                isPassword = false,
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(label) },
-                enabled = label.trim().isNotEmpty(),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
             ) {
-                Text("Rename")
+                SecureOutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("Device Name (max 48 chars)") },
+                    isPassword = false,
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+        confirmButton = {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = { onConfirm(label) },
+                    enabled = label.trim().isNotEmpty(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text("Rename")
+                }
+            }
         },
     )
 }

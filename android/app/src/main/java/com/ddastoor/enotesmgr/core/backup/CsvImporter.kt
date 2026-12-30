@@ -93,7 +93,6 @@ object CsvImporter {
     private val WHITESPACE_RE: Regex = Regex("\\s+")
     private val URI_SCHEME_RE: Regex = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
     private val WWW_PREFIX_RE: Regex = Regex("^www\\.", RegexOption.IGNORE_CASE)
-    private val PIPE_OR_NEWLINE_RE: Regex = Regex("[|\\r\\n]")
     private val NEWLINE_RE: Regex = Regex("\\r\\n|\\r|\\n")
 
     /**
@@ -647,10 +646,7 @@ object CsvImporter {
     }
 
     private fun formatMaskedPasswordHtml(password: String): String {
-        if (PIPE_OR_NEWLINE_RE.containsMatchIn(password)) {
-            val safe = NEWLINE_RE.replace(escapeHtml(password), "<br>")
-            return """<span class="secret-mask">$safe</span>"""
-        }
-        return "||${escapeHtml(password)}||"
+        val safe = NEWLINE_RE.replace(escapeHtml(password), "<br>")
+        return """<span class="secret-mask">$safe</span>"""
     }
 }

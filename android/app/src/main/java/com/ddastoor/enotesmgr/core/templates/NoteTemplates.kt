@@ -419,9 +419,14 @@ object NoteTemplates {
             result = rebuilt.toString()
         }
 
-        // 3. Replace non-placeholder inline ||...|| masks
+        // 3. Replace legacy inline ||...|| masks with semantic <span class="secret-mask"> HTML spans
         result = INLINE_PIPE_MASK_RE.replace(result) { m ->
-            if (isTemplatePlaceholder(m.groupValues[1])) m.value else "||••••••••••••||"
+            val inner = m.groupValues[1]
+            if (isTemplatePlaceholder(inner)) {
+                "<span class=\"secret-mask\">$inner</span>"
+            } else {
+                "<span class=\"secret-mask\">••••••••••••</span>"
+            }
         }
 
         // 4. Replace remaining labeled secret lines (Password:, 2FA:, PIN:, Card:, CVV:, API Key:) & raw Luhn cards

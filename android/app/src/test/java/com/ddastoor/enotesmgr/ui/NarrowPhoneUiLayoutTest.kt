@@ -1,0 +1,1558 @@
+package com.ddastoor.enotesmgr.ui
+
+import android.app.Application
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import com.ddastoor.enotesmgr.core.backup.BackupCipherSection
+import com.ddastoor.enotesmgr.core.backup.BackupCounts
+import com.ddastoor.enotesmgr.core.backup.BackupEntryRecord
+import com.ddastoor.enotesmgr.core.backup.BackupRestoreMode
+import com.ddastoor.enotesmgr.core.backup.BackupRestorePlan
+import com.ddastoor.enotesmgr.core.backup.ParsedVaultBackup
+import com.ddastoor.enotesmgr.core.backup.VaultBackupCodec
+import com.ddastoor.enotesmgr.core.login.BatchLoginCandidate
+import com.ddastoor.enotesmgr.core.login.BatchLoginScanReport
+import com.ddastoor.enotesmgr.core.login.InteractiveLoginMapper
+import com.ddastoor.enotesmgr.core.login.LoginConfidence
+import com.ddastoor.enotesmgr.core.login.LoginParser
+import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
+import com.ddastoor.enotesmgr.core.richtext.NoteBlock
+import com.ddastoor.enotesmgr.core.richtext.StyledSegment
+import com.ddastoor.enotesmgr.core.smart.PasswordCandidateInfo
+import com.ddastoor.enotesmgr.core.templates.NoteTemplates
+import com.ddastoor.enotesmgr.data.local.VaultSyncProgress
+import com.ddastoor.enotesmgr.data.model.DriveFileEntry
+import com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs
+import com.ddastoor.enotesmgr.data.model.SettingsJson
+import com.ddastoor.enotesmgr.data.model.TrustedAccountSummary
+import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
+import com.ddastoor.enotesmgr.security.ClipboardCountdown
+import com.ddastoor.enotesmgr.security.ScreenProtectionState
+import com.ddastoor.enotesmgr.ui.auth.GeneratedRecoveryCodesDialog
+import com.ddastoor.enotesmgr.ui.auth.LoginScreen
+import com.ddastoor.enotesmgr.ui.auth.UnlockScreen
+import com.ddastoor.enotesmgr.ui.components.ClipboardCountdownBanner
+import com.ddastoor.enotesmgr.ui.main.ClipboardPayload
+import com.ddastoor.enotesmgr.ui.main.FullscreenImageZoomDialog
+import com.ddastoor.enotesmgr.ui.main.NoteToolbarSection
+import com.ddastoor.enotesmgr.ui.main.PendingEditorInsertion
+import com.ddastoor.enotesmgr.ui.main.RichTextEditorPane
+import com.ddastoor.enotesmgr.ui.main.RotatePasswordDialog
+import com.ddastoor.enotesmgr.ui.main.SaveCustomTemplateDialog
+import com.ddastoor.enotesmgr.ui.main.ShoulderSurfingModeBanner
+import com.ddastoor.enotesmgr.ui.main.SplitNoteConfirmDialog
+import com.ddastoor.enotesmgr.ui.search.SearchDialog
+import com.ddastoor.enotesmgr.ui.settings.HygieneRow
+import com.ddastoor.enotesmgr.ui.settings.ScreenshotProtectionSettingsSection
+import com.ddastoor.enotesmgr.ui.settings.StatusBadge
+import com.ddastoor.enotesmgr.ui.settings.StatusHeaderRow
+import com.ddastoor.enotesmgr.ui.settings.UnlockMethodSettingsSection
+import com.ddastoor.enotesmgr.ui.theme.ENotesMgrTheme
+import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
+import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
+import com.ddastoor.enotesmgr.ui.tools.AutofillSaveConfirmationDialog
+import com.ddastoor.enotesmgr.ui.tools.BatchLoginConverterDialog
+import com.ddastoor.enotesmgr.ui.tools.DeadDropDialog
+import com.ddastoor.enotesmgr.ui.tools.DuressPasswordDialog
+import com.ddastoor.enotesmgr.ui.tools.EncryptedBackupRestoreDialog
+import com.ddastoor.enotesmgr.ui.tools.EscapeHatchDialog
+import com.ddastoor.enotesmgr.ui.tools.IncomingShareTargetDialog
+import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
+import com.ddastoor.enotesmgr.ui.tools.OfflineConflictResolverDialog
+import com.ddastoor.enotesmgr.ui.tools.OverrideKeyManagementDialog
+import com.ddastoor.enotesmgr.ui.tools.PasswordGeneratorDialog
+import com.ddastoor.enotesmgr.ui.viewer.IdCardViewerDialog
+import com.ddastoor.enotesmgr.viewmodel.AutofillSavePromptState
+import com.ddastoor.enotesmgr.viewmodel.BackupRestoreDialogState
+import com.ddastoor.enotesmgr.viewmodel.BatchLoginConverterState
+import com.ddastoor.enotesmgr.viewmodel.IncomingSharePromptState
+import com.ddastoor.enotesmgr.viewmodel.InteractiveLoginConverterState
+import com.ddastoor.enotesmgr.viewmodel.LockoutUiState
+import com.ddastoor.enotesmgr.viewmodel.OfflineConflictItem
+import com.ddastoor.enotesmgr.viewmodel.OpenNoteState
+import com.ddastoor.enotesmgr.viewmodel.RamSearchResult
+import com.ddastoor.enotesmgr.viewmodel.RamSearchState
+import com.ddastoor.enotesmgr.viewmodel.RecoveryCodesFlowState
+import com.ddastoor.enotesmgr.viewmodel.VaultMode
+import com.ddastoor.enotesmgr.viewmodel.VaultScreen
+import com.ddastoor.enotesmgr.viewmodel.VaultUiState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/**
+ * Real-Skia Robolectric UI layout regression suite targeting narrow phones
+ * (`360dp x 640dp`, xxhdpi) at **1.3x system font scale**.
+ *
+ * Every test asserts real rendered Compose `boundsInRoot` stay inside container & viewport
+ * bounds AND `SemanticsActions.GetTextLayoutResult` reports zero visual/width/height overflow
+ * (and `lineCount == 1` on every pill/status badge so 1-char vertical wrapping can never recur).
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [34], application = Application::class, qualifiers = "w360dp-h640dp-xxhdpi")
+class NarrowPhoneUiLayoutTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val viewportWidthPx: Float
+        get() = ApplicationProvider.getApplicationContext<Application>()
+            .resources.displayMetrics.widthPixels.toFloat()
+
+    private fun setNarrowPhoneContent(
+        fontScale: Float = 1.3f,
+        content: @Composable () -> Unit,
+    ) {
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = fontScale),
+            ) {
+                ENotesMgrTheme(darkTheme = false) {
+                    Surface(modifier = Modifier.fillMaxSize()) {
+                        content()
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+    }
+
+    private fun assertTextNodeUnclipped(
+        text: String,
+        substring: Boolean = false,
+        requireSingleLine: Boolean = false,
+        scrollIntoView: Boolean = true,
+    ) {
+        val nodes = composeRule.onAllNodesWithText(text, substring = substring, useUnmergedTree = true)
+        val count = nodes.fetchSemanticsNodes().size
+        assertTrue("Expected at least one text node matching \"$text\" but found 0", count > 0)
+        assertInteractionUnclipped(
+            interaction = nodes[0],
+            label = text,
+            requireSingleLine = requireSingleLine,
+            scrollIntoView = scrollIntoView,
+        )
+    }
+
+    private fun assertInteractionUnclipped(
+        interaction: SemanticsNodeInteraction,
+        label: String,
+        requireSingleLine: Boolean = false,
+        scrollIntoView: Boolean = true,
+    ) {
+        if (scrollIntoView) {
+            runCatching { interaction.performScrollTo() }
+            composeRule.waitForIdle()
+        }
+        interaction.assertIsDisplayed()
+        val node = interaction.fetchSemanticsNode()
+        val bounds = node.boundsInRoot
+        var topNode = node
+        while (topNode.parent != null) {
+            topNode = topNode.parent!!
+        }
+        val rootBounds = topNode.boundsInRoot
+        val maxViewportX = viewportWidthPx
+
+        assertTrue(
+            "\"$label\" rendered with non-positive dimensions: $bounds",
+            bounds.width > 0f && bounds.height > 0f,
+        )
+        assertTrue(
+            "\"$label\" clipped off left edge: left=${bounds.left}",
+            bounds.left >= -1f,
+        )
+        assertTrue(
+            "\"$label\" overflowed viewport right edge: right=${bounds.right}, viewport=$maxViewportX",
+            bounds.right <= maxViewportX + 1f,
+        )
+        if (rootBounds.width > 0f) {
+            assertTrue(
+                "\"$label\" overflowed container right edge: right=${bounds.right}, rootRight=${rootBounds.right}",
+                bounds.right <= rootBounds.right + 1f,
+            )
+        }
+
+        val getLayoutAction = node.config[SemanticsActions.GetTextLayoutResult].action
+        val layouts = mutableListOf<TextLayoutResult>()
+        val invoked = getLayoutAction?.invoke(layouts) == true
+        assertTrue("Expected GetTextLayoutResult action on \"$label\"", invoked && layouts.isNotEmpty())
+
+        val layout = layouts.first()
+        val fullText = layout.layoutInput.text.text
+        val lastLine = (layout.lineCount - 1).coerceAtLeast(0)
+        val visibleEnd = if (layout.lineCount > 0) layout.getLineEnd(lastLine, visibleEnd = true) else 0
+        val maxDrawnLineWidth = (0 until layout.lineCount).maxOfOrNull { line ->
+            layout.getLineRight(line) - layout.getLineLeft(line)
+        } ?: 0f
+        val anyEllipsized = (0 until layout.lineCount).any { line -> layout.isLineEllipsized(line) }
+        val detail = "text=\"$fullText\", size=${layout.size}, maxLineW=$maxDrawnLineWidth, " +
+            "mpH=${layout.multiParagraph.height}, visibleEnd=$visibleEnd/${fullText.length}, " +
+            "ellipsized=$anyEllipsized, didOverflowH=${layout.didOverflowHeight}, " +
+            "lines=${layout.lineCount}, bounds=$bounds"
+
+        assertTrue(
+            "\"$label\" rendered 0 lines ($detail)",
+            layout.lineCount > 0,
+        )
+        assertFalse(
+            "\"$label\" was ellipsized ($detail)",
+            anyEllipsized,
+        )
+        assertTrue(
+            "\"$label\" drawn glyphs exceeded text box width ($detail)",
+            maxDrawnLineWidth <= layout.size.width + 1.5f,
+        )
+        assertTrue(
+            "\"$label\" had characters clipped/truncated off visible lines ($detail)",
+            visibleEnd >= fullText.trimEnd().length,
+        )
+        assertFalse(
+            "\"$label\" overflowed height ($detail)",
+            layout.didOverflowHeight,
+        )
+        if (requireSingleLine) {
+            assertEquals(
+                "Badge/pill \"$label\" must stay on a single line (no 1-char vertical crush!) ($detail)",
+                1,
+                layout.lineCount,
+            )
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Login Converter Dialogs
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun interactiveLoginConverterDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val sourceHtml = listOf(
+            "<div>https://bank.example.com</div>",
+            "<div>User: alice@example.com</div>",
+            "<div>Pass: SuperBank#99</div>",
+            "<div>PIN: 4829</div>",
+        ).joinToString("")
+        val mapper = InteractiveLoginMapper(sourceHtml = sourceHtml, noteTitle = "Bank Login")
+        mapper.addEntry() // Ensures "Remove" tab action is rendered as well!
+        val state = InteractiveLoginConverterState(
+            isOpen = true,
+            noteId = "note-bank-1",
+            noteName = "Bank Login",
+            mapperState = mapper.getState(),
+            previewHtml = "<h3>Bank Login</h3>",
+            preserveVerbatimOriginal = true,
+        )
+
+        setNarrowPhoneContent {
+            InteractiveLoginConverterDialog(
+                state = state,
+                onSelectEntry = {},
+                onAddEntry = {},
+                onRemoveEntry = {},
+                onUpdateField = { _, _, _ -> },
+                onAssignBlock = { _, _ -> },
+                onAssignSelection = { _, _ -> },
+                onReturnBlockToNotes = {},
+                onUndo = {},
+                onReset = {},
+                onTogglePreserveOriginal = {},
+                onApply = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Cancel")
+        assertTextNodeUnclipped("Convert & Preserve Original")
+        assertTextNodeUnclipped("Remove")
+        composeRule.onNode(hasScrollToIndexAction(), useUnmergedTree = true).performScrollToIndex(2)
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Highlight Text")
+    }
+
+    @Test
+    fun batchLoginConverterDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val htmlA = "<div>https://github.com</div><div>alice@corp.io</div><div>GhPass!88</div>"
+        val planA = LoginParser.buildLoginConversionPlan(htmlA, "GitHub Account")
+        val candidateA = BatchLoginCandidate(
+            entryId = "entry-1",
+            entryName = "GitHub Account With Very Long Note Name",
+            confidence = LoginConfidence.HIGH,
+            loginCount = 1,
+            detectedDomains = listOf("github.com"),
+            previewSummary = "github.com • alice@corp.io",
+            plan = planA,
+            sourceHtml = htmlA,
+        )
+        val report = BatchLoginScanReport(
+            candidates = listOf(candidateA),
+            totalScanned = 12,
+            skippedSensitiveCount = 2,
+            skippedBinaryCount = 1,
+            skippedAlreadyStructuredCount = 4,
+            skippedTrashedCount = 1,
+            skippedNoCredentialsCount = 3,
+        )
+        val state = BatchLoginConverterState(
+            isOpen = true,
+            report = report,
+            selectedEntryIds = setOf("entry-1"),
+        )
+
+        setNarrowPhoneContent {
+            BatchLoginConverterDialog(
+                state = state,
+                onToggleSelect = {},
+                onSelectAll = {},
+                onCustomizeCandidate = {},
+                onConvertSelected = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Cancel")
+        assertTextNodeUnclipped("Convert Selected (1)")
+        assertTextNodeUnclipped("Map")
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Backup, Conflict, Dead Drop, Password Generator, Recovery Codes
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun encryptedBackupRestoreDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val entry = BackupEntryRecord(name = "Bank Notes", cipher = "cipher_blob")
+        val parsed = ParsedVaultBackup(
+            schema = VaultBackupCodec.BACKUP_SCHEMA_VERSION,
+            exportedAt = "2026-12-29T10:00:00Z",
+            accountEmailHint = "alice@example.com",
+            counts = BackupCounts(entries = 12, trash = 2),
+            config = BackupCipherSection(cipher = "cfg"),
+            settings = BackupCipherSection(cipher = "set"),
+            entries = listOf(entry),
+            trash = emptyList(),
+        )
+        val state = BackupRestoreDialogState(
+            isOpen = true,
+            fileName = "vault-backup.enotesmgr-backup.json",
+            parsedBackup = parsed,
+            verified = true,
+            mode = BackupRestoreMode.MERGE,
+            plan = BackupRestorePlan(
+                toCreate = listOf(entry),
+                toOverwrite = emptyList(),
+                identical = emptyList(),
+                skipped = emptyList(),
+            ),
+        )
+
+        setNarrowPhoneContent {
+            EncryptedBackupRestoreDialog(
+                state = state,
+                isOnline = true,
+                onExportSaveFile = {},
+                onExportShareSheet = {},
+                onPickBackupFile = {},
+                onVerifyPassword = { _, _ -> },
+                onSelectMode = {},
+                onExecuteRestore = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Save File")
+        assertTextNodeUnclipped("Share")
+        assertTextNodeUnclipped("Merge (Keep Existing)")
+        assertTextNodeUnclipped("Overwrite Matching")
+    }
+
+    @Test
+    fun offlineConflictResolverDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val conflict = OfflineConflictItem(
+            opId = "op-1",
+            noteId = "note-1",
+            noteName = "Server Production Credentials",
+            opType = "update",
+            isSensitive = false,
+            localCipher = "local-cipher",
+            localHtml = "<div>Local updated line</div>",
+            remoteHtml = "<div>Remote cloud updated line</div>",
+            remoteModifiedTime = "2026-12-29T09:45:00Z",
+            localUpdatedAt = 1767000000000L,
+            diffResult = null,
+        )
+
+        setNarrowPhoneContent {
+            OfflineConflictResolverDialog(
+                conflicts = listOf(conflict),
+                onResolve = { _, _ -> },
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Keep Local")
+        assertTextNodeUnclipped("Keep Cloud")
+        assertTextNodeUnclipped("Save Both")
+    }
+
+    @Test
+    fun deadDropDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        setNarrowPhoneContent {
+            DeadDropDialog(
+                initialTitle = "Emergency Credentials",
+                initialContent = "Temporary handoff message",
+                onCopyPassphrase = {},
+                onCreateAndShare = { _, _, _, _ -> },
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Generate")
+        assertTextNodeUnclipped("Copy Pass")
+        assertTextNodeUnclipped("Cancel")
+    }
+
+    @Test
+    fun passwordGeneratorDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        setNarrowPhoneContent {
+            PasswordGeneratorDialog(
+                canInsert = true,
+                onCopy = {},
+                onInsert = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Close")
+        assertTextNodeUnclipped("Copy (30s)")
+        assertTextNodeUnclipped("Insert")
+    }
+
+    @Test
+    fun generatedRecoveryCodesDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val flow = RecoveryCodesFlowState(
+            codes = List(10) { idx -> "1234-5678-9012-${1000 + idx}" },
+            oldFilesCount = 0,
+            filename = "enotesmgr-recovery-codes.txt",
+            mandatory = true,
+            fromSetup = true,
+        )
+
+        setNarrowPhoneContent {
+            GeneratedRecoveryCodesDialog(
+                flow = flow,
+                isBusy = false,
+                onSaveToFile = {},
+                onCopyAll = {},
+                onConfirmSaved = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Save to File")
+        assertTextNodeUnclipped("Copy All (30s)")
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Wave 3 & Wave 4 Security / Share / Autofill Dialogs
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun overrideKeyManagementDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val lockout = LockoutUiState(
+            hasOverrideKeyConfigured = true,
+            generatedOverrideKey = "ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-2345-6789",
+        )
+
+        setNarrowPhoneContent {
+            OverrideKeyManagementDialog(
+                lockout = lockout,
+                isOnline = true,
+                onGenerateOrRotate = {},
+                onCopyKey = {},
+                onShareKeyFile = {},
+                onRevoke = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Done")
+        assertTextNodeUnclipped("Copy", substring = true)
+        assertTextNodeUnclipped("Save .key", substring = true)
+        assertTextNodeUnclipped("Revoke")
+    }
+
+    @Test
+    fun duressPasswordDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        setNarrowPhoneContent {
+            DuressPasswordDialog(
+                hasDuressConfigured = true,
+                inlineError = null,
+                onSaveDuress = { _, _ -> },
+                onClearDuress = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Cancel")
+        assertTextNodeUnclipped("Update Panic Password")
+        assertTextNodeUnclipped("Remove")
+    }
+
+    @Test
+    fun escapeHatchDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        setNarrowPhoneContent {
+            EscapeHatchDialog(
+                error = null,
+                onUnlockWithRecoveryCode = {},
+                onUnlockWithOverrideKey = {},
+                onPickOverrideKeyFile = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Cancel")
+        assertTextNodeUnclipped("Recovery Code", requireSingleLine = true)
+        assertTextNodeUnclipped("Override .key", requireSingleLine = true)
+        composeRule.onAllNodesWithText("Override .key", useUnmergedTree = true)[0].performClick()
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Load Override .key File")
+    }
+
+    @Test
+    fun incomingShareTargetDialog_emptyTitleSensitiveToggleAndLayoutAt130PercentFontScale() {
+        val prompt = IncomingSharePromptState(
+            kindLabel = "Shared Text",
+            suggestedTitle = "Shared Banking Reference",
+            previewText = "Account Reference 4920-1129",
+            itemCount = 1,
+            isPlainText = true,
+        )
+        val entries = listOf(DriveFileEntry(id = "n1", name = "Personal Notes"))
+        var savedResult: Triple<String, Boolean, String?>? = null
+
+        setNarrowPhoneContent {
+            IncomingShareTargetDialog(
+                state = prompt,
+                entries = entries,
+                isOnline = true,
+                canEditInCurrentMode = true,
+                onSaveAsNewNote = { title, sensitive, pwd ->
+                    savedResult = Triple(title, sensitive, pwd)
+                },
+                onAppendToNote = {},
+                onAppendToScratchpad = {},
+                onDismiss = {},
+            )
+        }
+
+        // Title input starts EMPTY (never pre-filled with suggestedTitle!)
+        val titleField = composeRule.onAllNodes(hasSetTextAction(), useUnmergedTree = true)[0]
+        assertEquals("", titleField.fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+
+        assertTextNodeUnclipped("Discard")
+        assertTextNodeUnclipped("Save as New Note")
+        assertTextNodeUnclipped("Use shared title", requireSingleLine = true)
+        assertTextNodeUnclipped("Regular Note")
+        assertTextNodeUnclipped("Sensitive Note")
+        assertTextNodeUnclipped("Append to Scratchpad")
+
+        // Saving with blank title MUST be rejected with validation error
+        composeRule.onNodeWithText("Save as New Note", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(null, savedResult)
+        assertTextNodeUnclipped("Please enter a title for the new note.")
+
+        // Optional "Use shared title" chip fills the suggested title cleanly
+        composeRule.onNodeWithText("Use shared title", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            "Shared Banking Reference",
+            composeRule.onAllNodes(hasSetTextAction(), useUnmergedTree = true)[0]
+                .fetchSemanticsNode().config[SemanticsProperties.EditableText].text,
+        )
+
+        // Toggle Sensitive Note -> shows warning + password fields and dynamically labels CTA "Save Sensitive Note"
+        composeRule.onNodeWithText("Sensitive Note", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Double-encrypted", substring = true)
+        assertTextNodeUnclipped("Save Sensitive Note")
+
+        composeRule.onNodeWithText("Save Sensitive Note", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(null, savedResult)
+
+        val editableFields = composeRule.onAllNodes(hasSetTextAction(), useUnmergedTree = true)
+        editableFields[1].performScrollTo()
+        editableFields[1].performTextInput("UltraSecret#2026")
+        editableFields[2].performScrollTo()
+        editableFields[2].performTextInput("UltraSecret#2026")
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("Save Sensitive Note", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(Triple("Shared Banking Reference", true, "UltraSecret#2026"), savedResult)
+    }
+
+    @Test
+    fun autofillSaveConfirmationDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val prompt = AutofillSavePromptState(
+            websiteDisplay = "accounts.google.com",
+            username = "alice.long.username@example.com",
+            suggestedTitle = "Google Account",
+            passwordLength = 14,
+            matchingNoteId = "n1",
+            matchingNoteName = "Google Account",
+        )
+        val entries = listOf(DriveFileEntry(id = "n1", name = "Google Account"))
+
+        setNarrowPhoneContent {
+            AutofillSaveConfirmationDialog(
+                state = prompt,
+                entries = entries,
+                canEditInCurrentMode = true,
+                onSaveAsNewNote = {},
+                onUpdateExistingNote = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Dismiss")
+        assertTextNodeUnclipped("Save as New")
+        assertTextNodeUnclipped("Update \"Google Account\"")
+        assertTextNodeUnclipped("Update Another Existing Note...")
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Smart Note Sheets & Clipboard Countdown Banner
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun rotatePasswordDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val candidates = listOf(
+            PasswordCandidateInfo(0, 1, 1, "Primary Login Password", false, true),
+            PasswordCandidateInfo(1, 5, 5, "Backup Portal Password", false, true),
+        )
+
+        setNarrowPhoneContent {
+            RotatePasswordDialog(
+                candidates = candidates,
+                onConfirmRotate = { _, _ -> },
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Cancel")
+        assertTextNodeUnclipped("Rotate", substring = true)
+    }
+
+    @Test
+    fun saveCustomTemplateDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val liveHtml = "<h3>Login</h3><div><strong>Password:</strong> <span class=\"secret-mask\">LivePass!99</span></div>"
+
+        setNarrowPhoneContent {
+            SaveCustomTemplateDialog(
+                defaultName = "Bank Login Template",
+                noteHtml = liveHtml,
+                onConfirm = { _, _ -> },
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Cancel")
+        assertTextNodeUnclipped("Save Template", substring = true)
+    }
+
+    @Test
+    fun splitNoteConfirmDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        setNarrowPhoneContent {
+            SplitNoteConfirmDialog(
+                suggestedTitle = "Split Credentials Section",
+                onConfirm = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Cancel")
+        assertTextNodeUnclipped("Split Note")
+    }
+
+    @Test
+    fun clipboardCountdownBanner_fitsNarrowPhoneWithoutTruncation() {
+        val countdown = ClipboardCountdown(
+            label = "Password",
+            secondsRemaining = 28,
+            expiresAtElapsedMs = 60_000L,
+        )
+
+        setNarrowPhoneContent {
+            ClipboardCountdownBanner(
+                countdown = countdown,
+                onClearNow = {},
+                onKeep = {},
+                modifier = Modifier.padding(12.dp),
+            )
+        }
+
+        assertTextNodeUnclipped("Clearing in 28s", substring = true)
+        assertTextNodeUnclipped("Clear now")
+        assertTextNodeUnclipped("Keep")
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Pure-Compose WYSIWYG RichTextEditorPane (Zero Raw Markdown!)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun richTextEditorPane_loginTemplateRendersTrueWysiwygWithZeroRawMarkdown() {
+        val loginTemplateHtml = NoteTemplates.byId("login")!!.html
+        var emittedBlocks: List<NoteBlock> = emptyList()
+
+        setNarrowPhoneContent {
+            var pending by remember {
+                mutableStateOf<PendingEditorInsertion?>(
+                    PendingEditorInsertion.RichHtml(
+                        nonce = 1,
+                        html = loginTemplateHtml,
+                        focusFirstPlaceholder = true,
+                    ),
+                )
+            }
+            val openNote = remember {
+                OpenNoteState(
+                    id = "note-wysiwyg-1",
+                    name = "New Login Note",
+                    editMode = true,
+                    blocks = listOf(NoteBlock.ParagraphBlock(id = "b0")),
+                )
+            }
+            RichTextEditorPane(
+                openNote = openNote,
+                fontScale = NoteFontScale.NORMAL,
+                isPrivacyCurtainActive = false,
+                pendingInsertion = pending,
+                onConsumePendingInsertion = { pending = null },
+                onUpdateBlocks = { emittedBlocks = it },
+            )
+        }
+
+        val editorNode = composeRule.onNode(hasSetTextAction(), useUnmergedTree = true).fetchSemanticsNode()
+        val renderedText = editorNode.config[SemanticsProperties.EditableText].text
+
+        assertTrue("Expected Website: in rendered WYSIWYG editor, got:\n$renderedText", renderedText.contains("Website:"))
+        assertTrue("Expected Username: in rendered WYSIWYG editor, got:\n$renderedText", renderedText.contains("Username:"))
+        assertTrue("Expected Password: in rendered WYSIWYG editor, got:\n$renderedText", renderedText.contains("Password:"))
+        assertFalse("WYSIWYG editor must NEVER show raw ** markdown:\n$renderedText", renderedText.contains("**"))
+        assertFalse("WYSIWYG editor must NEVER show raw ### markdown:\n$renderedText", renderedText.contains("###"))
+        assertFalse("WYSIWYG editor must NEVER show raw || markdown:\n$renderedText", renderedText.contains("||"))
+        assertTrue("Expected RichTextEditorPane to emit structured blocks", emittedBlocks.isNotEmpty())
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Settings Screenshot Protection & StatusBadge Anti-Crush Regression
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun settingsScreenshotProtectionAndBadges_neverWrapVerticallyAt130PercentFontScale() {
+        setNarrowPhoneContent {
+            val extended = LocalENotesExtendedColors.current
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                // Default state: screenshots temporarily allowed
+                ScreenshotProtectionSettingsSection(
+                    screenProtection = ScreenProtectionState(
+                        isScreenCaptured = false,
+                        blockScreenshots = false,
+                    ),
+                    isBusy = false,
+                    onSetBlockScreenshots = {},
+                    onSetTemporaryScreenshotsAllowed = {},
+                )
+
+                // Exact regression case from user screenshot: "Allowed · 4:56" must NEVER wrap into 1-char column!
+                ScreenshotProtectionSettingsSection(
+                    screenProtection = ScreenProtectionState(
+                        isScreenCaptured = false,
+                        blockScreenshots = true,
+                        remainingTempScreenshotSeconds = 296,
+                        tempScreenshotsAllowedUntilMs = 999_999L,
+                    ),
+                    isBusy = false,
+                    onSetBlockScreenshots = {},
+                    onSetTemporaryScreenshotsAllowed = {},
+                )
+
+                // Strict blocking state: "FLAG_SECURE ON"
+                ScreenshotProtectionSettingsSection(
+                    screenProtection = ScreenProtectionState(
+                        isScreenCaptured = false,
+                        blockScreenshots = true,
+                        remainingTempScreenshotSeconds = 0,
+                    ),
+                    isBusy = false,
+                    onSetBlockScreenshots = {},
+                    onSetTemporaryScreenshotsAllowed = {},
+                )
+
+                // Active screen capture state: "Capture Blocked"
+                ScreenshotProtectionSettingsSection(
+                    screenProtection = ScreenProtectionState(
+                        isScreenCaptured = true,
+                        captureReason = "Screen recording active",
+                        blockScreenshots = false,
+                    ),
+                    isBusy = false,
+                    onSetBlockScreenshots = {},
+                    onSetTemporaryScreenshotsAllowed = {},
+                )
+
+                // All other Settings status headers
+                StatusHeaderRow(
+                    title = "Biometric Unlock",
+                    badge = {
+                        StatusBadge(
+                            text = "Enabled",
+                            containerColor = extended.success.copy(alpha = 0.16f),
+                            contentColor = extended.success,
+                        )
+                    },
+                )
+                StatusHeaderRow(
+                    title = "Offline & Trusted Device",
+                    badge = {
+                        StatusBadge(
+                            text = "Trusted",
+                            containerColor = extended.success.copy(alpha = 0.16f),
+                            contentColor = extended.success,
+                        )
+                    },
+                )
+                StatusHeaderRow(
+                    title = "Autofill Service: Not Enabled",
+                    badge = {
+                        StatusBadge(
+                            text = "Not Enabled",
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    },
+                )
+                StatusHeaderRow(
+                    title = "TOTP 2FA",
+                    badge = {
+                        StatusBadge(
+                            text = "Active",
+                            containerColor = extended.success.copy(alpha = 0.16f),
+                            contentColor = extended.success,
+                        )
+                    },
+                )
+                HygieneRow(
+                    label = "Screen Protection",
+                    value = "Allowed (Temp)",
+                    valueColor = extended.onSensitiveContainer,
+                )
+                HygieneRow(
+                    label = "Biometric Hardware",
+                    value = "StrongBox / TEE",
+                    valueColor = extended.success,
+                )
+            }
+        }
+
+        // Primary toggle title visible & unclipped
+        assertTextNodeUnclipped("Block Screenshots (FLAG_SECURE)")
+
+        // EVERY single StatusBadge pill MUST stay strictly 1 line (lineCount == 1) with ZERO overflow!
+        assertTextNodeUnclipped("Allowed · 4:56", requireSingleLine = true)
+        assertTextNodeUnclipped("FLAG_SECURE ON", requireSingleLine = true)
+        assertTextNodeUnclipped("Allowed (Temp)", requireSingleLine = true)
+        assertTextNodeUnclipped("Capture Blocked", requireSingleLine = true)
+        assertTextNodeUnclipped("Enabled", requireSingleLine = true)
+        assertTextNodeUnclipped("Trusted", requireSingleLine = true)
+        assertTextNodeUnclipped("Not Enabled", requireSingleLine = true)
+        assertTextNodeUnclipped("Active", requireSingleLine = true)
+        assertTextNodeUnclipped("StrongBox / TEE")
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. UnlockScreen & LoginScreen Account Switcher Narrow-Phone Regression
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun unlockScreen_switchVaultAccountButtonFitsNarrowPhoneAt130PercentFontScale() {
+        val singleTrustedAccount = TrustedAccountSummary(
+            accountKey = "primary",
+            deviceId = "dev-1",
+            deviceLabel = "Pixel 9",
+            accountEmail = "alice.long.account@example.com",
+            username = "alice",
+            fullName = "Alice Example",
+            lastSyncAt = 1767000000000L,
+            ttlDays = 14,
+            maxFileMb = 10,
+            deviceEpoch = 1,
+            totpEnabledHint = true,
+            offlineCacheScope = "all",
+            offlineEditOutbox = true,
+            maxFailedAttempts = 5,
+        )
+        val uiState = VaultUiState(
+            screen = VaultScreen.UNLOCK,
+            mode = VaultMode.OFFLINE,
+            isOnline = false,
+            isInitializing = false,
+            userEmail = singleTrustedAccount.accountEmail,
+            fullName = singleTrustedAccount.fullName,
+            hasTrustedDeviceMeta = true,
+            trustedAccountEmail = singleTrustedAccount.accountEmail,
+            trustedAccounts = listOf(singleTrustedAccount),
+            activeAccountKey = singleTrustedAccount.accountKey,
+        )
+
+        setNarrowPhoneContent {
+            UnlockScreen(
+                uiState = uiState,
+                biometricAvailable = true,
+                onUnlockPassword = { _, _ -> },
+                onBiometricClick = {},
+                onSignInWithGoogle = {},
+                onForgetDevice = {},
+                onCancelOnline = {},
+                onOpenAccountSwitcher = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Offline Trusted Vault", requireSingleLine = true)
+        assertTextNodeUnclipped("Unlock")
+        assertTextNodeUnclipped("Switch Vault Account / Add Google Account")
+    }
+
+    @Test
+    fun loginScreen_switchVaultAccountButtonFitsNarrowPhoneAt130PercentFontScale() {
+        val uiState = VaultUiState(
+            screen = VaultScreen.LOGIN,
+            mode = VaultMode.ONLINE,
+            isOnline = true,
+            isInitializing = false,
+            hasTrustedDeviceMeta = true,
+            trustedAccountEmail = "alice.long.account@example.com",
+        )
+
+        setNarrowPhoneContent {
+            LoginScreen(
+                uiState = uiState,
+                onSignInWithGoogle = {},
+                onUnlockOffline = {},
+                onDismissNotice = {},
+                onOpenAccountSwitcher = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Login with Google")
+        assertTextNodeUnclipped("Unlock offline on this device")
+        assertTextNodeUnclipped("Switch Vault Account / Add Google Account")
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. 3-Option Unlock Method (Settings + UnlockScreen in all 3 modes)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun settingsUnlockMethodCard_allThreeOptionsFitNarrowPhoneAt130PercentFontScale() {
+        setNarrowPhoneContent {
+            val extended = LocalENotesExtendedColors.current
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                UnlockMethodSettingsSection(
+                    activeMode = VaultUnlockMode.MASTER_AND_BIOMETRICS,
+                    keystoreBacking = "StrongBox Hardware",
+                    biometricAvailable = true,
+                    biometricEnrolled = true,
+                    trustedDevice = true,
+                    isBusy = false,
+                    onSelectMode = {},
+                )
+                HygieneRow(
+                    label = "Unlock Method",
+                    value = VaultUnlockMode.MASTER_AND_BIOMETRICS.displayLabel,
+                    valueColor = extended.success,
+                )
+            }
+        }
+
+        assertTextNodeUnclipped("Unlock Method")
+        assertTextNodeUnclipped("Active: Master Password + Biometrics")
+        assertTextNodeUnclipped("StrongBox Hardware", requireSingleLine = true)
+        assertTextNodeUnclipped("Master Password only")
+        assertTextNodeUnclipped("Always unlock with your Master Password. Disables biometric unlock on this device.")
+        assertTextNodeUnclipped("Biometrics")
+        assertTextNodeUnclipped("Unlock quickly with Class-3 fingerprint/face (Master Password remains available as recovery fallback).")
+        assertTextNodeUnclipped("Both (Master Password + Biometrics)")
+        assertTextNodeUnclipped("Requires your Master Password AND Class-3 biometrics on every unlock and Autofill.")
+        assertTextNodeUnclipped("Master Password + Biometrics")
+    }
+
+    @Test
+    fun unlockScreen_allThreeUnlockModesFitNarrowPhoneAt130PercentFontScale() {
+        val baseState = VaultUiState(
+            screen = VaultScreen.UNLOCK,
+            mode = VaultMode.OFFLINE,
+            isOnline = false,
+            isInitializing = false,
+            userEmail = "alice.long.account@example.com",
+            fullName = "Alice Example",
+            hasTrustedDeviceMeta = true,
+            trustedAccountEmail = "alice.long.account@example.com",
+            biometricAvailable = true,
+            biometricEnrolled = true,
+        )
+
+        var activeMode by mutableStateOf(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+
+        setNarrowPhoneContent {
+            val stateForMode = baseState.copy(
+                localSecurityPrefs = LocalSecurityPrefs().withUnlockMode(activeMode),
+            )
+            UnlockScreen(
+                uiState = stateForMode,
+                biometricAvailable = true,
+                onUnlockPassword = { _, _ -> },
+                onBiometricClick = {},
+                onSignInWithGoogle = {},
+                onForgetDevice = {},
+                onCancelOnline = {},
+                onOpenAccountSwitcher = {},
+                onUnlockMasterAndBiometric = { _, _ -> },
+            )
+        }
+
+        // Mode 1: MASTER_PASSWORD_ONLY -> Unlock button only, Biometrics completely hidden
+        assertTextNodeUnclipped("Unlock")
+        assertTextNodeUnclipped("Switch Vault Account / Add Google Account")
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Unlock with Biometrics", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Verify & Continue to Biometrics", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+
+        // Mode 2: BIOMETRICS -> Prominent primary Biometrics button + Master Password fallback below
+        composeRule.runOnIdle { activeMode = VaultUnlockMode.BIOMETRICS }
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Unlock with Biometrics")
+        assertTextNodeUnclipped("or Master Password")
+        assertTextNodeUnclipped("Unlock")
+        assertTextNodeUnclipped("Switch Vault Account / Add Google Account")
+
+        // Mode 3: MASTER_AND_BIOMETRICS -> 2-factor badge + "Verify & Continue to Biometrics", NO bypass "Unlock" button!
+        composeRule.runOnIdle { activeMode = VaultUnlockMode.MASTER_AND_BIOMETRICS }
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("2-Factor Unlock: Master Password + Biometrics required")
+        assertTextNodeUnclipped("Verify & Continue to Biometrics")
+        assertTextNodeUnclipped("Switch Vault Account / Add Google Account")
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Unlock", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Unlock with Biometrics", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. MainScreen Toolbar: 1-Tap Sync Offline + Fixed Single-Lock Sensitive Chips
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun noteToolbarSection_syncOfflineAndSingleLockSensitiveChipsFitNarrowPhoneAt130PercentFontScale() {
+        val entries = listOf(
+            DriveFileEntry(id = "n1", name = "Active Vault Note"),
+            DriveFileEntry(id = "n2", name = "Work Credentials"),
+        )
+        val openNote = OpenNoteState(
+            id = "n1",
+            name = "Active Vault Note",
+            editMode = true,
+            isDirty = true,
+        )
+        var syncClicks = 0
+        var uiState by mutableStateOf(
+            VaultUiState(
+                screen = VaultScreen.MAIN,
+                mode = VaultMode.ONLINE,
+                isOnline = true,
+                trustedDevice = true,
+                entries = entries,
+                openNote = openNote,
+            ),
+        )
+
+        setNarrowPhoneContent {
+            NoteToolbarSection(
+                uiState = uiState,
+                sortedEntries = entries,
+                openNote = openNote,
+                isOnlineMode = true,
+                isRichText = true,
+                isEditing = true,
+                isMedia = false,
+                onSelectEntry = {},
+                onOpenSearch = {},
+                onRefresh = {},
+                onNewNote = {},
+                onUploadFile = {},
+                onSyncOffline = { syncClicks++ },
+                onExport = {},
+                onSave = {},
+                onRename = {},
+                onDelete = {},
+            )
+        }
+
+        // Fixed single-lock Sensitive chips (NO duplicate 🔒 emoji alongside Lock icon!)
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("🔒 New", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("🔒 Upload", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+
+        // All horizontally scrollable quick-action chips render cleanly with zero clipping/overflow
+        assertTextNodeUnclipped("New", requireSingleLine = true)
+        assertTextNodeUnclipped("Upload", requireSingleLine = true)
+        assertTextNodeUnclipped("Sensitive", requireSingleLine = true)
+        assertTextNodeUnclipped("Sensitive Upload", requireSingleLine = true)
+        assertTextNodeUnclipped("Sync Offline", requireSingleLine = true)
+        assertTextNodeUnclipped("Export", requireSingleLine = true)
+        assertTextNodeUnclipped("Save •", requireSingleLine = true)
+        assertTextNodeUnclipped("Rename", requireSingleLine = true)
+        assertTextNodeUnclipped("Delete", requireSingleLine = true)
+
+        // Tapping 1-tap Sync Offline fires callback
+        val syncNode = composeRule.onNodeWithText("Sync Offline", useUnmergedTree = true)
+        syncNode.performScrollTo()
+        syncNode.performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, syncClicks)
+
+        // Live sync progress state renders cleanly unclipped
+        composeRule.runOnIdle {
+            uiState = uiState.copy(
+                isSyncing = true,
+                syncProgress = VaultSyncProgress(done = 3, total = 10, entry = entries[0]),
+            )
+        }
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Syncing 3/10", requireSingleLine = true)
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Full Web-Parity Shoulder-Surfing Mode (Banner + Dropdown + SearchDialog)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun shoulderSurfingMode_bannerAndToolbarDropdownMaskInactiveTitles() {
+        val activeEntry = DriveFileEntry(id = "n1", name = "Active Open Note")
+        val hiddenEntry = DriveFileEntry(id = "n2", name = "Secret Bank Credentials")
+        val entries = listOf(activeEntry, hiddenEntry)
+        val openNote = OpenNoteState(id = "n1", name = "Active Open Note")
+        val uiState = VaultUiState(
+            screen = VaultScreen.MAIN,
+            mode = VaultMode.ONLINE,
+            isOnline = true,
+            shoulderSurfingMode = true,
+            entries = entries,
+            openNote = openNote,
+        )
+        var turnedOff = false
+
+        setNarrowPhoneContent {
+            Column(modifier = Modifier.fillMaxSize()) {
+                ShoulderSurfingModeBanner(onTurnOff = { turnedOff = true })
+                NoteToolbarSection(
+                    uiState = uiState,
+                    sortedEntries = entries,
+                    openNote = openNote,
+                    isOnlineMode = true,
+                    isRichText = true,
+                    isEditing = false,
+                    isMedia = false,
+                    onSelectEntry = {},
+                    onOpenSearch = {},
+                    onRefresh = {},
+                    onNewNote = {},
+                    onUploadFile = {},
+                    onSyncOffline = {},
+                    onExport = {},
+                    onSave = {},
+                    onRename = {},
+                    onDelete = {},
+                )
+            }
+        }
+
+        // Banner is visible, unclipped, and clickable to turn off
+        assertTextNodeUnclipped("Shoulder-Surfing Mode ON · Tap to turn off")
+        composeRule.onNodeWithText("Shoulder-Surfing Mode ON · Tap to turn off", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTrue("Expected tapping Shoulder-Surfing banner to turn off mode", turnedOff)
+
+        // Open Note Dropdown Selector: active note visible, inactive note title NEVER rendered in plaintext!
+        composeRule.onNodeWithText("Active Open Note", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(
+            "Inactive note title MUST NOT be rendered in plaintext when Shoulder-Surfing Mode is ON",
+            0,
+            composeRule.onAllNodesWithText("Secret Bank Credentials", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+        assertTrue(
+            "Expected masked •••••• placeholder in dropdown for inactive note",
+            composeRule.onAllNodesWithText("••••••", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty(),
+        )
+    }
+
+    @Test
+    fun searchDialog_shoulderSurfingModeMasksInactiveTitlesHidesTagsAndRamSnippets() {
+        val activeEntry = DriveFileEntry(id = "n1", name = "Active Workspace Note")
+        val secretEntry = DriveFileEntry(
+            id = "n2",
+            name = "Secret Bank Credentials",
+            appProperties = mapOf("Sensitive" to "yes"),
+        )
+        val taxEntry = DriveFileEntry(id = "n3", name = "Private Tax Return")
+        val uiState = VaultUiState(
+            screen = VaultScreen.MAIN,
+            mode = VaultMode.ONLINE,
+            isOnline = true,
+            shoulderSurfingMode = true,
+            entries = listOf(activeEntry, secretEntry, taxEntry),
+            openNote = OpenNoteState(id = "n1", name = "Active Workspace Note"),
+            recentNoteIds = listOf("n2", "n3"),
+            settings = SettingsJson(
+                pinned_ids = listOf("n2"),
+                note_tags = mapOf("n2" to listOf("finance"), "n3" to listOf("taxes")),
+            ),
+            ramSearchState = RamSearchState(
+                isOpen = true,
+                query = "routing",
+                isSearching = false,
+                scannedCount = 2,
+                totalCount = 2,
+                results = listOf(
+                    RamSearchResult(
+                        entry = taxEntry,
+                        snippet = "Routing 99887766 Checking",
+                        matchCount = 1,
+                    ),
+                ),
+            ),
+        )
+
+        setNarrowPhoneContent {
+            SearchDialog(
+                uiState = uiState,
+                onSelectEntry = {},
+                onRunRamFullTextSearch = {},
+                onClearRamSearch = {},
+                onDismiss = {},
+            )
+        }
+
+        // Inactive note titles MUST NOT appear anywhere in plaintext
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Secret Bank Credentials", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Private Tax Return", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+        // Tags and RAM plaintext snippets MUST NOT appear
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("#finance", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Routing 99887766", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+        // Masked bullets MUST appear in Recent / Pinned / All lists
+        assertTrue(
+            composeRule.onAllNodesWithText("••••••", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty(),
+        )
+
+        // Toggle "Search inside notes (RAM)" and type query -> RAM result MUST mask title and hide plaintext snippet!
+        composeRule.onNodeWithText("Search inside notes (RAM)", useUnmergedTree = true).performClick()
+        composeRule.onAllNodes(hasSetTextAction(), useUnmergedTree = true)[0].performTextInput("routing")
+        composeRule.waitForIdle()
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Private Tax Return", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Routing 99887766", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+        assertTextNodeUnclipped("Snippet hidden (Shoulder-Surfing Mode ON)", scrollIntoView = false)
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Inline Full-Width Images in RichTextEditorPane + Clipboard Image Paste
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun richTextEditorPane_inlineImageRendersFullWidthInEditorAndClipboardPasteWorksInSensitiveNote() {
+        var emittedBlocks: List<NoteBlock> = emptyList()
+        val initialBlocks = listOf(
+            NoteBlock.ParagraphBlock(
+                id = "p-before",
+                segments = listOf(StyledSegment(text = "Above photo")),
+            ),
+            NoteBlock.ImageEmbedBlock(
+                id = "img-inline-1",
+                dataUrl = TEST_TINY_PNG_DATA_URL,
+                alt = "Receipt photo",
+            ),
+            NoteBlock.ParagraphBlock(
+                id = "p-after",
+                segments = listOf(StyledSegment(text = "Below photo")),
+            ),
+        )
+
+        setNarrowPhoneContent {
+            val openNote = remember {
+                OpenNoteState(
+                    id = "note-sensitive-img",
+                    name = "Sensitive Receipt",
+                    isSensitive = true,
+                    editMode = true,
+                    blocks = initialBlocks,
+                )
+            }
+            RichTextEditorPane(
+                openNote = openNote,
+                fontScale = NoteFontScale.NORMAL,
+                isPrivacyCurtainActive = false,
+                pendingInsertion = null,
+                onConsumePendingInsertion = {},
+                onUpdateBlocks = { emittedBlocks = it },
+                onReadClipboard = {
+                    ClipboardPayload.ImageDataUrl(
+                        dataUrl = TEST_TINY_PNG_DATA_URL,
+                        alt = "Clipboard screenshot",
+                    )
+                },
+            )
+        }
+
+        // Image renders INLINE inside the editor paper (zero bottom image attachment chips!)
+        composeRule.onNodeWithTag("wysiwyg_editor_paper", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("inline_editor_image_img-inline-1", useUnmergedTree = true).assertIsDisplayed()
+        assertTrue(
+            "Expected inline remove button on inline image card",
+            composeRule.onAllNodesWithContentDescription("Remove embedded image", useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty(),
+        )
+        assertEquals(
+            "Bottom attachment chip strip must NOT render for images",
+            0,
+            composeRule.onAllNodesWithContentDescription("Remove attachment", useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+
+        // Both text segments before & after the inline image are editable inside the unified paper
+        val textFields = composeRule.onAllNodes(hasSetTextAction(), useUnmergedTree = true).fetchSemanticsNodes()
+        assertEquals(2, textFields.size)
+        assertEquals("Above photo", textFields[0].config[SemanticsProperties.EditableText].text)
+        assertEquals("Below photo", textFields[1].config[SemanticsProperties.EditableText].text)
+
+        // Tapping Paste pastes clipboard image inline even in an unlocked Sensitive Note!
+        val pasteNode = composeRule.onNodeWithText("Paste", useUnmergedTree = true)
+        pasteNode.performScrollTo()
+        pasteNode.performClick()
+        composeRule.waitForIdle()
+
+        val imageBlocksAfterPaste = emittedBlocks.filterIsInstance<NoteBlock.ImageEmbedBlock>()
+        assertEquals(
+            "Expected clipboard image paste to splice a second inline image into the Sensitive Note",
+            2,
+            imageBlocksAfterPaste.size,
+        )
+        assertEquals("Clipboard screenshot", imageBlocksAfterPaste[1].alt)
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Full-Screen Image Save & Long-Press + Sensitive Export Confirmation
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun fullscreenImageZoomDialog_saveButtonLongPressAndSensitiveConfirmationFitNarrowPhone() {
+        var regularSaves = 0
+        var sensitiveSaves = 0
+        var isSensitive by mutableStateOf(false)
+
+        setNarrowPhoneContent {
+            FullscreenImageZoomDialog(
+                dataUrl = TEST_TINY_PNG_DATA_URL,
+                isSensitiveNote = isSensitive,
+                isPrivacyCurtainActive = false,
+                onSaveImage = {
+                    if (isSensitive) sensitiveSaves++ else regularSaves++
+                },
+                onDismiss = {},
+            )
+        }
+
+        // 1-tap Save button renders unclipped and triggers Save immediately for regular notes
+        assertTextNodeUnclipped("Save", requireSingleLine = true)
+        composeRule.onNodeWithText("Save", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, regularSaves)
+
+        // Long-press on zoom canvas also triggers Save
+        composeRule.onNodeWithTag("fullscreen_zoom_canvas", useUnmergedTree = true)
+            .performTouchInput { longClick() }
+        composeRule.waitForIdle()
+        assertEquals(2, regularSaves)
+
+        // Sensitive Note requires explicit unencrypted export confirmation first
+        composeRule.runOnIdle { isSensitive = true }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Save", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, sensitiveSaves)
+        assertTextNodeUnclipped("Export unencrypted image to device?")
+        assertTextNodeUnclipped("Save Unencrypted")
+
+        composeRule.onNodeWithText("Save Unencrypted", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, sensitiveSaves)
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. ID Card Viewer Save Button + Sensitive Confirmation at 360dp / 1.3x
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun idCardViewerDialog_saveButtonAndSensitiveConfirmationFitNarrowPhoneAt130PercentFontScale() {
+        val pairedImages = listOf(
+            PairedIdImage(src = TEST_TINY_PNG_DATA_URL, alt = "Front", label = "Front"),
+            PairedIdImage(src = TEST_TINY_PNG_DATA_URL, alt = "Back", label = "Back"),
+        )
+        var savedCalls = 0
+        var lastSavedName = ""
+        var isSensitive by mutableStateOf(false)
+
+        setNarrowPhoneContent {
+            IdCardViewerDialog(
+                images = pairedImages,
+                noteName = "Driver License",
+                isPrivacyCurtainActive = false,
+                isSensitiveNote = isSensitive,
+                onSaveImage = { _, baseName ->
+                    savedCalls++
+                    lastSavedName = baseName
+                },
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Save", requireSingleLine = true)
+        assertTextNodeUnclipped("All Sides", requireSingleLine = true)
+
+        composeRule.onNodeWithText("All Sides", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Flip View", requireSingleLine = true)
+        composeRule.onNodeWithText("Flip View", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("Save", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, savedCalls)
+        assertEquals("Driver License_Front", lastSavedName)
+
+        // Sensitive Note prompts before unencrypted export
+        composeRule.runOnIdle { isSensitive = true }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Save", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, savedCalls)
+        assertTextNodeUnclipped("Export unencrypted image to device?")
+        assertTextNodeUnclipped("Save Image")
+
+        composeRule.onNodeWithText("Save Image", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(2, savedCalls)
+    }
+
+    private companion object {
+        const val TEST_TINY_PNG_DATA_URL: String =
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    }
+}

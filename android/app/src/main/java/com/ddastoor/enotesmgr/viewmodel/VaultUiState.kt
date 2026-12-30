@@ -47,6 +47,7 @@ import com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs
 import com.ddastoor.enotesmgr.data.model.LockoutIntrusionEvent
 import com.ddastoor.enotesmgr.data.model.SettingsJson
 import com.ddastoor.enotesmgr.data.model.TrustedAccountSummary
+import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
 import com.ddastoor.enotesmgr.security.ClipboardCountdown
 import com.ddastoor.enotesmgr.security.GraduatedThreatAssessment
 import com.ddastoor.enotesmgr.security.IntegrityReport
@@ -181,6 +182,7 @@ data class CharacterGridState(
     val label: String,
     val cells: List<CharGridCell>,
     val remainingSeconds: Int = 10,
+    val countdownStarted: Boolean = true,
 )
 
 /**
@@ -536,6 +538,7 @@ data class VaultUiState(
 
     // One-shot / interactive modal states
     val pendingAuthIntent: PendingIntent? = null,
+    val pendingAccountPicker: Boolean = false,
     val pendingSensitiveUnlock: PendingSensitiveUnlock? = null,
     val pendingTotpChallenge: PendingTotpChallenge? = null,
     val pendingRecoveryReset: PendingRecoveryReset? = null,
@@ -586,6 +589,17 @@ data class VaultUiState(
 
     val isTotpEnabled: Boolean
         get() = settings.totp?.enabled == true
+
+    /**
+     * Effective unlock mode on this device: falls back to [VaultUnlockMode.MASTER_PASSWORD_ONLY]
+     * whenever Class-3 biometric hardware or enrollment is unavailable.
+     */
+    val effectiveUnlockMode: VaultUnlockMode
+        get() = if (biometricEnrolled && biometricAvailable) {
+            localSecurityPrefs.unlockMode
+        } else {
+            VaultUnlockMode.MASTER_PASSWORD_ONLY
+        }
 
     val hasIntegrityWarnings: Boolean
         get() = threatAssessment?.hasWarnings == true || integrityReport?.isCompromised == true
