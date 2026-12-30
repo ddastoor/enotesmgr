@@ -81,7 +81,7 @@ async function onLogin(loginBtn) {
     try {
         let token;
         try {
-            token = await requestAccessToken();
+            token = await requestAccessToken({ prompt: "select_account" });
         } catch (err) {
             await showAlert("Google sign-in was cancelled or failed. Please try again.", "Sign-in failed");
             return;

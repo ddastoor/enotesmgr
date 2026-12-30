@@ -247,9 +247,22 @@ async function createAndSaveNote(page, name, text) {
         );
         await clickModal(page, "Switch Vault", "Add Another Account");
         await page.waitForSelector("#login-btn");
+        const addAcctNotice = (await page.locator("#login-notice").textContent()) || "";
+        ok(
+            addAcctNotice.includes("Click Login with Google to sign in with or add another Google account."),
+            'Switch Vault "Add Another Account" displays helpful Login notice'
+        );
 
-        // Setup Bob as second trusted account on the same device
+        // Setup Bob as second trusted account on the same device & verify GIS prompt=select_account with no hint
+        await page.evaluate(() => { window.__gisCalls = []; });
         await setupTrustedAccount(page, { email: BOB_EMAIL, displayName: BOB_NAME, password: BOB_PW });
+        const addGisCalls = await page.evaluate(() => window.__gisCalls || []);
+        ok(
+            addGisCalls.length >= 1 &&
+                addGisCalls[addGisCalls.length - 1].prompt === "select_account" &&
+                !addGisCalls[addGisCalls.length - 1].hint,
+            `Add Another Account calls GIS with prompt="select_account" and no hint (${JSON.stringify(addGisCalls)})`
+        );
         await createAndSaveNote(page, "Bob Secret Note", "BOB_ONLY_SECRET_22222");
         const bobFp = JSON.parse(C.decryptData(fileByName("config.json").content, BOB_PW)).file_password;
         let bobDriveSnap = saveDriveSnapshot();
@@ -280,6 +293,16 @@ async function createAndSaveNote(page, name, text) {
             (await page.locator("#mp-add-account").count()) === 1,
             'Offline unlock includes "Use another Google account" (#mp-add-account)'
         );
+        await page.click("#mp-add-account");
+        await page.waitForSelector("#login-btn");
+        const offlineAddNotice = (await page.locator("#login-notice").textContent()) || "";
+        ok(
+            offlineAddNotice.includes("Click Login with Google to sign in with or add another Google account."),
+            'Offline unlock #mp-add-account routes to Login with helpful notice'
+        );
+        await page.waitForSelector("#login-back-offline");
+        await page.click("#login-back-offline");
+        await page.waitForSelector("#mp-account-switcher");
 
         // Click Alice pill & unlock Alice offline -> verify zero Bob cross-contamination
         await page.locator("#mp-account-switcher .account-pill", { hasText: ALICE_EMAIL }).click();
@@ -359,17 +382,68 @@ async function createAndSaveNote(page, name, text) {
             "Syncing Bob online pulls Bob's remote cloud note"
         );
 
-        // Go offline and verify Alice's cached offline note was untouched by Bob's sync
+        // Verify Settings "Switch Vault / Add Another Google Account" button opens #vault-switcher-modal cleanly
+        await page.click("#btn-settings");
+        await page.waitForSelector("#btn-switch-vault");
+        const setSwitchLabel = (await page.locator("#btn-switch-vault").textContent()).trim();
+        ok(
+            setSwitchLabel === "Switch Vault / Add Another Google Account",
+            `Settings exposes "${setSwitchLabel}" inside Account & Lost-Phone Security`
+        );
+        await page.click("#btn-switch-vault");
+        await page.waitForSelector("#vault-switcher-modal");
+        const setSwitcherText = await page.locator("#vault-switcher-modal").textContent();
+        ok(
+            setSwitcherText.includes(ALICE_EMAIL) && setSwitcherText.includes(BOB_EMAIL),
+            "Settings #btn-switch-vault opens #vault-switcher-modal listing both Alice and Bob"
+        );
+
+        // From Settings' Switch Vault -> Add Another Account -> Online Unlock shows email + "Use another Google account"
+        await clickModal(page, "Switch Vault", "Add Another Account");
+        await page.waitForSelector("#login-btn");
+        const setAddNotice = (await page.locator("#login-notice").textContent()) || "";
+        ok(
+            setAddNotice.includes("Click Login with Google to sign in with or add another Google account."),
+            'Settings Switch Vault -> "Add Another Account" shows clear Login notice'
+        );
+
+        loadDriveSnapshot(aliceDriveSnap);
+        await page.evaluate(() => { window.__gisCalls = []; });
+        await login(page);
+        await page.waitForSelector("#mp-input");
+        const onlineGisCalls = await page.evaluate(() => window.__gisCalls || []);
+        const onlineEmailText = (await page.locator("#mp-account-email").textContent()).trim();
+        const onlineEmailVisible = await page.locator("#mp-account-email").isVisible();
+        const useAnotherVisible = await page.locator("#mp-use-another-account").isVisible();
+        ok(
+            onlineGisCalls.length >= 1 &&
+                onlineGisCalls[onlineGisCalls.length - 1].prompt === "select_account" &&
+                !onlineGisCalls[onlineGisCalls.length - 1].hint &&
+                onlineEmailVisible &&
+                onlineEmailText === ALICE_EMAIL &&
+                useAnotherVisible,
+            `Online Unlock uses prompt="select_account" without hint and shows signed-in email (${onlineEmailText}) + "Use another Google account"`
+        );
+
+        await page.click("#mp-use-another-account");
+        await page.waitForSelector("#login-btn");
+        const chooseAnotherNotice = (await page.locator("#login-notice").textContent()) || "";
+        ok(
+            chooseAnotherNotice.includes("Choose another Google account to sign in."),
+            'Online Unlock "Use another Google account" logs out cleanly with chooser notice'
+        );
+
+        // Go offline, unlock Alice offline via #login-back-offline + switcher pill, and verify Alice's cached note was untouched by Bob's sync
         drive.offline = true;
         drive.gisOffline = true;
-        await page.click("#btn-more");
-        await page.waitForSelector("#menu-switch-vault");
-        await page.click("#menu-switch-vault");
-        await page.waitForSelector("#vault-switcher-modal");
-        await page.locator("#vault-switcher-modal .vault-switcher-row", { hasText: ALICE_EMAIL })
-            .locator(".vault-switch-btn")
-            .click();
-        await page.waitForSelector("#mp-input");
+        await page.waitForSelector("#login-back-offline");
+        await page.click("#login-back-offline");
+        await page.waitForSelector("#mp-account-switcher");
+        await page.locator("#mp-account-switcher .account-pill", { hasText: ALICE_EMAIL }).click();
+        await page.waitForFunction((em) => {
+            const el = document.getElementById("mp-account-email");
+            return el && el.textContent.trim() === em;
+        }, ALICE_EMAIL);
         await unlockInput(page, ALICE_PW);
         await onMain(page);
         await waitStatus(page);
@@ -852,6 +926,29 @@ async function createAndSaveNote(page, name, text) {
                 !combinedInfo.anyRevealed,
             'Single combined note "Imported Passwords" renders both logins with 2 unrevealed .secret-mask passwords in Read-Only'
         );
+
+        // Verify Edit Mode keeps WYSIWYG .secret-mask pills with ZERO raw || syntax
+        await page.click("#btn-edit-toggle");
+        await page.waitForFunction(() => document.getElementById("editor")?.isContentEditable === true);
+        const combinedEditInfo = await page.evaluate(() => {
+            const ed = document.getElementById("editor");
+            const masks = Array.from(ed.querySelectorAll(".secret-mask"));
+            return {
+                html: ed.innerHTML,
+                text: ed.textContent || "",
+                maskCount: masks.length,
+                anyPipeAttr: masks.some((m) => m.dataset.pipeSecret === "1"),
+            };
+        });
+        ok(
+            combinedEditInfo.maskCount === 2 &&
+                !combinedEditInfo.anyPipeAttr &&
+                !combinedEditInfo.html.includes("||") &&
+                !combinedEditInfo.text.includes("||"),
+            'CSV-imported "Imported Passwords" opens in Edit Mode with 2 WYSIWYG .secret-mask pills and ZERO raw || syntax'
+        );
+        await page.click("#btn-edit-toggle");
+        await page.waitForFunction(() => document.getElementById("editor")?.isContentEditable === false);
 
         // Final CSP & runtime error hygiene
         ok(page.cspViolations.length === 0, `Zero CSP violations (${page.cspViolations.length})`);

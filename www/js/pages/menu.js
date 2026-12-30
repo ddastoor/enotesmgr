@@ -488,7 +488,10 @@ export async function openVaultSwitcherModal() {
 
     const result = await modalPromise;
     if (result === "add-account") {
-        logout({ forceLogin: true });
+        logout({
+            forceLogin: true,
+            notice: "Click Login with Google to sign in with or add another Google account.",
+        });
     }
 }
 

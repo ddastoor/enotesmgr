@@ -91,7 +91,7 @@ const BUILTIN_TEMPLATE_IDS = new Set(NOTE_TEMPLATES.map((t) => t.id));
 const utf8Encoder = new TextEncoder();
 
 const SAFE_TEMPLATE_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
-const OTPAUTH_TOTP_RE = /(?<![A-Za-z0-9])otpauth:\/\/totp\/[^\s<>"'`]+/gi;
+const OTPAUTH_TOTP_RE = /(?<![A-Za-z0-9])otpauth:\/\/totp\/[^\s<>"'`|]+/gi;
 const INLINE_PIPE_MASK_RE = /\|\|([^\r\n|]+?)\|\|/g;
 
 const TEMPLATE_SECRET_LABEL_RE =
@@ -212,6 +212,15 @@ function escapeAttr(str) {
         .replace(/"/g, "&quot;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;");
+}
+
+function escapeHtml(str) {
+    return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
 }
 
 function findTagEnd(html, startIdx) {
@@ -698,11 +707,120 @@ function replaceSegmentKvValue(rawHtml, placeholder) {
     return prefix + (hasSpace ? "" : " ") + placeholder + suffix;
 }
 
+function replaceInlinePipeMasksInHtml(html) {
+    if (typeof html !== "string" || !html.includes("||")) return html;
+    const len = html.length;
+    let out = "";
+    let i = 0;
+    let secretMaskDepth = 0;
+
+    const updateSecretMaskDepth = (tagSlice) => {
+        const openMatch = /^<span\b/i.exec(tagSlice);
+        if (openMatch) {
+            const attrStr = tagSlice.slice(openMatch[0].length, -1);
+            if (!/\/\s*$/.test(attrStr)) {
+                if (secretMaskDepth > 0) {
+                    secretMaskDepth++;
+                } else {
+                    const attrs = parseAttributes(attrStr);
+                    const classes = (attrs.get("class") || "").trim().split(/\s+/).filter(Boolean);
+                    if (classes.includes("secret-mask")) {
+                        secretMaskDepth = 1;
+                    }
+                }
+            }
+            return;
+        }
+        if (secretMaskDepth > 0 && /^<\/span\s*>$/i.test(tagSlice)) {
+            secretMaskDepth--;
+        }
+    };
+
+    while (i < len) {
+        const ch = html[i];
+        if (ch === "<") {
+            if (html.startsWith("<!--", i)) {
+                const close = html.indexOf("-->", i + 4);
+                const end = close === -1 ? len : close + 3;
+                out += html.slice(i, end);
+                i = end;
+                continue;
+            }
+            const tagEnd = findTagEnd(html, i + 1);
+            if (tagEnd !== -1) {
+                const tagSlice = html.slice(i, tagEnd + 1);
+                updateSecretMaskDepth(tagSlice);
+                out += tagSlice;
+                i = tagEnd + 1;
+                continue;
+            }
+        }
+
+        if (ch === "|" && html[i + 1] === "|") {
+            let scan = i + 2;
+            let closeIdx = -1;
+            while (scan < len) {
+                const sc = html[scan];
+                if (sc === "\r" || sc === "\n") break;
+                if (sc === "<") {
+                    if (html.startsWith("<!--", scan)) {
+                        const cEnd = html.indexOf("-->", scan + 4);
+                        scan = cEnd === -1 ? len : cEnd + 3;
+                        continue;
+                    }
+                    const tm = /^<(\/?)([A-Za-z][A-Za-z0-9:-]*)/.exec(html.slice(scan));
+                    const te = findTagEnd(html, scan + 1);
+                    if (tm && te !== -1) {
+                        const tagName = tm[2].toLowerCase();
+                        if (tagName === "br" || BLOCK_SPLIT_TAGS.has(tagName)) break;
+                        scan = te + 1;
+                        continue;
+                    }
+                }
+                if (sc === "|") {
+                    if (html[scan + 1] === "|" && scan > i + 2) {
+                        closeIdx = scan;
+                    }
+                    break;
+                }
+                scan++;
+            }
+
+            if (closeIdx !== -1) {
+                const rawInner = html.slice(i + 2, closeIdx);
+                const plainInner = stripTagsToText(rawInner).trim();
+                let replacementText;
+                if (!plainInner) {
+                    replacementText = "••••••••••••";
+                } else if (isTemplatePlaceholder(plainInner)) {
+                    replacementText = escapeHtml(plainInner);
+                } else {
+                    const cardCand = detectCardCandidate(plainInner);
+                    replacementText = cardCand && cardCand.luhnValid
+                        ? "0000 0000 0000 0000"
+                        : "••••••••••••";
+                }
+                out += secretMaskDepth > 0
+                    ? replacementText
+                    : `<span class="secret-mask">${replacementText}</span>`;
+                i = closeIdx + 2;
+                continue;
+            }
+        }
+
+        out += ch;
+        i++;
+    }
+
+    return out;
+}
+
 /**
  * Strip detected live secrets from note HTML so it can be safely saved as a
  * reusable custom template. Preserves note structure and existing safe
  * placeholders while replacing real secrets with `••••••••••••`,
- * `your-2fa-secret`, or `0000 0000 0000 0000`.
+ * `your-2fa-secret`, or `0000 0000 0000 0000`, and normalizing legacy
+ * `||...||` masks into WYSIWYG `<span class="secret-mask">` pills.
  *
  * @param {string} html
  * @returns {string}
@@ -743,12 +861,9 @@ export function stripTemplateSecrets(html) {
         result = rebuilt;
     }
 
-    // 3. Replace non-placeholder inline ||...|| masked secrets.
-    INLINE_PIPE_MASK_RE.lastIndex = 0;
-    result = result.replace(INLINE_PIPE_MASK_RE, (full, inner) => {
-        if (isTemplatePlaceholder(inner)) return full;
-        return "||••••••••••••||";
-    });
+    // 3. Replace legacy inline ||...|| masks with WYSIWYG <span class="secret-mask"> pills
+    //    (zero raw ||...|| syntax emitted in newly saved custom templates).
+    result = replaceInlinePipeMasksInHtml(result);
 
     // 4. Replace remaining labeled secret lines (Password:, 2FA:, PIN:, Card:, CVV:) & raw Luhn cards.
     result = replaceLineSecretsInHtml(result);

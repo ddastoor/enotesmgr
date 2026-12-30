@@ -398,12 +398,19 @@ const PNG = M.MEDIA["picture.png"];
                 const root = document.getElementById("share-target-modal");
                 const thumb = root ? root.querySelector("img.share-preview-thumb") : null;
                 const titleInput = document.getElementById("share-note-title");
+                const useTitleBtn = document.getElementById("btn-share-use-title");
+                const sensToggle = document.getElementById("share-sensitive-toggle");
+                const sensBox = document.getElementById("share-sensitive-pwd-box");
                 return {
                     text: root ? root.textContent : "",
                     hasThumb: Boolean(thumb && thumb.src.startsWith("data:image/png;base64,")),
                     xssRan: Boolean(window.__xss),
                     injectedOnerror: Boolean(root && root.querySelector("[onerror]")),
-                    suggestedTitle: titleInput ? titleInput.value : "",
+                    initialTitle: titleInput ? titleInput.value : null,
+                    placeholder: titleInput ? titleInput.placeholder : "",
+                    hasUseTitleBtn: Boolean(useTitleBtn),
+                    hasSensToggle: Boolean(sensToggle && !sensToggle.checked),
+                    sensBoxHidden: Boolean(sensBox && sensBox.hidden),
                 };
             });
             ok(
@@ -417,15 +424,45 @@ const PNG = M.MEDIA["picture.png"];
                 !modalCheck.xssRan && !modalCheck.injectedOnerror,
                 "#share-target-modal escapes untrusted HTML/script strings safely (zero XSS)"
             );
+            ok(
+                modalCheck.initialTitle === "" &&
+                modalCheck.placeholder === "Enter note title..." &&
+                modalCheck.hasUseTitleBtn &&
+                modalCheck.hasSensToggle &&
+                modalCheck.sensBoxHidden,
+                "#share-note-title starts empty (no forced default), shows optional Use shared title button, and exposes unchecked Sensitive Note toggle"
+            );
 
-            // Rename title cleanly and save as a new encrypted note.
+            // Empty / whitespace-only title must be rejected cleanly without closing modal.
+            await page.click("#btn-share-save");
+            const emptyErrCheck = await page.evaluate(() => ({
+                stillOpen: Boolean(document.getElementById("share-target-modal")),
+                errText: document.getElementById("share-target-error")?.textContent?.trim() || "",
+                focused: document.activeElement?.id || "",
+            }));
+            await page.fill("#share-note-title", "    ");
+            await page.click("#btn-share-save");
+            const wsErrCheck = await page.evaluate(() => ({
+                stillOpen: Boolean(document.getElementById("share-target-modal")),
+                errText: document.getElementById("share-target-error")?.textContent?.trim() || "",
+            }));
+            ok(
+                emptyErrCheck.stillOpen &&
+                emptyErrCheck.errText.length > 0 &&
+                emptyErrCheck.focused === "share-note-title" &&
+                wsErrCheck.stillOpen &&
+                wsErrCheck.errText.length > 0,
+                `#share-target-modal rejects empty & whitespace-only titles cleanly ("${emptyErrCheck.errText}") and focuses #share-note-title`
+            );
+
+            // Enter custom title cleanly and save as a new Regular encrypted note.
             await page.fill("#share-note-title", "Shared Receipt 4821");
             await page.click("#btn-share-save");
             await page.waitForFunction(() => !document.querySelector("#share-target-modal"));
             await waitStatus(page);
 
             const savedDriveFile = fileByName("Shared Receipt 4821");
-            ok(Boolean(savedDriveFile), "Shared item saved as a new note on Drive");
+            ok(Boolean(savedDriveFile) && !savedDriveFile.appProperties?.Sensitive, "Shared item saved as a new Regular note on Drive");
             const rawCipher = savedDriveFile ? savedDriveFile.content : "";
             ok(
                 Boolean(rawCipher) &&
@@ -450,6 +487,192 @@ const PNG = M.MEDIA["picture.png"];
             ok(
                 secondFetch.status === 404 && secondFetch.cacheControl.includes("no-store"),
                 `Second GET ./share-payload?id=<id> returns 404 with Cache-Control: no-store (got ${secondFetch.status}, ${secondFetch.cacheControl})`
+            );
+
+            // 5b. Share Target -> Sensitive Note (text + image): password validation, double encryption & RAM search isolation
+            const SENS_SHARE_PW = "ShareSensPw!2026";
+            const SENS_SHARE_SECRET = "SENS_SHARE_SECRET_99441";
+            const shareSensPost = await page.evaluate(async ({ pngB64, secret }) => {
+                const bin = atob(pngB64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const pngFile = new File([bytes], "secret-id.png", { type: "image/png" });
+
+                const fd = new FormData();
+                fd.append("title", "Tax ID Card");
+                fd.append("text", `Confidential token: ${secret}`);
+                fd.append("files", pngFile);
+
+                const res = await fetch("./share-target", { method: "POST", body: fd, redirect: "follow" });
+                return { status: res.status, finalUrl: res.url };
+            }, { pngB64: PNG.b64, secret: SENS_SHARE_SECRET });
+            const redirectRecSens = redirects[redirects.length - 1] || null;
+            const shareIdSens = (/#share=([a-zA-Z0-9._-]+)/.exec((redirectRecSens && redirectRecSens.location) || shareSensPost.finalUrl || "") || [])[1] || "";
+            await page.evaluate((id) => { window.location.hash = `#share=${encodeURIComponent(id)}`; }, shareIdSens);
+            await page.waitForSelector("#share-target-modal", { timeout: 10000 });
+
+            // Verify Append mode disables/collapses Sensitive controls cleanly, then switch back to New.
+            await page.check("#share-sensitive-toggle");
+            await page.waitForSelector("#share-sensitive-pwd-box:not([hidden])");
+            await page.check("#share-mode-append");
+            const appendDisabledSens = await page.evaluate(() => ({
+                toggleDisabled: document.getElementById("share-sensitive-toggle")?.disabled,
+                boxHidden: document.getElementById("share-sensitive-pwd-box")?.hidden,
+                pwdDisabled: document.getElementById("share-sensitive-pwd")?.disabled,
+            }));
+            await page.check("#share-mode-new");
+            const restoredSens = await page.evaluate(() => ({
+                toggleDisabled: document.getElementById("share-sensitive-toggle")?.disabled,
+                boxHidden: document.getElementById("share-sensitive-pwd-box")?.hidden,
+                titleEmpty: document.getElementById("share-note-title")?.value === "",
+                warningText: document.getElementById("share-sensitive-warning")?.textContent || "",
+            }));
+            ok(
+                appendDisabledSens.toggleDisabled &&
+                appendDisabledSens.boxHidden &&
+                appendDisabledSens.pwdDisabled &&
+                !restoredSens.toggleDisabled &&
+                !restoredSens.boxHidden &&
+                restoredSens.titleEmpty &&
+                restoredSens.warningText.includes("min 8 chars"),
+                "Share Target toggles Sensitive password box cleanly across New/Append modes and keeps title empty until user fills it"
+            );
+
+            // Use shared title helper button works on demand, then customize title.
+            await page.click("#btn-share-use-title");
+            const usedSharedTitle = await page.inputValue("#share-note-title");
+            ok(usedSharedTitle === "Tax ID Card", `"Use shared title" helper populates title on explicit click ("${usedSharedTitle}")`);
+            await page.fill("#share-note-title", "Shared Sensitive ID");
+
+            // Negative validation: short password (< 8 chars) rejected.
+            await page.fill("#share-sensitive-pwd", "short7!");
+            await page.fill("#share-sensitive-pwd-confirm", "short7!");
+            await page.click("#btn-share-save");
+            const shortPwdErr = await page.evaluate(() => ({
+                stillOpen: Boolean(document.getElementById("share-target-modal")),
+                err: document.getElementById("share-target-error")?.textContent?.trim() || "",
+            }));
+            ok(
+                shortPwdErr.stillOpen && /8 characters/i.test(shortPwdErr.err),
+                `Share-to-Sensitive rejects password < 8 chars ("${shortPwdErr.err}")`
+            );
+
+            // Negative validation: mismatched passwords rejected.
+            await page.fill("#share-sensitive-pwd", SENS_SHARE_PW);
+            await page.fill("#share-sensitive-pwd-confirm", "DifferentPw!99");
+            await page.click("#btn-share-save");
+            const mismatchErr = await page.evaluate(() => ({
+                stillOpen: Boolean(document.getElementById("share-target-modal")),
+                err: document.getElementById("share-target-error")?.textContent?.trim() || "",
+            }));
+            ok(
+                mismatchErr.stillOpen && mismatchErr.err === "Passwords do not match.",
+                `Share-to-Sensitive rejects mismatched passwords ("${mismatchErr.err}")`
+            );
+
+            // Valid matching Sensitive password saves double-encrypted note on Drive!
+            await page.fill("#share-sensitive-pwd-confirm", SENS_SHARE_PW);
+            await page.click("#btn-share-save");
+            await page.waitForFunction(() => !document.querySelector("#share-target-modal"));
+            await waitStatus(page);
+
+            const sensDriveFile = fileByName("Shared Sensitive ID");
+            const sensOuterPlain = sensDriveFile ? C.decryptData(sensDriveFile.content, FP) : "";
+            const SN = await import(pathToFileURL(path.join(ROOT, "www/js/lib/sensitiveNote.js")).href);
+            const sensInnerPlain = SN.isSensitiveContent(sensOuterPlain)
+                ? C.decryptData(SN.unwrapSensitive(sensOuterPlain), SENS_SHARE_PW)
+                : "";
+            ok(
+                Boolean(sensDriveFile) &&
+                sensDriveFile.appProperties?.Sensitive === "yes" &&
+                SN.isSensitiveContent(sensOuterPlain) &&
+                sensOuterPlain.startsWith(SN.SENSITIVE_PREFIX) &&
+                !sensOuterPlain.includes(SENS_SHARE_SECRET) &&
+                !sensOuterPlain.includes(PNG.b64.slice(24, 64)) &&
+                sensInnerPlain.includes(SENS_SHARE_SECRET) &&
+                sensInnerPlain.includes(`data:image/png;base64,${PNG.b64}`),
+                `Share-to-Sensitive saves Sensitive: 'yes' double-encrypted ${SN.SENSITIVE_PREFIX} payload on Drive preserving text + PNG`
+            );
+
+            // Security boundary: Sensitive Note plaintext MUST NOT leak into RAM full-content search!
+            await page.click("#tb-search");
+            await page.waitForSelector("#overlay-root .search-modal .search-input", { timeout: 10000 });
+            const contentModeBtn = page.locator("#overlay-root .search-modal [data-mode='content'], #overlay-root .search-modal #search-mode-content");
+            if (await contentModeBtn.count()) {
+                await contentModeBtn.first().click();
+            }
+            await page.fill("#overlay-root .search-modal .search-input", SENS_SHARE_SECRET);
+            await page.waitForTimeout(250);
+            const sensSearchLeak = await page.evaluate(() =>
+                Array.from(document.querySelectorAll("#overlay-root .search-modal .search-item")).map((el) => el.dataset.name)
+            );
+            ok(
+                !sensSearchLeak.includes("Shared Sensitive ID") && sensSearchLeak.length === 0,
+                `Sensitive Note plaintext from Share Target is NEVER indexed in RAM search (hits: [${sensSearchLeak.join(", ")}])`
+            );
+            await page.click("#overlay-root .search-modal .search-cancel");
+            await page.waitForFunction(() => !document.querySelector("#overlay-root .search-modal"));
+
+            // Re-opening the shared Sensitive Note after switching away requires its extra password.
+            await page.selectOption("#file-select", "My Bank Vault");
+            await waitStatus(page);
+            await page.selectOption("#file-select", "Shared Sensitive ID");
+            const sensUnlockModal = modal(page, "is a sensitive note");
+            await sensUnlockModal.waitFor({ timeout: 10000 });
+            await sensUnlockModal.locator("input").fill(SENS_SHARE_PW);
+            await clickModal(page, "is a sensitive note", "Unlock");
+            await waitStatus(page);
+            const reopenedSens = await page.evaluate((b64Prefix) => {
+                const ed = document.getElementById("editor");
+                const img = ed ? ed.querySelector(".media-embed img") : null;
+                return {
+                    text: ed ? ed.textContent : "",
+                    hasImg: Boolean(img && img.src.includes(b64Prefix)),
+                };
+            }, PNG.b64.slice(0, 32));
+            ok(
+                reopenedSens.text.includes(SENS_SHARE_SECRET) && reopenedSens.hasImg,
+                "Re-opening shared Sensitive Note prompts for extra password and restores text + PNG cleanly"
+            );
+
+            // 5c. Pure binary PDF share saved as a Sensitive Note (branch 1 double-encryption check)
+            const PDF = M.MEDIA["doc.pdf"];
+            const sharePdfPost = await page.evaluate(async (pdfB64) => {
+                const bin = atob(pdfB64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const pdfFile = new File([bytes], "contract.pdf", { type: "application/pdf" });
+                const fd = new FormData();
+                fd.append("files", pdfFile);
+                const res = await fetch("./share-target", { method: "POST", body: fd, redirect: "follow" });
+                return { status: res.status, finalUrl: res.url };
+            }, PDF.b64);
+            const redirectRecPdf = redirects[redirects.length - 1] || null;
+            const shareIdPdf = (/#share=([a-zA-Z0-9._-]+)/.exec((redirectRecPdf && redirectRecPdf.location) || sharePdfPost.finalUrl || "") || [])[1] || "";
+            await page.evaluate((id) => { window.location.hash = `#share=${encodeURIComponent(id)}`; }, shareIdPdf);
+            await page.waitForSelector("#share-target-modal", { timeout: 10000 });
+            const pdfTitleEmpty = (await page.inputValue("#share-note-title")) === "";
+            await page.fill("#share-note-title", "Shared Secret Contract.pdf");
+            await page.check("#share-sensitive-toggle");
+            await page.fill("#share-sensitive-pwd", SENS_SHARE_PW);
+            await page.fill("#share-sensitive-pwd-confirm", SENS_SHARE_PW);
+            await page.click("#btn-share-save");
+            await page.waitForFunction(() => !document.querySelector("#share-target-modal"));
+            await waitStatus(page);
+
+            const pdfSensFile = fileByName("Shared Secret Contract.pdf");
+            const pdfSensOuter = pdfSensFile ? C.decryptData(pdfSensFile.content, FP) : "";
+            const pdfSensInner = SN.isSensitiveContent(pdfSensOuter)
+                ? C.decryptData(SN.unwrapSensitive(pdfSensOuter), SENS_SHARE_PW)
+                : "";
+            ok(
+                pdfTitleEmpty &&
+                Boolean(pdfSensFile) &&
+                pdfSensFile.appProperties?.Sensitive === "yes" &&
+                SN.isSensitiveContent(pdfSensOuter) &&
+                pdfSensInner.startsWith("data:application/pdf;base64,") &&
+                pdfSensInner.includes(PDF.b64.slice(0, 48)),
+                "Pure binary PDF Share-to-Sensitive starts with empty title and saves double-encrypted Sensitive: 'yes' PDF on Drive"
             );
 
             // Also verify "Append to Existing Note" via live #share=<id2> while unlocked.

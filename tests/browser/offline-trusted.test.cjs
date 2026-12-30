@@ -1266,7 +1266,571 @@ const isVaultEmpty = (d) =>
         );
     }
 
-    console.log("11. CSP & runtime errors");
+    console.log("11. Main-screen 1-tap #btn-sync-offline (untrusted, trusted, fault paths, offline) & strict 360x640 + 1280x800 UI geometry");
+    {
+        const assertMainUiGeometry = async (targetPage, label, { expectOffline = false, expectEdit = false, checkEditorScroll = false } = {}) => {
+            const report = await targetPage.evaluate(({ expectOffline, expectEdit, checkEditorScroll }) => {
+                const vw = window.innerWidth;
+                const docScrollW = document.documentElement.scrollWidth;
+                const issues = [];
+
+                if (docScrollW > vw) {
+                    issues.push(`page horizontal overflow: scrollWidth=${docScrollW} > vw=${vw}`);
+                }
+
+                // Header brand title vs header-actions non-overlap & fit
+                const titleEl = document.querySelector(".app-header .brand-title");
+                const actionsEl = document.querySelector(".header-actions");
+                if (!titleEl || !actionsEl) {
+                    issues.push("missing .brand-title or .header-actions");
+                } else {
+                    const tr = titleEl.getBoundingClientRect();
+                    const ar = actionsEl.getBoundingClientRect();
+                    if (titleEl.scrollWidth > titleEl.clientWidth + 1) {
+                        issues.push(`brand-title clipped: scrollW=${titleEl.scrollWidth} > clientW=${titleEl.clientWidth}`);
+                    }
+                    const headerNoOverlap =
+                        tr.right <= ar.left + 0.5 ||
+                        tr.bottom <= ar.top + 0.5 ||
+                        ar.bottom <= tr.top + 0.5;
+                    if (!headerNoOverlap) {
+                        issues.push(`brand-title overlaps header-actions: titleRight=${Math.round(tr.right)} actionsLeft=${Math.round(ar.left)}`);
+                    }
+                    if (ar.right > vw + 1) {
+                        issues.push(`header-actions clipped right: ${Math.round(ar.right)} > ${vw}`);
+                    }
+                }
+
+                const isVisible = (el) => {
+                    if (!el || el.hidden) return false;
+                    let cur = el;
+                    while (cur && cur !== document.body) {
+                        if (cur.hidden) return false;
+                        const cs = getComputedStyle(cur);
+                        if (cs.display === "none" || cs.visibility === "hidden") return false;
+                        cur = cur.parentElement;
+                    }
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+
+                const findHorizScrollAncestor = (el) => {
+                    let cur = el.parentElement;
+                    while (cur && cur !== document.documentElement) {
+                        const cs = getComputedStyle(cur);
+                        if ((cs.overflowX === "auto" || cs.overflowX === "scroll") && cur.scrollWidth > cur.clientWidth + 1) {
+                            return cur;
+                        }
+                        cur = cur.parentElement;
+                    }
+                    return null;
+                };
+
+                const describeEl = (el) =>
+                    `${el.tagName.toLowerCase()}${el.id ? "#" + el.id : ""}${el.dataset && el.dataset.cmd ? `[data-cmd=${el.dataset.cmd}]` : ""}`;
+
+                // Required controls must be present and visible
+                const requiredIds = [
+                    "btn-sync-offline", "btn-settings", "btn-more", "btn-lock", "btn-logout",
+                    "file-select", "tb-search", "tb-refresh", "tb-new", "tb-upload",
+                    "tb-download", "tb-save", "tb-rename", "tb-new-sensitive", "tb-upload-sensitive",
+                    "tb-delete", "btn-edit-toggle",
+                ];
+                if (expectOffline) requiredIds.push("btn-connect-sync");
+                for (const id of requiredIds) {
+                    const el = document.getElementById(id);
+                    if (!isVisible(el)) issues.push(`required control not visible: #${id}`);
+                }
+                if (expectEdit) {
+                    const fmtBar = document.getElementById("editor-format-controls");
+                    if (!isVisible(fmtBar)) issues.push("expected #editor-format-controls visible in Edit mode");
+                }
+
+                // Check EVERY visible control across header, toolbar, editor-toolbar, offline-bar
+                const controlSelector = ".app-header button, .toolbar button, .toolbar select, .editor-toolbar button, .offline-bar button";
+                const visibleControls = [...document.querySelectorAll(controlSelector)].filter(isVisible);
+                const byParent = new Map();
+
+                for (const el of visibleControls) {
+                    const r = el.getBoundingClientRect();
+                    const tag = describeEl(el);
+                    if (r.width < 24 - 0.5 || r.height < 24 - 0.5) {
+                        issues.push(`control too small (<24x24): ${tag} (${Math.round(r.width)}x${Math.round(r.height)})`);
+                    }
+                    const scroller = findHorizScrollAncestor(el);
+                    if (scroller) {
+                        const sr = scroller.getBoundingClientRect();
+                        if (sr.left < -0.5 || sr.right > vw + 1) {
+                            issues.push(`scroll container clipped: ${describeEl(scroller)} left=${Math.round(sr.left)} right=${Math.round(sr.right)} vw=${vw}`);
+                        }
+                        const contentRight = r.right - sr.left + scroller.scrollLeft;
+                        if (scroller.scrollWidth + 1 < contentRight) {
+                            issues.push(`control exceeds scrollWidth: ${tag} contentRight=${Math.round(contentRight)} scrollW=${scroller.scrollWidth}`);
+                        }
+                    } else {
+                        if (r.left < -0.5 || r.right > vw + 1) {
+                            issues.push(`control clipped horizontally: ${tag} left=${Math.round(r.left)} right=${Math.round(r.right)} vw=${vw}`);
+                        }
+                    }
+                    const parent = el.parentElement;
+                    if (parent) {
+                        if (!byParent.has(parent)) byParent.set(parent, []);
+                        byParent.get(parent).push({ el, tag, r });
+                    }
+                }
+
+                // Zero overlapping siblings in any row/container
+                for (const [, group] of byParent.entries()) {
+                    for (let i = 0; i < group.length; i++) {
+                        for (let j = i + 1; j < group.length; j++) {
+                            const a = group[i], b = group[j];
+                            const separated =
+                                a.r.right <= b.r.left + 0.5 ||
+                                b.r.right <= a.r.left + 0.5 ||
+                                a.r.bottom <= b.r.top + 0.5 ||
+                                b.r.bottom <= a.r.top + 0.5;
+                            if (!separated) {
+                                issues.push(
+                                    `siblings overlap: ${a.tag} (${Math.round(a.r.left)},${Math.round(a.r.top)}-${Math.round(a.r.right)},${Math.round(a.r.bottom)}) vs ${b.tag} (${Math.round(b.r.left)},${Math.round(b.r.top)}-${Math.round(b.r.right)},${Math.round(b.r.bottom)})`
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Optional vertical + horizontal scroll verification inside #editor
+                let scrollSummary = "";
+                if (checkEditorScroll) {
+                    const ed = document.getElementById("editor");
+                    if (!ed || !isVisible(ed)) {
+                        issues.push("#editor not visible for scroll check");
+                    } else {
+                        const prevTop = ed.scrollTop;
+                        const prevLeft = ed.scrollLeft;
+                        const canV = ed.scrollHeight > ed.clientHeight;
+                        const canH = ed.scrollWidth > ed.clientWidth;
+                        ed.scrollTop = 40;
+                        ed.scrollLeft = 40;
+                        const movedV = ed.scrollTop > 0;
+                        const movedH = ed.scrollLeft > 0;
+                        ed.scrollTop = prevTop;
+                        ed.scrollLeft = prevLeft;
+                        scrollSummary = ` vScroll=${canV && movedV} hScroll=${canH && movedH}`;
+                        if (!canV || !movedV) {
+                            issues.push(`#editor vertical scroll failed (scrollH=${ed.scrollHeight}, clientH=${ed.clientHeight})`);
+                        }
+                        if (!canH || !movedH) {
+                            issues.push(`#editor horizontal scroll failed (scrollW=${ed.scrollWidth}, clientW=${ed.clientWidth})`);
+                        }
+                        if (document.documentElement.scrollWidth > vw) {
+                            issues.push(`wide #editor content leaked page overflow (docScrollW=${document.documentElement.scrollWidth} > vw=${vw})`);
+                        }
+                    }
+                }
+
+                return {
+                    vw,
+                    vh: window.innerHeight,
+                    checkedCount: visibleControls.length,
+                    scrollSummary,
+                    issues,
+                };
+            }, { expectOffline, expectEdit, checkEditorScroll });
+
+            ok(
+                report.issues.length === 0,
+                `geometry ${report.vw}x${report.vh} [${label}]: ${report.checkedCount} visible controls >=24x24, 0 clips, 0 overlaps${report.scrollSummary}` +
+                (report.issues.length ? " ISSUES: " + report.issues.join(" | ") : "")
+            );
+        };
+
+        // Start a clean account on desktop (1280x800) — initially UNTRUSTED
+        await page.setViewportSize({ width: 1280, height: 800 });
+        drive.clear();
+        drive.offline = false;
+        drive.gisOffline = false;
+        await page.evaluate(async () => {
+            await new Promise((resolve) => {
+                const req = indexedDB.deleteDatabase("enotesmgr-vault");
+                req.onsuccess = () => resolve();
+                req.onerror = () => resolve();
+                req.onblocked = () => resolve();
+            });
+        });
+        await page.reload();
+        await page.waitForSelector("#login-btn");
+        await login(page);
+        await page.fill("#su-pwd", MASTER_PW);
+        await page.fill("#su-pwd2", MASTER_PW);
+        await Promise.all([page.waitForEvent("download"), page.click("#su-finish")]);
+        await clickModal(page, "Recovery codes downloaded", "I've saved them");
+        await onMain(page);
+        await status();
+
+        const FP3 = JSON.parse(C.decryptData(fileByName("config.json").content, MASTER_PW)).file_password;
+        const entriesFolder3 = folderByName("Entries");
+
+        // Seed a rich note with 2 headings + tall content + wide <pre> line to test BOTH vertical & horizontal scrolling
+        const tallLines = Array.from({ length: 45 }, (_, i) => `<div>Line ${i + 1}: geometry &amp; scroll check content</div>`).join("");
+        const scrollNoteHtml = `<h2>Section One</h2>${tallLines}<h2>Section Two</h2><pre class="mono-block">${"WIDE_TOKEN_".repeat(25)}</pre>`;
+        const scrollNoteCipher = C.encryptVerified(scrollNoteHtml, FP3);
+        drive.set("geom-scroll-note-id", {
+            id: "geom-scroll-note-id",
+            name: "Geometry-Scroll-Note",
+            mimeType: "text/plain",
+            parents: [entriesFolder3.id],
+            appProperties: { FileType: "richtext", CreationMethod: "new" },
+            content: scrollNoteCipher,
+            modifiedTime: new Date().toISOString(),
+            size: String(Buffer.byteLength(scrollNoteCipher, "utf8")),
+            md5Checksum: crypto.createHash("md5").update(scrollNoteCipher).digest("hex"),
+        });
+
+        // Refresh list by logging out and back in UNTRUSTED
+        await logout(page);
+        await login(page);
+        await unlockInput(page, MASTER_PW);
+        await onMain(page);
+        await status();
+        await page.selectOption("#file-select", "Geometry-Scroll-Note");
+        await status();
+
+        // 11a. Desktop 1280x800 strict geometry (Read-Only + Edit mode)
+        await assertMainUiGeometry(page, "Desktop Online Read-Only", { checkEditorScroll: true });
+        await page.click("#btn-edit-toggle");
+        await page.waitForSelector("#editor-format-controls:not([hidden])");
+        await assertMainUiGeometry(page, "Desktop Online Edit Mode", { expectEdit: true, checkEditorScroll: true });
+        await page.click("#btn-edit-toggle");
+        await page.waitForSelector("#editor-format-controls", { state: "hidden" });
+
+        // 11b. Online + Untrusted: Cancel keeps untrusted & IDB empty; Confirm trusts + syncs vault
+        {
+            const btnInfo = await page.evaluate(() => {
+                const b = document.getElementById("btn-sync-offline");
+                return {
+                    ariaLabel: b?.getAttribute("aria-label"),
+                    ariaBusy: b?.getAttribute("aria-busy"),
+                    title: b?.title,
+                    hasSvg: Boolean(b && b.querySelector("svg")),
+                };
+            });
+            ok(
+                btnInfo.ariaLabel === "Sync offline vault" &&
+                btnInfo.ariaBusy === "false" &&
+                btnInfo.hasSvg &&
+                /trust/i.test(btnInfo.title || ""),
+                `#btn-sync-offline renders inline SVG with aria-label="Sync offline vault", aria-busy="false", and untrusted title hint ("${btnInfo.title}")`
+            );
+        }
+
+        await page.click("#btn-sync-offline");
+        await modal(page, "Trust this device and sync your encrypted offline vault").waitFor({ timeout: 5000 });
+        await clickModal(page, "Trust this device and sync your encrypted offline vault", "Cancel");
+        ok(
+            isVaultEmpty(await dumpVaultIdb(page)),
+            "online + untrusted: cancelling #btn-sync-offline confirmation leaves IndexedDB empty and device untrusted"
+        );
+
+        await page.click("#btn-sync-offline");
+        await modal(page, "Trust this device and sync your encrypted offline vault").waitFor({ timeout: 5000 });
+        await clickModal(page, "Trust this device and sync your encrypted offline vault", "OK");
+        await page.waitForFunction(() => {
+            const b = document.getElementById("btn-sync-offline");
+            return Boolean(b && !b.disabled && b.getAttribute("aria-busy") === "false" && b.classList.contains("is-trusted-sync"));
+        }, null, { timeout: 15000 });
+        await status();
+        {
+            const dump = await dumpVaultIdb(page);
+            ok(
+                dump.device_meta.length === 1 &&
+                typeof dump.device_meta[0].value.lastSyncAt === "number" &&
+                dump.vault_entries.length === 1,
+                `online + untrusted: confirming #btn-sync-offline trusted device and synced 1 note into IndexedDB`
+            );
+        }
+
+        // 11c. Online + Trusted: live busy/spinning state, updates lastSyncAt, pulls new remote note, preserves unsaved editor buffer!
+        const oldSyncTs = Date.now() - 600_000;
+        await setDeviceLastSyncAt(page, oldSyncTs);
+        const remoteSyncNoteCipher = C.encryptVerified("<div>Synced via main-screen 1-tap icon 8822</div>", FP3);
+        drive.set("main-sync-remote-id", {
+            id: "main-sync-remote-id",
+            name: "main-sync-remote-note",
+            mimeType: "text/plain",
+            parents: [entriesFolder3.id],
+            appProperties: { FileType: "richtext", CreationMethod: "new" },
+            content: remoteSyncNoteCipher,
+            modifiedTime: new Date().toISOString(),
+            size: String(Buffer.byteLength(remoteSyncNoteCipher, "utf8")),
+            md5Checksum: crypto.createHash("md5").update(remoteSyncNoteCipher).digest("hex"),
+        });
+
+        // Open Geometry-Scroll-Note in Edit mode and type an unsaved edit to prove sync never wipes unsaved edits
+        await page.click("#btn-edit-toggle");
+        await page.waitForSelector("#editor-format-controls:not([hidden])");
+        await page.click("#editor");
+        await page.keyboard.type("UNSAVED_EDITOR_BUFFER_42 ");
+
+        let sawBusyState = false;
+        let sawCompletionToast = false;
+        try {
+            global.slowDownloads = { "main-sync-remote-note": [250] };
+            const clickPromise = page.click("#btn-sync-offline");
+            // Observe busy/disabled/aria-busy="true"/spinning state while download is in-flight
+            await page.waitForFunction(() => {
+                const b = document.getElementById("btn-sync-offline");
+                return Boolean(b && b.disabled && b.getAttribute("aria-busy") === "true" && b.classList.contains("is-syncing"));
+            }, null, { timeout: 5000 });
+            sawBusyState = true;
+            await clickPromise;
+            // Observe completion toast text before flashStatus auto-hides
+            await page.waitForFunction(() => {
+                const t = document.querySelector(".status-overlay .status-text")?.textContent || "";
+                return t.includes("Offline vault synced");
+            }, null, { timeout: 15000 });
+            sawCompletionToast = true;
+            await page.waitForFunction(() => {
+                const b = document.getElementById("btn-sync-offline");
+                return Boolean(b && !b.disabled && b.getAttribute("aria-busy") === "false");
+            }, null, { timeout: 15000 });
+            await status();
+        } finally {
+            global.slowDownloads = null;
+        }
+        {
+            const dump = await dumpVaultIdb(page);
+            const newLastSync = dump.device_meta[0]?.value?.lastSyncAt || 0;
+            const hasRemoteOpt = await page.evaluate(() =>
+                [...document.querySelectorAll("#file-select option")].some((o) => o.value === "main-sync-remote-note")
+            );
+            const preservedUnsaved = (await page.textContent("#editor")).includes("UNSAVED_EDITOR_BUFFER_42");
+            ok(
+                sawBusyState &&
+                sawCompletionToast &&
+                newLastSync > oldSyncTs &&
+                dump.vault_entries.length === 2 &&
+                hasRemoteOpt &&
+                preservedUnsaved,
+                `online + trusted: #btn-sync-offline showed aria-busy/spinning state, updated lastSyncAt, synced new remote note (2 entries), showed completion toast, and preserved unsaved editor buffer`
+            );
+        }
+        // Discard unsaved test edit cleanly to return to Read-Only
+        await page.click("#btn-edit-toggle");
+        await clickModal(page, "unsaved changes", "Discard");
+        await status();
+
+        // 11d. Online + Trusted Fault Paths: partial HTTP 503 failure & fatal HTTP 403 failure (zero secret leaks!)
+        const partialGoodCipher = C.encryptVerified("<div>Partial good note 3311</div>", FP3);
+        const failSecretName = "main-sync-secret-DO-NOT-LEAK";
+        const failSecretCipher = C.encryptVerified("<div>SuperSecretPayload4455</div>", FP3);
+        drive.set("main-sync-partial-good-id", {
+            id: "main-sync-partial-good-id",
+            name: "main-sync-partial-good",
+            mimeType: "text/plain",
+            parents: [entriesFolder3.id],
+            appProperties: { FileType: "richtext", CreationMethod: "new" },
+            content: partialGoodCipher,
+            modifiedTime: new Date().toISOString(),
+            size: String(Buffer.byteLength(partialGoodCipher, "utf8")),
+            md5Checksum: crypto.createHash("md5").update(partialGoodCipher).digest("hex"),
+        });
+        drive.set("main-sync-fail-secret-id", {
+            id: "main-sync-fail-secret-id",
+            name: failSecretName,
+            mimeType: "text/plain",
+            parents: [entriesFolder3.id],
+            appProperties: { FileType: "richtext", CreationMethod: "new" },
+            content: failSecretCipher,
+            modifiedTime: new Date().toISOString(),
+            size: String(Buffer.byteLength(failSecretCipher, "utf8")),
+            md5Checksum: crypto.createHash("md5").update(failSecretCipher).digest("hex"),
+        });
+
+        let partialSyncText = "";
+        try {
+            global.slowDownloads = { [failSecretName]: ["fail:503", "fail:503", "fail:503", "fail:503"] };
+            await page.click("#btn-sync-offline");
+            const pModal = modal(page, "Offline sync partially complete");
+            await pModal.waitFor({ timeout: 25000 });
+            partialSyncText = await pModal.textContent();
+            await clickModal(page, "Offline sync partially complete", "OK");
+            await status();
+        } finally {
+            global.slowDownloads = null;
+        }
+        {
+            const dump = await dumpVaultIdb(page);
+            const btnRecovered = await page.evaluate(() => {
+                const b = document.getElementById("btn-sync-offline");
+                return Boolean(b && !b.disabled && b.getAttribute("aria-busy") === "false");
+            });
+            const leaked = [MASTER_PW, FP3, DEFAULT_EMAIL, failSecretName, "SuperSecretPayload4455"].filter((s) =>
+                partialSyncText.includes(s)
+            );
+            ok(
+                dump.vault_entries.length === 3 &&
+                partialSyncText.includes("3/4") &&
+                partialSyncText.includes("HTTP 503") &&
+                leaked.length === 0 &&
+                btnRecovered,
+                `#btn-sync-offline partial HTTP 503 committed 3/4 notes, displayed safe alert (0 leaks), and re-enabled button`
+            );
+        }
+
+        // Fatal HTTP 403 on sole remaining uncached note -> "Offline sync failed" safe diagnostic, vault preserved
+        let fatalMainSyncText = "";
+        try {
+            global.slowDownloads = { [failSecretName]: ["fail:403"] };
+            await page.click("#btn-sync-offline");
+            const fModal = modal(page, "Offline sync failed");
+            await fModal.waitFor({ timeout: 15000 });
+            fatalMainSyncText = await fModal.textContent();
+            await clickModal(page, "Offline sync failed", "OK");
+            await status();
+        } finally {
+            global.slowDownloads = null;
+        }
+        {
+            const dump = await dumpVaultIdb(page);
+            const btnRecovered = await page.evaluate(() => {
+                const b = document.getElementById("btn-sync-offline");
+                return Boolean(b && !b.disabled && b.getAttribute("aria-busy") === "false");
+            });
+            const leaked = [MASTER_PW, FP3, DEFAULT_EMAIL, failSecretName, "SuperSecretPayload4455"].filter((s) =>
+                fatalMainSyncText.includes(s)
+            );
+            ok(
+                dump.vault_entries.length === 3 &&
+                fatalMainSyncText.includes("HTTP 403") &&
+                fatalMainSyncText.includes("step: download") &&
+                leaked.length === 0 &&
+                btnRecovered,
+                `#btn-sync-offline fatal HTTP 403 preserved 3 cached entries, displayed safe alert (0 leaks), and re-enabled button`
+            );
+        }
+        drive.delete("main-sync-fail-secret-id");
+
+        // 11e. Offline mode: desktop 1280x800 geometry + clicking #btn-sync-offline triggers Connect & Sync Google!
+        drive.offline = true;
+        drive.gisOffline = true;
+        await page.reload();
+        await page.waitForSelector("#mp-offline-badge");
+        await unlockInput(page, MASTER_PW);
+        await onMain(page);
+        await status();
+
+        await page.selectOption("#file-select", "main-sync-remote-note");
+        await status();
+        ok(
+            (await page.textContent("#editor")).includes("Synced via main-screen 1-tap icon 8822"),
+            "note cached via #btn-sync-offline decrypts cleanly 100% offline"
+        );
+        await page.selectOption("#file-select", "Geometry-Scroll-Note");
+        await status();
+        await assertMainUiGeometry(page, "Desktop Offline Mode", { expectOffline: true, checkEditorScroll: true });
+        ok(
+            await page.evaluate(() => document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync") === true),
+            "offline mode applies .is-offline-sync visual indicator on #btn-sync-offline"
+        );
+
+        // Come back online, apply a remote edit on Drive, click #btn-sync-offline -> must trigger Connect & Sync Google!
+        drive.offline = false;
+        drive.gisOffline = false;
+        const remoteUpdatedCipher = C.encryptVerified("<div>Synced via main-screen 1-tap icon 8822 OFFLINE_RECONNECT_OK</div>", FP3);
+        const remNote = drive.get("main-sync-remote-id");
+        remNote.content = remoteUpdatedCipher;
+        remNote.modifiedTime = new Date(Date.now() + 60_000).toISOString();
+        remNote.size = String(Buffer.byteLength(remoteUpdatedCipher, "utf8"));
+        remNote.md5Checksum = crypto.createHash("md5").update(remoteUpdatedCipher).digest("hex");
+
+        await page.selectOption("#file-select", "main-sync-remote-note");
+        await status();
+        await page.click("#btn-sync-offline");
+        await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+        await status();
+        ok(
+            !(await page.isDisabled("#tb-new")) &&
+            (await page.textContent("#editor")).includes("OFFLINE_RECONNECT_OK"),
+            "offline: clicking #btn-sync-offline triggered Connect & Sync Google, upgraded to online Read/Write, and pulled remote edit"
+        );
+
+        // 11f. Real Narrow Mobile 360x640 (touch + isMobile) Full Geometry + #btn-sync-offline Verification!
+        const mobilePage = await newPage(browser, {
+            viewport: { width: 360, height: 640 },
+            isMobile: true,
+            hasTouch: true,
+        });
+        const mobilePageErrors = [];
+        mobilePage.on("pageerror", (e) => mobilePageErrors.push(e.message));
+        const mobileStatus = () =>
+            mobilePage.waitForFunction(() => {
+                const s = document.querySelector(".status-overlay");
+                return !s || s.style.display === "none";
+            });
+
+        await login(mobilePage);
+        await unlockInput(mobilePage, MASTER_PW);
+        await onMain(mobilePage);
+        await mobileStatus();
+        await mobilePage.selectOption("#file-select", "Geometry-Scroll-Note");
+        await mobileStatus();
+
+        // Mobile 360x640 Online Read-Only geometry + vertical/horizontal editor scroll
+        await assertMainUiGeometry(mobilePage, "Mobile 360x640 Online Read-Only", { checkEditorScroll: true });
+
+        // Mobile 360x640 Online Edit Mode geometry (horizontal-scrolling format bar + editor scroll)
+        await mobilePage.click("#btn-edit-toggle");
+        await mobilePage.waitForSelector("#editor-format-controls:not([hidden])");
+        await assertMainUiGeometry(mobilePage, "Mobile 360x640 Online Edit Mode", { expectEdit: true, checkEditorScroll: true });
+        await mobilePage.click("#btn-edit-toggle");
+        await mobilePage.waitForSelector("#editor-format-controls", { state: "hidden" });
+
+        // Mobile 360x640 Travel Mode pill + geometry check
+        await mobilePage.click("#btn-more");
+        await mobilePage.click("#menu-shoulder-surfing");
+        await mobilePage.waitForSelector("#shoulder-surfing-pill:not([hidden])");
+        await assertMainUiGeometry(mobilePage, "Mobile 360x640 Travel Mode Pill Active");
+        await mobilePage.click("#shoulder-surfing-pill");
+
+        // Mobile 360x640 tap #btn-sync-offline -> trust & sync -> reload offline -> geometry + reconnect via #btn-sync-offline!
+        await mobilePage.click("#btn-sync-offline");
+        await modal(mobilePage, "Trust this device and sync your encrypted offline vault").waitFor({ timeout: 5000 });
+        await clickModal(mobilePage, "Trust this device and sync your encrypted offline vault", "OK");
+        await mobilePage.waitForFunction(() => {
+            const b = document.getElementById("btn-sync-offline");
+            return Boolean(b && !b.disabled && b.getAttribute("aria-busy") === "false" && b.classList.contains("is-trusted-sync"));
+        }, null, { timeout: 15000 });
+        await mobileStatus();
+
+        drive.offline = true;
+        drive.gisOffline = true;
+        await mobilePage.reload();
+        await mobilePage.waitForSelector("#mp-offline-badge");
+        await unlockInput(mobilePage, MASTER_PW);
+        await onMain(mobilePage);
+        await mobileStatus();
+        await mobilePage.selectOption("#file-select", "Geometry-Scroll-Note");
+        await mobileStatus();
+        await assertMainUiGeometry(mobilePage, "Mobile 360x640 Offline Mode", { expectOffline: true, checkEditorScroll: true });
+
+        // Reconnect from Mobile 360x640 by tapping #btn-sync-offline
+        drive.offline = false;
+        drive.gisOffline = false;
+        await mobilePage.click("#btn-sync-offline");
+        await mobilePage.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+        await mobileStatus();
+        ok(
+            !(await mobilePage.isDisabled("#tb-new")) &&
+            mobilePage.cspViolations.length === 0 &&
+            mobilePageErrors.length === 0,
+            "Mobile 360x640: #btn-sync-offline completed trust-sync, offline reload, and online reconnect with 0 CSP violations and 0 pageerrors" +
+            (mobilePage.cspViolations.length ? " CSP:" + mobilePage.cspViolations[0] : "") +
+            (mobilePageErrors.length ? " ERR:" + mobilePageErrors[0] : "")
+        );
+        await mobilePage.context().close();
+    }
+
+    console.log("12. CSP & runtime errors");
     ok(page.cspViolations.length === 0, "zero CSP violations" + (page.cspViolations.length ? ": " + page.cspViolations[0] : ""));
     ok(pageErrors.length === 0, "zero pageerrors" + (pageErrors.length ? ": " + pageErrors[0] : ""));
 

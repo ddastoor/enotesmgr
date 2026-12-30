@@ -63,6 +63,8 @@ import { isSensitiveContent, wrapSensitive, unwrapSensitive } from "../lib/sensi
 import {
     isLocalVaultSupported,
     getTrustedDeviceMeta,
+    resolveAccountKeyForEmail,
+    setActiveAccountKey,
     forgetDevice,
     readDecryptedManifest,
     readCachedEntryCipher,
@@ -142,10 +144,13 @@ import {
     mountInRamPdfViewer,
     extractEmbeddedImagesFromElement,
     openFrontBackIdViewer,
+    isSafeViewerImageSrc,
+    buildSafeImageDownloadSpec,
 } from "../lib/pdfViewer.js";
 import {
     reconnectOfflineSession,
     formatPartialSyncWarning,
+    registerCurrentTrustedDeviceOnDrive,
 } from "../lib/reconnect.js";
 import {
     extractNoteHeadingsFromElement,
@@ -218,6 +223,9 @@ let reconcileTimer = null;
 let luhnCheckTimer = null;
 let handlingPopState = false;
 let connecting = false;
+let syncingOffline = false;
+let syncPromptOpen = false;
+let syncOfflineGen = 0;
 let findMatches = [];
 let findIndex = -1;
 let quickCopyOpen = false;
@@ -369,6 +377,7 @@ export function render(container) {
                 <div class="header-top">
                     <h1 class="brand-title gradient">eNotesMgr</h1>
                     <div class="header-actions">
+                        <button id="btn-sync-offline" class="icon-btn" type="button" title="Sync offline vault" aria-label="Sync offline vault" aria-busy="false"><svg class="sync-offline-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.8 16.5C2.6 15.8 2 12.8 3.6 11.1c.7-.7 1.6-1.1 2.5-1.1a6 6 0 0 1 11.5-1.4 4.2 4.2 0 0 1 2.6 7.2"/><g class="sync-offline-arrows"><path d="M9 15.2a3.6 3.6 0 0 1 6.1-1.3"/><path d="M15.4 11.8v2.3h-2.3"/><path d="M15 17.8a3.6 3.6 0 0 1-6.1 1.3"/><path d="M8.6 21.2v-2.3h2.3"/></g></svg></button>
                         <button id="btn-settings" class="icon-btn" title="Settings">⚙️</button>
                         <button id="btn-more" class="icon-btn" title="More options">☰</button>
                         <button id="btn-lock" class="icon-btn" title="Lock now (L)" aria-label="Lock now"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg></button>
@@ -494,6 +503,7 @@ export function render(container) {
     ensureSrAnnouncer();
 
     // Header buttons
+    container.querySelector("#btn-sync-offline").addEventListener("click", onSyncOffline);
     container.querySelector("#btn-settings").addEventListener("click", async () => {
         if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before opening Settings?"))) return;
         navigate("settings");
@@ -723,6 +733,24 @@ export function render(container) {
         e.preventDefault();
         toggleSecretReveal(mask);
     });
+
+    // On PC in Read-Only mode, clicking an embedded image opens the full-screen lightbox.
+    // Edit-mode embed selection stays handled separately by wireEmbedSelection().
+    if (!isMobile()) {
+        editorEl.addEventListener("click", (e) => {
+            if (editMode || quickCopyOpen || popupOpen()) return;
+            const img = e.target && e.target.closest && e.target.closest(".media-embed img");
+            if (!img) return;
+            const rawSrc = img.getAttribute("src") || img.src || "";
+            if (!isSafeViewerImageSrc(rawSrc)) return;
+            e.preventDefault();
+            openImageLightbox([{
+                src: rawSrc.trim(),
+                alt: (img.getAttribute("alt") || "").trim(),
+                label: (img.getAttribute("data-label") || img.getAttribute("title") || img.getAttribute("alt") || "").trim(),
+            }]);
+        });
+    }
 
     // Intercept pasted images (e.g. screenshots) and sanitize pasted HTML.
     editorEl.addEventListener("paste", onEditorPaste);
@@ -1036,6 +1064,9 @@ export function teardown() {
     hasUnsavedHistoryEntry = false;
     handlingPopState = false;
     connecting = false;
+    syncingOffline = false;
+    syncPromptOpen = false;
+    syncOfflineGen++;
     findMatches = [];
     findIndex = -1;
     quickCopyOpen = false;
@@ -2690,22 +2721,46 @@ function updateIdFrontBackButton() {
     btn.hidden = images.length < 2;
 }
 
+function saveViewerImageToDevice(img, idx, total) {
+    if (!img || !img.src) return;
+    const base = (current && current.name ? current.name : "").trim();
+    let suggested = base;
+    if (total > 1) {
+        const side = total === 2 ? (idx === 0 ? "front" : "back") : `side-${idx + 1}`;
+        suggested = base ? `${base}-${side}` : (img.label || img.alt || `enotesmgr-image-${side}`);
+    } else {
+        suggested = base || img.label || img.alt || "enotesmgr-image";
+    }
+    const spec = buildSafeImageDownloadSpec(img.src, suggested);
+    if (!spec || !spec.blob) return;
+    createScopedSuspension(15_000, 1500);
+    downloadBlob(spec.filename, spec.blob);
+}
+
+function openImageLightbox(images) {
+    if (!Array.isArray(images) || images.length === 0) return;
+    if (activeIdViewerHandle && typeof activeIdViewerHandle.close === "function") {
+        try { activeIdViewerHandle.close(); } catch (_) {}
+        activeIdViewerHandle = null;
+    }
+    const total = images.length;
+    activeIdViewerHandle = openFrontBackIdViewer(images, {
+        noteName: (current && current.name) || "",
+        isSensitive: Boolean(current && current.sensitive),
+        onSaveImage: (img, idx) => saveViewerImageToDevice(img, idx, total),
+        onClose: () => {
+            activeIdViewerHandle = null;
+        },
+    });
+}
+
 function onOpenFrontBackIdViewer() {
     if (editMode || quickCopyOpen || !current || isMediaType(current.meta)) return;
     const editor = document.getElementById("editor");
     if (!editor) return;
     const images = extractEmbeddedImagesFromElement(editor);
     if (images.length < 2) return;
-    if (activeIdViewerHandle && typeof activeIdViewerHandle.close === "function") {
-        try { activeIdViewerHandle.close(); } catch (_) {}
-        activeIdViewerHandle = null;
-    }
-    activeIdViewerHandle = openFrontBackIdViewer(images, {
-        noteName: current.name || "",
-        onClose: () => {
-            activeIdViewerHandle = null;
-        },
-    });
+    openImageLightbox(images);
 }
 
 function clearStaleMediaViewer() {
@@ -2781,7 +2836,20 @@ function showMedia(dataUrl, fileType) {
         img.className = "viewer-image";
         if (isMobile()) {
             img.classList.add("mobile-img");
-            img.addEventListener("click", () => openInNewWindow(dataUrl));
+            img.addEventListener("click", () => openInNewWindow(dataUrl, {
+                fileName: (current && current.name) || "",
+                isSensitive: Boolean(current && current.sensitive),
+            }));
+        } else {
+            img.title = "Click to view full screen";
+            img.addEventListener("click", () => {
+                if (popupOpen()) return;
+                openImageLightbox([{
+                    src: dataUrl,
+                    alt: (current && current.name) || "",
+                    label: (current && current.name) || "",
+                }]);
+            });
         }
         viewer.appendChild(img);
     } else {
@@ -2888,7 +2956,10 @@ function insertImageEmbed(dataUrl) {
     if (isMobile()) {
         img.className = "mobile-img";
         mobileZoomBoundImgs.add(img);
-        img.addEventListener("click", () => openInNewWindow(dataUrl));
+        img.addEventListener("click", () => openInNewWindow(dataUrl, {
+            fileName: (current && current.name) || "",
+            isSensitive: Boolean(current && current.sensitive),
+        }));
     }
     span.appendChild(img);
     addEmbedDeleteButton(span);
@@ -2932,7 +3003,23 @@ async function onEditorPaste(e) {
             const file = imageItem.getAsFile();
             if (file) {
                 e.preventDefault();
+                if (state.settingsJson && state.settingsJson.strip_gallery_exif === true) {
+                    try {
+                        const result = await withStatus("Stripping EXIF & optimizing...", () => stripAndCompressImage(file));
+                        if (!editMode) return;
+                        insertImageEmbed(result.dataUrl);
+                        await flashStatus(
+                            `Image embedded (${formatBytes(result.compressedBytes)}, EXIF stripped)`,
+                            1400
+                        );
+                        return;
+                    } catch (err) {
+                        console.error("Clipboard EXIF strip failed; falling back to original image", err);
+                    }
+                }
+                if (!editMode) return;
                 const dataUrl = await readFileAsDataURL(file);
+                if (!editMode) return;
                 insertImageEmbed(dataUrl);
                 return;
             }
@@ -2980,7 +3067,10 @@ function decorateEmbeds(editor) {
             img.classList.add("mobile-img");
             if (!mobileZoomBoundImgs.has(img)) {
                 mobileZoomBoundImgs.add(img);
-                img.addEventListener("click", () => openInNewWindow(img.src));
+                img.addEventListener("click", () => openInNewWindow(img.src, {
+                    fileName: (current && current.name) || "",
+                    isSensitive: Boolean(current && current.sensitive),
+                }));
             }
         });
     }
@@ -3160,7 +3250,9 @@ function insertNodeAtCursor(node) {
 // HTML string could break out of the src attribute and add an event handler.
 // Briefly suspends the session timer so inspecting a zoomed image on mobile
 // does not immediately trip sensitive-note re-lock or timeout.
-function openInNewWindow(dataUrl) {
+function openInNewWindow(dataUrl, opts = {}) {
+    const fileName = typeof opts.fileName === "string" ? opts.fileName : ((current && current.name) || "");
+    const isSensitive = Boolean(opts.isSensitive ?? (current && current.sensitive));
     const release = createScopedSuspension(60_000, 1500);
     const w = window.open();
     if (!w) {
@@ -3169,6 +3261,13 @@ function openInNewWindow(dataUrl) {
     }
     const doc = w.document;
     doc.title = "Image";
+    const head = doc.head || doc.documentElement.insertBefore(doc.createElement("head"), doc.documentElement.firstChild);
+    if (head && !head.querySelector('meta[name="viewport"]')) {
+        const vp = doc.createElement("meta");
+        vp.name = "viewport";
+        vp.content = "width=device-width, initial-scale=1.0";
+        head.appendChild(vp);
+    }
     const body = doc.body || doc.documentElement.appendChild(doc.createElement("body"));
     Object.assign(body.style, {
         margin: "0",
@@ -3177,12 +3276,272 @@ function openInNewWindow(dataUrl) {
         alignItems: "center",
         justifyContent: "center",
         minHeight: "100vh",
+        position: "relative",
+        fontFamily: "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
+        userSelect: "none",
+        WebkitUserSelect: "none",
     });
     const img = doc.createElement("img");
     img.src = dataUrl;
     img.style.maxWidth = "100%";
     img.style.height = "auto";
+    img.style.touchAction = "manipulation";
+    img.draggable = false;
     body.appendChild(img);
+
+    const spec = buildSafeImageDownloadSpec(dataUrl, fileName);
+    if (!spec || !spec.blob) {
+        w.addEventListener("beforeunload", () => release(), { once: true });
+        return;
+    }
+
+    const actionWrap = doc.createElement("div");
+    actionWrap.id = "img-popup-actions";
+    actionWrap.setAttribute("role", "toolbar");
+    actionWrap.setAttribute("aria-label", "Image actions");
+    Object.assign(actionWrap.style, {
+        position: "fixed",
+        left: "50%",
+        bottom: "20px",
+        transform: "translateX(-50%)",
+        zIndex: "10",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        gap: "8px",
+        maxWidth: "calc(100vw - 24px)",
+    });
+
+    const stylePopupBtn = (btn, { primary = false } = {}) => {
+        btn.type = "button";
+        Object.assign(btn.style, {
+            minHeight: "42px",
+            padding: "8px 16px",
+            borderRadius: "999px",
+            border: primary ? "1px solid #8b6fe0" : "1px solid rgba(255,255,255,0.28)",
+            background: primary ? "#6c4ed9" : "rgba(32, 30, 42, 0.92)",
+            color: "#fff",
+            fontSize: "14px",
+            fontWeight: "700",
+            fontFamily: "inherit",
+            cursor: "pointer",
+            whiteSpace: "nowrap",
+        });
+    };
+
+    let confirmBar = null;
+    let btnConfirmCancel = null;
+    let btnConfirmSave = null;
+    const setConfirmVisible = (visible) => {
+        if (!confirmBar) return;
+        confirmBar.hidden = !visible;
+        confirmBar.style.display = visible ? "flex" : "none";
+    };
+
+    if (isSensitive) {
+        confirmBar = doc.createElement("div");
+        confirmBar.id = "img-popup-sensitive-confirm";
+        confirmBar.setAttribute("role", "alert");
+        Object.assign(confirmBar.style, {
+            display: "none",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: "8px 10px",
+            padding: "10px 14px",
+            borderRadius: "14px",
+            background: "rgba(74, 54, 18, 0.96)",
+            border: "1px solid rgba(255, 217, 143, 0.45)",
+            color: "#ffd98f",
+            fontSize: "13px",
+            fontWeight: "700",
+            boxShadow: "0 8px 24px rgba(0,0,0,0.5)",
+        });
+        confirmBar.hidden = true;
+
+        const confirmText = doc.createElement("span");
+        confirmText.textContent = "Export unencrypted image to device?";
+        btnConfirmCancel = doc.createElement("button");
+        btnConfirmCancel.id = "btn-popup-confirm-cancel";
+        btnConfirmCancel.textContent = "Cancel";
+        stylePopupBtn(btnConfirmCancel);
+
+        btnConfirmSave = doc.createElement("button");
+        btnConfirmSave.id = "btn-popup-confirm-save";
+        btnConfirmSave.textContent = "Save Unencrypted";
+        stylePopupBtn(btnConfirmSave, { primary: true });
+
+        confirmBar.append(confirmText, btnConfirmCancel, btnConfirmSave);
+        actionWrap.appendChild(confirmBar);
+    }
+
+    const barRow = doc.createElement("div");
+    barRow.id = "img-popup-bar";
+    Object.assign(barRow.style, {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: "10px",
+        padding: "8px 12px",
+        borderRadius: "999px",
+        background: "rgba(20, 18, 28, 0.88)",
+        border: "1px solid rgba(255,255,255,0.2)",
+        boxShadow: "0 8px 24px rgba(0,0,0,0.5)",
+    });
+
+    const btnSave = doc.createElement("button");
+    btnSave.id = "btn-popup-save";
+    btnSave.textContent = "Save to Device";
+    stylePopupBtn(btnSave, { primary: true });
+
+    const btnClose = doc.createElement("button");
+    btnClose.id = "btn-popup-close";
+    btnClose.textContent = "Close";
+    stylePopupBtn(btnClose);
+
+    barRow.append(btnSave, btnClose);
+    actionWrap.appendChild(barRow);
+    body.appendChild(actionWrap);
+
+    const setBarVisible = (visible) => {
+        actionWrap.hidden = !visible;
+        actionWrap.style.display = visible ? "flex" : "none";
+        if (!visible) setConfirmVisible(false);
+    };
+    setBarVisible(true);
+
+    const triggerPopupDownload = () => {
+        setConfirmVisible(false);
+        const urlApi = w.URL || URL;
+        const url = urlApi.createObjectURL(spec.blob);
+        const a = doc.createElement("a");
+        a.href = url;
+        a.download = spec.filename;
+        a.style.display = "none";
+        body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => {
+            try { urlApi.revokeObjectURL(url); } catch (_) {}
+        }, 1500);
+    };
+
+    const requestPopupSave = () => {
+        if (isSensitive) {
+            setBarVisible(true);
+            setConfirmVisible(true);
+            if (btnConfirmCancel) btnConfirmCancel.focus();
+            return;
+        }
+        triggerPopupDownload();
+    };
+
+    btnSave.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        requestPopupSave();
+    });
+    btnClose.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        w.close();
+    });
+    if (btnConfirmCancel) {
+        btnConfirmCancel.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            setConfirmVisible(false);
+            btnSave.focus();
+        });
+    }
+    if (btnConfirmSave) {
+        btnConfirmSave.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            triggerPopupDownload();
+        });
+    }
+
+    const LONG_PRESS_MS = 500;
+    const MOVE_LIMIT_PX = 10;
+    const activePointers = new Set();
+    let pressStart = null;
+    let moved = false;
+    let multiTouch = false;
+    let lpFired = false;
+    let lpTimer = null;
+
+    const clearLp = () => {
+        if (lpTimer !== null) {
+            clearTimeout(lpTimer);
+            lpTimer = null;
+        }
+    };
+
+    img.addEventListener("pointerdown", (ev) => {
+        if (ev.pointerType === "mouse" && ev.button !== 0) return;
+        activePointers.add(ev.pointerId);
+        if (activePointers.size > 1) {
+            multiTouch = true;
+            clearLp();
+            return;
+        }
+        pressStart = { pointerId: ev.pointerId, x: ev.clientX, y: ev.clientY };
+        moved = false;
+        multiTouch = false;
+        lpFired = false;
+        clearLp();
+        lpTimer = setTimeout(() => {
+            lpTimer = null;
+            if (moved || multiTouch || activePointers.size !== 1) return;
+            lpFired = true;
+            requestPopupSave();
+        }, LONG_PRESS_MS);
+    });
+
+    img.addEventListener("pointermove", (ev) => {
+        if (!pressStart || ev.pointerId !== pressStart.pointerId) return;
+        if (Math.hypot(ev.clientX - pressStart.x, ev.clientY - pressStart.y) > MOVE_LIMIT_PX) {
+            moved = true;
+            clearLp();
+        }
+    });
+
+    img.addEventListener("pointerup", (ev) => {
+        activePointers.delete(ev.pointerId);
+        clearLp();
+        if (pressStart && ev.pointerId === pressStart.pointerId && !moved && !lpFired && !multiTouch && activePointers.size === 0) {
+            setBarVisible(actionWrap.hidden);
+        }
+        if (activePointers.size === 0) {
+            pressStart = null;
+            multiTouch = false;
+        }
+    });
+
+    img.addEventListener("pointercancel", (ev) => {
+        activePointers.delete(ev.pointerId);
+        moved = true;
+        clearLp();
+        if (activePointers.size === 0) {
+            pressStart = null;
+            multiTouch = false;
+        }
+    });
+
+    img.addEventListener("contextmenu", (ev) => {
+        if (lpFired || lpTimer !== null) {
+            ev.preventDefault();
+        }
+    });
+
+    w.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+            w.close();
+        }
+    });
+
+    w.addEventListener("beforeunload", () => {
+        clearLp();
+        activePointers.clear();
+        release();
+    }, { once: true });
 }
 
 // --- read-only / edit mode & unsaved-changes guards --------------------------
@@ -3413,6 +3772,7 @@ function updateOfflineBar() {
         bar.classList.remove("is-online-nudge");
         bar.hidden = true;
     }
+    updateSyncOfflineButton();
 }
 
 async function writeThroughUpsert(id, name, meta, cipher) {
@@ -3717,6 +4077,7 @@ async function onConnectAndSync() {
         }
     }
     connecting = true;
+    updateSyncOfflineButton();
     const acctKey = state.activeAccountKey;
     let prevOpenId = current ? current.id : null;
     let prevOpenName = current ? current.name : "";
@@ -3890,6 +4251,233 @@ async function onConnectAndSync() {
         }
     } finally {
         connecting = false;
+        updateSyncOfflineButton();
+    }
+}
+
+function updateSyncOfflineButton() {
+    const btn = document.getElementById("btn-sync-offline");
+    if (!btn) return;
+    const busy = syncingOffline || connecting;
+    const isOffline = state.mode === "offline";
+    btn.disabled = busy;
+    btn.setAttribute("aria-busy", String(busy));
+    btn.classList.toggle("is-syncing", busy);
+    btn.classList.toggle("is-offline-sync", !busy && isOffline);
+    btn.classList.toggle("is-trusted-sync", !busy && !isOffline && Boolean(state.trustedDevice));
+    if (busy) {
+        btn.title = "Syncing offline vault...";
+        btn.setAttribute("aria-label", "Syncing offline vault");
+    } else if (isOffline) {
+        btn.title = "Connect & Sync Google";
+        btn.setAttribute("aria-label", "Sync offline vault");
+    } else if (state.trustedDevice) {
+        btn.title = "Sync offline vault";
+        btn.setAttribute("aria-label", "Sync offline vault");
+    } else {
+        btn.title = "Sync offline vault (trust this device)";
+        btn.setAttribute("aria-label", "Sync offline vault");
+    }
+}
+
+async function onSyncOffline() {
+    if (syncingOffline || connecting || syncPromptOpen) return;
+
+    // Offline mode: reuse the fail-closed Connect & Sync Google reconnect flow.
+    if (state.mode === "offline") {
+        await onConnectAndSync();
+        return;
+    }
+
+    if (!isLocalVaultSupported()) {
+        await showAlert(
+            "Offline vault storage is not supported in this browser.",
+            "Offline Sync"
+        );
+        return;
+    }
+
+    const gen = ++syncOfflineGen;
+    const wasTrusted = Boolean(state.trustedDevice);
+
+    // Online & untrusted device: confirm trusting this browser before caching encrypted vault locally.
+    if (!wasTrusted) {
+        syncPromptOpen = true;
+        let confirmed = false;
+        try {
+            confirmed = await showConfirm(
+                "Trust this device and sync your encrypted offline vault now? Your encrypted notes will be stored locally in this browser for offline access.",
+                "Sync Offline Vault"
+            );
+        } finally {
+            syncPromptOpen = false;
+        }
+        if (!confirmed || gen !== syncOfflineGen || state.mode !== "online" || !filePassword()) {
+            return;
+        }
+    }
+
+    syncingOffline = true;
+    updateSyncOfflineButton();
+
+    try {
+        let acctKey;
+        try {
+            acctKey = await resolveAccountKeyForEmail(state.userEmail);
+        } catch (dbErr) {
+            if (dbErr && typeof dbErr === "object" && !dbErr.syncStep) {
+                dbErr.syncStep = "openDb";
+            }
+            throw dbErr;
+        }
+
+        if (gen !== syncOfflineGen || !filePassword()) return;
+
+        let syncResult = null;
+        let entriesList = null;
+        let syncedSettings = state.settingsJson || DEFAULT_SETTINGS;
+        let settingsUpdated = false;
+
+        await withStatus("Syncing offline vault...", async () => {
+            const fp = filePassword();
+            if (!fp || !state.folders || !state.folders.config || !state.folders.entries) {
+                throw new Error("Session is not ready for offline sync");
+            }
+            let configCipher;
+            let settingsCipher;
+            try {
+                const [cf, sf, listedEntries] = await Promise.all([
+                    findChild(state.folders.config, CONFIG_FILE_NAME),
+                    findChild(state.folders.config, SETTINGS_FILE_NAME),
+                    listChildrenForSync(state.folders.entries),
+                ]);
+                if (!cf) throw new Error("Missing config.json in Google Drive");
+                const [dlConfigCipher, dlSettingsCipher] = await Promise.all([
+                    downloadText(cf.id),
+                    sf ? downloadText(sf.id) : Promise.resolve(null),
+                ]);
+                configCipher = dlConfigCipher;
+                settingsCipher = dlSettingsCipher;
+                entriesList = listedEntries;
+                if (dlSettingsCipher) {
+                    try {
+                        const parsed = JSON.parse(decryptData(dlSettingsCipher, fp));
+                        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                            syncedSettings = parsed;
+                            state.settingsJson = parsed;
+                            state.settingsCipher = dlSettingsCipher;
+                            settingsUpdated = true;
+                        }
+                    } catch (_) {}
+                }
+            } catch (listErr) {
+                if (listErr && typeof listErr === "object" && !listErr.syncStep) {
+                    listErr.syncStep = "listEntries";
+                }
+                throw listErr;
+            }
+
+            if (gen !== syncOfflineGen || !filePassword()) return;
+
+            syncResult = await syncVaultFromDrive({
+                accountKey: acctKey,
+                filePassword: fp,
+                configCipher,
+                settingsCipher,
+                settingsJson: syncedSettings,
+                accountEmail: state.userEmail,
+                username: state.username,
+                fullName: state.fullName,
+                entriesList,
+                downloadFn: (id, item) =>
+                    downloadText(id, {
+                        sizeBytes: item?.sizeBytes,
+                        onRateLimit: item?.onRateLimit,
+                    }),
+                onProgress: ({ done, total }) => {
+                    if (gen === syncOfflineGen && total > 0) {
+                        showStatus(`Syncing offline vault (${done}/${total})...`);
+                    }
+                },
+                totpEnabled: Boolean(syncedSettings && syncedSettings.totp && syncedSettings.totp.enabled),
+            });
+        });
+
+        if (gen !== syncOfflineGen || !filePassword() || !syncResult) return;
+
+        await setActiveAccountKey(acctKey);
+        state.activeAccountKey = acctKey;
+        state.trustedDevice = true;
+        state.lastSyncAt = Date.now();
+        state.offlineOutboxEnabled = Boolean(state.settingsJson && state.settingsJson.offline_edit_outbox);
+        state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
+
+        if (syncResult.deviceId) {
+            await registerCurrentTrustedDeviceOnDrive({
+                deviceId: syncResult.deviceId,
+                label: syncResult.deviceLabel || undefined,
+                epoch:
+                    typeof state.settingsJson?.device_epoch === "number"
+                        ? state.settingsJson.device_epoch
+                        : 0,
+                accountKey: acctKey,
+            }).catch((regErr) => {
+                console.error("Failed to register trusted device on Drive", regErr);
+            });
+        }
+
+        if (gen !== syncOfflineGen || !document.getElementById("file-select")) return;
+
+        if (settingsUpdated) {
+            applyTheme();
+            applyNoteFontSize();
+        }
+
+        // Keep main screen note list fresh with Drive without disturbing unsaved edits.
+        if (Array.isArray(entriesList)) {
+            entries = entriesList.map((f) => ({
+                id: f.id,
+                name: f.name,
+                meta: f.appProperties || null,
+            }));
+            sortEntries();
+            const matchedCurrent = current ? entries.find((e) => e.id === current.id) : null;
+            if (matchedCurrent && !editMode) {
+                current.name = matchedCurrent.name;
+            }
+            const keepName = matchedCurrent
+                ? matchedCurrent.name
+                : (current && editMode && dirty ? shownSelection : "");
+            rebuildSelect(keepName);
+        }
+        updateOfflineBar();
+        updateButtons();
+
+        if (syncResult.partialFailures > 0) {
+            await showAlert(
+                formatPartialSyncWarning(syncResult),
+                "Offline sync partially complete"
+            );
+        } else {
+            const count = typeof syncResult.syncedCount === "number" ? syncResult.syncedCount : 0;
+            const noteWord = count === 1 ? "note" : "notes";
+            const msg = `Offline vault synced (${count} ${noteWord})`;
+            announceSr(msg);
+            await flashStatus(msg, 1300);
+        }
+    } catch (e) {
+        if (gen !== syncOfflineGen || !document.getElementById("btn-sync-offline")) return;
+        console.error("Offline vault sync failed", e);
+        const reason = formatSafeSyncError(e);
+        await showAlert(
+            `Could not sync offline cache right now (${reason}). Please try again.`,
+            "Offline sync failed"
+        );
+    } finally {
+        if (gen === syncOfflineGen) {
+            syncingOffline = false;
+            updateSyncOfflineButton();
+        }
     }
 }
 
@@ -3928,6 +4516,7 @@ function formatDateTime(value) {
 }
 
 function updateButtons() {
+    updateSyncOfflineButton();
     const isOffline = state.mode === "offline";
     const offlineWritable = canOfflineWrite();
     const isDummy = !current;
@@ -4147,8 +4736,11 @@ function onVisibilityChange() {
 function onMainWindowBlur() {
     closeCharGridModal();
     if (activeIdViewerHandle) {
-        try { activeIdViewerHandle.close(); } catch (_) {}
-        activeIdViewerHandle = null;
+        const guarded = typeof activeIdViewerHandle.isBlurGuarded === "function" && activeIdViewerHandle.isBlurGuarded();
+        if (!guarded) {
+            try { activeIdViewerHandle.close(); } catch (_) {}
+            activeIdViewerHandle = null;
+        }
     }
     if (activePdfViewerHandle && !isSessionSuspended()) {
         pausePdfViewerForPrivacy();
@@ -10387,34 +10979,6 @@ function stripTextExtension(name) {
     return name.replace(/\.(?:txt|html?|md)$/i, "");
 }
 
-function suggestShareNoteTitle(shareData) {
-    let base = "";
-    if (isPureBinaryFileShare(shareData)) {
-        base = (shareData.files[0].name || "Shared File").trim();
-    } else if (shareData.title) {
-        base = stripTextExtension(shareData.title.trim()) || shareData.title.trim();
-    } else if (shareData.url) {
-        try {
-            const u = new URL(shareData.url);
-            base = u.hostname ? `Shared - ${u.hostname}` : "";
-        } catch (_) {
-            base = "";
-        }
-    } else if (shareData.files.length > 0 && shareData.files[0].name) {
-        base = stripExtension(shareData.files[0].name.trim()) || shareData.files[0].name.trim();
-    }
-    if (!base) base = `Shared Note ${nowStamp().slice(0, 10)}`;
-    base = base.slice(0, 120);
-
-    const existingNames = new Set(entries.map((e) => e.name));
-    if (!existingNames.has(base)) return base;
-    for (let i = 2; i <= 99; i++) {
-        const candidate = `${base} (${i})`;
-        if (!existingNames.has(candidate)) return candidate;
-    }
-    return `${base} ${Date.now().toString(36)}`;
-}
-
 function deduplicateUploadName(rawName) {
     const clean = (rawName || "shared-file").trim().slice(0, 120) || "shared-file";
     const existingNames = new Set(entries.map((e) => e.name));
@@ -10594,9 +11158,9 @@ async function openShareTargetModal(shareData) {
     const radioGroup = document.createElement("div");
     radioGroup.className = "radio-group";
 
-    // Option 1: Create New Encrypted Note
-    const optNewLabel = document.createElement("label");
-    optNewLabel.className = "radio-option";
+    // Option 1: Create New Encrypted Note (Regular or Sensitive)
+    const optNewWrap = document.createElement("div");
+    optNewWrap.className = "radio-option";
     const optNewRadio = document.createElement("input");
     optNewRadio.id = "share-mode-new";
     optNewRadio.type = "radio";
@@ -10605,29 +11169,91 @@ async function openShareTargetModal(shareData) {
     optNewRadio.checked = true;
     const optNewBody = document.createElement("div");
     optNewBody.style.flex = "1";
-    const optNewTitle = document.createElement("span");
+    optNewBody.style.minWidth = "0";
+    const optNewTitle = document.createElement("label");
     optNewTitle.className = "radio-option-title";
+    optNewTitle.setAttribute("for", "share-mode-new");
     optNewTitle.textContent = "Create New Encrypted Note";
+
     const newFieldWrap = document.createElement("div");
     newFieldWrap.className = "share-mode-field";
+    const titleLabelRow = document.createElement("div");
+    titleLabelRow.className = "share-title-label-row";
     const titleFieldLabel = document.createElement("label");
     titleFieldLabel.className = "muted small";
     titleFieldLabel.setAttribute("for", "share-note-title");
     titleFieldLabel.textContent = "Note title";
+    titleLabelRow.appendChild(titleFieldLabel);
+
+    let useTitleBtn = null;
+    if (shareData.title) {
+        useTitleBtn = document.createElement("button");
+        useTitleBtn.id = "btn-share-use-title";
+        useTitleBtn.type = "button";
+        useTitleBtn.className = "share-use-title-btn";
+        useTitleBtn.textContent = "Use shared title";
+        titleLabelRow.appendChild(useTitleBtn);
+    }
+
     const titleInput = document.createElement("input");
     titleInput.id = "share-note-title";
     titleInput.type = "text";
     titleInput.className = "text-input";
     titleInput.autocomplete = "off";
-    titleInput.value = suggestShareNoteTitle(shareData);
-    newFieldWrap.append(titleFieldLabel, titleInput);
+    titleInput.placeholder = "Enter note title...";
+    titleInput.value = "";
+    titleInput.required = true;
+
+    const sensLabel = document.createElement("label");
+    sensLabel.className = "checkbox-label split-note-check share-sensitive-check";
+    const sensToggle = document.createElement("input");
+    sensToggle.id = "share-sensitive-toggle";
+    sensToggle.type = "checkbox";
+    const sensText = document.createElement("span");
+    sensText.textContent = "🔒 Save as Sensitive Note (extra password)";
+    sensLabel.append(sensToggle, sensText);
+
+    const sensPwdBox = document.createElement("div");
+    sensPwdBox.id = "share-sensitive-pwd-box";
+    sensPwdBox.className = "split-note-pwd-box share-sensitive-pwd-box";
+    sensPwdBox.hidden = true;
+
+    const sensPwdLabel = document.createElement("label");
+    sensPwdLabel.className = "field-label";
+    sensPwdLabel.setAttribute("for", "share-sensitive-pwd");
+    sensPwdLabel.textContent = "Sensitive note password (min 8 chars)";
+    const sensPwdInput = document.createElement("input");
+    sensPwdInput.id = "share-sensitive-pwd";
+    sensPwdInput.type = "password";
+    sensPwdInput.className = "text-input";
+    sensPwdInput.autocomplete = "new-password";
+    sensPwdInput.setAttribute("aria-describedby", "share-sensitive-warning");
+
+    const sensPwdConfirmLabel = document.createElement("label");
+    sensPwdConfirmLabel.className = "field-label";
+    sensPwdConfirmLabel.setAttribute("for", "share-sensitive-pwd-confirm");
+    sensPwdConfirmLabel.textContent = "Confirm password";
+    const sensPwdConfirm = document.createElement("input");
+    sensPwdConfirm.id = "share-sensitive-pwd-confirm";
+    sensPwdConfirm.type = "password";
+    sensPwdConfirm.className = "text-input";
+    sensPwdConfirm.autocomplete = "new-password";
+
+    const sensWarn = document.createElement("div");
+    sensWarn.id = "share-sensitive-warning";
+    sensWarn.className = "muted small share-sensitive-warning";
+    sensWarn.textContent = "Locked with its own extra password (min 8 chars). Cannot be recovered if forgotten.";
+
+    sensPwdBox.append(sensPwdLabel, sensPwdInput, sensPwdConfirmLabel, sensPwdConfirm, sensWarn);
+
+    newFieldWrap.append(titleLabelRow, titleInput, sensLabel, sensPwdBox);
     optNewBody.append(optNewTitle, newFieldWrap);
-    optNewLabel.append(optNewRadio, optNewBody);
-    radioGroup.appendChild(optNewLabel);
+    optNewWrap.append(optNewRadio, optNewBody);
+    radioGroup.appendChild(optNewWrap);
 
     // Option 2: Append to Existing Note
-    const optAppendLabel = document.createElement("label");
-    optAppendLabel.className = "radio-option";
+    const optAppendWrap = document.createElement("div");
+    optAppendWrap.className = "radio-option";
     const optAppendRadio = document.createElement("input");
     optAppendRadio.id = "share-mode-append";
     optAppendRadio.type = "radio";
@@ -10636,8 +11262,10 @@ async function openShareTargetModal(shareData) {
     optAppendRadio.disabled = targetNotes.length === 0;
     const optAppendBody = document.createElement("div");
     optAppendBody.style.flex = "1";
-    const optAppendTitle = document.createElement("span");
+    optAppendBody.style.minWidth = "0";
+    const optAppendTitle = document.createElement("label");
     optAppendTitle.className = "radio-option-title";
+    optAppendTitle.setAttribute("for", "share-mode-append");
     optAppendTitle.textContent = "Append to Existing Note";
     const appendFieldWrap = document.createElement("div");
     appendFieldWrap.className = "share-mode-field";
@@ -10664,8 +11292,8 @@ async function openShareTargetModal(shareData) {
     }
     appendFieldWrap.appendChild(appendSelect);
     optAppendBody.append(optAppendTitle, appendFieldWrap);
-    optAppendLabel.append(optAppendRadio, optAppendBody);
-    radioGroup.appendChild(optAppendLabel);
+    optAppendWrap.append(optAppendRadio, optAppendBody);
+    radioGroup.appendChild(optAppendWrap);
 
     const errEl = document.createElement("div");
     errEl.id = "share-target-error";
@@ -10674,14 +11302,50 @@ async function openShareTargetModal(shareData) {
 
     body.append(radioGroup, errEl);
 
+    const clearValidationError = () => {
+        errEl.textContent = "";
+        titleInput.removeAttribute("aria-invalid");
+        sensPwdInput.removeAttribute("aria-invalid");
+        sensPwdConfirm.removeAttribute("aria-invalid");
+    };
+
     const syncModeInputs = () => {
         const isAppend = optAppendRadio.checked;
         titleInput.disabled = isAppend;
+        if (useTitleBtn) useTitleBtn.disabled = isAppend;
+        sensToggle.disabled = isAppend;
+        const showSensPwd = !isAppend && sensToggle.checked;
+        sensPwdBox.hidden = !showSensPwd;
+        sensPwdInput.disabled = !showSensPwd;
+        sensPwdConfirm.disabled = !showSensPwd;
         appendSelect.disabled = !isAppend || targetNotes.length === 0;
-        errEl.textContent = "";
+        clearValidationError();
     };
     optNewRadio.addEventListener("change", syncModeInputs);
     optAppendRadio.addEventListener("change", syncModeInputs);
+    sensToggle.addEventListener("change", () => {
+        syncModeInputs();
+        if (!optAppendRadio.checked && sensToggle.checked) {
+            setTimeout(() => sensPwdInput.focus(), 0);
+        }
+    });
+    if (useTitleBtn) {
+        useTitleBtn.addEventListener("click", () => {
+            if (optAppendRadio.checked) {
+                optNewRadio.checked = true;
+                syncModeInputs();
+            }
+            const cleanShared = pureBinary
+                ? shareData.title.slice(0, 120)
+                : (stripTextExtension(shareData.title).trim() || shareData.title).slice(0, 120);
+            titleInput.value = cleanShared;
+            clearValidationError();
+            titleInput.focus();
+        });
+    }
+    titleInput.addEventListener("input", clearValidationError);
+    sensPwdInput.addEventListener("input", clearValidationError);
+    sensPwdConfirm.addEventListener("input", clearValidationError);
     appendSelect.addEventListener("focus", () => {
         if (!optAppendRadio.disabled && !optAppendRadio.checked) {
             optAppendRadio.checked = true;
@@ -10700,7 +11364,7 @@ async function openShareTargetModal(shareData) {
                 primary: true,
                 variant: "btn-filled",
                 onClick: () => {
-                    errEl.textContent = "";
+                    clearValidationError();
                     if (optAppendRadio.checked) {
                         const targetId = appendSelect.value;
                         if (!targetId) {
@@ -10710,18 +11374,40 @@ async function openShareTargetModal(shareData) {
                         return { mode: "append", targetId };
                     }
                     const raw = titleInput.value.trim();
-                    const noteName = pureBinary ? raw : stripTextExtension(raw);
+                    const noteName = pureBinary ? raw : stripTextExtension(raw).trim();
                     if (!noteName) {
                         errEl.textContent = "Please enter a title for the new note.";
+                        titleInput.setAttribute("aria-invalid", "true");
                         titleInput.focus();
                         return undefined;
                     }
                     if (entries.some((e) => e.name === noteName)) {
                         errEl.textContent = "A note with that name already exists. Choose another title.";
+                        titleInput.setAttribute("aria-invalid", "true");
                         titleInput.focus();
                         return undefined;
                     }
-                    return { mode: "new", noteName };
+                    const sensitive = Boolean(sensToggle.checked);
+                    let notePassword = null;
+                    if (sensitive) {
+                        const p1 = sensPwdInput.value;
+                        const p2 = sensPwdConfirm.value;
+                        const pwdErr = validateNotePassword(p1);
+                        if (pwdErr) {
+                            errEl.textContent = pwdErr;
+                            sensPwdInput.setAttribute("aria-invalid", "true");
+                            sensPwdInput.focus();
+                            return undefined;
+                        }
+                        if (p1 !== p2) {
+                            errEl.textContent = "Passwords do not match.";
+                            sensPwdConfirm.setAttribute("aria-invalid", "true");
+                            sensPwdConfirm.focus();
+                            return undefined;
+                        }
+                        notePassword = p1;
+                    }
+                    return { mode: "new", noteName, sensitive, notePassword };
                 },
             },
         ],
@@ -10731,6 +11417,13 @@ async function openShareTargetModal(shareData) {
     const actionBtns = card ? card.querySelectorAll(".modal-actions .btn") : [];
     if (actionBtns[0]) actionBtns[0].id = "btn-share-cancel";
     if (actionBtns[1]) actionBtns[1].id = "btn-share-save";
+    const onShareEnter = (ev) => {
+        if (ev.key !== "Enter" || ev.isComposing) return;
+        ev.preventDefault();
+        if (actionBtns[1]) actionBtns[1].click();
+    };
+    titleInput.addEventListener("keydown", onShareEnter);
+    sensPwdConfirm.addEventListener("keydown", onShareEnter);
     setTimeout(() => titleInput.focus(), 0);
 
     const decision = await modalPromise;
@@ -10742,17 +11435,25 @@ async function openShareTargetModal(shareData) {
     try {
         if (decision.mode === "append") {
             await appendSharedPayloadToNote(decision.targetId, shareData);
+            await flashStatus("Shared item saved (encrypted)", 1400);
         } else {
-            await saveSharedPayloadAsNewNote(decision.noteName, shareData);
+            await saveSharedPayloadAsNewNote(decision.noteName, shareData, {
+                sensitive: Boolean(decision.sensitive),
+                notePassword: decision.notePassword || null,
+            });
+            await flashStatus(
+                decision.sensitive ? "Shared item saved (Sensitive Note)" : "Shared item saved (encrypted)",
+                1400
+            );
         }
-        await flashStatus("Shared item saved (encrypted)", 1400);
     } catch (err) {
         console.error("Failed to save shared item", err);
         await showAlert("Could not save the shared item. Please try again.", "Error");
     }
 }
 
-async function saveSharedPayloadAsNewNote(noteName, shareData) {
+async function saveSharedPayloadAsNewNote(noteName, shareData, { sensitive = false, notePassword = null } = {}) {
+    const isSensitive = Boolean(sensitive);
     const stamp = nowStamp();
     if (isPureBinaryFileShare(shareData)) {
         const file = shareData.files[0];
@@ -10761,10 +11462,14 @@ async function saveSharedPayloadAsNewNote(noteName, shareData) {
             DateTimeModified: stamp,
             CreationMethod: "upload",
             FileType: file.type || "UNKNOWN",
+            ...(isSensitive ? { Sensitive: "yes" } : {}),
         };
         let cipherBytes = 0;
         const created = await withStatus("Saving encrypted share...", async () => {
-            const cipher = encryptData(file.dataUrl, filePassword());
+            const payload = isSensitive
+                ? sealContent(file.dataUrl, { sensitive: true, notePassword })
+                : file.dataUrl;
+            const cipher = encryptData(payload, filePassword());
             cipherBytes = utf8Encoder.encode(cipher).byteLength;
             const res = await createTextFile(noteName, cipher, state.folders.entries, meta);
             await writeThroughUpsert(res.id, noteName, meta, cipher);
@@ -10776,8 +11481,8 @@ async function saveSharedPayloadAsNewNote(noteName, shareData) {
             id: created.id,
             name: noteName,
             meta,
-            sensitive: false,
-            notePassword: null,
+            sensitive: isSensitive,
+            notePassword: isSensitive ? notePassword : null,
             cached: true,
             localKey: null,
             approxBytes: cipherBytes,
@@ -10804,13 +11509,24 @@ async function saveSharedPayloadAsNewNote(noteName, shareData) {
         DateTimeModified: stamp,
         CreationMethod: "new",
         FileType: "richtext",
+        ...(isSensitive ? { Sensitive: "yes" } : {}),
     };
 
     if (state.mode === "offline" && canOfflineWrite()) {
         const tempId = `offline-${crypto.randomUUID()}`;
-        const queued = await withStatus("Saving encrypted share offline...", () =>
-            enqueueOfflineOutboxOp(
-                {
+        const queued = await withStatus("Saving encrypted share offline...", async () => {
+            const opPayload = isSensitive
+                ? {
+                    type: "create",
+                    targetId: tempId,
+                    tempId,
+                    name: noteName,
+                    sealedContent: sealContent(html, { sensitive: true, notePassword }),
+                    isSensitive: true,
+                    appProperties: meta,
+                    updatedAt: Date.now(),
+                }
+                : {
                     type: "create",
                     targetId: tempId,
                     tempId,
@@ -10819,11 +11535,9 @@ async function saveSharedPayloadAsNewNote(noteName, shareData) {
                     isSensitive: false,
                     appProperties: meta,
                     updatedAt: Date.now(),
-                },
-                filePassword(),
-                state.activeAccountKey
-            )
-        );
+                };
+            return enqueueOfflineOutboxOp(opPayload, filePassword(), state.activeAccountKey);
+        });
         entries.push({
             id: tempId,
             name: noteName,
@@ -10841,8 +11555,8 @@ async function saveSharedPayloadAsNewNote(noteName, shareData) {
             id: tempId,
             name: noteName,
             meta,
-            sensitive: false,
-            notePassword: null,
+            sensitive: isSensitive,
+            notePassword: isSensitive ? notePassword : null,
             cached: true,
             localKey: queued.entry.localKey,
             approxBytes: queued.entry.size,
@@ -10852,8 +11566,10 @@ async function saveSharedPayloadAsNewNote(noteName, shareData) {
             pendingOfflineSync: true,
         };
         state.currentNoteId = current.id;
-        notePlainTextCache.set(tempId, htmlToPlainText(html));
-        if (state.ramNoteTexts) state.ramNoteTexts.set(tempId, html);
+        if (!isSensitive) {
+            notePlainTextCache.set(tempId, htmlToPlainText(html));
+            if (state.ramNoteTexts) state.ramNoteTexts.set(tempId, html);
+        }
         state.pendingOutboxCount = await countOfflineOutboxOps(state.activeAccountKey).catch(
             () => state.pendingOutboxCount + 1
         );
@@ -10873,7 +11589,10 @@ async function saveSharedPayloadAsNewNote(noteName, shareData) {
 
     let cipherBytes = 0;
     const created = await withStatus("Saving encrypted share...", async () => {
-        const cipher = encryptData(html, filePassword());
+        const payload = isSensitive
+            ? sealContent(html, { sensitive: true, notePassword })
+            : html;
+        const cipher = encryptData(payload, filePassword());
         cipherBytes = utf8Encoder.encode(cipher).byteLength;
         const res = await createTextFile(noteName, cipher, state.folders.entries, meta);
         await writeThroughUpsert(res.id, noteName, meta, cipher);
@@ -10889,8 +11608,12 @@ async function saveSharedPayloadAsNewNote(noteName, shareData) {
                 DateTimeModified: stamp,
                 CreationMethod: "upload",
                 FileType: extra.type || "UNKNOWN",
+                ...(isSensitive ? { Sensitive: "yes" } : {}),
             };
-            const extraCipher = encryptData(extra.dataUrl, filePassword());
+            const extraPayload = isSensitive
+                ? sealContent(extra.dataUrl, { sensitive: true, notePassword })
+                : extra.dataUrl;
+            const extraCipher = encryptData(extraPayload, filePassword());
             const extraRes = await createTextFile(extraName, extraCipher, state.folders.entries, extraMeta);
             await writeThroughUpsert(extraRes.id, extraName, extraMeta, extraCipher);
             entries.push({ id: extraRes.id, name: extraName, meta: extraMeta });
@@ -10904,15 +11627,17 @@ async function saveSharedPayloadAsNewNote(noteName, shareData) {
         id: created.id,
         name: noteName,
         meta,
-        sensitive: false,
-        notePassword: null,
+        sensitive: isSensitive,
+        notePassword: isSensitive ? notePassword : null,
         cached: true,
         localKey: null,
         approxBytes: cipherBytes,
     };
     state.currentNoteId = current.id;
-    notePlainTextCache.set(created.id, htmlToPlainText(html));
-    if (state.ramNoteTexts) state.ramNoteTexts.set(created.id, html);
+    if (!isSensitive) {
+        notePlainTextCache.set(created.id, htmlToPlainText(html));
+        if (state.ramNoteTexts) state.ramNoteTexts.set(created.id, html);
+    }
     rebuildSelect(noteName);
     shownSelection = noteName;
     sensitiveHiddenAt = null;

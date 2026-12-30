@@ -251,7 +251,7 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         // Log out and unlock again.
         await page.click("#btn-logout"); await page.waitForSelector("#login-btn");
         await page.click("#login-btn"); await page.waitForSelector("#mp-input");
-        out.unlockScreen = await screen(page, [".trust-optin"]);
+        out.unlockScreen = await screen(page, [".trust-optin", "#mp-account-email", ".mp-secondary-actions"]);
         out.unlockTrustChecked = await page.evaluate(() => {
             const cb = document.getElementById("mp-trust-device");
             return cb ? cb.checked : null;
@@ -338,7 +338,7 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const added = (a, b) => b.filter((x) => !a.some((y) => JSON.stringify(y) === JSON.stringify(x)));
     const removed = (a, b) => a.filter((x) => !b.some((y) => JSON.stringify(y) === JSON.stringify(x)));
     const expectedAddedButtons = [
-        "btn-lock", "tb-new-sensitive", "tb-upload-sensitive",
+        "btn-sync-offline", "btn-lock", "tb-new-sensitive", "tb-upload-sensitive",
         "btn-edit-toggle", "btn-note-find", "btn-note-toc", "btn-copy-lines", "btn-id-front-back", "btn-note-info",
         "btn-fmt-mono", "insertUnorderedList", "btn-ins-checklist",
         "btn-ins-date", "btn-ins-template", "btn-mask-secret", "btn-pw-gen",

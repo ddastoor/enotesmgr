@@ -133,7 +133,7 @@ import { normalizeCustomTemplates } from "../lib/templates.js";
 import { reconnectOfflineSession, registerCurrentTrustedDeviceOnDrive } from "../lib/reconnect.js";
 import { resolveNoteSortOrder, DEFAULT_NOTE_SORT_ORDER } from "../lib/noteTools.js";
 import { flushOfflineOutboxBeforeSync, createInteractiveLoginMapperController } from "./main.js";
-import { openRecoverySheetModal } from "./menu.js";
+import { openRecoverySheetModal, openVaultSwitcherModal } from "./menu.js";
 
 const MIN_TIMEOUT = 60;
 const MAX_TIMEOUT = 3600;
@@ -433,6 +433,7 @@ export function render(container) {
                     <h2 class="settings-section-title">Account &amp; Lost-Phone Security</h2>
                     <p class="settings-hint">Change your master password at any time, print an emergency paper recovery sheet, or configure brute-force lockout protection.</p>
                     <div class="settings-btn-row">
+                        <button id="btn-switch-vault" type="button" class="btn btn-tonal">Switch Vault / Add Another Google Account</button>
                         <button id="btn-change-master-pwd" type="button" class="btn btn-tonal">Change Master Password</button>
                         <button id="btn-paper-recovery-sheet" type="button" class="btn btn-tonal">Emergency Recovery Sheet</button>
                     </div>
@@ -575,6 +576,7 @@ export function render(container) {
         webauthnModeSelect: container.querySelector("#set-webauthn-mode"),
         webauthnEnableBtn: container.querySelector("#btn-webauthn-enable"),
         webauthnDisableBtn: container.querySelector("#btn-webauthn-disable"),
+        switchVaultBtn: container.querySelector("#btn-switch-vault"),
         changeMasterPwdBtn: container.querySelector("#btn-change-master-pwd"),
         paperRecoverySheetBtn: container.querySelector("#btn-paper-recovery-sheet"),
         revokeDevicesBtn: container.querySelector("#btn-revoke-devices"),
@@ -1349,6 +1351,7 @@ export function render(container) {
     refs.totpDisableBtn.addEventListener("click", () => onDisableTotp(refreshTotpUi, refreshOfflineUi));
     refs.webauthnEnableBtn.addEventListener("click", () => onEnableWebAuthn(refs, refreshOfflineUi));
     refs.webauthnDisableBtn.addEventListener("click", () => onDisableWebAuthn(refreshOfflineUi));
+    refs.switchVaultBtn.addEventListener("click", () => openVaultSwitcherModal());
     refs.changeMasterPwdBtn.addEventListener("click", () => onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi));
     refs.paperRecoverySheetBtn.addEventListener("click", () => openRecoverySheetModal());
     refs.revokeDevicesBtn.addEventListener("click", () => onRevokeAllDevices(refreshOfflineUi, refreshHygieneUi));

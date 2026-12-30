@@ -186,6 +186,84 @@ export function isSafeViewerImageSrc(src) {
     return false;
 }
 
+const SAFE_DOWNLOAD_IMAGE_MIME_EXT = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "image/avif": ".avif",
+    "image/heic": ".heic",
+};
+
+const SAFE_BASE64_DATA_IMAGE_RE = /^data:(image\/[a-z0-9.+-]+)(?:;[a-z0-9.=+-]+)*;base64,([^\s]+)$/i;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function sanitizeDownloadImageStem(suggestedName) {
+    if (typeof suggestedName !== "string") return "enotesmgr-image";
+    let s = suggestedName
+        .replace(/[\u0000-\u001f\u007f]/g, "")
+        .replace(/[/\\:*?"<>|]+/g, "_")
+        .replace(/\.{2,}/g, "_")
+        .replace(/_+/g, "_")
+        .replace(/^[\s._-]+|[\s._-]+$/g, "")
+        .trim();
+    s = s
+        .replace(/\.(?:jpe?g|png|webp|gif|bmp|avif|heic)$/i, "")
+        .replace(/[\s._-]+$/g, "")
+        .trim();
+    if (s.length > 100) {
+        s = s.slice(0, 100).replace(/[\s._-]+$/g, "").trim();
+    }
+    return s || "enotesmgr-image";
+}
+
+/**
+ * Validate a base64 image data URL against a strict raster image MIME allowlist and
+ * decode it into a safe downloadable Blob + sanitized filename.
+ * Rejects SVG, javascript:, remote http(s):, blob:, non-base64, and malformed base64 inputs.
+ *
+ * @param {unknown} dataUrl
+ * @param {unknown} [suggestedName]
+ * @returns {{ filename: string, mimeType: string, bytes: Uint8Array, blob: Blob | null } | null}
+ */
+export function buildSafeImageDownloadSpec(dataUrl, suggestedName) {
+    if (typeof dataUrl !== "string" || CONTROL_CHAR_RE.test(dataUrl)) return null;
+    if (!isSafeViewerImageSrc(dataUrl)) return null;
+    const trimmed = dataUrl.trim();
+    const match = SAFE_BASE64_DATA_IMAGE_RE.exec(trimmed);
+    if (!match) return null;
+
+    const mimeType = match[1].toLowerCase();
+    const ext = SAFE_DOWNLOAD_IMAGE_MIME_EXT[mimeType];
+    if (!ext) return null;
+
+    const b64 = match[2];
+    if (!b64 || b64.length % 4 === 1 || !STRICT_BASE64_RE.test(b64)) return null;
+    if (b64.includes("=") && b64.length % 4 !== 0) return null;
+
+    let binary;
+    try {
+        binary = atob(b64);
+    } catch {
+        return null;
+    }
+    if (!binary || binary.length === 0) return null;
+
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    const blob = typeof Blob === "function" ? new Blob([bytes], { type: mimeType }) : null;
+    const stem = sanitizeDownloadImageStem(suggestedName);
+    return {
+        filename: `${stem}${ext}`,
+        mimeType,
+        bytes,
+        blob,
+    };
+}
+
 /**
  * Format the side indicator badge for the Front/Back ID Card Viewer.
  *
@@ -1122,18 +1200,47 @@ export function mountInRamPdfViewer(container, pdfBytes, options = {}) {
     };
 }
 
+function triggerDirectImageDownload(spec) {
+    if (!spec || !spec.blob || typeof document === "undefined" || typeof URL === "undefined") return false;
+    const url = URL.createObjectURL(spec.blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = spec.filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => {
+        try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+    }, 1500);
+    return true;
+}
+
+function defaultImageSuggestedName(noteName, item, index, total) {
+    const base = (noteName || "").trim();
+    if (total <= 1) {
+        return base || item?.label || item?.alt || "enotesmgr-image";
+    }
+    const side = total === 2 ? (index === 0 ? "front" : "back") : `side-${index + 1}`;
+    return base ? `${base}-${side}` : (item?.label || item?.alt || `enotesmgr-image-${side}`);
+}
+
 /**
- * Open a native `<dialog>` paired Front/Back ID Card Viewer for embedded note images.
+ * Open a native `<dialog>` paired Front/Back ID Card Viewer (or single-image lightbox)
+ * for embedded or standalone note images.
  * Auto-closes and scrubs `img.removeAttribute("src")` on `visibilitychange` (hidden),
- * `window` `blur` (unless `options.closeOnBlur === false`), or explicit `close()`.
+ * `window` `blur` (unless `options.closeOnBlur === false` or briefly guarded during a Save
+ * download), or explicit `close()`.
  *
  * @param {Array<{ src: string, alt?: string, label?: string }>} images
  * @param {{
  *   noteName?: string,
  *   onClose?: () => void,
+ *   onSaveImage?: (img: { src: string, alt: string, label: string }, index: number) => void | Promise<void>,
+ *   isSensitive?: boolean,
  *   closeOnBlur?: boolean,
  * }} [options]
- * @returns {{ close: () => void, dialog: HTMLDialogElement | null }}
+ * @returns {{ close: () => void, dialog: HTMLDialogElement | null, isBlurGuarded: () => boolean }}
  */
 export function openFrontBackIdViewer(images, options = {}) {
     const validImages = Array.isArray(images)
@@ -1147,7 +1254,7 @@ export function openFrontBackIdViewer(images, options = {}) {
         : [];
 
     if (validImages.length === 0) {
-        return { close: () => {}, dialog: null };
+        return { close: () => {}, dialog: null, isBlurGuarded: () => false };
     }
 
     // Ensure only one #id-card-viewer-modal instance exists at a time.
@@ -1157,6 +1264,13 @@ export function openFrontBackIdViewer(images, options = {}) {
 
     const noteName = typeof options.noteName === "string" ? options.noteName.trim() : "";
     const closeOnBlur = options.closeOnBlur !== false;
+    const isSensitive = Boolean(options.isSensitive);
+    const onSaveImage = typeof options.onSaveImage === "function" ? options.onSaveImage : null;
+    const isSingleImage = validImages.length === 1;
+
+    const LONG_PRESS_MS = 500;
+    const LONG_PRESS_MOVE_PX = 10;
+    const SAVE_BLUR_GUARD_MS = 2500;
 
     let currentIndex = 0;
     let scale = PDF_DEFAULT_SCALE;
@@ -1164,10 +1278,17 @@ export function openFrontBackIdViewer(images, options = {}) {
     let panX = 0;
     let panY = 0;
     let closed = false;
+    let suppressBlurUntil = 0;
+    let longPressTimer = null;
+    let longPressFired = false;
+    let pressMoved = false;
+    let gestureMultiTouch = false;
+    let pressOrigin = null;
+    const gesturePointers = new Set();
 
     const dialog = createEl("dialog", {
         id: "id-card-viewer-modal",
-        className: "modal-dialog id-viewer-dialog",
+        className: `modal-dialog id-viewer-dialog${isSingleImage ? " is-single-image" : ""}`,
         attrs: { "aria-labelledby": "id-viewer-title" },
     });
     dialog.style.overscrollBehavior = "contain";
@@ -1178,27 +1299,34 @@ export function openFrontBackIdViewer(images, options = {}) {
     const titleEl = createEl("h1", {
         id: "id-viewer-title",
         className: "id-viewer-title",
-        text: noteName ? `${noteName} — ID Card Viewer` : "ID Card Viewer",
+        text: isSingleImage
+            ? (noteName ? `${noteName} — Image Viewer` : "Image Viewer")
+            : (noteName ? `${noteName} — ID Card Viewer` : "ID Card Viewer"),
     });
     const badgeEl = createEl("span", {
         id: "id-viewer-badge",
         className: "id-viewer-badge",
         attrs: { "aria-live": "polite" },
     });
+    if (isSingleImage) {
+        badgeEl.hidden = true;
+    }
     const btnClose = createEl("button", {
         id: "btn-id-close",
         className: "btn btn-tonal btn-sm",
         text: "✕ Close",
-        attrs: { type: "button", "aria-label": "Close ID Card Viewer" },
+        attrs: { type: "button", "aria-label": isSingleImage ? "Close Image Viewer" : "Close ID Card Viewer" },
     });
     header.append(titleEl, badgeEl, btnClose);
+
+    const stageEl = createEl("div", { className: "id-viewer-stage" });
 
     const viewportEl = createEl("div", {
         className: "id-viewer-viewport",
         attrs: {
             tabindex: "0",
             role: "region",
-            "aria-label": "ID card image viewport",
+            "aria-label": isSingleImage ? "Full-screen image viewport" : "ID card image viewport",
         },
     });
     // Scope touch-action strictly to the image viewport so gestures never hijack surrounding controls.
@@ -1210,10 +1338,58 @@ export function openFrontBackIdViewer(images, options = {}) {
     });
     imgEl.style.transformOrigin = "center center";
     viewportEl.appendChild(imgEl);
+    stageEl.appendChild(viewportEl);
+
+    // Single-image floating Save action bar revealed cleanly on tap.
+    let floatBar = null;
+    let btnFloatSave = null;
+    if (isSingleImage) {
+        floatBar = createEl("div", {
+            id: "id-viewer-float-bar",
+            className: "id-viewer-float-bar",
+            attrs: { role: "toolbar", "aria-label": "Quick image actions" },
+        });
+        floatBar.hidden = true;
+        btnFloatSave = createEl("button", {
+            id: "btn-id-float-save",
+            className: "btn btn-filled btn-sm",
+            text: "Save to Device",
+            attrs: { type: "button", "aria-label": "Save image to device" },
+        });
+        floatBar.appendChild(btnFloatSave);
+        stageEl.appendChild(floatBar);
+    }
+
+    // Inline top-layer-safe confirmation bar for Sensitive Note unencrypted image exports.
+    const saveConfirmBar = createEl("div", {
+        id: "id-viewer-save-confirm",
+        className: "id-viewer-save-confirm",
+        attrs: { role: "alert" },
+    });
+    saveConfirmBar.hidden = true;
+    const saveConfirmText = createEl("span", {
+        className: "id-viewer-save-confirm-text",
+        text: "Export unencrypted image to device?",
+    });
+    const saveConfirmActions = createEl("div", { className: "id-viewer-save-confirm-actions" });
+    const btnSaveCancel = createEl("button", {
+        id: "btn-id-save-cancel",
+        className: "btn btn-tonal btn-sm",
+        text: "Cancel",
+        attrs: { type: "button" },
+    });
+    const btnSaveConfirm = createEl("button", {
+        id: "btn-id-save-confirm",
+        className: "btn btn-filled btn-sm",
+        text: "Save Unencrypted",
+        attrs: { type: "button" },
+    });
+    saveConfirmActions.append(btnSaveCancel, btnSaveConfirm);
+    saveConfirmBar.append(saveConfirmText, saveConfirmActions);
 
     const toolbar = createEl("div", {
         className: "id-viewer-toolbar",
-        attrs: { role: "toolbar", "aria-label": "ID card viewer controls" },
+        attrs: { role: "toolbar", "aria-label": isSingleImage ? "Image viewer controls" : "ID card viewer controls" },
     });
 
     const btnFlip = createEl("button", {
@@ -1222,8 +1398,9 @@ export function openFrontBackIdViewer(images, options = {}) {
         text: "🔄 Flip Front ↔ Back",
         attrs: { type: "button", "aria-label": "Flip between Front and Back" },
     });
-    if (validImages.length < 2) {
+    if (isSingleImage) {
         btnFlip.disabled = true;
+        btnFlip.hidden = true;
         btnClose.setAttribute("autofocus", "");
     } else {
         btnFlip.setAttribute("autofocus", "");
@@ -1278,10 +1455,84 @@ export function openFrontBackIdViewer(images, options = {}) {
         text: "↻ 90°",
         attrs: { type: "button", "aria-label": "Rotate 90 degrees clockwise" },
     });
-    toolbar.append(btnZoomOut, zoomLabel, btnZoomIn, btnZoomReset, btnRotate);
+    const btnSave = createEl("button", {
+        id: "btn-id-save",
+        className: "btn btn-tonal btn-sm",
+        text: "Save",
+        attrs: { type: "button", "aria-label": "Save image to device" },
+    });
+    toolbar.append(btnZoomOut, zoomLabel, btnZoomIn, btnZoomReset, btnRotate, btnSave);
 
-    shell.append(header, viewportEl, toolbar);
+    shell.append(header, stageEl, saveConfirmBar, toolbar);
     dialog.appendChild(shell);
+
+    function setFloatBarVisible(visible) {
+        if (!floatBar) return;
+        floatBar.hidden = !visible;
+        btnSave.classList.toggle("is-highlighted", Boolean(visible));
+    }
+
+    function hideSaveConfirm() {
+        saveConfirmBar.hidden = true;
+    }
+
+    function canSaveCurrentImage() {
+        const item = validImages[currentIndex];
+        if (!item) return false;
+        const spec = buildSafeImageDownloadSpec(
+            item.src,
+            defaultImageSuggestedName(noteName, item, currentIndex, validImages.length),
+        );
+        return Boolean(spec);
+    }
+
+    function isBlurGuarded() {
+        return Date.now() < suppressBlurUntil;
+    }
+
+    function performSaveCurrentImage() {
+        if (closed) return;
+        const item = validImages[currentIndex];
+        if (!item) return;
+        const fallbackName = defaultImageSuggestedName(noteName, item, currentIndex, validImages.length);
+        const spec = buildSafeImageDownloadSpec(item.src, fallbackName);
+        if (!spec) return;
+
+        hideSaveConfirm();
+        setFloatBarVisible(false);
+        suppressBlurUntil = Date.now() + SAVE_BLUR_GUARD_MS;
+
+        if (onSaveImage) {
+            try {
+                const res = onSaveImage({ ...item }, currentIndex);
+                if (res && typeof res.catch === "function") {
+                    res.catch((err) => console.error("ID viewer onSaveImage callback failed", err));
+                }
+            } catch (err) {
+                console.error("ID viewer onSaveImage callback failed", err);
+            }
+            return;
+        }
+
+        triggerDirectImageDownload(spec);
+    }
+
+    function requestSaveCurrentImage() {
+        if (closed || !canSaveCurrentImage()) return;
+        if (isSensitive) {
+            saveConfirmBar.hidden = false;
+            btnSaveCancel.focus();
+            return;
+        }
+        performSaveCurrentImage();
+    }
+
+    function clearLongPressTimer() {
+        if (longPressTimer !== null) {
+            clearTimeout(longPressTimer);
+            longPressTimer = null;
+        }
+    }
 
     function applyTransform() {
         imgEl.style.transform = `translate(${Math.round(panX)}px, ${Math.round(panY)}px) scale(${scale}) rotate(${rotation}deg)`;
@@ -1297,6 +1548,8 @@ export function openFrontBackIdViewer(images, options = {}) {
 
     function renderActiveSide() {
         if (closed) return;
+        hideSaveConfirm();
+        setFloatBarVisible(false);
         const item = validImages[currentIndex];
         const badgeText = formatIdSideBadge(currentIndex, validImages.length);
         badgeEl.textContent = badgeText;
@@ -1306,6 +1559,9 @@ export function openFrontBackIdViewer(images, options = {}) {
         panY = 0;
         setButtonDisabled(btnPrev, currentIndex <= 0, viewportEl);
         setButtonDisabled(btnNext, currentIndex >= validImages.length - 1, viewportEl);
+        const saveable = canSaveCurrentImage();
+        setButtonDisabled(btnSave, !saveable, viewportEl);
+        if (btnFloatSave) setButtonDisabled(btnFloatSave, !saveable, viewportEl);
         applyTransform();
     }
 
@@ -1357,7 +1613,86 @@ export function openFrontBackIdViewer(images, options = {}) {
     function onZoomInClick() { setScale(scale + PDF_ZOOM_STEP); }
     function onZoomResetClick() { resetView(); }
     function onRotateClick() { rotateSide(90); }
+    function onSaveClick() { requestSaveCurrentImage(); }
+    function onSaveCancelClick() {
+        hideSaveConfirm();
+        btnSave.focus();
+    }
+    function onSaveConfirmClick() { performSaveCurrentImage(); }
     function onCloseClick() { close(); }
+
+    function onGesturePointerDown(e) {
+        if (closed || !e || e.pointerId === undefined) return;
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        gesturePointers.add(e.pointerId);
+        if (gesturePointers.size > 1) {
+            gestureMultiTouch = true;
+            clearLongPressTimer();
+            return;
+        }
+        pressOrigin = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
+        pressMoved = false;
+        longPressFired = false;
+        gestureMultiTouch = false;
+        clearLongPressTimer();
+        if (canSaveCurrentImage()) {
+            longPressTimer = setTimeout(() => {
+                longPressTimer = null;
+                if (closed || pressMoved || gestureMultiTouch || gesturePointers.size !== 1) return;
+                longPressFired = true;
+                requestSaveCurrentImage();
+            }, LONG_PRESS_MS);
+        }
+    }
+
+    function onGesturePointerMove(e) {
+        if (!e || !pressOrigin || e.pointerId !== pressOrigin.pointerId) return;
+        const dist = Math.hypot(e.clientX - pressOrigin.x, e.clientY - pressOrigin.y);
+        if (dist > LONG_PRESS_MOVE_PX) {
+            pressMoved = true;
+            clearLongPressTimer();
+        }
+    }
+
+    function onGesturePointerUp(e) {
+        if (!e || e.pointerId === undefined) return;
+        gesturePointers.delete(e.pointerId);
+        clearLongPressTimer();
+        if (
+            isSingleImage &&
+            pressOrigin &&
+            e.pointerId === pressOrigin.pointerId &&
+            !pressMoved &&
+            !longPressFired &&
+            !gestureMultiTouch &&
+            gesturePointers.size === 0 &&
+            canSaveCurrentImage()
+        ) {
+            setFloatBarVisible(Boolean(floatBar && floatBar.hidden));
+        }
+        if (gesturePointers.size === 0) {
+            pressOrigin = null;
+            gestureMultiTouch = false;
+        }
+    }
+
+    function onGesturePointerCancel(e) {
+        if (e && e.pointerId !== undefined) {
+            gesturePointers.delete(e.pointerId);
+        }
+        pressMoved = true;
+        clearLongPressTimer();
+        if (gesturePointers.size === 0) {
+            pressOrigin = null;
+            gestureMultiTouch = false;
+        }
+    }
+
+    function onViewportContextMenu(e) {
+        if (longPressFired || longPressTimer !== null) {
+            e.preventDefault();
+        }
+    }
 
     const hasNativeModal = typeof dialog.showModal === "function";
 
@@ -1434,6 +1769,7 @@ export function openFrontBackIdViewer(images, options = {}) {
     }
 
     function onWindowBlur() {
+        if (isBlurGuarded()) return;
         close();
     }
 
@@ -1451,6 +1787,8 @@ export function openFrontBackIdViewer(images, options = {}) {
     const detachPointers = attachPinchAndPan(viewportEl, {
         getScale: () => scale,
         onPinchMove: (nextScale) => {
+            clearLongPressTimer();
+            setFloatBarVisible(false);
             setScale(nextScale);
         },
         onPinchEnd: () => {
@@ -1467,6 +1805,9 @@ export function openFrontBackIdViewer(images, options = {}) {
     function close() {
         if (closed) return;
         closed = true;
+        clearLongPressTimer();
+        gesturePointers.clear();
+        pressOrigin = null;
 
         document.removeEventListener("visibilitychange", onVisibilityChange);
         if (closeOnBlur && typeof window !== "undefined") {
@@ -1483,7 +1824,17 @@ export function openFrontBackIdViewer(images, options = {}) {
         btnZoomIn.removeEventListener("click", onZoomInClick);
         btnZoomReset.removeEventListener("click", onZoomResetClick);
         btnRotate.removeEventListener("click", onRotateClick);
+        btnSave.removeEventListener("click", onSaveClick);
+        if (btnFloatSave) btnFloatSave.removeEventListener("click", onSaveClick);
+        btnSaveCancel.removeEventListener("click", onSaveCancelClick);
+        btnSaveConfirm.removeEventListener("click", onSaveConfirmClick);
         btnClose.removeEventListener("click", onCloseClick);
+
+        viewportEl.removeEventListener("pointerdown", onGesturePointerDown);
+        viewportEl.removeEventListener("pointermove", onGesturePointerMove);
+        viewportEl.removeEventListener("pointerup", onGesturePointerUp);
+        viewportEl.removeEventListener("pointercancel", onGesturePointerCancel);
+        viewportEl.removeEventListener("contextmenu", onViewportContextMenu);
         detachPointers();
 
         // Security scrub: immediately clear sensitive ID image data URL from DOM.
@@ -1518,7 +1869,17 @@ export function openFrontBackIdViewer(images, options = {}) {
     btnZoomIn.addEventListener("click", onZoomInClick);
     btnZoomReset.addEventListener("click", onZoomResetClick);
     btnRotate.addEventListener("click", onRotateClick);
+    btnSave.addEventListener("click", onSaveClick);
+    if (btnFloatSave) btnFloatSave.addEventListener("click", onSaveClick);
+    btnSaveCancel.addEventListener("click", onSaveCancelClick);
+    btnSaveConfirm.addEventListener("click", onSaveConfirmClick);
     btnClose.addEventListener("click", onCloseClick);
+
+    viewportEl.addEventListener("pointerdown", onGesturePointerDown);
+    viewportEl.addEventListener("pointermove", onGesturePointerMove);
+    viewportEl.addEventListener("pointerup", onGesturePointerUp);
+    viewportEl.addEventListener("pointercancel", onGesturePointerCancel);
+    viewportEl.addEventListener("contextmenu", onViewportContextMenu);
 
     dialog.addEventListener("keydown", onDialogKeyDown);
     dialog.addEventListener("cancel", onDialogCancel);
@@ -1538,5 +1899,5 @@ export function openFrontBackIdViewer(images, options = {}) {
         dialog.setAttribute("open", "");
     }
 
-    return { close, dialog };
+    return { close, dialog, isBlurGuarded };
 }

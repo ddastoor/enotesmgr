@@ -288,8 +288,44 @@ body {
     box-shadow: 0 2px 8px rgba(80,60,130,.12);
     transition: transform .08s, background .15s;
 }
-.icon-btn:hover { background: var(--accent-soft); }
-.icon-btn:active { transform: scale(.94); }
+.icon-btn:hover:not(:disabled) { background: var(--accent-soft); }
+.icon-btn:active:not(:disabled) { transform: scale(.94); }
+.icon-btn:focus-visible {
+    outline: 2px solid var(--accent-deep);
+    outline-offset: 2px;
+}
+:root[data-theme="dark"] .icon-btn:focus-visible { outline-color: var(--accent); }
+.icon-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+.icon-btn.is-syncing {
+    color: var(--accent-deep);
+    background: var(--accent-soft);
+}
+:root[data-theme="dark"] .icon-btn.is-syncing {
+    color: #dfd2ff;
+    background: var(--accent-soft);
+}
+.icon-btn.is-syncing .sync-offline-arrows {
+    transform-origin: 12px 16.5px;
+    animation: spin 0.9s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+    .icon-btn.is-syncing .sync-offline-arrows { animation: none; }
+    .icon-btn.is-syncing { opacity: 0.75; }
+}
+.icon-btn.is-offline-sync {
+    color: #7a4e06;
+    background: #fdf2dc;
+}
+.icon-btn.is-offline-sync:hover:not(:disabled) {
+    background: #f6dfaf;
+}
+:root[data-theme="dark"] .icon-btn.is-offline-sync {
+    color: #ffd98f;
+    background: #423011;
+}
+:root[data-theme="dark"] .icon-btn.is-offline-sync:hover:not(:disabled) {
+    background: #553e17;
+}
 
 .username {
     font-weight: 800;
@@ -577,6 +613,7 @@ body {
 
 /* Never show embed delete buttons in Read-Only mode (PC or mobile). */
 #editor-wrap.is-readonly .embed-del { display: none !important; }
+#editor-wrap.is-readonly .media-embed img { cursor: zoom-in; }
 
 .media-viewer {
     align-items: center;
@@ -590,7 +627,7 @@ body {
     scrollbar-width: auto;
     scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
-.viewer-image { max-width: none; }
+.viewer-image { max-width: none; cursor: zoom-in; }
 .viewer-image.mobile-img { max-width: 100%; }
 .media-viewer audio { width: 100%; max-width: 520px; }
 /* Shown for an uploaded note that isn't image/audio (other / UNKNOWN type): its
@@ -2442,25 +2479,55 @@ svg.privacy-curtain-icon {
     }
 }
 
-/* Narrow phones (<=400px): keep "eNotesMgr" and all 4 header buttons on one row without overlap */
-@media (max-width: 400px) {
+/* Narrow phones (<=480px): keep "eNotesMgr" and all 5 header buttons on one row without overlap */
+@media (max-width: 480px) {
     .app-header {
         padding: 8px 10px 2px;
     }
     .header-top {
-        gap: 8px;
+        gap: 6px;
     }
     .header-actions {
-        gap: 6px;
+        gap: 5px;
         flex-shrink: 0;
     }
     .app-header .brand-title {
-        font-size: clamp(20px, 6.8vw, 26px);
+        font-size: clamp(19px, 5.6vw, 26px);
+        min-width: 0;
     }
     .header-actions .icon-btn {
         width: 36px;
         height: 36px;
         font-size: 16px;
+    }
+    .header-actions .icon-btn svg {
+        width: 19px;
+        height: 19px;
+    }
+}
+
+/* Ultra-narrow phones (<=350px, e.g. 320px wide): compact 32px targets still >=24px WCAG 2.5.8 */
+@media (max-width: 350px) {
+    .app-header {
+        padding: 8px 8px 2px;
+    }
+    .header-top {
+        gap: 4px;
+    }
+    .header-actions {
+        gap: 4px;
+    }
+    .app-header .brand-title {
+        font-size: clamp(17px, 5.4vw, 20px);
+    }
+    .header-actions .icon-btn {
+        width: 32px;
+        height: 32px;
+        font-size: 15px;
+    }
+    .header-actions .icon-btn svg {
+        width: 17px;
+        height: 17px;
     }
 }
 
@@ -4077,6 +4144,53 @@ svg.privacy-curtain-icon {
     margin-top: 4px;
 }
 
+.share-title-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.share-use-title-btn {
+    border: 0;
+    background: transparent;
+    color: var(--accent-deep);
+    font: inherit;
+    font-size: 0.78rem;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    text-decoration: underline;
+}
+
+.share-use-title-btn:hover:not(:disabled),
+.share-use-title-btn:focus-visible:not(:disabled) {
+    background: var(--accent-soft);
+}
+
+.share-use-title-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+:root[data-theme="dark"] .share-use-title-btn {
+    color: var(--accent);
+}
+
+.share-sensitive-check {
+    margin-top: 4px;
+}
+
+.share-sensitive-pwd-box {
+    margin-top: 2px;
+}
+
+.share-sensitive-warning {
+    line-height: 1.4;
+}
+
 .share-offline-warning {
     padding: 10px 12px;
     border-radius: var(--radius-sm);
@@ -5345,8 +5459,18 @@ dialog.id-viewer-dialog {
     color: #d9c9ff;
 }
 
+.id-viewer-stage {
+    position: relative;
+    flex: 1 1 auto;
+    display: flex;
+    min-height: 220px;
+    max-height: calc(100dvh - 170px);
+    overflow: hidden;
+}
+
 .id-viewer-viewport {
     flex: 1 1 auto;
+    width: 100%;
     min-height: 220px;
     max-height: calc(100dvh - 170px);
     overflow: auto;
@@ -5356,6 +5480,52 @@ dialog.id-viewer-dialog {
     justify-content: safe center;
     padding: 16px;
     background: #12101a;
+}
+
+.id-viewer-float-bar {
+    position: absolute;
+    left: 50%;
+    bottom: 14px;
+    transform: translateX(-50%);
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 999px;
+    background: rgba(20, 18, 28, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+.id-viewer-save-confirm {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 10px 14px;
+    background: #fdf0d8;
+    color: #6b4708;
+    border-top: 1px solid rgba(182, 134, 46, 0.45);
+    font-size: 0.86rem;
+    font-weight: 700;
+}
+
+:root[data-theme="dark"] .id-viewer-save-confirm {
+    background: #4a3612;
+    color: #ffd98f;
+    border-top-color: rgba(255, 217, 143, 0.4);
+}
+
+.id-viewer-save-confirm-text {
+    flex: 1 1 auto;
+}
+
+.id-viewer-save-confirm-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
 }
 
 .id-viewer-img {
@@ -5377,6 +5547,16 @@ dialog.id-viewer-dialog {
     padding: 10px 14px;
     background: var(--surface-2);
     border-top: 1px solid var(--outline);
+}
+
+#btn-id-save.is-highlighted {
+    background: var(--accent-soft);
+    border-color: var(--accent-deep);
+    color: var(--accent-deep);
+}
+
+:root[data-theme="dark"] #btn-id-save.is-highlighted {
+    color: #e4d8ff;
 }
 
 .id-zoom-label {

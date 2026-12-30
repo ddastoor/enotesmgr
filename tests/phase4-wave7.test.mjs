@@ -1884,15 +1884,52 @@ console.log("\n=== 10. templates.js (#34 NOTE_TEMPLATES, detectTemplateSecrets, 
         ].every((s) => !stripped.includes(s)) &&
             stripped.includes("<h3>Prod Account</h3>") &&
             stripped.includes("<strong>Website:</strong> https://prod.example.com") &&
+            stripped.includes('<div><strong>Backup:</strong> <span class="secret-mask">••••••••••••</span></div>') &&
             stripped.includes('<span class="secret-mask">••••••••••••</span>') &&
             stripped.includes('<code class="mono-inline">••••••••••••</code>') &&
             stripped.includes("your-2fa-secret") &&
             stripped.includes("0000 0000 0000 0000") &&
             stripped.includes("backup-code") &&
+            !stripped.includes("||") &&
             postStripDet.hasSecrets === false &&
             postStripDet.count === 0,
-        "10c: stripTemplateSecrets removes all live secrets & otpauth:// URIs while preserving structure, labels, and safe placeholders"
+        "10c: stripTemplateSecrets removes all live secrets & otpauth:// URIs, converts ||...|| to .secret-mask (zero raw ||), and preserves structure/placeholders"
     );
+
+    // 10c regression: legacy ||...|| secrets & placeholders normalize to WYSIWYG .secret-mask with ZERO raw ||
+    const pipeEdgeNote = [
+        "<div><strong>Legacy Pass:</strong> ||MyLegacyPass!9||</div>",
+        "<div><strong>Legacy Placeholder:</strong> ||backup-code||</div>",
+        "<div><strong>Encoded Placeholder:</strong> ||&lt;your-pass&gt;||</div>",
+        "<div><strong>Legacy 2FA:</strong> ||otpauth://totp/Prod:alice@example.com?secret=JBSWY3DPEHPK3PXP||</div>",
+        "<div><strong>Legacy Card:</strong> ||4242 4242 4242 4242||</div>",
+        "<div><strong>Inline Tag Secret:</strong> ||<b>InlineSec#9</b>|| and ||<img src=x onerror=alert(1)>||</div>",
+        "<div><strong>Dual Inline:</strong> ||SecretA!1|| / ||token-placeholder||</div>",
+        '<div><span data-note="a||b||c">safe</span></div>',
+    ].join("\n");
+    const strippedPipeEdge = TP.stripTemplateSecrets(pipeEdgeNote);
+    const strippedPipeDet = TP.detectTemplateSecrets(strippedPipeEdge);
+    const strippedPipeBodyOnly = strippedPipeEdge.replace(/<span data-note="a\|\|b\|\|c">/g, "<span>");
+    ok(
+        !strippedPipeBodyOnly.includes("||") &&
+            !strippedPipeEdge.includes("MyLegacyPass!9") &&
+            !strippedPipeEdge.includes("JBSWY3DPEHPK3PXP") &&
+            !strippedPipeEdge.includes("4242 4242 4242 4242") &&
+            !strippedPipeEdge.includes("InlineSec#9") &&
+            !strippedPipeEdge.includes("SecretA!1") &&
+            !strippedPipeEdge.includes("onerror=") &&
+            strippedPipeEdge.includes('<div><strong>Legacy Pass:</strong> <span class="secret-mask">••••••••••••</span></div>') &&
+            strippedPipeEdge.includes('<div><strong>Legacy Placeholder:</strong> <span class="secret-mask">backup-code</span></div>') &&
+            strippedPipeEdge.includes('<div><strong>Encoded Placeholder:</strong> <span class="secret-mask">&lt;your-pass&gt;</span></div>') &&
+            strippedPipeEdge.includes('<div><strong>Legacy 2FA:</strong> <span class="secret-mask">your-2fa-secret</span></div>') &&
+            strippedPipeEdge.includes('<div><strong>Legacy Card:</strong> <span class="secret-mask">0000 0000 0000 0000</span></div>') &&
+            strippedPipeEdge.includes('<div><strong>Dual Inline:</strong> <span class="secret-mask">••••••••••••</span> / <span class="secret-mask">token-placeholder</span></div>') &&
+            strippedPipeEdge.includes('<span data-note="a||b||c">safe</span>') &&
+            strippedPipeDet.hasSecrets === false &&
+            strippedPipeDet.count === 0,
+        "10c: stripTemplateSecrets converts all legacy ||...|| secrets/placeholders/otpauth/cards to WYSIWYG .secret-mask (zero raw ||, zero XSS, attributes intact) with detectTemplateSecrets.hasSecrets === false"
+    );
+
     ok(
         TP.stripTemplateSecrets("") === "" && TP.stripTemplateSecrets(null) === "",
         "10c: stripTemplateSecrets returns '' for empty/non-string input"
@@ -2217,6 +2254,79 @@ console.log("\n=== 11. pdfViewer.js (#31 pure helpers) & vendored pdfjs-dist@6.5
     ok(
         !evalRe.test(workerBundle) && !newFnRe.test(workerBundle),
         "11h: www/js/vendor/pdfjs/pdf.worker.min.mjs contains zero eval( or new Function("
+    );
+
+    // 11i. buildSafeImageDownloadSpec (safe image download validation & filename sanitization)
+    const tinyPngSpec = PV.buildSafeImageDownloadSpec(M.MEDIA["picture.png"].dataUrl, "Driver License Front");
+    const tinyJpgSpec = PV.buildSafeImageDownloadSpec(M.MEDIA["photo.jpg"].dataUrl, "Passport.JPEG");
+    const tinyGifSpec = PV.buildSafeImageDownloadSpec(M.MEDIA["anim.gif"].dataUrl, "receipt.gif");
+    const tinyWebpSpec = PV.buildSafeImageDownloadSpec("data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=", "card-back");
+    const tinyBmpSpec = PV.buildSafeImageDownloadSpec("data:image/bmp;base64,Qk0=", "scan");
+    const tinyAvifSpec = PV.buildSafeImageDownloadSpec("data:image/avif;base64,AAAAIGZ0eXBhdmlm", "modern");
+    const tinyHeicSpec = PV.buildSafeImageDownloadSpec("data:image/heic;base64,AAAAIGZ0eXBoZWlj", "iphone-photo");
+
+    ok(
+        tinyPngSpec !== null &&
+            tinyPngSpec.filename === "Driver License Front.png" &&
+            tinyPngSpec.mimeType === "image/png" &&
+            tinyPngSpec.blob instanceof Blob &&
+            tinyPngSpec.blob.type === "image/png" &&
+            tinyPngSpec.blob.size === M.MEDIA["picture.png"].bytes.length &&
+            sha256(Buffer.from(tinyPngSpec.bytes)) === M.MEDIA["picture.png"].sha256 &&
+            tinyJpgSpec?.filename === "Passport.jpg" &&
+            tinyJpgSpec?.mimeType === "image/jpeg" &&
+            sha256(Buffer.from(tinyJpgSpec.bytes)) === M.MEDIA["photo.jpg"].sha256 &&
+            tinyGifSpec?.filename === "receipt.gif" &&
+            tinyGifSpec?.mimeType === "image/gif" &&
+            tinyWebpSpec?.filename === "card-back.webp" &&
+            tinyBmpSpec?.filename === "scan.bmp" &&
+            tinyAvifSpec?.filename === "modern.avif" &&
+            tinyHeicSpec?.filename === "iphone-photo.heic",
+        "11i: buildSafeImageDownloadSpec maps all 7 allowed raster MIME types to clean extensions and decodes exact bytes/Blob"
+    );
+
+    const traversalSpec = PV.buildSafeImageDownloadSpec(M.MEDIA["picture.png"].dataUrl, "../../etc/passwd");
+    const winTravSpec = PV.buildSafeImageDownloadSpec(M.MEDIA["picture.png"].dataUrl, "..\\..\\windows\\system32\\evil:name?.png");
+    const dotsOnlySpec = PV.buildSafeImageDownloadSpec(M.MEDIA["picture.png"].dataUrl, "../../..");
+    const ctrlSpec = PV.buildSafeImageDownloadSpec(M.MEDIA["picture.png"].dataUrl, "id\x00card\r\nfront");
+    const emptyNameSpec = PV.buildSafeImageDownloadSpec(M.MEDIA["picture.png"].dataUrl, "   ");
+    const nullNameSpec = PV.buildSafeImageDownloadSpec(M.MEDIA["photo.jpg"].dataUrl, null);
+    ok(
+        traversalSpec !== null &&
+            !traversalSpec.filename.includes("/") &&
+            !traversalSpec.filename.includes("\\") &&
+            !traversalSpec.filename.includes("..") &&
+            traversalSpec.filename.endsWith(".png") &&
+            winTravSpec !== null &&
+            !winTravSpec.filename.includes("\\") &&
+            !winTravSpec.filename.includes("..") &&
+            !winTravSpec.filename.includes(":") &&
+            !winTravSpec.filename.includes("?") &&
+            winTravSpec.filename.endsWith(".png") &&
+            dotsOnlySpec?.filename === "enotesmgr-image.png" &&
+            ctrlSpec?.filename === "idcardfront.png" &&
+            emptyNameSpec?.filename === "enotesmgr-image.png" &&
+            nullNameSpec?.filename === "enotesmgr-image.jpg",
+        "11i: buildSafeImageDownloadSpec strips path traversal, separators, control chars, and falls back to enotesmgr-image"
+    );
+
+    ok(
+        PV.buildSafeImageDownloadSpec("data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSkvPg==", "xss") === null &&
+            PV.buildSafeImageDownloadSpec("data:image/svg+xml,<svg onload=alert(1)>", "xss") === null &&
+            PV.buildSafeImageDownloadSpec("javascript:alert(1)", "xss") === null &&
+            PV.buildSafeImageDownloadSpec("https://evil.example/a.png", "remote") === null &&
+            PV.buildSafeImageDownloadSpec("http://evil.example/a.png", "remote") === null &&
+            PV.buildSafeImageDownloadSpec("blob:https://vault.example/uuid", "blob") === null &&
+            PV.buildSafeImageDownloadSpec("data:text/html;base64,PHNjcmlwdD48L3NjcmlwdD4=", "html") === null &&
+            PV.buildSafeImageDownloadSpec("data:image/png,not-base64", "plain") === null &&
+            PV.buildSafeImageDownloadSpec("data:image/png;base64,not!valid@base64", "badchars") === null &&
+            PV.buildSafeImageDownloadSpec("data:image/png;base64,abcde", "badlen") === null &&
+            PV.buildSafeImageDownloadSpec("data:image/png;base64,ab=c", "badpad") === null &&
+            PV.buildSafeImageDownloadSpec("data:image/png;base64,", "emptyb64") === null &&
+            PV.buildSafeImageDownloadSpec("data:image/png;base64,iVBORw0KGgo=\n", "ctrl") === null &&
+            PV.buildSafeImageDownloadSpec("", "empty") === null &&
+            PV.buildSafeImageDownloadSpec(null, "null") === null,
+        "11i: buildSafeImageDownloadSpec strictly rejects SVG, javascript:, http(s)://, blob:, non-base64, and malformed base64"
     );
 }
 

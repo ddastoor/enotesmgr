@@ -1780,6 +1780,7 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             await page4.selectOption("#file-select", "Mobile-Sweep-Note");
             await waitStatusGone(page4);
             await checkNarrowLayout("Main Read-Only", [
+                "#btn-sync-offline",
                 "#file-select",
                 "#btn-edit-toggle",
                 "#btn-copy-lines",

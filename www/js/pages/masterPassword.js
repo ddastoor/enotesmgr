@@ -655,6 +655,7 @@ function renderOnline(container, gen) {
         <div class="page page-centered unlock-page">
             <div class="auth-card">
                 <h2 class="page-heading">Unlock eNotesMgr</h2>
+                <div id="mp-account-email" class="mp-account-email" hidden></div>
                 <p class="muted">Enter your master password (or recovery code if you've forgotten your master password)</p>
 
                 <div class="mp-input-wrap">
@@ -670,10 +671,19 @@ ${trustOptInHtml}
                     <button id="mp-cancel" class="btn btn-tonal">Cancel</button>
                     <button id="mp-unlock" class="btn btn-filled">Unlock</button>
                 </div>
+
+                <div class="mp-secondary-actions">
+                    <button id="mp-use-another-account" type="button" class="btn-link">Use another Google account</button>
+                </div>
             </div>
         </div>`;
 
     const card = container.querySelector(".auth-card");
+    const emailEl = container.querySelector("#mp-account-email");
+    if (emailEl && state.userEmail) {
+        emailEl.textContent = state.userEmail;
+        emailEl.hidden = false;
+    }
     const input = container.querySelector("#mp-input");
     const err = container.querySelector("#mp-error");
     const trustCb = container.querySelector("#mp-trust-device");
@@ -792,6 +802,14 @@ ${trustOptInHtml}
         if (e.key === "Enter") doSubmit();
     });
     container.querySelector("#mp-cancel").addEventListener("click", () => exitToLogin());
+    container.querySelector("#mp-use-another-account").addEventListener("click", () => {
+        clearCooldownTimer();
+        removeBackGuard();
+        logout({
+            forceLogin: true,
+            notice: "Choose another Google account to sign in.",
+        });
+    });
 
     installBackGuard();
 }
@@ -998,7 +1016,9 @@ async function renderOffline(container, gen) {
     });
 
     container.querySelector("#mp-add-account").addEventListener("click", () => {
-        navigate("login");
+        navigate("login", {
+            notice: "Click Login with Google to sign in with or add another Google account.",
+        });
     });
 
     container.querySelector("#mp-forget-device").addEventListener("click", async () => {

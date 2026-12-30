@@ -44,6 +44,8 @@ const W = await imp("www/js/lib/webauthn.js");
 const SN = await imp("www/js/lib/sensitiveNote.js");
 const B = await imp("www/js/lib/vaultBackup.js");
 const CSV = await imp("www/js/lib/csvImport.js");
+const SNM = await imp("www/js/lib/smartNote.js");
+const LP = await imp("www/js/lib/loginParser.js");
 
 // ============================================================================
 // In-memory IndexedDB v3 mock supporting versioned upgrades & store indexes
@@ -1590,7 +1592,7 @@ console.log("\n6. csvImport.js — RFC 4180 parsing, dialect detection, disambig
         "parsePasswordManagerCsv supports Chrome, 1Password, and KeePassXC exports cleanly"
     );
 
-    // XSS escaping + inline ||password|| masking + pipe fallback to <span class="secret-mask">
+    // XSS escaping + WYSIWYG <span class="secret-mask"> masking (zero raw || syntax)
     const xssEntry = {
         title: '<script>alert("t")</script>',
         folder: 'Work & "Ops"',
@@ -1605,28 +1607,29 @@ console.log("\n6. csvImport.js — RFC 4180 parsing, dialect detection, disambig
         !xssHtml.includes("<script>") &&
             !xssHtml.includes("<img") &&
             !xssHtml.includes("<svg") &&
+            !xssHtml.includes("||") &&
             xssHtml.includes("&lt;script&gt;alert(&quot;t&quot;)&lt;/script&gt;") &&
-            xssHtml.includes("<div>Password: ||Normal&lt;Pass&gt;&amp;1||</div>") &&
+            xssHtml.includes('<div>Password: <span class="secret-mask">Normal&lt;Pass&gt;&amp;1</span></div>') &&
             xssHtml.includes("<div>TOTP: JBSWY3DPEHPK3PXP</div>") &&
             xssHtml.includes("<div>Notes: Line 1 &lt;svg onload=alert(1)&gt;</div>") &&
             xssHtml.includes("<div>Line 2</div>"),
-        "formatEntryAsNoteHtml strictly escapes HTML/XSS payloads and wraps normal passwords in ||...||"
+        "formatEntryAsNoteHtml strictly escapes HTML/XSS payloads and wraps normal passwords in <span class=\"secret-mask\"> with ZERO raw ||"
     );
 
     const pipeHtml = CSV.formatEntryAsNoteHtml({
-        title: "Pipe Pass",
-        password: "abc|def<1>",
+        title: "Pipe & Multiline Pass",
+        password: "abc|def<1>\r\nline2\nline3",
     });
     ok(
-        pipeHtml.includes('<div>Password: <span class="secret-mask">abc|def&lt;1&gt;</span></div>') &&
-            !pipeHtml.includes("||abc|def"),
-        "formatEntryAsNoteHtml falls back to <span class=\"secret-mask\"> when password contains literal '|'"
+        pipeHtml.includes('<div>Password: <span class="secret-mask">abc|def&lt;1&gt;<br>line2<br>line3</span></div>') &&
+            !pipeHtml.includes("||"),
+        "formatEntryAsNoteHtml wraps pipe-containing and multiline passwords in <span class=\"secret-mask\"> with <br> and ZERO raw ||"
     );
 
     const combinedHtml = CSV.formatCombinedEntriesAsNoteHtml(
         [
-            { title: "One", username: "u1", password: "p1" },
-            { title: "Two", username: "u2", password: "p2" },
+            { title: "One", url: "https://one.example.com", username: "u1", password: "p1" },
+            { title: "Two", url: "https://two.example.com", username: "u2", password: "p2" },
         ],
         "Imported <Test>"
     );
@@ -1634,8 +1637,40 @@ console.log("\n6. csvImport.js — RFC 4180 parsing, dialect detection, disambig
         combinedHtml.startsWith("<h2>Imported &lt;Test&gt;</h2>") &&
             combinedHtml.includes("\n<hr>\n") &&
             combinedHtml.includes("<h3>One</h3>") &&
-            combinedHtml.includes("<h3>Two</h3>"),
-        "formatCombinedEntriesAsNoteHtml escapes title and joins formatted entries with <hr>"
+            combinedHtml.includes("<h3>Two</h3>") &&
+            combinedHtml.includes('<div>Password: <span class="secret-mask">p1</span></div>') &&
+            combinedHtml.includes('<div>Password: <span class="secret-mask">p2</span></div>') &&
+            !combinedHtml.includes("||"),
+        "formatCombinedEntriesAsNoteHtml escapes title, joins formatted entries with <hr>, and emits <span class=\"secret-mask\"> with ZERO raw ||"
+    );
+
+    // Cross-integration: CSV-imported notes integrate cleanly with Password Rotation & Login Parser
+    const csvSingleNote = CSV.formatEntryAsNoteHtml({
+        title: "Bank Portal",
+        url: "https://portal.examplebank.com/login",
+        username: "alice@examplebank.com",
+        password: "CsvOldPass!42",
+        totp: "JBSWY3DPEHPK3PXP",
+        notes: "Primary checking account",
+    });
+    const rotatedCsv = SNM.rotatePasswordInHtml(csvSingleNote, "CsvNewPass!99", { dateStr: "2026-12-30" });
+    const parsedSingle = LP.extractAllLoginsFromHtml(csvSingleNote, "Bank Portal");
+    const parsedCombined = LP.extractAllLoginsFromHtml(combinedHtml, "Imported Passwords");
+    ok(
+        rotatedCsv.updated === true &&
+            rotatedCsv.oldPassword === "CsvOldPass!42" &&
+            rotatedCsv.archivedOld === true &&
+            rotatedCsv.html.includes('<div>Password: <span class="secret-mask">CsvNewPass!99</span></div>') &&
+            rotatedCsv.html.includes('<div><strong>Previous password (2026-12-30):</strong> <span class="secret-mask">CsvOldPass!42</span></div>') &&
+            !rotatedCsv.html.includes("||") &&
+            parsedSingle.logins.length === 1 &&
+            parsedSingle.logins[0].username === "alice@examplebank.com" &&
+            parsedSingle.logins[0].password === "CsvOldPass!42" &&
+            parsedSingle.logins[0].domain === "examplebank.com" &&
+            parsedCombined.logins.length === 2 &&
+            parsedCombined.logins[0].password === "p1" &&
+            parsedCombined.logins[1].password === "p2",
+        "CSV-imported single & combined notes integrate cleanly with rotatePasswordInHtml and loginParser (zero raw ||)"
     );
 }
 

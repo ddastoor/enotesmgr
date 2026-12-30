@@ -1094,13 +1094,67 @@ function buildCorruptedPdf() {
                 "#31 ID Viewer: Front (1 / 2) -> #btn-id-flip -> Back (2 / 2), Zoom 125% & Rotate 90deg verified"
             );
 
+            // Save button (#btn-id-save) downloads Back (2/2) exact JPEG bytes & guards blur during save!
+            const [backSaveDl] = await Promise.all([
+                page.waitForEvent("download"),
+                page.click("#btn-id-save"),
+            ]);
+            const backSaveBytes = fs.readFileSync(await backSaveDl.path());
+            await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+            const stayedOpenDuringSaveBlur = await page.evaluate(() => Boolean(document.getElementById("id-card-viewer-modal")?.open));
+            ok(
+                M.sha(backSaveBytes) === M.MEDIA["photo.jpg"].sha256 &&
+                    backSaveDl.suggestedFilename().endsWith(".jpg") &&
+                    stayedOpenDuringSaveBlur,
+                `#31 ID Viewer: #btn-id-save downloads exact Back JPEG (${backSaveDl.suggestedFilename()}) & guards window blur during save`
+            );
+
+            // Flip back to Front (1/2) and test long-press (~500ms) cancellation (move > 10px, pointercancel, 2-finger pinch) + real long-press save!
+            await page.click("#btn-id-flip");
+            let spuriousIdDownloads = 0;
+            const countSpuriousDl = () => spuriousIdDownloads++;
+            page.on("download", countSpuriousDl);
+            await page.evaluate(() => {
+                const vp = document.querySelector("#id-card-viewer-modal .id-viewer-viewport");
+                // (a) Pointer move > 10px cancels long-press
+                vp.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 11, clientX: 200, clientY: 200, button: 0, bubbles: true }));
+                vp.dispatchEvent(new PointerEvent("pointermove", { pointerId: 11, clientX: 225, clientY: 200, bubbles: true }));
+                // (b) 2-finger pinch cancels long-press
+                vp.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 12, clientX: 260, clientY: 200, button: 0, bubbles: true }));
+                vp.dispatchEvent(new PointerEvent("pointerup", { pointerId: 11, clientX: 225, clientY: 200, bubbles: true }));
+                vp.dispatchEvent(new PointerEvent("pointerup", { pointerId: 12, clientX: 260, clientY: 200, bubbles: true }));
+                // (c) pointercancel cancels long-press
+                vp.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 13, clientX: 200, clientY: 200, button: 0, bubbles: true }));
+                vp.dispatchEvent(new PointerEvent("pointercancel", { pointerId: 13, clientX: 200, clientY: 200, bubbles: true }));
+            });
+            await page.waitForTimeout(600);
+            page.off("download", countSpuriousDl);
+            ok(spuriousIdDownloads === 0, "#31 ID Viewer: long-press cancels cleanly on move > 10px, 2-finger pinch, and pointercancel (0 downloads)");
+
+            // Real long-press (~500ms) on .id-viewer-viewport triggers Front PNG download!
+            const [lpFrontDl] = await Promise.all([
+                page.waitForEvent("download", { timeout: 5000 }),
+                page.evaluate(() => {
+                    const vp = document.querySelector("#id-card-viewer-modal .id-viewer-viewport");
+                    vp.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 21, clientX: 220, clientY: 220, button: 0, bubbles: true }));
+                    setTimeout(() => {
+                        vp.dispatchEvent(new PointerEvent("pointerup", { pointerId: 21, clientX: 220, clientY: 220, bubbles: true }));
+                    }, 560);
+                }),
+            ]);
+            const lpFrontBytes = fs.readFileSync(await lpFrontDl.path());
+            ok(
+                M.sha(lpFrontBytes) === M.MEDIA["picture.png"].sha256 && lpFrontDl.suggestedFilename().endsWith(".png"),
+                `#31 ID Viewer: long-press (~500ms) on .id-viewer-viewport saves exact Front PNG (${lpFrontDl.suggestedFilename()})`
+            );
+
             // Escape closes modal AND scrubs img.getAttribute("src") === null
             await page.keyboard.press("Escape");
             await page.waitForFunction(() => !document.getElementById("id-card-viewer-modal"));
             const srcAfterEsc = await page.evaluate(() => window.__trackedIdImg.getAttribute("src"));
             ok(srcAfterEsc === null, "#31 ID Viewer: Escape closes modal and scrubs img.getAttribute('src') === null");
 
-            // Window blur closes modal AND scrubs img.getAttribute("src") === null
+            // Window blur closes modal AND scrubs img.getAttribute("src") === null (when no save is in flight)
             await page.click("#btn-id-front-back");
             await page.waitForSelector("#id-card-viewer-modal[open]");
             await page.evaluate(() => {
@@ -1111,11 +1165,189 @@ function buildCorruptedPdf() {
             const srcAfterBlur = await page.evaluate(() => window.__trackedIdImg.getAttribute("src"));
             ok(srcAfterBlur === null, "#31 ID Viewer: window blur closes modal and scrubs img.getAttribute('src') === null");
 
+            // 3d. PC Web Read-Only Single-Image Full-Screen Lightbox (embedded image + standalone image + Sensitive confirm)
+            await openNote(page, "Single Image Note");
+            await page.locator("#editor .media-embed img").first().click();
+            await page.waitForSelector("#id-card-viewer-modal[open]");
+            const singleLbInit = await page.evaluate(() => ({
+                flipHidden: Boolean(document.getElementById("btn-id-flip")?.hidden),
+                floatHidden: Boolean(document.getElementById("id-viewer-float-bar")?.hidden),
+                hasSave: Boolean(document.getElementById("btn-id-save")),
+            }));
+            // Tapping the viewport in single-image mode reveals the floating Save action bar & highlights #btn-id-save.
+            await page.locator("#id-card-viewer-modal .id-viewer-viewport").click();
+            const singleLbTap = await page.evaluate(() => ({
+                floatVisible: !document.getElementById("id-viewer-float-bar")?.hidden,
+                saveHighlighted: Boolean(document.getElementById("btn-id-save")?.classList.contains("is-highlighted")),
+            }));
+            const [singleFloatDl] = await Promise.all([
+                page.waitForEvent("download"),
+                page.click("#btn-id-float-save"),
+            ]);
+            const singleFloatBytes = fs.readFileSync(await singleFloatDl.path());
+            ok(
+                singleLbInit.flipHidden &&
+                    singleLbInit.floatHidden &&
+                    singleLbInit.hasSave &&
+                    singleLbTap.floatVisible &&
+                    singleLbTap.saveHighlighted &&
+                    M.sha(singleFloatBytes) === M.MEDIA["picture.png"].sha256,
+                "#31 PC Read-Only embedded image opens single-image lightbox, tap reveals floating Save bar, Save downloads exact PNG"
+            );
+            await page.keyboard.press("Escape");
+            await page.waitForFunction(() => !document.getElementById("id-card-viewer-modal"));
+
+            // Edit mode on PC MUST keep wireEmbedSelection untouched (clicking selects embed, does NOT open lightbox).
+            await page.click("#btn-edit-toggle");
+            await page.locator("#editor .media-embed img").first().click();
+            const editClickState = await page.evaluate(() => ({
+                selected: Boolean(document.querySelector("#editor .media-embed.selected")),
+                modalOpened: Boolean(document.getElementById("id-card-viewer-modal")),
+            }));
+            ok(
+                editClickState.selected && !editClickState.modalOpened,
+                "#31 PC Edit mode: clicking embedded image keeps wireEmbedSelection intact and does NOT open lightbox"
+            );
+            await page.click("#btn-edit-toggle");
+
+            // Standalone uploaded image note (.viewer-image) on PC opens full-screen lightbox & saves exact JPEG.
+            await page.setInputFiles("#hidden-upload", {
+                name: "standalone-id.jpg",
+                mimeType: M.MEDIA["photo.jpg"].mime,
+                buffer: M.MEDIA["photo.jpg"].bytes,
+            });
+            await page.waitForFunction(() => document.getElementById("file-select").value === "standalone-id.jpg");
+            await waitStatus(page);
+            await page.locator("#media-viewer .viewer-image").click();
+            await page.waitForSelector("#id-card-viewer-modal[open]");
+            const [standaloneDl] = await Promise.all([
+                page.waitForEvent("download"),
+                page.click("#btn-id-save"),
+            ]);
+            const standaloneBytes = fs.readFileSync(await standaloneDl.path());
+            ok(
+                M.sha(standaloneBytes) === M.MEDIA["photo.jpg"].sha256 && standaloneDl.suggestedFilename() === "standalone-id.jpg",
+                `#31 PC standalone .viewer-image opens full-screen lightbox & #btn-id-save downloads exact JPEG (${standaloneDl.suggestedFilename()})`
+            );
+            await page.keyboard.press("Escape");
+            await page.waitForFunction(() => !document.getElementById("id-card-viewer-modal"));
+
+            // Sensitive Note PC Lightbox shows inline confirm ("Export unencrypted image to device?") before saving.
+            seedDriveNote(
+                "Sensitive Passport Scan",
+                `<div>Passport scan:</div><span class="media-embed" contenteditable="false"><img src="${M.MEDIA["picture.png"].dataUrl}" alt="Passport"></span>`,
+                { sensitive: true, notePw: SENS_PW }
+            );
+            // Reload main page's Drive entries list so the newly seeded Sensitive Note appears in #file-select.
+            await page.click("#btn-settings");
+            await page.waitForSelector("#set-cancel");
+            await waitStatus(page);
+            await page.click("#set-cancel");
+            await onMain(page);
+            await waitStatus(page);
+            await page.selectOption("#file-select", "Sensitive Passport Scan");
+            const sensPrompt = modal(page, "is a sensitive note");
+            await sensPrompt.waitFor({ timeout: 10000 });
+            await sensPrompt.locator("input").fill(SENS_PW);
+            await clickModal(page, "is a sensitive note", "Unlock");
+            await waitStatus(page);
+
+            await page.locator("#editor .media-embed img").first().click();
+            await page.waitForSelector("#id-card-viewer-modal[open]");
+            let sensPrematureDl = 0;
+            const onSensDl = () => sensPrematureDl++;
+            page.on("download", onSensDl);
+            await page.click("#btn-id-save");
+            await page.waitForSelector("#id-viewer-save-confirm:not([hidden])");
+            const sensConfirmTxt = (await page.textContent("#id-viewer-save-confirm")).trim();
+            await page.click("#btn-id-save-cancel");
+            await page.waitForFunction(() => document.getElementById("id-viewer-save-confirm")?.hidden === true);
+            page.off("download", onSensDl);
+            await page.click("#btn-id-save");
+            await page.waitForSelector("#id-viewer-save-confirm:not([hidden])");
+            const [sensExportDl] = await Promise.all([
+                page.waitForEvent("download"),
+                page.click("#btn-id-save-confirm"),
+            ]);
+            const sensExportBytes = fs.readFileSync(await sensExportDl.path());
+            ok(
+                sensPrematureDl === 0 &&
+                    sensConfirmTxt.includes("Export unencrypted image to device?") &&
+                    M.sha(sensExportBytes) === M.MEDIA["picture.png"].sha256,
+                "#31 Sensitive Note lightbox requires inline 'Export unencrypted image to device?' confirm before downloading PNG"
+            );
+            await page.keyboard.press("Escape");
+            await page.waitForFunction(() => !document.getElementById("id-card-viewer-modal"));
+
+            // Bonus: Clipboard image paste routes through EXIF strip when strip_gallery_exif is enabled.
+            const curSettings = readDriveSettings() || {};
+            writeDriveSettings({ ...curSettings, strip_gallery_exif: true });
+            await page.click("#btn-settings");
+            await page.waitForSelector("#set-strip-gallery-exif");
+            await waitStatus(page);
+            await page.check("#set-strip-gallery-exif");
+            await page.click("#set-save");
+            await onMain(page);
+            await waitStatus(page);
+            await openNote(page, "Plain Text Switch");
+            await page.click("#btn-edit-toggle");
+            // Build a JPEG with a synthetic APP1 EXIF marker inside the browser and dispatch paste!
+            const pasteResult = await page.evaluate(async (jpgB64) => {
+                const bin = atob(jpgB64);
+                const orig = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) orig[i] = bin.charCodeAt(i);
+                // Inject APP1 Exif\0\0 segment right after SOI (FF D8)
+                const exifPayload = new TextEncoder().encode("Exif\0\0GPS_TAG_TEST_123456");
+                const segLen = exifPayload.length + 2;
+                const withExif = new Uint8Array(orig.length + 2 + segLen);
+                withExif.set(orig.subarray(0, 2), 0);
+                withExif[2] = 0xff;
+                withExif[3] = 0xe1;
+                withExif[4] = (segLen >> 8) & 0xff;
+                withExif[5] = segLen & 0xff;
+                withExif.set(exifPayload, 6);
+                withExif.set(orig.subarray(2), 6 + exifPayload.length);
+                const file = new File([withExif], "clipboard-photo.jpg", { type: "image/jpeg" });
+                const ed = document.getElementById("editor");
+                ed.focus();
+                const evt = new Event("paste", { bubbles: true, cancelable: true });
+                Object.defineProperty(evt, "clipboardData", {
+                    value: {
+                        items: [{ kind: "file", type: "image/jpeg", getAsFile: () => file }],
+                        getData: () => "",
+                    },
+                });
+                ed.dispatchEvent(evt);
+                const deadline = Date.now() + 8000;
+                while (Date.now() < deadline) {
+                    const img = ed.querySelector(".media-embed img");
+                    if (img && img.src.startsWith("data:image/")) {
+                        const rawB64 = img.src.split(",")[1] || "";
+                        const decoded = atob(rawB64);
+                        return {
+                            ok: true,
+                            mimePrefix: img.src.slice(0, 30),
+                            hasExifTag: decoded.includes("GPS_TAG_TEST_123456"),
+                        };
+                    }
+                    await new Promise((r) => setTimeout(r, 50));
+                }
+                return { ok: false, mimePrefix: "", hasExifTag: true };
+            }, M.MEDIA["photo.jpg"].b64);
+            ok(
+                pasteResult.ok && pasteResult.mimePrefix.startsWith("data:image/jpeg;base64,") && !pasteResult.hasExifTag,
+                "#31 Bonus EXIF-strip: clipboard image paste strips APP1 EXIF metadata when strip_gallery_exif is enabled"
+            );
+            await page.click("#btn-edit-toggle");
+            if (await modal(page, "Unsaved changes").count()) {
+                await clickModal(page, "Unsaved changes", "Discard");
+            }
+
             await collectPageCspEvents(page);
             await ctx.close();
 
-            // Mobile 360x700 sweep for PDF Viewer + Paired Front/Back ID Viewer (zero horizontal overflow)
-            const mobCtx = await createRoutedContext({ viewport: { width: 360, height: 700 } });
+            // Mobile 360x700 sweep for PDF Viewer, Paired Front/Back ID Viewer, AND Mobile openInNewWindow Save to Device!
+            const mobCtx = await createRoutedContext({ viewport: { width: 360, height: 700 }, isMobile: true, hasTouch: true });
             const mob = await openPage(mobCtx);
             await login(mob);
             await unlockInput(mob, MASTER_PW);
@@ -1155,6 +1387,96 @@ function buildCorruptedPdf() {
                     mobIdCheck.dlgFits &&
                     mobIdCheck.scrollW <= mobIdCheck.clientW + 1,
                 `#31 Mobile 360x700: PDF Viewer & Front/Back ID Viewer flip & render with zero horizontal overflow (${mobPdfOverflow.scrollW}/${mobPdfOverflow.clientW})`
+            );
+
+            // Mobile openInNewWindow Save to Device + tap toggle + long-press + invariants (regular & sensitive)
+            await openNote(mob, "Single Image Note");
+            const [mobPopup] = await Promise.all([
+                mob.waitForEvent("popup"),
+                mob.locator("#editor .media-embed img").first().click(),
+            ]);
+            await mobPopup.waitForSelector("#img-popup-actions");
+            const mobPopInvariants = await mobPopup.evaluate(() => ({
+                title: document.title,
+                imgs: document.images.length,
+                hasOnerror: Boolean(document.images[0]?.hasAttribute("onerror")),
+                saveBtn: document.getElementById("btn-popup-save")?.textContent?.trim(),
+                closeBtn: document.getElementById("btn-popup-close")?.textContent?.trim(),
+                barVisible: !document.getElementById("img-popup-actions")?.hidden,
+            }));
+            // Tapping the image toggles the floating action bar off and back on.
+            await mobPopup.locator("img").first().click();
+            const hiddenAfterTap = await mobPopup.evaluate(() => Boolean(document.getElementById("img-popup-actions")?.hidden));
+            await mobPopup.locator("img").first().click();
+            const visibleAfterTap2 = await mobPopup.evaluate(() => !document.getElementById("img-popup-actions")?.hidden);
+
+            const [mobBtnDl] = await Promise.all([
+                mobPopup.waitForEvent("download"),
+                mobPopup.click("#btn-popup-save"),
+            ]);
+            const mobBtnDlBytes = fs.readFileSync(await mobBtnDl.path());
+
+            const [mobLpDl] = await Promise.all([
+                mobPopup.waitForEvent("download", { timeout: 5000 }),
+                mobPopup.evaluate(() => {
+                    const img = document.images[0];
+                    img.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 31, clientX: 50, clientY: 50, button: 0, bubbles: true }));
+                    setTimeout(() => {
+                        img.dispatchEvent(new PointerEvent("pointerup", { pointerId: 31, clientX: 50, clientY: 50, bubbles: true }));
+                    }, 560);
+                }),
+            ]);
+            const mobLpDlBytes = fs.readFileSync(await mobLpDl.path());
+            await mobPopup.click("#btn-popup-close");
+            await mobPopup.waitForEvent("close").catch(() => {});
+
+            ok(
+                mobPopInvariants.title === "Image" &&
+                    mobPopInvariants.imgs === 1 &&
+                    !mobPopInvariants.hasOnerror &&
+                    mobPopInvariants.saveBtn === "Save to Device" &&
+                    mobPopInvariants.closeBtn === "Close" &&
+                    mobPopInvariants.barVisible &&
+                    hiddenAfterTap &&
+                    visibleAfterTap2 &&
+                    M.sha(mobBtnDlBytes) === M.MEDIA["picture.png"].sha256 &&
+                    M.sha(mobLpDlBytes) === M.MEDIA["picture.png"].sha256,
+                "#31 Mobile openInNewWindow preserves title='Image'/imgs=1/no-onerror, toggles floating Save bar on tap, and saves exact PNG via button & long-press"
+            );
+
+            // Mobile Sensitive Note openInNewWindow shows inline confirm before export!
+            await mob.selectOption("#file-select", "Sensitive Passport Scan");
+            const mobSensPrompt = modal(mob, "is a sensitive note");
+            await mobSensPrompt.waitFor({ timeout: 10000 });
+            await mobSensPrompt.locator("input").fill(SENS_PW);
+            await clickModal(mob, "is a sensitive note", "Unlock");
+            await waitStatus(mob);
+            const [mobSensPop] = await Promise.all([
+                mob.waitForEvent("popup"),
+                mob.locator("#editor .media-embed img").first().click(),
+            ]);
+            await mobSensPop.waitForSelector("#btn-popup-save");
+            let mobSensPremature = 0;
+            const onMobSensDl = () => mobSensPremature++;
+            mobSensPop.on("download", onMobSensDl);
+            await mobSensPop.click("#btn-popup-save");
+            await mobSensPop.waitForSelector("#img-popup-sensitive-confirm:not([hidden])");
+            const mobSensConfirmText = (await mobSensPop.textContent("#img-popup-sensitive-confirm")).trim();
+            mobSensPop.off("download", onMobSensDl);
+            const [mobSensExportDl] = await Promise.all([
+                mobSensPop.waitForEvent("download"),
+                mobSensPop.click("#btn-popup-confirm-save"),
+            ]);
+            const mobSensExportBytes = fs.readFileSync(await mobSensExportDl.path());
+            const mobSensImgs = await mobSensPop.evaluate(() => ({ title: document.title, imgs: document.images.length }));
+            await mobSensPop.close();
+            ok(
+                mobSensPremature === 0 &&
+                    mobSensImgs.title === "Image" &&
+                    mobSensImgs.imgs === 1 &&
+                    mobSensConfirmText.includes("Export unencrypted image to device?") &&
+                    M.sha(mobSensExportBytes) === M.MEDIA["picture.png"].sha256,
+                "#31 Mobile Sensitive Note openInNewWindow requires inline 'Export unencrypted image to device?' confirm before download (title='Image', imgs=1)"
             );
 
             await collectPageCspEvents(mob);
@@ -1601,8 +1923,10 @@ function buildCorruptedPdf() {
                     savedTpl.html.includes("db.prod.internal") &&
                     !savedTpl.html.includes("RealSecret77") &&
                     !savedTpl.html.includes("JBSWY3DPEHPK3PXP") &&
+                    !savedTpl.html.includes("||") &&
+                    savedTpl.html.includes('<span class="secret-mask">••••••••••••</span>') &&
                     savedTpl.html.includes("your-2fa-secret"),
-                "#34 settings.json.custom_templates stores stripped template (structure kept, RealSecret77 & TOTP seed replaced with placeholders)"
+                "#34 settings.json.custom_templates stores stripped template (WYSIWYG .secret-mask, zero raw ||, RealSecret77 & TOTP seed replaced)"
             );
 
             // Edit mode -> Templates -> My Custom Templates + 5 built-ins -> insert -> delete -> key omitted
@@ -1625,12 +1949,22 @@ function buildCorruptedPdf() {
             // Insert custom template into new note
             await page.locator(".template-option-custom").first().click();
             await page.waitForFunction(() => !document.querySelector(".template-picker-modal"));
-            const insertedText = await page.evaluate(() => document.getElementById("editor").innerText);
+            const insertedDom = await page.evaluate(() => {
+                const ed = document.getElementById("editor");
+                return {
+                    text: ed.innerText || "",
+                    html: ed.innerHTML || "",
+                    maskCount: ed.querySelectorAll(".secret-mask").length,
+                };
+            });
             ok(
-                insertedText.includes("db.prod.internal") &&
-                    insertedText.includes("your-2fa-secret") &&
-                    !insertedText.includes("RealSecret77"),
-                "#34 inserting custom template populates structure with safe placeholders and zero secrets"
+                insertedDom.text.includes("db.prod.internal") &&
+                    insertedDom.text.includes("your-2fa-secret") &&
+                    !insertedDom.text.includes("RealSecret77") &&
+                    !insertedDom.text.includes("||") &&
+                    !insertedDom.html.includes("||") &&
+                    insertedDom.maskCount >= 1,
+                "#34 inserting custom template populates structure with WYSIWYG .secret-mask placeholder, zero raw ||, and zero secrets"
             );
             await page.click("#tb-save");
             await waitStatus(page);

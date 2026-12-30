@@ -448,14 +448,11 @@ export function parsePasswordManagerCsv(csvText) {
 }
 
 function formatMaskedPasswordHtml(password) {
-    // eNotesMgr's inline ||secret|| runtime parser matches /||([^\n|]+)||/g.
-    // Use ||...|| for standard passwords and fall back to <span class="secret-mask">
-    // only when a password literally contains '|' or a line break so it stays masked.
-    if (/[|\r\n]/.test(password)) {
-        const safe = escapeHtml(password).replace(/\r\n|\r|\n/g, "<br>");
-        return `<span class="secret-mask">${safe}</span>`;
-    }
-    return `||${escapeHtml(password)}||`;
+    // Always emit a WYSIWYG <span class="secret-mask"> pill (zero raw ||...|| syntax)
+    // so CSV-imported notes render and edit cleanly across PC Web, Mobile Web, and Android,
+    // including passwords containing literal '|' characters or line breaks.
+    const safe = escapeHtml(password).replace(/\r\n|\r|\n/g, "<br>");
+    return `<span class="secret-mask">${safe}</span>`;
 }
 
 /**
