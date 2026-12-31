@@ -116,30 +116,64 @@ object DuplicateAudit {
     )
 
     private val TWO_PART_PUBLIC_SUFFIXES: Set<String> = setOf(
-        // India
-        "co.in", "org.in", "gov.in", "net.in", "ac.in", "edu.in", "nic.in",
-        "res.in", "firm.in", "gen.in", "ind.in",
+        // India (NIXI + RBI/IDRBT .bank.in / .fin.in)
+        "co.in", "org.in", "net.in", "gov.in", "ac.in", "edu.in", "nic.in",
+        "res.in", "firm.in", "gen.in", "ind.in", "mil.in",
+        "bank.in", "fin.in",
+        "com.in", "biz.in", "info.in", "me.in", "coop.in", "post.in", "int.in",
+        "er.in", "cs.in", "dr.in", "pg.in", "pro.in", "tv.in", "travel.in",
+        "ai.in", "io.in", "am.in", "5g.in", "6g.in", "business.in", "internet.in",
+        "bihar.in", "delhi.in", "gujarat.in", "up.in", "ca.in", "cn.in", "uk.in", "us.in",
         // United Kingdom
         "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk", "plc.uk", "ltd.uk",
+        "nhs.uk", "police.uk", "sch.uk",
         // Australia & New Zealand
-        "com.au", "net.au", "org.au", "gov.au", "edu.au",
-        "co.nz", "org.nz", "govt.nz",
-        // Japan, Singapore, East & SE Asia
-        "co.jp", "or.jp", "ne.jp", "go.jp", "ac.jp",
-        "com.sg", "org.sg", "gov.sg", "edu.sg",
-        "com.hk", "org.hk", "gov.hk", "edu.hk",
-        "com.cn", "org.cn", "gov.cn", "net.cn", "edu.cn",
-        "co.kr", "or.kr", "go.kr",
-        "com.my", "org.my", "gov.my",
-        "com.tw", "org.tw", "gov.tw",
-        // Americas, Europe & Africa
-        "com.br", "org.br", "gov.br", "net.br",
-        "com.mx", "org.mx", "gob.mx",
-        "com.ar", "org.ar",
-        "co.za", "org.za", "gov.za",
-        "co.il", "org.il",
-        "com.tr", "org.tr", "gov.tr",
-        "com.ua", "org.ua",
+        "com.au", "net.au", "org.au", "gov.au", "edu.au", "asn.au", "id.au",
+        "co.nz", "org.nz", "govt.nz", "net.nz", "ac.nz", "school.nz", "mil.nz",
+        "iwi.nz", "geek.nz", "gen.nz", "kiwi.nz", "maori.nz",
+        // Japan
+        "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp", "ad.jp",
+        // East & South Asia
+        "com.sg", "org.sg", "gov.sg", "edu.sg", "net.sg", "per.sg",
+        "com.hk", "org.hk", "gov.hk", "edu.hk", "net.hk", "idv.hk",
+        "com.tw", "org.tw", "gov.tw", "net.tw", "edu.tw", "idv.tw",
+        "com.cn", "org.cn", "gov.cn", "net.cn", "edu.cn", "ac.cn", "mil.cn",
+        "co.kr", "or.kr", "go.kr", "ne.kr", "ac.kr", "re.kr", "mil.kr",
+        "com.bd", "org.bd", "gov.bd", "edu.bd", "net.bd",
+        "com.pk", "org.pk", "gov.pk", "edu.pk", "net.pk",
+        "com.lk", "org.lk", "gov.lk", "edu.lk",
+        "com.np", "org.np", "gov.np", "edu.np",
+        // Southeast Asia (Malaysia, Philippines, Indonesia, Thailand, Vietnam)
+        "com.my", "org.my", "gov.my", "net.my", "edu.my", "mil.my",
+        "com.ph", "org.ph", "gov.ph", "net.ph", "edu.ph", "mil.ph", "ngo.ph",
+        "co.id", "or.id", "go.id", "ac.id", "web.id", "net.id", "mil.id", "sch.id", "biz.id", "my.id",
+        "co.th", "or.th", "go.th", "ac.th", "in.th", "net.th", "mi.th",
+        "com.vn", "org.vn", "gov.vn", "net.vn", "edu.vn",
+        // Middle East & Africa
+        "com.sa", "org.sa", "gov.sa", "edu.sa", "net.sa",
+        "co.ae", "net.ae", "org.ae", "gov.ae", "ac.ae",
+        "com.eg", "org.eg", "gov.eg", "edu.eg", "net.eg",
+        "com.ng", "org.ng", "gov.ng", "edu.ng", "net.ng",
+        "co.ke", "or.ke", "go.ke", "ac.ke",
+        "co.tz", "co.ug", "co.zw",
+        "co.za", "org.za", "gov.za", "net.za", "edu.za", "ac.za", "web.za",
+        "co.il", "org.il", "net.il", "ac.il", "gov.il", "muni.il",
+        // Americas & Europe
+        "com.br", "org.br", "gov.br", "net.br", "edu.br", "mil.br", "b.br", "fin.br",
+        "ind.br", "inf.br", "adv.br", "eng.br", "med.br", "app.br", "dev.br",
+        "com.mx", "org.mx", "gob.mx", "net.mx", "edu.mx",
+        "com.ar", "org.ar", "gob.ar", "gov.ar", "edu.ar", "net.ar",
+        "com.co", "org.co", "gov.co", "edu.co", "net.co",
+        "com.pe", "org.pe", "gob.pe", "edu.pe",
+        "com.uy", "com.ec", "com.ve", "co.ve",
+        "com.pl", "net.pl", "org.pl", "gov.pl", "edu.pl",
+        "com.tr", "org.tr", "gov.tr", "net.tr", "edu.tr", "bel.tr", "pol.tr",
+        "k12.tr", "av.tr", "dr.tr", "gen.tr", "biz.tr", "info.tr", "web.tr",
+        "com.ua", "org.ua", "net.ua", "gov.ua", "edu.ua",
+        "com.es", "nom.es", "org.es", "gob.es", "edu.es",
+        "com.pt", "org.pt", "gov.pt", "edu.pt",
+        "com.gr", "org.gr", "gov.gr", "edu.gr", "net.gr",
+        "com.ru", "org.ru", "net.ru", "pp.ru",
     )
 
     /**

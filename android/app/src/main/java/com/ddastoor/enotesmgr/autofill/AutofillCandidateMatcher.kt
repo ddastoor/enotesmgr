@@ -170,12 +170,12 @@ object AutofillCandidateMatcher {
         "com.coinbase.android" to listOf("coinbase.com"),
         "com.robinhood.android" to listOf("robinhood.com"),
         "com.stripe.android.dashboard" to listOf("stripe.com"),
-        "com.snapf.hdfcbank" to listOf("hdfcbank.com", "hdfcbank.co.in"),
-        "com.snapwork.hdfc" to listOf("hdfcbank.com", "hdfcbank.co.in"),
-        "com.hdfcbank.payzapp" to listOf("hdfcbank.com", "hdfcbank.co.in"),
-        "com.csam.icici.bank.imobile" to listOf("icicibank.com"),
-        "com.sbi.lotusintouch" to listOf("sbi.co.in", "onlinesbi.sbi"),
-        "com.axis.mobile" to listOf("axisbank.com", "axisbank.co.in"),
+        "com.snapf.hdfcbank" to listOf("hdfcbank.com", "hdfcbank.co.in", "hdfc.bank.in"),
+        "com.snapwork.hdfc" to listOf("hdfcbank.com", "hdfcbank.co.in", "hdfc.bank.in"),
+        "com.hdfcbank.payzapp" to listOf("hdfcbank.com", "hdfcbank.co.in", "hdfc.bank.in"),
+        "com.csam.icici.bank.imobile" to listOf("icicibank.com", "icici.bank.in"),
+        "com.sbi.lotusintouch" to listOf("sbi.co.in", "onlinesbi.sbi", "sbi.bank.in"),
+        "com.axis.mobile" to listOf("axisbank.com", "axisbank.co.in", "axis.bank.in"),
 
         // Developer, Cloud, Productivity & Shopping
         "com.github.android" to listOf("github.com"),

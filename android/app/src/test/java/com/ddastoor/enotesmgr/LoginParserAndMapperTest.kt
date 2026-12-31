@@ -124,6 +124,10 @@ class LoginParserAndMapperTest {
             "login.commbank.com.au" to "www.commbank.com.au",
             "portal.incometax.gov.in" to "incometax.gov.in",
             "my.uidai.org.in" to "uidai.org.in",
+            "now.hdfc.bank.in" to "https://netbanking.hdfc.bank.in/NetBanking/",
+            "netbanking.hdfc.bank.in" to "hdfc.bank.in",
+            "portal.bajaj.fin.in" to "bajaj.fin.in",
+            "ib.itau.b.br" to "itau.b.br",
         )
         for ((entry, target) in positivePairs) {
             assertTrue("matchDomainToLogin($target, $entry)", LoginParser.matchDomainToLogin(target, entry))
@@ -141,6 +145,15 @@ class LoginParserAndMapperTest {
             "hdfcbank.com" to "myhdfcbank.com",
             "hdfcbank.com" to "evil-hdfcbank.com",
             "hdfcbank.co.in" to "hdfcbank.com",
+            "now.hdfc.bank.in" to "omni.axis.bank.in",
+            "now.hdfc.bank.in" to "retail.sbi.bank.in",
+            "omni.axis.bank.in" to "retail.sbi.bank.in",
+            "now.hdfc.bank.in" to "bank.in",
+            "bank.in" to "bank.in",
+            "portal.bajaj.fin.in" to "login.tata.fin.in",
+            "fin.in" to "fin.in",
+            "ib.itau.b.br" to "ib.bradesco.b.br",
+            "b.br" to "b.br",
             "co.in" to "co.in",
             "co.uk" to "co.uk",
             "co.uk" to "barclays.co.uk",
@@ -205,7 +218,8 @@ class LoginParserAndMapperTest {
     fun adversarialInvalidHostInputsReturnNull() {
         val bareSuffixes = listOf(
             "co.in", "org.in", "gov.in", "co.uk", "com.au", "co.jp",
-            "com.sg", "com.br", "https://co.in/login", "https://co.uk.",
+            "com.sg", "com.br", "bank.in", "fin.in", "b.br",
+            "https://bank.in/login", "https://fin.in/", "https://co.in/login", "https://co.uk.",
         )
         for (suffix in bareSuffixes) {
             assertNull("bare suffix $suffix", LoginParser.extractRegistrableDomain(suffix))
@@ -242,6 +256,8 @@ class LoginParserAndMapperTest {
     fun titleBrandMatchingAndDomainSearchScoringRespectSecurityInvariants() {
         val positive = listOf(
             Triple("HDFC Bank", "netbanking.hdfcbank.co.in", "hdfcbank"),
+            Triple("HDFC Bank", "now.hdfc.bank.in", "hdfc"),
+            Triple("Axis Bank", "omni.axis.bank.in", "axis"),
             Triple("HDFC", "hdfcbank.com", "hdfcbank"),
             Triple("GitHub", "github.com", "github"),
             Triple("My GitHub Personal Login", "gist.github.com", "github"),
@@ -261,6 +277,9 @@ class LoginParserAndMapperTest {
             "Portal" to "portal.co.in",
             "AB" to "ab.com",
             "SBI Bank" to "hdfcbank.com",
+            "Axis Bank" to "now.hdfc.bank.in",
+            "SBI - State Bank Of India" to "now.hdfc.bank.in",
+            "HDFC Bank" to "bank.in",
             "HDFC Bank" to "hdfcbank-login.co.in",
             "HDFC" to "hdfcevil.com",
             "HDFC" to "hdfcbank.co.in.evil.com",

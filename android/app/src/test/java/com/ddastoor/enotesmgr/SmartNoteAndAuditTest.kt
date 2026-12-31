@@ -671,6 +671,11 @@ class SmartNoteAndAuditTest {
     fun duplicateAuditNormalizesDomainsClustersAndBuildsLosslessSafeMerge() {
         assertEquals("hdfcbank.com", DuplicateAudit.normalizeDomainForAudit("https://www.hdfcbank.com/login?next=/home"))
         assertEquals("hdfcbank.co.in", DuplicateAudit.normalizeDomainForAudit("netbanking.hdfcbank.co.in"))
+        assertEquals("hdfc.bank.in", DuplicateAudit.normalizeDomainForAudit("https://now.hdfc.bank.in/auth"))
+        assertEquals("axis.bank.in", DuplicateAudit.normalizeDomainForAudit("https://omni.axis.bank.in/login"))
+        assertEquals("sbi.bank.in", DuplicateAudit.normalizeDomainForAudit("https://retail.sbi.bank.in/retail/login.htm"))
+        assertEquals("bajaj.fin.in", DuplicateAudit.normalizeDomainForAudit("https://portal.bajaj.fin.in/signin"))
+        assertEquals("itau.b.br", DuplicateAudit.normalizeDomainForAudit("https://ib.itau.b.br/login"))
         assertEquals("barclays.co.uk", DuplicateAudit.normalizeDomainForAudit("https://secure.barclays.co.uk/olb/auth"))
         assertEquals("bank.com", DuplicateAudit.normalizeDomainForAudit("bank.com:443"))
         assertEquals("hdfcbank.co.in", DuplicateAudit.normalizeDomainForAudit("sub.hdfcbank.co.in:8443/login"))
@@ -682,6 +687,9 @@ class SmartNoteAndAuditTest {
         // Reject invalid / bare public suffixes / bare localhost / emails / unsafe schemes
         assertNull(DuplicateAudit.normalizeDomainForAudit("localhost"))
         assertNull(DuplicateAudit.normalizeDomainForAudit("co.in"))
+        assertNull(DuplicateAudit.normalizeDomainForAudit("bank.in"))
+        assertNull(DuplicateAudit.normalizeDomainForAudit("fin.in"))
+        assertNull(DuplicateAudit.normalizeDomainForAudit("b.br"))
         assertNull(DuplicateAudit.normalizeDomainForAudit("co.uk"))
         assertNull(DuplicateAudit.normalizeDomainForAudit("user@example.com"))
         assertNull(DuplicateAudit.normalizeDomainForAudit("javascript:alert(1)"))
@@ -700,9 +708,12 @@ class SmartNoteAndAuditTest {
                 DuplicateNoteInput("4", "Local Router B", "<div>Website: http://localhost:8443/login</div><div>Username: root</div>"),
                 DuplicateNoteInput("5", "Locked Secret", SensitiveNote.wrapSensitive("YWJjZA=="), isSensitive = true, isUnlocked = false),
                 DuplicateNoteInput("6", "Photo", "data:image/png;base64,iVBORw0KGgo=", isBinary = true),
+                DuplicateNoteInput("7", "HDFC Bank", "<div>Website: https://now.hdfc.bank.in/auth</div><div>Username: 22999919</div>"),
+                DuplicateNoteInput("8", "Axis Bank", "<div>Website: https://omni.axis.bank.in/login</div><div>Username: 878788732</div>"),
+                DuplicateNoteInput("9", "SBI - State Bank Of India", "<div>Website: https://retail.sbi.bank.in/retail/login.htm</div><div>Username: ddastoor</div>"),
             ),
         )
-        assertEquals(4, audit.scannedCount)
+        assertEquals(7, audit.scannedCount)
         assertEquals(1, audit.skippedSensitiveCount)
         assertEquals(1, audit.skippedBinaryCount)
         assertEquals(2, audit.clusters.size)

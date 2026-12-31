@@ -1530,6 +1530,11 @@ console.log("\n=== 9. duplicateAudit.js (#33 normalizeDomainForAudit, computeTit
         DA.normalizeDomainForAudit("https://www.hdfcbank.com/login?next=/home") === "hdfcbank.com" &&
             DA.normalizeDomainForAudit("HTTP://Sub.Example.COM:8443/path#frag") === "example.com" &&
             DA.normalizeDomainForAudit("netbanking.hdfcbank.co.in") === "hdfcbank.co.in" &&
+            DA.normalizeDomainForAudit("https://now.hdfc.bank.in/auth") === "hdfc.bank.in" &&
+            DA.normalizeDomainForAudit("https://omni.axis.bank.in/login") === "axis.bank.in" &&
+            DA.normalizeDomainForAudit("https://retail.sbi.bank.in/retail/login.htm") === "sbi.bank.in" &&
+            DA.normalizeDomainForAudit("https://portal.bajaj.fin.in/signin") === "bajaj.fin.in" &&
+            DA.normalizeDomainForAudit("https://ib.itau.b.br/login") === "itau.b.br" &&
             DA.normalizeDomainForAudit("https://retail.onlinesbi.co.in/retail/login.htm") === "onlinesbi.co.in" &&
             DA.normalizeDomainForAudit("https://secure.barclays.co.uk/olb/auth") === "barclays.co.uk" &&
             DA.normalizeDomainForAudit("https://netbank.commbank.com.au:443/login") === "commbank.com.au" &&
@@ -1542,6 +1547,9 @@ console.log("\n=== 9. duplicateAudit.js (#33 normalizeDomainForAudit, computeTit
 
     ok(
         DA.normalizeDomainForAudit("co.in") === null &&
+            DA.normalizeDomainForAudit("bank.in") === null &&
+            DA.normalizeDomainForAudit("fin.in") === null &&
+            DA.normalizeDomainForAudit("b.br") === null &&
             DA.normalizeDomainForAudit("co.uk") === null &&
             DA.normalizeDomainForAudit("com.au") === null &&
             DA.normalizeDomainForAudit("localhost") === null &&
@@ -1702,10 +1710,25 @@ console.log("\n=== 9. duplicateAudit.js (#33 normalizeDomainForAudit, computeTit
             name: "Beta Portal",
             html: "<div>Username: ||masked-secret||</div><div>URL: otpauth://totp/Evil:a@b?secret=JBSWY3DPEHPK3PXP</div>",
         },
+        {
+            id: "n9",
+            name: "HDFC Bank",
+            html: "<div>Website: https://now.hdfc.bank.in/auth</div><div>Username: 22999919</div>",
+        },
+        {
+            id: "n10",
+            name: "Axis Bank",
+            html: "<div>Website: https://omni.axis.bank.in/login</div><div>Username: 878788732</div>",
+        },
+        {
+            id: "n11",
+            name: "SBI - State Bank Of India",
+            html: "<div>Website: https://retail.sbi.bank.in/retail/login.htm</div><div>Username: ddastoor</div>",
+        },
     ]);
     ok(
-        negRes.clusters.length === 0 && negRes.scannedCount === 8,
-        `9d: negative guards prevent false clustering for BoA vs BoI, shared personal Gmail across unrelated sites, placeholders, and unsafe schemes (got ${negRes.clusters.length} clusters)`
+        negRes.clusters.length === 0 && negRes.scannedCount === 11,
+        `9d: negative guards prevent false clustering for BoA vs BoI, distinct .bank.in banks, shared personal Gmail across unrelated sites, placeholders, and unsafe schemes (got ${negRes.clusters.length} clusters)`
     );
 
     // 9e. Sensitive Note & Binary Note security invariants

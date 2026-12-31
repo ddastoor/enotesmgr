@@ -173,6 +173,11 @@ console.log("\n=== 1. Domain Parsing, Public Suffixes & Anti-Phishing ===");
     ["https://auth.example.co.za/signin", "auth.example.co.za", "example.co.za"],
     ["https://id.naver.co.kr/login", "id.naver.co.kr", "naver.co.kr"],
     ["https://portal.sat.gob.mx/app", "portal.sat.gob.mx", "sat.gob.mx"],
+    ["https://now.hdfc.bank.in/auth/realms/retail/protocol/openid-connect/auth", "now.hdfc.bank.in", "hdfc.bank.in"],
+    ["https://omni.axis.bank.in/login", "omni.axis.bank.in", "axis.bank.in"],
+    ["https://retail.sbi.bank.in/retail/login.htm", "retail.sbi.bank.in", "sbi.bank.in"],
+    ["https://portal.bajaj.fin.in/signin", "portal.bajaj.fin.in", "bajaj.fin.in"],
+    ["https://ib.itau.b.br/login", "ib.itau.b.br", "itau.b.br"],
   ];
   for (const [input, expectedHost, expectedReg] of validDomainCases) {
     const gotHost = extractHostname(input);
@@ -222,6 +227,10 @@ console.log("\n=== 1. Domain Parsing, Public Suffixes & Anti-Phishing ===");
     ["acesso.itau.com.br", "itau.com.br"],
     ["portal.incometax.gov.in", "incometax.gov.in"],
     ["my.uidai.org.in", "uidai.org.in"],
+    ["now.hdfc.bank.in", "https://netbanking.hdfc.bank.in/NetBanking/"],
+    ["netbanking.hdfc.bank.in", "hdfc.bank.in"],
+    ["portal.bajaj.fin.in", "bajaj.fin.in"],
+    ["ib.itau.b.br", "itau.b.br"],
   ];
   for (const [pageHost, loginTarget] of positiveMatchCases) {
     ok(
@@ -238,6 +247,15 @@ console.log("\n=== 1. Domain Parsing, Public Suffixes & Anti-Phishing ===");
     ["evil-hdfcbank.com", "hdfcbank.com"],
     ["hdfcbank.com", "hdfcbank.co.in"],
     ["hdfcbank.co.in", "icicibank.co.in"],
+    ["now.hdfc.bank.in", "omni.axis.bank.in"],
+    ["now.hdfc.bank.in", "retail.sbi.bank.in"],
+    ["omni.axis.bank.in", "retail.sbi.bank.in"],
+    ["now.hdfc.bank.in", "bank.in"],
+    ["bank.in", "bank.in"],
+    ["portal.bajaj.fin.in", "login.tata.fin.in"],
+    ["fin.in", "fin.in"],
+    ["ib.itau.b.br", "ib.bradesco.b.br"],
+    ["b.br", "b.br"],
     ["co.in", "co.in"],
     ["co.uk", "co.uk"],
     ["co.uk", "barclays.co.uk"],
@@ -272,6 +290,11 @@ console.log("\n=== 1. Domain Parsing, Public Suffixes & Anti-Phishing ===");
     "co.jp",
     "com.sg",
     "com.br",
+    "bank.in",
+    "fin.in",
+    "b.br",
+    "https://bank.in/login",
+    "https://fin.in/",
     "https://co.in/login",
     "https://co.uk.",
   ];
@@ -3297,6 +3320,92 @@ console.log("\n=== 3. extensionBridge.js Security, Nonce, Origin & Race Conditio
         edgeF3?.ok === true &&
         edgeF3?.totpCode === "",
       "multi-login bridge returns isolated credentials; computeLiveTotp normalizes 8-digit codes & degrades safely on throw/invalid output"
+    );
+
+    // 3F. RBI .bank.in / .fin.in public-suffix isolation across multiple Indian banks
+    teardownExtensionBridge();
+    const bankWin = createMockWindow("https://ddastoor.github.io");
+    Object.defineProperty(globalThis, "window", { value: bankWin, configurable: true, writable: true });
+    const bankNotes = [
+      {
+        id: "b-axis",
+        name: "Axis Bank",
+        html: "<div>Website: https://omni.axis.bank.in/login</div><div>Username: 878788732</div><div>Password: AxisSecret!1</div>",
+      },
+      {
+        id: "b-hdfc",
+        name: "HDFC Bank",
+        html: "<div>Website: https://now.hdfc.bank.in/auth</div><div>Username: 22999919</div><div>Password: HdfcSecret!2</div>",
+      },
+      {
+        id: "b-sbi",
+        name: "SBI - State Bank Of India",
+        html: "<div>Website: https://retail.sbi.bank.in/retail/login.htm</div><div>Username: ddastoor</div><div>Password: SbiSecret!3</div>",
+      },
+      {
+        id: "b-nbfc",
+        name: "Bajaj Finance",
+        html: "<div>Website: https://portal.bajaj.fin.in</div><div>Username: bajaj_u</div><div>Password: BajajSecret!4</div>",
+      },
+    ];
+    initExtensionBridge({
+      isUnlocked: () => true,
+      getVaultNotes: async () => bankNotes,
+      isBridgeDisabled: () => false,
+    });
+    const bankHelloP = waitForPosted(bankWin, (m) => m.payload?.requestId === "bank-h");
+    bankWin.dispatch({ channel: BRIDGE_CHANNEL, type: BRIDGE_TYPES.HELLO, requestId: "bank-h" });
+    const bankNonce = (await bankHelloP).payload.nonce;
+
+    bankWin.clearPosted();
+    const hdfcQueryP = waitForPosted(bankWin, (m) => m.payload?.requestId === "bank-q-hdfc");
+    bankWin.dispatch({
+      channel: BRIDGE_CHANNEL,
+      type: BRIDGE_TYPES.QUERY_MATCHES,
+      requestId: "bank-q-hdfc",
+      nonce: bankNonce,
+      hostname: "now.hdfc.bank.in",
+    });
+    const bankInHdfcMatches = (await hdfcQueryP).payload.matches || [];
+    ok(
+      bankInHdfcMatches.length === 1 &&
+        bankInHdfcMatches[0].noteId === "b-hdfc" &&
+        bankInHdfcMatches[0].noteTitle === "HDFC Bank" &&
+        bankInHdfcMatches[0].domain === "hdfc.bank.in" &&
+        bankInHdfcMatches[0].matchType === "domain",
+      `QUERY_MATCHES on now.hdfc.bank.in returns ONLY HDFC Bank (excludes Axis Bank & SBI; got ${bankInHdfcMatches.map((m) => m.noteTitle).join(", ")})`
+    );
+
+    bankWin.clearPosted();
+    const hdfcSiblingFetchP = waitForPosted(bankWin, (m) => m.payload?.requestId === "bank-f-sib");
+    bankWin.dispatch({
+      channel: BRIDGE_CHANNEL,
+      type: BRIDGE_TYPES.FETCH_CREDENTIAL,
+      requestId: "bank-f-sib",
+      nonce: bankNonce,
+      matchId: bankInHdfcMatches[0].matchId,
+      hostname: "netbanking.hdfc.bank.in",
+    });
+    const hdfcSiblingFetch = (await hdfcSiblingFetchP).payload;
+
+    bankWin.clearPosted();
+    const crossBankFetchP = waitForPosted(bankWin, (m) => m.payload?.requestId === "bank-f-cross");
+    bankWin.dispatch({
+      channel: BRIDGE_CHANNEL,
+      type: BRIDGE_TYPES.FETCH_CREDENTIAL,
+      requestId: "bank-f-cross",
+      nonce: bankNonce,
+      matchId: bankInHdfcMatches[0].matchId,
+      hostname: "omni.axis.bank.in",
+    });
+    const crossBankFetch = (await crossBankFetchP).payload;
+
+    ok(
+      hdfcSiblingFetch?.ok === true &&
+        hdfcSiblingFetch?.password === "HdfcSecret!2" &&
+        crossBankFetch?.ok === false &&
+        crossBankFetch?.error === "domain_mismatch",
+      "FETCH_CREDENTIAL allows sibling netbanking.hdfc.bank.in and rejects cross-bank omni.axis.bank.in with domain_mismatch"
     );
 
     // Teardown detaches listener, resets detection, and notifyVaultLocked() after teardown is a safe no-op

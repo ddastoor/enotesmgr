@@ -1375,4 +1375,63 @@ class AutofillServiceTest {
         )
         assertFalse(holder.isBusy)
     }
+
+    @Test
+    fun `isolates rbi bank in domains in mobile browser autofill and matches native hdfc app to bank in notes`() {
+        val entries = listOf(
+            AutofillVaultEntry(
+                entryId = "n_axis",
+                entryName = "Axis Bank",
+                plaintextContent = "<div>Website: https://omni.axis.bank.in/login</div><div>Username: 878788732</div><div>Password: AxisSecret!1</div>",
+            ),
+            AutofillVaultEntry(
+                entryId = "n_hdfc",
+                entryName = "HDFC Bank",
+                plaintextContent = "<div>Website: https://now.hdfc.bank.in/auth</div><div>Username: 22999919</div><div>Password: HdfcSecret!2</div>",
+            ),
+            AutofillVaultEntry(
+                entryId = "n_sbi",
+                entryName = "SBI - State Bank Of India",
+                plaintextContent = "<div>Website: https://retail.sbi.bank.in/retail/login.htm</div><div>Username: ddastoor</div><div>Password: SbiSecret!3</div>",
+            ),
+        )
+
+        // Chrome browser on now.hdfc.bank.in MUST return ONLY HDFC Bank (excludes Axis Bank & SBI)
+        val chromeHdfcReq = AutofillStructureParser.parseWindowSnapshot(
+            AutofillWindowSnapshot(
+                "com.android.chrome",
+                AutofillNodeSnapshot(
+                    idKey = "r",
+                    webScheme = "https",
+                    webDomain = "now.hdfc.bank.in",
+                    children = listOf(
+                        AutofillNodeSnapshot(idKey = "u", autofillHints = listOf("username"), className = "android.widget.EditText"),
+                        AutofillNodeSnapshot(idKey = "p", autofillHints = listOf("password"), className = "android.widget.EditText"),
+                    ),
+                ),
+            ),
+        )
+        val chromeHdfcMatches = AutofillCandidateMatcher.matchCandidates(chromeHdfcReq, entries)
+        assertEquals(1, chromeHdfcMatches.size)
+        assertEquals("n_hdfc", chromeHdfcMatches[0].entryId)
+        assertEquals("22999919", chromeHdfcMatches[0].username)
+
+        // Native HDFC Android app matches a note whose URL migrated to now.hdfc.bank.in
+        val nativeHdfcReq = AutofillStructureParser.parseWindowSnapshot(
+            AutofillWindowSnapshot(
+                "com.snapf.hdfcbank",
+                AutofillNodeSnapshot(
+                    idKey = "r",
+                    children = listOf(
+                        AutofillNodeSnapshot(idKey = "u", autofillHints = listOf("username"), className = "android.widget.EditText"),
+                        AutofillNodeSnapshot(idKey = "p", autofillHints = listOf("password"), className = "android.widget.EditText"),
+                    ),
+                ),
+            ),
+        )
+        val nativeHdfcMatches = AutofillCandidateMatcher.matchCandidates(nativeHdfcReq, entries)
+        assertEquals(1, nativeHdfcMatches.size)
+        assertEquals("n_hdfc", nativeHdfcMatches[0].entryId)
+        assertEquals(AutofillMatchStrength.CURATED_PACKAGE_DOMAIN, nativeHdfcMatches[0].strength)
+    }
 }
