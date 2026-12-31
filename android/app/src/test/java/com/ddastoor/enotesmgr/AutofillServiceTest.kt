@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import androidx.lifecycle.viewModelScope
+import com.ddastoor.enotesmgr.autofill.AutofillAuthActivity
+import com.ddastoor.enotesmgr.autofill.AutofillAuthHolder
 import com.ddastoor.enotesmgr.autofill.AutofillCandidateMatcher
 import com.ddastoor.enotesmgr.autofill.AutofillFieldKind
 import com.ddastoor.enotesmgr.autofill.AutofillFormType
@@ -11,8 +13,11 @@ import com.ddastoor.enotesmgr.autofill.AutofillMatchStrength
 import com.ddastoor.enotesmgr.autofill.AutofillNodeSnapshot
 import com.ddastoor.enotesmgr.autofill.AutofillSessionBridge
 import com.ddastoor.enotesmgr.autofill.AutofillStructureParser
+import com.ddastoor.enotesmgr.autofill.AutofillUnlockPolicy
 import com.ddastoor.enotesmgr.autofill.AutofillVaultEntry
 import com.ddastoor.enotesmgr.autofill.AutofillWindowSnapshot
+import com.ddastoor.enotesmgr.data.model.TrustedDeviceMeta
+import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
 import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
 import com.ddastoor.enotesmgr.core.crypto.SodiumCryptoEngine
 import com.ddastoor.enotesmgr.core.crypto.encryptVerified
@@ -1319,5 +1324,55 @@ class AutofillServiceTest {
             harness.close()
             Dispatchers.resetMain()
         }
+    }
+
+    @Test
+    fun `autofill auth activity hides master password input and blocks password submission in biometrics only mode`() {
+        val bioPlan = AutofillUnlockPolicy.resolve(
+            configuredMode = VaultUnlockMode.BIOMETRICS,
+            hasHardwareBiometrics = true,
+            hasWrappedBiometricBlob = true,
+            hasKeystoreBiometricKey = true,
+            isLockedOut = false,
+            cooldownRemainingMs = 0L,
+        )
+        assertEquals(VaultUnlockMode.BIOMETRICS, bioPlan.effectiveMode)
+        assertFalse(bioPlan.showMasterPasswordInput)
+        assertTrue(bioPlan.showStandaloneBiometricButton)
+        assertEquals("Unlock with Biometrics", bioPlan.primaryButtonLabel)
+
+        val activity = allocateWithoutConstructor(AutofillAuthActivity::class.java)
+        val holder = AutofillAuthHolder().apply {
+            unlockPlan = bioPlan
+            masterPassword = "MasterPass!2026"
+        }
+        val meta = TrustedDeviceMeta(
+            accountEmail = "alice@example.com",
+            username = "alice",
+            fullName = "Alice",
+            lastSyncAt = 1_767_000_000_000L,
+            ttlDays = 30,
+            maxFileMb = 25,
+            deviceEpoch = 1,
+            failedMasterAttempts = 0,
+            failedTotpAttempts = 0,
+            totpEnabledHint = false,
+            configCipher = "cfg",
+            settingsCipher = null,
+            biometricWrappedFilePassword = "wrapped",
+            biometricIv = "iv",
+        )
+        setField(activity, "holder", holder)
+        setField(activity, "trustedMeta", meta)
+
+        val submitMethod = AutofillAuthActivity::class.java.getDeclaredMethod("submitMasterPasswordUnlock")
+        submitMethod.isAccessible = true
+        submitMethod.invoke(activity)
+
+        assertEquals(
+            "Biometrics Only unlock is active. Tap Unlock with Biometrics.",
+            holder.errorMessage,
+        )
+        assertFalse(holder.isBusy)
     }
 }

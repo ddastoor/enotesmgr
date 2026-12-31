@@ -11,7 +11,7 @@
 // Usage: node phase3-wave3.test.cjs <baseUrl>   (normally via ../run-all.mjs)
 
 const {
-    chromium, fs, drive, ok, finish, newPage, modal, clickModal, login, unlockInput, onMain,
+    chromium, fs, drive, driveLog, ok, finish, newPage, modal, clickModal, login, unlockInput, onMain,
 } = require("./lib/harness.cjs");
 const path = require("path");
 const crypto = require("crypto");
@@ -485,11 +485,11 @@ async function createAndSaveNote(page, name, text) {
         await waitStatus(page);
 
         // =====================================================================
-        // 2. #7 WebAuthn PRF Hardware Passkey / Fingerprint
+        // 2. #7 Unified 3-Option Unlock Method & Strict Biometrics Only (Offline + Online)
         // =====================================================================
-        console.log("2. #7 WebAuthn PRF Hardware Passkey / Fingerprint (unlock & 2fa modes)");
+        console.log("2. #7 Unified 3-Option Unlock Method & Strict Biometrics Only (Offline + Online)");
 
-        // Bring Alice back online for WebAuthn enrollment
+        // Bring Alice back online first to inspect initial Unlock Method cards
         loadDriveSnapshot(aliceDriveSnap);
         drive.offline = false;
         drive.gisOffline = false;
@@ -498,21 +498,39 @@ async function createAndSaveNote(page, name, text) {
         await waitStatus(page);
 
         await page.click("#btn-settings");
-        await page.waitForSelector("#btn-webauthn-enable");
+        await page.waitForSelector("#unlock-method-group");
         await waitStatus(page);
         await page.waitForFunction(() => {
-            const btn = document.getElementById("btn-webauthn-enable");
+            const bioBtn = document.getElementById("unlock-opt-biometrics");
             const st = document.getElementById("webauthn-status");
-            return btn && !btn.disabled && st && st.textContent.trim().length > 0;
+            return bioBtn && !bioBtn.disabled && st && st.textContent.trim().length > 0;
         });
-        const waStatusInitial = (await page.locator("#webauthn-status").textContent()).trim();
-        ok(waStatusInitial.includes("Not enabled"), `Initial WebAuthn status is Not enabled ("${waStatusInitial}")`);
+
+        const unlockCardsInfo = await page.evaluate(() => ({
+            status: (document.getElementById("webauthn-status")?.textContent || "").trim(),
+            masterTitle: (document.querySelector("#unlock-opt-master .unlock-method-title")?.textContent || "").trim(),
+            bioTitle: (document.querySelector("#unlock-opt-biometrics .unlock-method-title")?.textContent || "").trim(),
+            bothTitle: (document.querySelector("#unlock-opt-both .unlock-method-title")?.textContent || "").trim(),
+            masterChecked: document.getElementById("unlock-opt-master")?.getAttribute("aria-checked"),
+            bioChecked: document.getElementById("unlock-opt-biometrics")?.getAttribute("aria-checked"),
+            bothChecked: document.getElementById("unlock-opt-both")?.getAttribute("aria-checked"),
+        }));
+        ok(
+            unlockCardsInfo.status === "Active: Master Password Only" &&
+                unlockCardsInfo.masterTitle === "Master Password Only" &&
+                unlockCardsInfo.bioTitle === "Biometrics Only" &&
+                unlockCardsInfo.bothTitle === "Master Password + Biometrics" &&
+                unlockCardsInfo.masterChecked === "true" &&
+                unlockCardsInfo.bioChecked === "false" &&
+                unlockCardsInfo.bothChecked === "false",
+            `Settings renders unified 3-option Unlock Method cards (${JSON.stringify(unlockCardsInfo)})`
+        );
 
         // 2a. Silent-empty provider triggers clear non-blaming PRF_UNSUPPORTED alert
         await page.evaluate(() => { window.__webauthnMock.mode = "silent_empty"; });
-        await page.click("#btn-webauthn-enable");
-        await modal(page, "Enable Passkey / Fingerprint").locator("input").fill(ALICE_PW);
-        await clickModal(page, "Enable Passkey / Fingerprint", "Continue");
+        await page.click("#unlock-opt-biometrics");
+        await modal(page, "Enable Biometrics Only").locator("input").fill(ALICE_PW);
+        await clickModal(page, "Enable Biometrics Only", "Continue");
         await modal(page, "Passkey PRF Not Supported").waitFor();
         const prfAlertText = await modal(page, "Passkey PRF Not Supported").textContent();
         ok(
@@ -521,21 +539,66 @@ async function createAndSaveNote(page, name, text) {
         );
         await clickModal(page, "Passkey PRF Not Supported", "OK");
         const waStatusAfterFail = (await page.locator("#webauthn-status").textContent()).trim();
-        ok(waStatusAfterFail.includes("Not enabled"), "WebAuthn remains Not enabled after PRF_UNSUPPORTED abort");
+        ok(
+            waStatusAfterFail === "Active: Master Password Only",
+            `Unlock Method remains Master Password Only after PRF_UNSUPPORTED abort ("${waStatusAfterFail}")`
+        );
 
-        // 2b. Enroll "unlock" mode with deterministic 32-byte PRF mock
-        await page.evaluate(() => { window.__webauthnMock.mode = "prf_1step"; });
-        await page.selectOption("#set-webauthn-mode", "unlock");
-        await page.click("#btn-webauthn-enable");
-        await modal(page, "Enable Passkey / Fingerprint").locator("input").fill(ALICE_PW);
-        await clickModal(page, "Enable Passkey / Fingerprint", "Continue");
+        // 2b. Enroll "Biometrics Only" while 100% OFFLINE (with ZERO Google Drive calls!)
+        await page.click("#set-cancel");
+        await onMain(page);
+        drive.offline = true;
+        drive.gisOffline = true;
+        await page.click("#btn-lock");
+        await page.waitForSelector("#mp-input");
+        await unlockInput(page, ALICE_PW);
+        await onMain(page);
+        await waitStatus(page);
+
+        await page.click("#btn-settings");
+        await page.waitForSelector("#unlock-method-group");
         await page.waitForFunction(() => {
-            const el = document.getElementById("webauthn-status");
-            return el && el.textContent.includes("Quick Unlock");
+            const bioBtn = document.getElementById("unlock-opt-biometrics");
+            const bothBtn = document.getElementById("unlock-opt-both");
+            return bioBtn && !bioBtn.disabled && bothBtn && !bothBtn.disabled;
         });
         ok(
-            !(await page.locator("#btn-webauthn-disable").isHidden()),
-            "WebAuthn Quick-Unlock enrollment updates status and reveals Remove Passkey button"
+            !(await page.isDisabled("#unlock-opt-master")) &&
+                !(await page.isDisabled("#unlock-opt-biometrics")) &&
+                !(await page.isDisabled("#unlock-opt-both")),
+            "All 3 Unlock Method cards remain interactive while 100% offline on a trusted browser"
+        );
+
+        const driveCallsBeforeOfflineEnroll = driveLog.length;
+        await page.evaluate(() => { window.__webauthnMock.mode = "prf_1step"; });
+        await page.click("#unlock-opt-biometrics");
+        {
+            const offlineBioModal = modal(page, "Enable Biometrics Only");
+            await offlineBioModal.waitFor();
+            // Wrong Master Password shows inline error without closing the modal
+            await offlineBioModal.locator("input").fill("WrongOfflinePass99!");
+            await offlineBioModal.locator(".modal-actions button", { hasText: "Continue" }).click();
+            await page.waitForFunction(() => {
+                const err = document.querySelector("#overlay-root .modal-card .inline-error");
+                return err && err.textContent.trim().length > 0;
+            });
+            await offlineBioModal.locator("input").fill(ALICE_PW);
+            await offlineBioModal.locator(".modal-actions button", { hasText: "Continue" }).click();
+        }
+        await page.waitForFunction(() => {
+            const el = document.getElementById("webauthn-status");
+            const btn = document.getElementById("unlock-opt-biometrics");
+            return (
+                el &&
+                el.textContent.trim() === "Active: Biometrics Only" &&
+                btn &&
+                btn.getAttribute("aria-checked") === "true"
+            );
+        });
+        const driveCallsAfterOfflineEnroll = driveLog.length;
+        ok(
+            driveCallsAfterOfflineEnroll === driveCallsBeforeOfflineEnroll,
+            `Enrolling Biometrics Only offline succeeds with ZERO Google Drive calls (delta=${driveCallsAfterOfflineEnroll - driveCallsBeforeOfflineEnroll})`
         );
 
         // Audit raw IDB webauthn_keys for zero plaintext filePassword / Master Password
@@ -548,17 +611,41 @@ async function createAndSaveNote(page, name, text) {
             "Raw IndexedDB webauthn_keys stores double-wrapped record with zero plaintext filePassword or Master Password"
         );
 
-        // Close Settings, go offline, lock -> tap #btn-webauthn-unlock WITHOUT typing Master Password
+        // 2c. Strict Biometrics Only on Offline Unlock: hides #mp-input & #mp-unlock, unlocks via #btn-webauthn-unlock
         await page.click("#set-cancel");
         await onMain(page);
-        drive.offline = true;
-        drive.gisOffline = true;
         await page.click("#btn-lock");
         await page.waitForSelector("#btn-webauthn-unlock");
+        const offlineBioUi = await page.evaluate(() => ({
+            waBtnVisible: Boolean(document.getElementById("btn-webauthn-unlock")?.offsetParent !== null),
+            waBtnText: (document.getElementById("btn-webauthn-unlock")?.textContent || "").trim(),
+            hintVisible: Boolean(document.querySelector(".mp-biometrics-only-hint")?.offsetParent !== null),
+            forgetVisible: Boolean(document.getElementById("mp-forget-device")?.offsetParent !== null),
+            mpInputVisible: Boolean(document.getElementById("mp-input")?.offsetParent !== null),
+            mpUnlockVisible: Boolean(document.getElementById("mp-unlock")?.offsetParent !== null),
+        }));
         ok(
-            (await page.locator("#mp-input").isVisible()) && (await page.locator("#btn-webauthn-unlock").isVisible()),
-            "Offline unlock displays #btn-webauthn-unlock with Master Password input preserved as canonical fallback"
+            offlineBioUi.waBtnVisible &&
+                offlineBioUi.waBtnText === "Unlock with Biometrics" &&
+                offlineBioUi.hintVisible &&
+                offlineBioUi.forgetVisible &&
+                !offlineBioUi.mpInputVisible &&
+                !offlineBioUi.mpUnlockVisible,
+            `Offline Unlock in Biometrics Only mode hides #mp-input/#mp-unlock and shows Unlock with Biometrics + Forget this device (${JSON.stringify(offlineBioUi)})`
         );
+
+        // Cancel stays in Biometrics Only mode with clear retry message
+        await page.evaluate(() => { window.__webauthnMock.mode = "cancel"; });
+        await page.click("#btn-webauthn-unlock");
+        await page.waitForFunction(() =>
+            (document.getElementById("mp-error")?.textContent || "").includes("Biometric unlock cancelled")
+        );
+        ok(
+            !(await page.locator("#mp-input").isVisible()),
+            "Cancelled offline biometric prompt keeps Master Password hidden and prompts retry"
+        );
+
+        await page.evaluate(() => { window.__webauthnMock.mode = "prf_1step"; });
         await page.click("#btn-webauthn-unlock");
         await onMain(page);
         await waitStatus(page);
@@ -567,32 +654,135 @@ async function createAndSaveNote(page, name, text) {
         const unlockedViaPrfText = await page.locator("#editor").textContent();
         ok(
             unlockedViaPrfText.includes("ALICE_ONLY_SECRET_11111"),
-            "Tapping #btn-webauthn-unlock unlocks the offline vault without typing Master Password"
+            "Tapping #btn-webauthn-unlock unlocks the offline vault cleanly without typing Master Password"
         );
 
-        // 2c. Switch to "2fa" mode -> verify #webauthn-2fa-modal prompts Passkey after Master Password
+        // 2d. Strict Biometrics Only on Online Unlock + Cloud Key Rotation Auto-Revert + Forget this device
         drive.offline = false;
         drive.gisOffline = false;
-        await page.click("#btn-connect-sync");
-        await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, { timeout: 20000 });
+        await page.click("#btn-lock");
+        await page.waitForSelector("#mp-google-signin");
+        await page.click("#mp-google-signin");
+        await page.waitForSelector("#login-btn");
+        await page.click("#login-btn");
+        await page.waitForSelector("#btn-webauthn-unlock", { state: "visible", timeout: 15000 });
+
+        const onlineBioUi = await page.evaluate(() => ({
+            waBtnVisible: Boolean(document.getElementById("btn-webauthn-unlock")?.offsetParent !== null),
+            waBtnText: (document.getElementById("btn-webauthn-unlock")?.textContent || "").trim(),
+            hintVisible: Boolean(document.querySelector(".mp-biometrics-only-hint")?.offsetParent !== null),
+            forgetVisible: Boolean(document.getElementById("mp-forget-device")?.offsetParent !== null),
+            mpInputVisible: Boolean(document.getElementById("mp-input")?.offsetParent !== null),
+            mpUnlockVisible: Boolean(document.getElementById("mp-unlock")?.offsetParent !== null),
+            trustVisible: Boolean(document.getElementById("mp-trust-device")?.offsetParent !== null),
+        }));
+        ok(
+            onlineBioUi.waBtnVisible &&
+                onlineBioUi.waBtnText === "Unlock with Biometrics" &&
+                onlineBioUi.hintVisible &&
+                onlineBioUi.forgetVisible &&
+                !onlineBioUi.mpInputVisible &&
+                !onlineBioUi.mpUnlockVisible &&
+                !onlineBioUi.trustVisible,
+            `Online Unlock in Biometrics Only mode hides #mp-input/#mp-unlock and shows Unlock with Biometrics + Forget this device (${JSON.stringify(onlineBioUi)})`
+        );
+
+        await page.click("#btn-webauthn-unlock");
+        await onMain(page);
+        await waitStatus(page);
+        ok(
+            await page.evaluate(() => document.getElementById("offline-bar")?.hidden === true),
+            "Tapping #btn-webauthn-unlock on Online Unlock unlocks online cleanly without typing Master Password"
+        );
+
+        // Simulate remote cloud file_password rotation -> Online Biometrics Only auto-reverts to Master Password Only!
+        await page.click("#btn-lock");
+        await page.waitForSelector("#mp-google-signin");
+        await page.click("#mp-google-signin");
+        await page.waitForSelector("#login-btn");
+        {
+            const remoteSettingsFile = fileByName("settings.json");
+            remoteSettingsFile.content = C.encryptData(
+                JSON.stringify({ session_timeout_seconds: 300, app_theme: "Light" }),
+                "rotated-cloud-vault-key-99999"
+            );
+        }
+        await page.click("#login-btn");
+        await page.waitForSelector("#btn-webauthn-unlock", { state: "visible", timeout: 15000 });
+        await page.click("#btn-webauthn-unlock");
+        await page.waitForSelector("#mp-input", { state: "visible", timeout: 15000 });
+        await page.waitForSelector("#mp-fallback-notice", { state: "visible" });
+        const rotateNotice = (await page.locator("#mp-fallback-notice").textContent()) || "";
+        const idbAfterRotate = await dumpRawIdb(page);
+        ok(
+            /cloud vault key changed/i.test(rotateNotice) &&
+                /Master Password Only/i.test(rotateNotice) &&
+                (await page.locator("#btn-webauthn-unlock").count()) === 0 &&
+                idbAfterRotate.webauthn_keys.length === 0,
+            `Remote cloud file_password rotation auto-reverts Online Unlock to Master Password Only & reveals #mp-input ("${rotateNotice.trim()}")`
+        );
+
+        // Restore Alice's Drive snapshot, unlock online with Master Password, and re-enroll Biometrics Only ONLINE
+        loadDriveSnapshot(aliceDriveSnap);
+        await unlockInput(page, ALICE_PW);
+        await onMain(page);
         await waitStatus(page);
         await page.click("#btn-settings");
-        await page.waitForSelector("#btn-webauthn-disable", { state: "visible" });
+        await page.waitForSelector("#unlock-opt-biometrics");
         await waitStatus(page);
-        await page.click("#btn-webauthn-disable");
-        await clickModal(page, "Remove Passkey", "OK");
-        await page.waitForFunction(() => {
-            const el = document.getElementById("webauthn-status");
-            return el && el.textContent.includes("Not enabled");
-        });
+        await page.waitForFunction(() => !document.getElementById("unlock-opt-biometrics")?.disabled);
+        await page.click("#unlock-opt-biometrics");
+        await modal(page, "Enable Biometrics Only").locator("input").fill(ALICE_PW);
+        await clickModal(page, "Enable Biometrics Only", "Continue");
+        await page.waitForFunction(() =>
+            (document.getElementById("webauthn-status")?.textContent || "").trim() === "Active: Biometrics Only"
+        );
+        ok(true, "Online re-enrollment of Biometrics Only via #unlock-opt-biometrics succeeds cleanly");
 
-        await page.selectOption("#set-webauthn-mode", "2fa");
-        await page.click("#btn-webauthn-enable");
-        await modal(page, "Enable Passkey / Fingerprint").locator("input").fill(ALICE_PW);
-        await clickModal(page, "Enable Passkey / Fingerprint", "Continue");
+        // Forget this device on Online Unlock clears local passkey and immediately reveals #mp-input on the SAME screen
+        await page.click("#set-cancel");
+        await onMain(page);
+        await page.click("#btn-lock");
+        await page.waitForSelector("#mp-google-signin");
+        await page.click("#mp-google-signin");
+        await page.waitForSelector("#login-btn");
+        await page.click("#login-btn");
+        await page.waitForSelector("#btn-webauthn-unlock", { state: "visible", timeout: 15000 });
+        await page.click("#mp-forget-device");
+        await clickModal(page, "Forget this device", "OK");
+        await page.waitForSelector("#mp-input", { state: "visible", timeout: 15000 });
+        const idbAfterOnlineForget = await dumpRawIdb(page);
+        ok(
+            (await page.locator("#mp-unlock").isVisible()) &&
+                (await page.locator("#btn-webauthn-unlock").count()) === 0 &&
+                idbAfterOnlineForget.webauthn_keys.length === 0 &&
+                idbAfterOnlineForget.device_meta.length === 0,
+            "Tapping #mp-forget-device on Online Unlock clears local passkey and immediately reveals #mp-input on the same screen"
+        );
+
+        // Re-trust Alice and unlock online for 2e + Sections 3 & 4
+        await page.check("#mp-trust-device");
+        await unlockInput(page, ALICE_PW);
+        await onMain(page);
+        await waitStatus(page);
+
+        // 2e. Switch to "Master Password + Biometrics" (2fa) -> verify .mp-2fa-badge & #webauthn-2fa-modal
+        await page.click("#btn-settings");
+        await page.waitForSelector("#unlock-opt-both");
+        await waitStatus(page);
+        await page.waitForFunction(() => !document.getElementById("unlock-opt-both")?.disabled);
+        await page.click("#unlock-opt-both");
+        await modal(page, "Enable Master Password + Biometrics").locator("input").fill(ALICE_PW);
+        await clickModal(page, "Enable Master Password + Biometrics", "Continue");
         await page.waitForFunction(() => {
             const el = document.getElementById("webauthn-status");
-            return el && el.textContent.includes("Hardware 2FA");
+            const btn = document.getElementById("unlock-opt-both");
+            return (
+                el &&
+                el.textContent.trim() === "Active: Master Password + Biometrics" &&
+                btn &&
+                btn.getAttribute("aria-checked") === "true"
+            );
         });
         await page.click("#set-cancel");
         await onMain(page);
@@ -601,35 +791,44 @@ async function createAndSaveNote(page, name, text) {
         drive.gisOffline = true;
         await page.click("#btn-lock");
         await page.waitForSelector("#mp-input");
+        const twoFactorUi = await page.evaluate(() => ({
+            badgeVisible: Boolean(document.querySelector(".mp-2fa-badge")?.offsetParent !== null),
+            badgeText: (document.querySelector(".mp-2fa-badge")?.textContent || "").trim(),
+            unlockText: (document.getElementById("mp-unlock")?.textContent || "").trim(),
+            waBtnCount: document.querySelectorAll("#btn-webauthn-unlock").length,
+        }));
         ok(
-            (await page.locator("#btn-webauthn-unlock").count()) === 0,
-            'Hardware 2FA mode does NOT render quick-unlock #btn-webauthn-unlock'
+            twoFactorUi.badgeVisible &&
+                twoFactorUi.badgeText.includes("Master Password + Biometrics") &&
+                twoFactorUi.unlockText === "Verify & Continue to Biometrics" &&
+                twoFactorUi.waBtnCount === 0,
+            `Master Password + Biometrics mode renders .mp-2fa-badge & updated submit label without standalone biometric button (${JSON.stringify(twoFactorUi)})`
         );
         await unlockInput(page, ALICE_PW);
         await page.waitForSelector("#webauthn-2fa-modal");
         ok(
             await page.locator("#webauthn-2fa-modal").isVisible(),
-            'Hardware 2FA mode prompts #webauthn-2fa-modal immediately after Master Password'
+            "Master Password + Biometrics mode prompts #webauthn-2fa-modal immediately after Master Password"
         );
         await clickModal(page, "Hardware 2FA Required", "Verify with Passkey");
         await onMain(page);
         await waitStatus(page);
-        ok(true, "Hardware 2FA passkey assertion completes unlock cleanly");
+        ok(true, "Master Password + Biometrics passkey assertion completes unlock cleanly");
 
-        // Reconnect online and remove Passkey so Flows 3 & 4 run directly
+        // Reconnect online and switch back to Master Password Only so Flows 3 & 4 run directly
         drive.offline = false;
         drive.gisOffline = false;
         await page.click("#btn-connect-sync");
         await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, { timeout: 20000 });
         await waitStatus(page);
         await page.click("#btn-settings");
-        await page.waitForSelector("#btn-webauthn-disable", { state: "visible" });
+        await page.waitForSelector("#unlock-opt-master");
         await waitStatus(page);
-        await page.click("#btn-webauthn-disable");
-        await clickModal(page, "Remove Passkey", "OK");
+        await page.click("#unlock-opt-master");
+        await clickModal(page, "Switch to Master Password Only", "OK");
         await page.waitForFunction(() => {
             const el = document.getElementById("webauthn-status");
-            return el && el.textContent.includes("Not enabled");
+            return el && el.textContent.trim() === "Active: Master Password Only";
         });
 
         // =====================================================================

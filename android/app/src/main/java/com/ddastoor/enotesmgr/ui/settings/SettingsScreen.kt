@@ -2371,21 +2371,21 @@ internal fun UnlockMethodSettingsSection(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             UnlockMethodOptionCard(
-                title = "Master Password only",
+                title = "Master Password Only",
                 description = "Always unlock with your Master Password. Disables biometric unlock on this device.",
                 selected = activeMode == VaultUnlockMode.MASTER_PASSWORD_ONLY,
                 enabled = !isBusy,
                 onClick = { onSelectMode(VaultUnlockMode.MASTER_PASSWORD_ONLY) },
             )
             UnlockMethodOptionCard(
-                title = "Biometrics",
-                description = "Unlock quickly with Class-3 fingerprint/face (Master Password remains available as recovery fallback).",
+                title = "Biometrics Only",
+                description = "Unlock exclusively with Class-3 fingerprint/face online and offline. Automatically falls back to Master Password Only if Android invalidates your biometric key or the cloud key rotates.",
                 selected = activeMode == VaultUnlockMode.BIOMETRICS,
                 enabled = !isBusy && canUseBiometrics,
                 onClick = { onSelectMode(VaultUnlockMode.BIOMETRICS) },
             )
             UnlockMethodOptionCard(
-                title = "Both (Master Password + Biometrics)",
+                title = "Master Password + Biometrics",
                 description = "Requires your Master Password AND Class-3 biometrics on every unlock and Autofill.",
                 selected = activeMode == VaultUnlockMode.MASTER_AND_BIOMETRICS,
                 enabled = !isBusy && canUseBiometrics,
@@ -2403,14 +2403,14 @@ internal fun UnlockMethodSettingsSection(
             }
             !trustedDevice -> {
                 Text(
-                    text = "Enable \"Trust & Sync\" below before activating Biometrics or Both on this device.",
+                    text = "Enable \"Trust & Sync\" below before activating Biometrics Only or Master Password + Biometrics on this device.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             !biometricEnrolled -> {
                 Text(
-                    text = "Selecting Biometrics or Both will prompt for Class-3 fingerprint/face enrollment.",
+                    text = "Selecting Biometrics Only or Master Password + Biometrics will prompt for Class-3 fingerprint/face enrollment.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

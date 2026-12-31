@@ -641,7 +641,7 @@ function renderLockoutCard(container, gen, ctx) {
 
 // ---- Online mode render -----------------------------------------------------
 
-function renderOnline(container, gen) {
+function renderOnline(container, gen, { notice = "" } = {}) {
     clearCooldownTimer();
     const trustOptInHtml = isLocalVaultSupported()
         ? `
@@ -684,6 +684,14 @@ ${trustOptInHtml}
         emailEl.textContent = state.userEmail;
         emailEl.hidden = false;
     }
+    if (notice && emailEl) {
+        const noticeEl = document.createElement("div");
+        noticeEl.id = "mp-fallback-notice";
+        noticeEl.className = "auth-notice is-warning";
+        noticeEl.setAttribute("role", "status");
+        noticeEl.textContent = notice;
+        emailEl.insertAdjacentElement("afterend", noticeEl);
+    }
     const input = container.querySelector("#mp-input");
     const err = container.querySelector("#mp-error");
     const trustCb = container.querySelector("#mp-trust-device");
@@ -719,6 +727,7 @@ ${trustOptInHtml}
         gen,
         existingAcctKey: null,
         existingMeta: null,
+        waRecord: null,
         threshold: DEFAULT_MAX_FAILED_ATTEMPTS,
         lockoutFile: null,
         lockoutFileExisted: false,
@@ -739,13 +748,18 @@ ${trustOptInHtml}
         const { accountKey, meta } = await findTrustedAccountForCurrentEmail();
         onlineLockoutCtx.existingAcctKey = accountKey;
         onlineLockoutCtx.existingMeta = meta;
+        let waRecord = null;
         if (meta && meta.configCipher) {
             onlineLockoutCtx.threshold = resolveMaxFailedAttempts({
                 max_failed_attempts: meta.maxFailedAttempts,
             });
             const acctRec = await getLockoutState(accountKey).catch(() => createEmptyLockoutRecord());
             localRec = mergeLockoutRecords(localRec, acctRec);
+            if (accountKey && isWebAuthnSupported()) {
+                waRecord = await loadWebAuthnKeyRecord(accountKey).catch(() => null);
+            }
         }
+        onlineLockoutCtx.waRecord = waRecord;
 
         let driveLockout = null;
         if (state.folders && state.folders.config) {
@@ -776,6 +790,90 @@ ${trustOptInHtml}
             renderLockoutCard(container, gen, onlineLockoutCtx);
             return onlineLockoutCtx;
         }
+
+        const webauthnSupported = isWebAuthnSupported();
+        if (waRecord && waRecord.mode === "unlock" && webauthnSupported) {
+            const promptP = card.querySelector("p.muted");
+            const inputWrap = card.querySelector(".mp-input-wrap");
+            const trustLabel = card.querySelector(".trust-optin");
+            if (promptP) promptP.hidden = true;
+            if (inputWrap) inputWrap.hidden = true;
+            input.hidden = true;
+            input.disabled = true;
+            input.value = "";
+            if (trustLabel) trustLabel.hidden = true;
+            unlockBtn.hidden = true;
+            unlockBtn.disabled = true;
+
+            const bioHint = document.createElement("p");
+            bioHint.id = "mp-biometrics-only-hint";
+            bioHint.className = "muted mp-biometrics-only-hint";
+            bioHint.textContent = "Biometrics Only unlock is active on this browser.";
+            err.insertAdjacentElement("beforebegin", bioHint);
+
+            const waBtn = document.createElement("button");
+            waBtn.id = "btn-webauthn-unlock";
+            waBtn.type = "button";
+            waBtn.className = "btn btn-filled full-width mp-webauthn-btn";
+            waBtn.textContent = "Unlock with Biometrics";
+            onlineControlsToDisable.push(waBtn);
+            waBtn.addEventListener("click", () => {
+                submitOnlineWebAuthn(waRecord, onlineLockoutCtx);
+            });
+            const buttonRow = card.querySelector(".button-row");
+            if (buttonRow) {
+                buttonRow.insertAdjacentElement("beforebegin", waBtn);
+            } else {
+                err.insertAdjacentElement("afterend", waBtn);
+            }
+
+            const secondaryWrap = card.querySelector(".mp-secondary-actions");
+            const useAnotherBtn = card.querySelector("#mp-use-another-account");
+            if (secondaryWrap) {
+                const forgetBtn = document.createElement("button");
+                forgetBtn.id = "mp-forget-device";
+                forgetBtn.type = "button";
+                forgetBtn.className = "btn-link btn-link-danger";
+                forgetBtn.textContent = "Forget this device";
+                forgetBtn.addEventListener("click", async () => {
+                    if (submitting) return;
+                    const confirmed = await showConfirm(
+                        "Remove the encrypted offline vault and biometric unlock from this browser? Your notes in Google Drive are not affected.",
+                        "Forget this device"
+                    );
+                    if (!confirmed || gen !== renderGen) return;
+                    try {
+                        await forgetDevice(accountKey);
+                    } catch (e) {
+                        console.error("Failed to forget device from online unlock", e);
+                    }
+                    if (gen !== renderGen || !container.isConnected) return;
+                    renderOnline(container, gen, {
+                        notice: "This device was forgotten. Unlock method reset to Master Password Only — enter your Master Password to continue.",
+                    });
+                });
+                if (useAnotherBtn && useAnotherBtn.parentNode === secondaryWrap) {
+                    secondaryWrap.insertBefore(forgetBtn, useAnotherBtn);
+                } else {
+                    secondaryWrap.appendChild(forgetBtn);
+                }
+            }
+
+            if (getRemainingCooldownMs(onlineLockoutCtx.merged, Date.now()) <= 0 && waBtn.isConnected) {
+                waBtn.focus();
+            }
+        } else if (waRecord && waRecord.mode === "2fa" && webauthnSupported) {
+            const inputWrap = card.querySelector(".mp-input-wrap");
+            const badge = document.createElement("div");
+            badge.id = "mp-2fa-badge";
+            badge.className = "mp-2fa-badge";
+            badge.textContent = "2-Factor Unlock: Master Password + Biometrics required";
+            if (inputWrap && inputWrap.parentNode === card) {
+                card.insertBefore(badge, inputWrap);
+            }
+            unlockBtn.textContent = "Verify & Continue to Biometrics";
+        }
+
         if (getRemainingCooldownMs(onlineLockoutCtx.merged, Date.now()) > 0) {
             applyCooldownUi(onlineLockoutCtx.merged, {
                 bannerHost: card,
@@ -788,7 +886,9 @@ ${trustOptInHtml}
     })();
     onlineLockoutCtx.readyPromise = onlineLockoutReady;
 
-    setTimeout(() => { if (input.isConnected) input.focus(); }, 0);
+    setTimeout(() => {
+        if (input.isConnected && !input.hidden && !input.disabled) input.focus();
+    }, 0);
 
     const getTrustState = () => ({
         wasTrusted: wasTrustedForThisAccount,
@@ -816,7 +916,7 @@ ${trustOptInHtml}
 
 // ---- Trusted local (offline) mode render ------------------------------------
 
-async function renderOffline(container, gen) {
+async function renderOffline(container, gen, { notice = "" } = {}) {
     clearCooldownTimer();
     removeOfflineEscHandler();
     let accounts = [];
@@ -912,6 +1012,14 @@ async function renderOffline(container, gen) {
     const card = container.querySelector(".auth-card");
     const emailEl = container.querySelector("#mp-account-email");
     emailEl.textContent = meta.accountEmail || "";
+    if (notice && emailEl) {
+        const noticeEl = document.createElement("div");
+        noticeEl.id = "mp-fallback-notice";
+        noticeEl.className = "auth-notice is-warning";
+        noticeEl.setAttribute("role", "status");
+        noticeEl.textContent = notice;
+        emailEl.insertAdjacentElement("afterend", noticeEl);
+    }
 
     // Multi-Account / Multi-Vault Switcher (#20): render account pills when > 1 trusted accounts exist.
     if (accounts.length > 1) {
@@ -979,18 +1087,47 @@ async function renderOffline(container, gen) {
         merged: localLockout,
     };
 
-    // WebAuthn PRF Biometric / Passkey Quick-Unlock (#7) — Master Password above stays canonical fallback.
-    if (waRecord && waRecord.mode === "unlock" && isWebAuthnSupported()) {
-        const waBtn = document.createElement("button");
+    const webauthnSupported = isWebAuthnSupported();
+    const isBiometricsOnly = Boolean(waRecord && waRecord.mode === "unlock" && webauthnSupported);
+    const isTwoFactorBiometrics = Boolean(waRecord && waRecord.mode === "2fa" && webauthnSupported);
+
+    let waBtn = null;
+    if (isBiometricsOnly) {
+        const promptP = card.querySelector("p.muted");
+        const inputWrap = card.querySelector(".mp-input-wrap");
+        if (promptP) promptP.hidden = true;
+        if (inputWrap) inputWrap.hidden = true;
+        input.hidden = true;
+        input.disabled = true;
+        unlockBtn.hidden = true;
+        unlockBtn.disabled = true;
+
+        const bioHint = document.createElement("p");
+        bioHint.id = "mp-biometrics-only-hint";
+        bioHint.className = "muted mp-biometrics-only-hint";
+        bioHint.textContent = "Biometrics Only unlock is active on this browser.";
+        err.insertAdjacentElement("beforebegin", bioHint);
+
+        waBtn = document.createElement("button");
         waBtn.id = "btn-webauthn-unlock";
         waBtn.type = "button";
-        waBtn.className = "btn btn-tonal full-width mp-webauthn-btn";
-        waBtn.textContent = "🔑 Unlock with Passkey / Fingerprint";
+        waBtn.className = "btn btn-filled full-width mp-webauthn-btn";
+        waBtn.textContent = "Unlock with Biometrics";
         offlineControlsToDisable.push(waBtn);
         waBtn.addEventListener("click", () => {
             submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen, offlineLockoutCtx);
         });
         unlockBtn.insertAdjacentElement("afterend", waBtn);
+    } else if (isTwoFactorBiometrics) {
+        const inputWrap = card.querySelector(".mp-input-wrap");
+        const badge = document.createElement("div");
+        badge.id = "mp-2fa-badge";
+        badge.className = "mp-2fa-badge";
+        badge.textContent = "2-Factor Unlock: Master Password + Biometrics required";
+        if (inputWrap && inputWrap.parentNode === card) {
+            card.insertBefore(badge, inputWrap);
+        }
+        unlockBtn.textContent = "Verify & Continue to Biometrics";
     }
 
     if (getRemainingCooldownMs(localLockout, Date.now()) > 0) {
@@ -1002,7 +1139,13 @@ async function renderOffline(container, gen) {
         });
     }
 
-    setTimeout(() => { if (input.isConnected) input.focus(); }, 0);
+    setTimeout(() => {
+        if (isBiometricsOnly) {
+            if (waBtn && waBtn.isConnected && !waBtn.disabled) waBtn.focus();
+        } else if (input.isConnected && !input.hidden && !input.disabled) {
+            input.focus();
+        }
+    }, 0);
 
     const doSubmit = () => submitOffline(input, err, gen, activeKey, offlineLockoutCtx);
     unlockBtn.addEventListener("click", doSubmit);
@@ -1342,6 +1485,17 @@ async function submitOnline(input, err, trustCb, getTrustState, onlineLockoutCtx
                 gen: onlineLockoutCtx.gen,
             });
             if (inCooldown) return;
+        }
+
+        // Defense-in-depth: refuse Master Password bypass when strict Biometrics Only is active.
+        if (
+            onlineLockoutCtx &&
+            onlineLockoutCtx.waRecord &&
+            onlineLockoutCtx.waRecord.mode === "unlock" &&
+            isWebAuthnSupported()
+        ) {
+            err.textContent = "Biometrics Only unlock is active on this device. Use Unlock with Biometrics.";
+            return;
         }
 
         // Exactly 16 digits (numbers only) means a recovery code. Anything with a
@@ -1924,6 +2078,365 @@ async function handleMasterPassword(masterPassword, err, trustCb, getTrustState,
     await maybeShowRecoveryReminder();
 }
 
+async function submitOnlineWebAuthn(waRecord, onlineLockoutCtx) {
+    if (submitting) return;
+    const { container, card, err, gen, existingAcctKey, existingMeta } = onlineLockoutCtx;
+    err.textContent = "";
+
+    submitting = true;
+    try {
+        if (onlineLockoutCtx.readyPromise) {
+            await onlineLockoutCtx.readyPromise;
+        }
+        if (gen !== renderGen) return;
+
+        if (onlineLockoutCtx.merged && onlineLockoutCtx.merged.locked) {
+            renderLockoutCard(container, gen, onlineLockoutCtx);
+            return;
+        }
+        if (onlineLockoutCtx.merged) {
+            const inCooldown = applyCooldownUi(onlineLockoutCtx.merged, {
+                bannerHost: card,
+                insertBeforeEl: err,
+                controlsToDisable: onlineLockoutCtx.controlsToDisable,
+                gen,
+            });
+            if (inCooldown) return;
+        }
+
+        // 1. Assert WebAuthn PRF to unwrap file_password.
+        let assertion;
+        try {
+            assertion = await assertWebAuthnPrf(waRecord, { expectedEmail: state.userEmail });
+        } catch (e) {
+            if (gen !== renderGen) return;
+            if (e && (e.name === "NotAllowedError" || e.code === "WEBAUTHN_CANCELLED")) {
+                err.textContent = "Biometric unlock cancelled. Tap Unlock with Biometrics to try again.";
+                return;
+            }
+            if (
+                e &&
+                (e.code === "PRF_UNSUPPORTED" ||
+                    e.code === "INVALID_PAYLOAD" ||
+                    e.code === "INVALID_RECORD" ||
+                    e.name === "OperationError")
+            ) {
+                if (existingAcctKey) {
+                    await deleteWebAuthnKeyRecord(existingAcctKey).catch(() => {});
+                }
+                if (gen === renderGen && container.isConnected) {
+                    submitting = false;
+                    renderOnline(container, gen, {
+                        notice: "Passkey PRF is unavailable on this browser. Unlock method reverted to Master Password Only — enter your Master Password to unlock.",
+                    });
+                }
+                return;
+            }
+            err.textContent = "Biometric unlock failed. Tap Unlock with Biometrics to try again.";
+            return;
+        }
+        if (gen !== renderGen) return;
+
+        const fp = assertion && assertion.filePassword;
+        if (typeof fp !== "string" || !fp.length) {
+            if (existingAcctKey) {
+                await deleteWebAuthnKeyRecord(existingAcctKey).catch(() => {});
+            }
+            if (gen === renderGen && container.isConnected) {
+                submitting = false;
+                renderOnline(container, gen, {
+                    notice: "Passkey did not return a valid vault key. Unlock method reverted to Master Password Only — enter your Master Password to unlock.",
+                });
+            }
+            return;
+        }
+
+        // 2. Inspect Drive Config folder & fail-closed decrypt settings.json with unwrapped fp.
+        let configCipher = null;
+        let settings = { ...DEFAULT_SETTINGS };
+        let settingsCipher = null;
+        try {
+            await withStatus("Unlocking...", async () => {
+                await cryptoReady;
+                const freshCfgChildren =
+                    Array.isArray(onlineLockoutCtx.configChildren) &&
+                    Date.now() - (onlineLockoutCtx.configChildrenFetchedAt || 0) < 10_000 &&
+                    onlineLockoutCtx.configChildren.some((f) => f && f.name === CONFIG_FILE_NAME)
+                        ? onlineLockoutCtx.configChildren
+                        : null;
+                const cfgChildren = freshCfgChildren || (await listChildren(state.folders.config));
+                const cf = cfgChildren.find((f) => f && f.name === CONFIG_FILE_NAME) || null;
+                const sf = cfgChildren.find((f) => f && f.name === SETTINGS_FILE_NAME) || null;
+                if (!cf) throw new Error("NO_CONFIG");
+
+                const [dlConfigCipher, dlSettingsCipher] = await Promise.all([
+                    downloadText(cf.id),
+                    sf ? downloadText(sf.id) : Promise.resolve(null),
+                ]);
+                configCipher = dlConfigCipher;
+
+                if (sf) {
+                    if (typeof dlSettingsCipher !== "string") {
+                        throw new Error("SETTINGS_LOAD_FAILED");
+                    }
+                    settingsCipher = dlSettingsCipher;
+                    try {
+                        settings = JSON.parse(decryptData(settingsCipher, fp));
+                    } catch (decErr) {
+                        console.error("Failed to decrypt Drive settings.json with passkey key", decErr);
+                        throw new Error("CLOUD_KEY_ROTATED");
+                    }
+                } else if (existingMeta && existingMeta.settingsCipher) {
+                    try {
+                        settings = JSON.parse(decryptData(existingMeta.settingsCipher, fp));
+                    } catch (decErr) {
+                        console.error("Failed to decrypt cached settings with passkey key", decErr);
+                        throw new Error("CLOUD_KEY_ROTATED");
+                    }
+                } else if (existingAcctKey) {
+                    const manifest = await readDecryptedManifest(fp, existingAcctKey);
+                    if (!manifest) throw new Error("CLOUD_KEY_ROTATED");
+                }
+            });
+        } catch (e) {
+            if (gen !== renderGen) return;
+            if (e && e.message === "CLOUD_KEY_ROTATED") {
+                if (existingAcctKey) {
+                    await deleteWebAuthnKeyRecord(existingAcctKey).catch(() => {});
+                }
+                if (gen === renderGen && container.isConnected) {
+                    submitting = false;
+                    renderOnline(container, gen, {
+                        notice: "Your cloud vault key changed on another device. Unlock method reverted to Master Password Only — enter your Master Password to unlock and re-enroll.",
+                    });
+                }
+                return;
+            }
+            if (e && e.message === "NO_CONFIG") {
+                if (existingAcctKey) {
+                    await deleteWebAuthnKeyRecord(existingAcctKey).catch(() => {});
+                }
+                if (gen === renderGen && container.isConnected) {
+                    submitting = false;
+                    renderOnline(container, gen, {
+                        notice: "Your config file is missing on Google Drive. Enter one of your recovery codes to restore access to your notes.",
+                    });
+                }
+                return;
+            }
+            console.error("Online biometric unlock Drive error", e);
+            err.textContent = "Could not reach Google Drive to verify your vault. Check your connection and tap Unlock with Biometrics to retry.";
+            return;
+        }
+        if (gen !== renderGen) return;
+
+        // 3. Remote device revocation check: a revoked browser cannot unlock with its local passkey.
+        const trustedForThis = Boolean(existingMeta && existingMeta.configCipher);
+        let revokedRemotely = Boolean(
+            trustedForThis &&
+            typeof settings?.device_epoch === "number" &&
+            (existingMeta.deviceEpoch || 0) < settings.device_epoch
+        );
+        if (trustedForThis && !revokedRemotely && existingAcctKey) {
+            const revCheck = await isDeviceRevoked(settings, existingAcctKey).catch(() => ({
+                revoked: false,
+                reason: null,
+            }));
+            if (revCheck && revCheck.revoked) {
+                revokedRemotely = true;
+            } else {
+                const browserDevId = await getBrowserDeviceId().catch(() => null);
+                const policyRev = isDeviceRevokedBySettings(settings, {
+                    deviceId: existingMeta?.deviceId || null,
+                    browserDeviceId: browserDevId,
+                    deviceEpoch: existingMeta?.deviceEpoch || 0,
+                });
+                if (policyRev.revoked) {
+                    revokedRemotely = true;
+                }
+            }
+        }
+        if (revokedRemotely) {
+            if (existingAcctKey) {
+                await forgetDevice(existingAcctKey).catch(() => {});
+            }
+            if (gen === renderGen && container.isConnected) {
+                submitting = false;
+                renderOnline(container, gen, {
+                    notice: "This device was revoked from another session. Local offline data and biometric unlock were cleared — enter your Master Password to continue.",
+                });
+            }
+            return;
+        }
+
+        // 4. Optional New-Device Local Override Key gate (mirroring submitOnline).
+        const emailScope = emailOverrideAuthScope(state.userEmail);
+        const overrideAuthScope = existingAcctKey || emailScope || "primary";
+        if (settings && settings.require_override_on_new_device === true) {
+            let overrideFile = onlineLockoutCtx.overrideFile;
+            if (!overrideFile && state.folders && state.folders.config) {
+                overrideFile = await findChild(state.folders.config, OVERRIDE_FILE_NAME).catch(() => null);
+                onlineLockoutCtx.overrideFile = overrideFile;
+            }
+            if (overrideFile) {
+                let alreadyAuthorized = Boolean(trustedForThis);
+                if (!alreadyAuthorized && isLocalVaultSupported()) {
+                    alreadyAuthorized =
+                        (await isOverrideAuthorized(overrideAuthScope).catch(() => false)) ||
+                        (emailScope ? await isOverrideAuthorized(emailScope).catch(() => false) : false);
+                }
+                if (!alreadyAuthorized) {
+                    let overrideCipher = onlineLockoutCtx.overrideCipher;
+                    if (!overrideCipher) {
+                        try {
+                            overrideCipher = await withStatus("Loading security check...", () =>
+                                downloadText(overrideFile.id)
+                            );
+                            onlineLockoutCtx.overrideCipher = overrideCipher;
+                        } catch (dlErr) {
+                            console.error("Failed to download override.json", dlErr);
+                            err.textContent = "Could not load your Local Override Key from Google Drive. Tap Unlock with Biometrics to try again.";
+                            return;
+                        }
+                    }
+                    const overrideOk = await verifyNewDeviceOverrideStep(overrideCipher);
+                    if (!overrideOk) return;
+                    if (isLocalVaultSupported()) {
+                        await setOverrideAuthorized(true, overrideAuthScope).catch(() => {});
+                        if (emailScope && emailScope !== overrideAuthScope) {
+                            await setOverrideAuthorized(true, emailScope).catch(() => {});
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. TOTP gate BEFORE populating unlocked session state.
+        const totpEnabled = Boolean(settings && settings.totp && settings.totp.enabled);
+        if (totpEnabled) {
+            if (!settings.totp.secret) {
+                err.textContent = "Two-Factor Authentication settings are invalid. Please use a recovery code to restore access.";
+                return;
+            }
+            const totpOutcome = await verifyTotpStep(settings.totp, { isOffline: false });
+            if (totpOutcome === "locked_out") {
+                await showAlert("Too many invalid 2FA codes. Please unlock again.", "Two-Factor Authentication");
+                exitToLogin();
+                return;
+            }
+            if (totpOutcome !== "ok") {
+                return;
+            }
+        }
+
+        // 6. Merge intrusion events & clear active lockouts.
+        let combinedLockout = onlineLockoutCtx.merged || createEmptyLockoutRecord();
+        let localAcctScopeForEvents = existingAcctKey;
+        if (isLocalVaultSupported()) {
+            const freshGlobal = await getLockoutState(GLOBAL_LOCKOUT_SCOPE).catch(() => createEmptyLockoutRecord());
+            combinedLockout = mergeLockoutRecords(combinedLockout, freshGlobal);
+            if (!localAcctScopeForEvents) {
+                localAcctScopeForEvents = await getActiveAccountKey().catch(() => "primary");
+            }
+            if (localAcctScopeForEvents) {
+                const acctLockout = await getLockoutState(localAcctScopeForEvents).catch(() => createEmptyLockoutRecord());
+                combinedLockout = mergeLockoutRecords(combinedLockout, acctLockout);
+            }
+        }
+
+        state.mode = "online";
+        state.configJson = { file_password: fp };
+        state.settingsJson = settings;
+        state.totpVerified = totpEnabled;
+        state.shoulderSurfing = Boolean(settings && settings.shoulder_surfing_default === true);
+        state.offlineOutboxEnabled = Boolean(settings && settings.offline_edit_outbox);
+        state.pendingOutboxCount = 0;
+
+        if (combinedLockout.failedEvents.length > 0) {
+            state.intrusionAlerts = combinedLockout.failedEvents;
+            state.intrusionScopeKey = localAcctScopeForEvents || GLOBAL_LOCKOUT_SCOPE;
+        } else {
+            state.intrusionAlerts = [];
+            state.intrusionScopeKey = null;
+        }
+
+        await clearActiveLockoutPreservingEvents({
+            mergedRecord: combinedLockout,
+            existingAcctKey: localAcctScopeForEvents,
+            lockoutFileExisted: Boolean(onlineLockoutCtx.lockoutFileExisted),
+        });
+
+        // 7. Refresh trusted local cache (preserving passkey & trusted device binding).
+        if (isLocalVaultSupported()) {
+            try {
+                const acctKey = existingAcctKey || (await resolveAccountKeyForEmail(state.userEmail));
+                let syncResult = null;
+                await withStatus("Syncing offline vault...", async () => {
+                    const entriesList = await listChildrenForSync(state.folders.entries);
+                    const entriesFetchedAt = Date.now();
+                    state.prefetchedEntries = {
+                        entries: entriesList,
+                        folderId: state.folders.entries,
+                        fetchedAt: entriesFetchedAt,
+                    };
+                    syncResult = await syncVaultFromDrive({
+                        accountKey: acctKey,
+                        filePassword: fp,
+                        configCipher,
+                        settingsCipher,
+                        settingsJson: settings,
+                        accountEmail: state.userEmail,
+                        username: state.username,
+                        fullName: state.fullName,
+                        entriesList,
+                        downloadFn: (id, item) =>
+                            downloadText(id, {
+                                sizeBytes: item?.sizeBytes,
+                                onRateLimit: item?.onRateLimit,
+                            }),
+                        onProgress: ({ done, total }) => {
+                            if (total > 0) showStatus(`Syncing offline vault (${done}/${total})...`);
+                        },
+                        totpEnabled,
+                    });
+                });
+                await setActiveAccountKey(acctKey);
+                state.activeAccountKey = acctKey;
+                state.trustedDevice = true;
+                state.lastSyncAt = Date.now();
+                state.pendingOutboxCount = await countOfflineOutboxOps(acctKey).catch(() => 0);
+
+                if (syncResult && syncResult.deviceId) {
+                    await registerCurrentTrustedDeviceOnDrive({
+                        deviceId: syncResult.deviceId,
+                        label: syncResult.deviceLabel || undefined,
+                        epoch: typeof settings?.device_epoch === "number" ? settings.device_epoch : 0,
+                        accountKey: acctKey,
+                    }).catch((regErr) => {
+                        console.error("Failed to register trusted device on biometric unlock", regErr);
+                    });
+                }
+            } catch (syncErr) {
+                console.error("Trusted cache refresh after online biometric unlock failed", syncErr);
+                state.trustedDevice = trustedForThis;
+                state.lastSyncAt = trustedForThis ? existingMeta.lastSyncAt : null;
+                if (existingAcctKey && state.trustedDevice) {
+                    state.activeAccountKey = existingAcctKey;
+                }
+            }
+        }
+
+        clearCooldownTimer();
+        removeBackGuard();
+        applyTheme();
+        applyNoteFontSize();
+        navigate("main");
+        await maybeShowRecoveryReminder();
+    } finally {
+        submitting = false;
+    }
+}
+
 // ---- Offline submission (Master Password & WebAuthn PRF) --------------------
 
 async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen, offlineLockoutCtx) {
@@ -1961,20 +2474,40 @@ async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen, offlin
             assertion = await assertWebAuthnPrf(waRecord, { expectedEmail: meta.accountEmail });
         } catch (e) {
             if (gen !== renderGen) return;
-            if (e && e.code === "PRF_UNSUPPORTED") {
-                err.textContent = e.message;
-            } else if (e && (e.name === "NotAllowedError" || e.code === "WEBAUTHN_CANCELLED")) {
-                err.textContent = "Passkey unlock cancelled. Try again or enter your master password.";
-            } else {
-                err.textContent = "Passkey unlock failed. Try again or enter your master password.";
+            if (e && (e.name === "NotAllowedError" || e.code === "WEBAUTHN_CANCELLED")) {
+                err.textContent = "Biometric unlock cancelled. Tap Unlock with Biometrics to try again.";
+                return;
             }
+            if (
+                e &&
+                (e.code === "PRF_UNSUPPORTED" ||
+                    e.code === "INVALID_PAYLOAD" ||
+                    e.code === "INVALID_RECORD" ||
+                    e.name === "OperationError")
+            ) {
+                await deleteWebAuthnKeyRecord(activeKey).catch(() => {});
+                if (offlineLockoutCtx && offlineLockoutCtx.container && offlineLockoutCtx.container.isConnected) {
+                    submitting = false;
+                    renderOffline(offlineLockoutCtx.container, gen, {
+                        notice: "Passkey PRF is unavailable on this browser. Unlock method reverted to Master Password Only — enter your Master Password to unlock.",
+                    });
+                }
+                return;
+            }
+            err.textContent = "Biometric unlock failed. Tap Unlock with Biometrics to try again.";
             return;
         }
         if (gen !== renderGen) return;
 
         const fp = assertion && assertion.filePassword;
         if (typeof fp !== "string" || !fp.length) {
-            err.textContent = "Passkey unlock did not return a valid vault key. Please use your master password.";
+            await deleteWebAuthnKeyRecord(activeKey).catch(() => {});
+            if (offlineLockoutCtx && offlineLockoutCtx.container && offlineLockoutCtx.container.isConnected) {
+                submitting = false;
+                renderOffline(offlineLockoutCtx.container, gen, {
+                    notice: "Passkey did not return a valid vault key. Unlock method reverted to Master Password Only — enter your Master Password to unlock.",
+                });
+            }
             return;
         }
 
@@ -1990,13 +2523,25 @@ async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen, offlin
             });
         } catch (decErr) {
             console.error("Failed to decrypt offline vault with passkey key", decErr);
-            err.textContent = "Passkey could not decrypt this offline vault. Please unlock with your master password.";
+            await deleteWebAuthnKeyRecord(activeKey).catch(() => {});
+            if (offlineLockoutCtx && offlineLockoutCtx.container && offlineLockoutCtx.container.isConnected) {
+                submitting = false;
+                renderOffline(offlineLockoutCtx.container, gen, {
+                    notice: "Your saved passkey could not decrypt this offline vault. Unlock method reverted to Master Password Only — enter your Master Password to unlock.",
+                });
+            }
             return;
         }
         if (gen !== renderGen) return;
 
         if (!manifest) {
-            err.textContent = "Offline vault data is missing. Please sign in with Google to re-sync.";
+            await deleteWebAuthnKeyRecord(activeKey).catch(() => {});
+            if (offlineLockoutCtx && offlineLockoutCtx.container && offlineLockoutCtx.container.isConnected) {
+                submitting = false;
+                renderOffline(offlineLockoutCtx.container, gen, {
+                    notice: "Your saved passkey could not open this offline vault. Unlock method reverted to Master Password Only — enter your Master Password to unlock.",
+                });
+            }
             return;
         }
 
@@ -2097,6 +2642,18 @@ async function submitOffline(input, err, gen, activeKeyParam, offlineLockoutCtx)
                 gen,
             });
             if (inCooldown) return;
+        }
+
+        // Defense-in-depth: refuse Master Password bypass when strict Biometrics Only is active.
+        let waRecordCheck = null;
+        try {
+            waRecordCheck = await loadWebAuthnKeyRecord(activeKey);
+        } catch (_) {
+            waRecordCheck = null;
+        }
+        if (waRecordCheck && waRecordCheck.mode === "unlock" && isWebAuthnSupported()) {
+            err.textContent = "Biometrics Only unlock is active on this device. Use Unlock with Biometrics.";
+            return;
         }
 
         let meta = null;

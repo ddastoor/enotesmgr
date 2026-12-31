@@ -633,17 +633,29 @@ fun UnlockScreen(
                     Text("Clear Lockout")
                 }
             }
-        } else {
-            if (isBiometricPrimaryMode) {
-                Button(
-                    onClick = onBiometricClick,
-                    enabled = !isBusy,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 52.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                ) {
+        } else if (isBiometricPrimaryMode) {
+            Button(
+                onClick = onBiometricClick,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = uiState.busyMessage ?: "Unlocking...",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
                     Icon(
                         imageVector = Icons.Rounded.Fingerprint,
                         contentDescription = null,
@@ -656,30 +668,17 @@ fun UnlockScreen(
                         textAlign = TextAlign.Center,
                     )
                 }
-
-                Spacer(modifier = Modifier.height(14.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    HorizontalDivider(
-                        modifier = Modifier.weight(1f),
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                    Text(
-                        text = "or Master Password",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.weight(1f),
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                }
-                Spacer(modifier = Modifier.height(12.dp))
             }
 
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "Biometrics Only unlock is active on this device.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else {
             if (isTwoFactorMode) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -752,80 +751,50 @@ fun UnlockScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            if (isBiometricPrimaryMode) {
-                FilledTonalButton(
-                    onClick = submit,
-                    enabled = !isBusy && !cooldownActive && inputs.passwordInput.isNotEmpty(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 50.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                ) {
-                    if (isBusy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = uiState.busyMessage ?: "Unlocking...",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    } else {
-                        Text(
-                            text = "Unlock",
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                    }
-                }
-            } else {
-                Button(
-                    onClick = submit,
-                    enabled = !isBusy && !cooldownActive && inputs.passwordInput.isNotEmpty(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 52.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                ) {
-                    if (isBusy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = uiState.busyMessage ?: "Unlocking...",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    } else if (cooldownActive) {
-                        Text(
-                            text = "Wait ${LockoutManager.formatCooldown(lockout.cooldownRemainingMs)}",
-                            style = MaterialTheme.typography.labelLarge,
-                            textAlign = TextAlign.Center,
-                        )
-                    } else if (isTwoFactorMode) {
-                        Icon(
-                            imageVector = Icons.Rounded.Fingerprint,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Verify & Continue to Biometrics",
-                            style = MaterialTheme.typography.labelLarge,
-                            textAlign = TextAlign.Center,
-                        )
-                    } else {
-                        Text(
-                            text = "Unlock",
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                    }
+            Button(
+                onClick = submit,
+                enabled = !isBusy && !cooldownActive && inputs.passwordInput.isNotEmpty(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp),
+                shape = RoundedCornerShape(16.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = uiState.busyMessage ?: "Unlocking...",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else if (cooldownActive) {
+                    Text(
+                        text = "Wait ${LockoutManager.formatCooldown(lockout.cooldownRemainingMs)}",
+                        style = MaterialTheme.typography.labelLarge,
+                        textAlign = TextAlign.Center,
+                    )
+                } else if (isTwoFactorMode) {
+                    Icon(
+                        imageVector = Icons.Rounded.Fingerprint,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Verify & Continue to Biometrics",
+                        style = MaterialTheme.typography.labelLarge,
+                        textAlign = TextAlign.Center,
+                    )
+                } else {
+                    Text(
+                        text = "Unlock",
+                        style = MaterialTheme.typography.labelLarge,
+                    )
                 }
             }
         }
@@ -892,6 +861,27 @@ fun UnlockScreen(
                 Text("Forget this device")
             }
         } else {
+            if (isBiometricPrimaryMode) {
+                TextButton(
+                    onClick = { inputs.showForgetConfirm = true },
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteForever,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Forget this device")
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+            }
+
             TextButton(
                 onClick = onCancelOnline,
                 enabled = !isBusy,

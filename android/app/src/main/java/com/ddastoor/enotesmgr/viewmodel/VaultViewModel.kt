@@ -513,7 +513,7 @@ class VaultViewModel(
                     runCatching { localVault.saveLocalSecurityPrefs(localPrefs) }
                     keyInvalidatedNotice =
                         "Biometric unlock was reset because device fingerprints or lock screen changed. " +
-                            "Unlock method reverted to Master Password only — unlock with your Master Password to re-enroll."
+                            "Unlock method reverted to Master Password Only — unlock with your Master Password to re-enroll."
                 }
                 cachedBiometricIvB64 = if (hasBio) meta.biometricIv else null
                 val lockoutUi = buildLockoutUiState(localLockout, isOnline = false, hasDuress = hasDuress)
@@ -814,7 +814,20 @@ class VaultViewModel(
                 } else {
                     null
                 }
+                var localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                    .getOrDefault(_uiState.value.localSecurityPrefs)
+                val bioAvailable = biometricAvailabilityChecker()
+                val hadWrappedBlob = trustedForAccount && meta != null &&
+                    (!meta.biometricWrappedFilePassword.isNullOrBlank() || !meta.biometricIv.isNullOrBlank())
                 val bioEnrolled = trustedForAccount && hasValidBiometricEnrollment(meta)
+                var keyInvalidatedNotice: String? = null
+                if (hadWrappedBlob && !bioEnrolled) {
+                    biometricKeyDeleter()
+                    runCatching { localVault.clearBiometricWrappedFilePassword(activeAccountKey) }
+                    localPrefs = localPrefs.withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+                    runCatching { localVault.saveLocalSecurityPrefs(localPrefs) }
+                    keyInvalidatedNotice = BIOMETRIC_KEY_INVALIDATED_WARNING
+                }
                 cachedBiometricIvB64 = if (bioEnrolled) meta?.biometricIv else null
 
                 // Wave 3 Lockout + Override Key discovery (monotonic merge of local + Drive Config/lockout.json)
@@ -850,9 +863,16 @@ class VaultViewModel(
                         screen = VaultScreen.UNLOCK,
                         activeAccountKey = activeAccountKey,
                         trustedAccounts = trustedAccounts,
+                        localSecurityPrefs = localPrefs,
                         defaultTrustDeviceChecked = trustedForAccount,
+                        biometricAvailable = bioAvailable,
                         biometricEnrolled = bioEnrolled,
                         lockout = lockoutUi,
+                        loginNotice = if (!mergedLockout.locked && keyInvalidatedNotice != null) {
+                            keyInvalidatedNotice
+                        } else {
+                            it.loginNotice
+                        },
                         inlineError = if (mergedLockout.locked) lockoutUi.displayCopy?.body else null,
                     )
                 }
@@ -964,7 +984,19 @@ class VaultViewModel(
                 }
                 return@launch
             }
+            var localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+            val bioAvailable = biometricAvailabilityChecker()
+            val hadWrappedBlob = !meta.biometricWrappedFilePassword.isNullOrBlank() || !meta.biometricIv.isNullOrBlank()
             val bioEnrolled = hasValidBiometricEnrollment(meta)
+            var keyInvalidatedNotice: String? = null
+            if (hadWrappedBlob && !bioEnrolled) {
+                biometricKeyDeleter()
+                runCatching { localVault.clearBiometricWrappedFilePassword(targetKey) }
+                localPrefs = localPrefs.withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+                runCatching { localVault.saveLocalSecurityPrefs(localPrefs) }
+                keyInvalidatedNotice = BIOMETRIC_KEY_INVALIDATED_WARNING
+            }
             cachedBiometricIvB64 = if (bioEnrolled) meta.biometricIv else null
             val localLockout = loadLocalLockoutRecord(targetKey)
             cachedLockoutRecord = localLockout
@@ -980,13 +1012,21 @@ class VaultViewModel(
                     screen = VaultScreen.UNLOCK,
                     activeAccountKey = targetKey,
                     trustedAccounts = accounts,
+                    localSecurityPrefs = localPrefs,
                     userEmail = meta.accountEmail,
                     username = meta.username,
                     fullName = meta.fullName,
                     lastSyncAt = meta.lastSyncAt,
+                    defaultTrustDeviceChecked = true,
+                    biometricAvailable = bioAvailable,
                     biometricEnrolled = bioEnrolled,
                     pendingOutboxCount = pendingOutbox,
                     lockout = lockoutUi,
+                    loginNotice = if (!localLockout.locked && keyInvalidatedNotice != null) {
+                        keyInvalidatedNotice
+                    } else {
+                        it.loginNotice
+                    },
                     inlineError = if (localLockout.locked) lockoutUi.displayCopy?.body else null,
                 )
             }
@@ -1270,6 +1310,17 @@ class VaultViewModel(
                     it.copy(
                         busyMessage = null,
                         inlineError = TWO_FACTOR_UNLOCK_REQUIRED_ERROR,
+                    )
+                }
+                return@launch
+            }
+
+            // 6. Strict Biometrics Only enforcement: refuse Master Password bypass!
+            if (isBiometricsOnlyRequiredNow()) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = BIOMETRICS_ONLY_REQUIRED_ERROR,
                     )
                 }
                 return@launch
@@ -1749,6 +1800,17 @@ class VaultViewModel(
                     it.copy(
                         busyMessage = null,
                         inlineError = TWO_FACTOR_UNLOCK_REQUIRED_ERROR,
+                    )
+                }
+                return@launch
+            }
+
+            // 4. Strict Biometrics Only enforcement: refuse Master Password bypass!
+            if (isBiometricsOnlyRequiredNow()) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        inlineError = BIOMETRICS_ONLY_REQUIRED_ERROR,
                     )
                 }
                 return@launch
@@ -2427,6 +2489,37 @@ class VaultViewModel(
         if (meta == null || LocalVaultRepository.isTrustedVaultExpired(meta)) {
             return false
         }
+        if (_uiState.value.mode == VaultMode.ONLINE && !sameEmail(meta.accountEmail, _uiState.value.userEmail)) {
+            return false
+        }
+        val hasBio = hasValidBiometricEnrollment(meta)
+        if (!hasBio) {
+            if (!meta.biometricWrappedFilePassword.isNullOrBlank() || !meta.biometricIv.isNullOrBlank()) {
+                handleBiometricKeyInvalidated()
+            }
+            return false
+        }
+        cachedBiometricIvB64 = meta.biometricIv
+        return true
+    }
+
+    private suspend fun isBiometricsOnlyRequiredNow(): Boolean {
+        val localPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+            .getOrDefault(_uiState.value.localSecurityPrefs)
+        if (localPrefs.unlockMode != VaultUnlockMode.BIOMETRICS) {
+            return false
+        }
+        val bioAvailable = biometricAvailabilityChecker()
+        if (!bioAvailable) {
+            return false
+        }
+        val meta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+        if (meta == null || LocalVaultRepository.isTrustedVaultExpired(meta)) {
+            return false
+        }
+        if (_uiState.value.mode == VaultMode.ONLINE && !sameEmail(meta.accountEmail, _uiState.value.userEmail)) {
+            return false
+        }
         val hasBio = hasValidBiometricEnrollment(meta)
         if (!hasBio) {
             if (!meta.biometricWrappedFilePassword.isNullOrBlank() || !meta.biometricIv.isNullOrBlank()) {
@@ -2684,7 +2777,9 @@ class VaultViewModel(
         }
     }
 
-    fun handleBiometricKeyInvalidated() {
+    fun handleBiometricKeyInvalidated(
+        customWarning: String = BIOMETRIC_KEY_INVALIDATED_WARNING,
+    ) {
         biometricKeyDeleter()
         cachedBiometricIvB64 = null
         val optimisticPrefs = _uiState.value.localSecurityPrefs.withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
@@ -2694,7 +2789,7 @@ class VaultViewModel(
                 biometricEnrolled = false,
                 localSecurityPrefs = optimisticPrefs,
                 hygiene = cur.hygiene.copy(biometricEnrolled = false),
-                inlineError = BIOMETRIC_KEY_INVALIDATED_WARNING,
+                inlineError = customWarning,
             )
         }
         viewModelScope.launch {
@@ -2900,11 +2995,18 @@ class VaultViewModel(
                     )
                 } catch (e: Exception) {
                     Arrays.fill(fpChars, '\u0000')
-                    val msg = when (e.message) {
-                        "SETTINGS_LOAD_FAILED" -> "Biometric key did not match your cloud vault. Please unlock with your Master Password."
-                        else -> "Could not unlock online vault with biometrics. Please unlock with your Master Password."
+                    if (e.message == "SETTINGS_LOAD_FAILED") {
+                        handleBiometricKeyInvalidated(
+                            "Your cloud vault key changed on another device. Unlock method reverted to Master Password Only — unlock with your Master Password to re-sync and re-enroll biometrics.",
+                        )
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                busyMessage = null,
+                                inlineError = "Could not reach Google Drive to verify your vault. Check your connection and tap Unlock with Biometrics to retry.",
+                            )
+                        }
                     }
-                    _uiState.update { it.copy(busyMessage = null, inlineError = msg) }
                 }
                 return@launch
             }
@@ -3093,7 +3195,7 @@ class VaultViewModel(
                         biometricAvailable = bioAvailable,
                         biometricEnrolled = false,
                     ),
-                    toastMessage = "Unlock method set to Master Password only",
+                    toastMessage = "Unlock method set to Master Password Only",
                 )
             }
             refreshHygieneStats()
@@ -7105,6 +7207,7 @@ class VaultViewModel(
             try {
                 val localMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
                 val wasOffline = _uiState.value.mode == VaultMode.OFFLINE
+                val wasOnUnlockScreen = _uiState.value.screen == VaultScreen.UNLOCK
                 if (!wasOffline && localMeta?.deviceId != null && vaultFolders != null && filePasswordChars != null) {
                     runCatching {
                         val (nextSettings, _) = readMergeWriteSettingsOnDrive { remote ->
@@ -7117,6 +7220,7 @@ class VaultViewModel(
                 cachedBiometricIvB64 = null
                 val accounts = runCatching { localVault.listTrustedAccounts() }.getOrDefault(emptyList())
                 val updatedPrefs = if (accounts.isEmpty()) {
+                    biometricKeyDeleter()
                     val reset = runCatching { localVault.getLocalSecurityPrefs() }
                         .getOrDefault(_uiState.value.localSecurityPrefs)
                         .withUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
@@ -7125,23 +7229,32 @@ class VaultViewModel(
                 } else {
                     _uiState.value.localSecurityPrefs
                 }
-                _uiState.update {
-                    it.copy(
+                val isOnlineUnlock = !wasOffline && wasOnUnlockScreen
+                _uiState.update { cur ->
+                    cur.copy(
                         busyMessage = null,
                         localSecurityPrefs = updatedPrefs,
                         trustedAccounts = accounts,
                         trustedDevice = false,
                         hasTrustedDeviceMeta = accounts.isNotEmpty(),
                         trustedAccountEmail = accounts.firstOrNull()?.accountEmail,
+                        defaultTrustDeviceChecked = if (isOnlineUnlock) false else cur.defaultTrustDeviceChecked,
                         biometricEnrolled = false,
+                        hygiene = cur.hygiene.copy(biometricEnrolled = false),
                         lastSyncAt = null,
                         pendingOutboxCount = 0,
                         outboxConflicts = emptyList(),
+                        inlineError = if (isOnlineUnlock) null else cur.inlineError,
+                        loginNotice = if (isOnlineUnlock) {
+                            "This device's offline vault and biometric unlock were cleared. Unlock with your Master Password."
+                        } else {
+                            cur.loginNotice
+                        },
                     )
                 }
                 if (wasOffline) {
                     logout(forceLogin = true, notice = "This device's offline vault has been cleared.")
-                } else {
+                } else if (!wasOnUnlockScreen) {
                     _uiState.update { it.copy(toastMessage = "Device forgotten") }
                     refreshDeviceConsoleState()
                     refreshHygieneStats()
@@ -7254,6 +7367,9 @@ class VaultViewModel(
                 null
             }
 
+            val persistedLocalPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+            val bioAvailable = biometricAvailabilityChecker()
             if (meta != null) {
                 val bioEnrolled = hasValidBiometricEnrollment(meta)
                 cachedBiometricIvB64 = if (bioEnrolled) meta.biometricIv else null
@@ -7282,12 +7398,12 @@ class VaultViewModel(
                         userEmail = meta.accountEmail,
                         username = meta.username,
                         fullName = meta.fullName,
-                        localSecurityPrefs = cur.localSecurityPrefs,
+                        localSecurityPrefs = persistedLocalPrefs,
                         trustedDevice = true,
                         hasTrustedDeviceMeta = true,
                         trustedAccountEmail = meta.accountEmail,
                         defaultTrustDeviceChecked = true,
-                        biometricAvailable = cur.biometricAvailable,
+                        biometricAvailable = bioAvailable,
                         biometricEnrolled = bioEnrolled,
                         lastSyncAt = meta.lastSyncAt,
                         isPrivacyCurtainVisible = currentCurtainVisible,
@@ -7326,10 +7442,10 @@ class VaultViewModel(
                         alertDialog = cur.alertDialog,
                         activeAccountKey = activeAccountKey,
                         trustedAccounts = trustedAccounts,
-                        localSecurityPrefs = cur.localSecurityPrefs,
+                        localSecurityPrefs = persistedLocalPrefs,
                         hasTrustedDeviceMeta = stillTrusted != null,
                         trustedAccountEmail = stillTrusted?.accountEmail,
-                        biometricAvailable = cur.biometricAvailable,
+                        biometricAvailable = bioAvailable,
                         biometricEnrolled = bioEnrolled,
                         isPrivacyCurtainVisible = currentCurtainVisible,
                         screenProtection = currentScreenProtection,
@@ -13789,9 +13905,11 @@ class VaultViewModel(
         internal const val DEFAULT_DRAFT_DEBOUNCE_MS: Long = 600L
         internal const val TWO_FACTOR_UNLOCK_REQUIRED_ERROR: String =
             "Both Master Password and Biometrics are required to unlock."
+        internal const val BIOMETRICS_ONLY_REQUIRED_ERROR: String =
+            "Biometrics Only unlock is active on this device. Unlock with Biometrics."
         internal const val BIOMETRIC_KEY_INVALIDATED_WARNING: String =
             "Biometric unlock was reset because device fingerprints or lock screen changed. " +
-                "Unlock method reverted to Master Password only — please unlock with your Master Password."
+                "Unlock method reverted to Master Password Only — please unlock with your Master Password."
         internal const val REMOTE_EDIT_CONFLICT_NOTICE: String =
             "This note was updated on Google Drive while you were editing. " +
                 "Save to overwrite or reload the remote version."

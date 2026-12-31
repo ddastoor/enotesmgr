@@ -1,7 +1,7 @@
 // Real-Chromium E2E & adversarial security tests for the PC-Only Trusted Devices Admin Console
 // and Per-Device Revocation Kill-Switch:
 //   1. Zero-byte fresh settings.json parity (untrusted setup creates no trusted_devices/admin_device_ids)
-//      + Service Worker enotesmgr-shell-v21 precaching ./js/lib/deviceConsole.js, ./js/lib/androidDownload.js & ./js/lib/autoSync.js
+//      + Service Worker enotesmgr-shell-v22 precaching ./js/lib/deviceConsole.js, ./js/lib/androidDownload.js & ./js/lib/autoSync.js
 //   2. PC Admin setup, automatic per-device registration, Master Password guard & Rename
 //   3. Multi-device registration (Admin PC + Mobile Phone + Work Laptop) with real separate IDB vaults
 //   4. 1-Click Single-Device Revoke (Lost Phone ONLY) without bumping device_epoch:
@@ -222,9 +222,9 @@ async function installWebAuthnMock(page) {
     };
 
     // -----------------------------------------------------------------------
-    // 1. Setup brand-new account on Admin PC + SW v21 precache + zero-byte parity
+    // 1. Setup brand-new account on Admin PC + SW v22 precache + zero-byte parity
     // -----------------------------------------------------------------------
-    console.log("1. PC setup, zero-byte parity, SW v21 precache & Admin Console initial state");
+    console.log("1. PC setup, zero-byte parity, SW v22 precache & Admin Console initial state");
     const pcPage = await openTrackedPage({
         viewport: { width: 1280, height: 800 },
         userAgent: DESKTOP_UA,
@@ -232,7 +232,7 @@ async function installWebAuthnMock(page) {
     await installWebAuthnMock(pcPage);
     await pcPage.reload();
 
-    // Verify SW registers & caches deviceConsole.js, androidDownload.js, csvImport.js, templates.js, autoSync.js in enotesmgr-shell-v21
+    // Verify SW registers & caches deviceConsole.js, androidDownload.js, csvImport.js, templates.js, autoSync.js in enotesmgr-shell-v22
     const swInfo = await pcPage.evaluate(async () => {
         if (!("serviceWorker" in navigator)) return { ok: false };
         const reg = await Promise.race([
@@ -240,14 +240,14 @@ async function installWebAuthnMock(page) {
             new Promise((_, rej) => setTimeout(() => rej(new Error("sw timeout")), 15000)),
         ]);
         const cacheNames = await caches.keys();
-        const v21 = cacheNames.find((n) => n === "enotesmgr-shell-v21");
+        const v22 = cacheNames.find((n) => n === "enotesmgr-shell-v22");
         let hasDeviceConsole = false;
         let hasAndroidDownload = false;
         let hasCsvImport = false;
         let hasTemplates = false;
         let hasAutoSync = false;
-        if (v21) {
-            const cache = await caches.open(v21);
+        if (v22) {
+            const cache = await caches.open(v22);
             const keys = await cache.keys();
             hasDeviceConsole = keys.some((r) => r.url.endsWith("/js/lib/deviceConsole.js"));
             hasAndroidDownload = keys.some((r) => r.url.endsWith("/js/lib/androidDownload.js"));
@@ -259,7 +259,7 @@ async function installWebAuthnMock(page) {
     });
     ok(
         swInfo.active && swInfo.hasDeviceConsole && swInfo.hasAndroidDownload && swInfo.hasCsvImport && swInfo.hasTemplates && swInfo.hasAutoSync,
-        `Service Worker active with enotesmgr-shell-v21 precaching deviceConsole.js, androidDownload.js, csvImport.js, templates.js, autoSync.js (caches: ${(swInfo.cacheNames || []).join(", ")})`
+        `Service Worker active with enotesmgr-shell-v22 precaching deviceConsole.js, androidDownload.js, csvImport.js, templates.js, autoSync.js (caches: ${(swInfo.cacheNames || []).join(", ")})`
     );
 
     await login(pcPage);
@@ -867,23 +867,27 @@ async function installWebAuthnMock(page) {
     // 7. Revoke All Other Devices (Keep PC trusted + Passkey Preservation!) + Offline Read-Only Guard
     // -----------------------------------------------------------------------
     console.log("7. Revoke All Other Devices (preserve PC passkey on Keep) & Offline Read-Only Guard");
-    // Enroll a mocked WebAuthn passkey on Admin PC first
+    // Enroll a mocked WebAuthn passkey (Biometrics Only) on Admin PC first
     await pcPage.click("#set-cancel");
     await onMain(pcPage);
     await openSettingsReady(pcPage);
-    await pcPage.selectOption("#set-webauthn-mode", "unlock");
-    await pcPage.click("#btn-webauthn-enable");
+    await pcPage.waitForFunction(() => !document.getElementById("unlock-opt-biometrics")?.disabled, null, { timeout: 15000 });
+    await pcPage.click("#unlock-opt-biometrics");
     {
-        const pwdM = modal(pcPage, "Enter your master password to continue");
+        const pwdM = modal(pcPage, "Enable Biometrics Only");
         await pwdM.waitFor();
         await pwdM.locator("input[type=password]").fill(MASTER_PW);
-        await clickModal(pcPage, "Enter your master password to continue", "Continue");
+        await clickModal(pcPage, "Enable Biometrics Only", "Continue");
     }
     await waitStatusDone(pcPage);
-    await pcPage.waitForFunction(() => !(document.getElementById("btn-webauthn-disable")?.hidden ?? true), null, { timeout: 15000 });
+    await pcPage.waitForFunction(
+        () => document.getElementById("unlock-opt-biometrics")?.getAttribute("aria-checked") === "true",
+        null,
+        { timeout: 15000 }
+    );
     ok(
         (await dumpIdb(pcPage)).webauthn_keys.length === 1,
-        "enrolled WebAuthn passkey on Admin PC before Revoke All"
+        "enrolled WebAuthn passkey (Biometrics Only) on Admin PC before Revoke All"
     );
 
     // Put Work Laptop into offline mode so we can verify epoch revocation kills it on reconnect
@@ -936,12 +940,13 @@ async function installWebAuthnMock(page) {
         "Work Laptop wiped and logged out after global Revoke All device_epoch bump"
     );
 
-    // Offline read-only guard on Admin PC: Admin Console visible, all mutating buttons disabled
+    // Offline read-only guard on Admin PC: unlock via preserved Biometrics Only passkey, Admin Console visible, all mutating buttons disabled
     drive.offline = true;
     drive.gisOffline = true;
     await pcPage.reload();
     await pcPage.waitForSelector("#mp-offline-badge");
-    await unlockInput(pcPage, MASTER_PW);
+    await pcPage.waitForSelector("#btn-webauthn-unlock");
+    await pcPage.click("#btn-webauthn-unlock");
     await onMain(pcPage);
     await waitStatusDone(pcPage);
     await openSettingsReady(pcPage);

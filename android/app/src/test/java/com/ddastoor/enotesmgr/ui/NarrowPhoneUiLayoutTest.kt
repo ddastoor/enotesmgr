@@ -43,6 +43,10 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import com.ddastoor.enotesmgr.autofill.AutofillAuthHolder
+import com.ddastoor.enotesmgr.autofill.AutofillAuthOverlay
+import com.ddastoor.enotesmgr.autofill.AutofillAuthStage
+import com.ddastoor.enotesmgr.autofill.AutofillUnlockPolicy
 import com.ddastoor.enotesmgr.core.backup.BackupCipherSection
 import com.ddastoor.enotesmgr.core.backup.BackupCounts
 import com.ddastoor.enotesmgr.core.backup.BackupEntryRecord
@@ -1044,13 +1048,15 @@ class NarrowPhoneUiLayoutTest {
         assertTextNodeUnclipped("Unlock Method")
         assertTextNodeUnclipped("Active: Master Password + Biometrics")
         assertTextNodeUnclipped("StrongBox Hardware", requireSingleLine = true)
-        assertTextNodeUnclipped("Master Password only")
+        assertTextNodeUnclipped("Master Password Only")
         assertTextNodeUnclipped("Always unlock with your Master Password. Disables biometric unlock on this device.")
-        assertTextNodeUnclipped("Biometrics")
-        assertTextNodeUnclipped("Unlock quickly with Class-3 fingerprint/face (Master Password remains available as recovery fallback).")
-        assertTextNodeUnclipped("Both (Master Password + Biometrics)")
-        assertTextNodeUnclipped("Requires your Master Password AND Class-3 biometrics on every unlock and Autofill.")
+        assertTextNodeUnclipped("Biometrics Only")
+        assertTextNodeUnclipped(
+            "Unlock exclusively with Class-3 fingerprint/face online and offline. " +
+                "Automatically falls back to Master Password Only if Android invalidates your biometric key or the cloud key rotates.",
+        )
         assertTextNodeUnclipped("Master Password + Biometrics")
+        assertTextNodeUnclipped("Requires your Master Password AND Class-3 biometrics on every unlock and Autofill.")
     }
 
     @Test
@@ -1069,9 +1075,13 @@ class NarrowPhoneUiLayoutTest {
         )
 
         var activeMode by mutableStateOf(VaultUnlockMode.MASTER_PASSWORD_ONLY)
+        var vaultMode by mutableStateOf(VaultMode.OFFLINE)
+        var forgetConfirmedCount = 0
 
         setNarrowPhoneContent {
             val stateForMode = baseState.copy(
+                mode = vaultMode,
+                isOnline = vaultMode == VaultMode.ONLINE,
                 localSecurityPrefs = LocalSecurityPrefs().withUnlockMode(activeMode),
             )
             UnlockScreen(
@@ -1080,7 +1090,7 @@ class NarrowPhoneUiLayoutTest {
                 onUnlockPassword = { _, _ -> },
                 onBiometricClick = {},
                 onSignInWithGoogle = {},
-                onForgetDevice = {},
+                onForgetDevice = { forgetConfirmedCount++ },
                 onCancelOnline = {},
                 onOpenAccountSwitcher = {},
                 onUnlockMasterAndBiometric = { _, _ -> },
@@ -1099,16 +1109,71 @@ class NarrowPhoneUiLayoutTest {
             composeRule.onAllNodesWithText("Verify & Continue to Biometrics", useUnmergedTree = true).fetchSemanticsNodes().size,
         )
 
-        // Mode 2: BIOMETRICS -> Prominent primary Biometrics button + Master Password fallback below
-        composeRule.runOnIdle { activeMode = VaultUnlockMode.BIOMETRICS }
+        // Mode 2A: BIOMETRICS (Offline) -> Strict Biometrics Only! ZERO Master Password field, divider, or Unlock button!
+        composeRule.runOnIdle {
+            vaultMode = VaultMode.OFFLINE
+            activeMode = VaultUnlockMode.BIOMETRICS
+        }
         composeRule.waitForIdle()
         assertTextNodeUnclipped("Unlock with Biometrics")
-        assertTextNodeUnclipped("or Master Password")
-        assertTextNodeUnclipped("Unlock")
+        assertTextNodeUnclipped("Biometrics Only unlock is active on this device.")
         assertTextNodeUnclipped("Switch Vault Account / Add Google Account")
+        assertTextNodeUnclipped("Forget this device")
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("or Master Password", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Master Password", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Unlock", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodes(hasSetTextAction(), useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+
+        // Mode 2B: BIOMETRICS (Online) -> Strict Biometrics Only + "Forget this device" above "Cancel"!
+        composeRule.runOnIdle { vaultMode = VaultMode.ONLINE }
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Unlock with Biometrics")
+        assertTextNodeUnclipped("Biometrics Only unlock is active on this device.")
+        assertTextNodeUnclipped("Forget this device")
+        assertTextNodeUnclipped("Cancel")
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("or Master Password", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Master Password", substring = true, useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Unlock", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodes(hasSetTextAction(), useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+
+        // Confirm "Forget this device" dialog works identically on Online UnlockScreen
+        composeRule.onNodeWithText("Forget this device", useUnmergedTree = true).performScrollTo()
+        composeRule.onNodeWithText("Forget this device", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Forget this device?")
+        composeRule.onNodeWithText("Forget device", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, forgetConfirmedCount)
 
         // Mode 3: MASTER_AND_BIOMETRICS -> 2-factor badge + "Verify & Continue to Biometrics", NO bypass "Unlock" button!
-        composeRule.runOnIdle { activeMode = VaultUnlockMode.MASTER_AND_BIOMETRICS }
+        composeRule.runOnIdle {
+            vaultMode = VaultMode.OFFLINE
+            activeMode = VaultUnlockMode.MASTER_AND_BIOMETRICS
+        }
         composeRule.waitForIdle()
         assertTextNodeUnclipped("2-Factor Unlock: Master Password + Biometrics required")
         assertTextNodeUnclipped("Verify & Continue to Biometrics")
@@ -1117,6 +1182,69 @@ class NarrowPhoneUiLayoutTest {
             0,
             composeRule.onAllNodesWithText("Unlock", useUnmergedTree = true).fetchSemanticsNodes().size,
         )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Unlock with Biometrics", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+    }
+
+    @Test
+    fun autofillAuthOverlay_biometricsOnlyHidesMasterPasswordInputAt130PercentFontScale() {
+        val holder = AutofillAuthHolder().apply {
+            stage = AutofillAuthStage.UNLOCK
+            targetLabel = "github.com"
+            accountEmail = "alice@example.com"
+            unlockPlan = AutofillUnlockPolicy.resolve(
+                configuredMode = VaultUnlockMode.BIOMETRICS,
+                hasHardwareBiometrics = true,
+                hasWrappedBiometricBlob = true,
+                hasKeystoreBiometricKey = true,
+                isLockedOut = false,
+                cooldownRemainingMs = 0L,
+            )
+        }
+        var biometricClicks = 0
+
+        setNarrowPhoneContent {
+            AutofillAuthOverlay(
+                holder = holder,
+                onDismiss = {},
+                onOpenMainApp = {},
+                onBiometricUnlock = { biometricClicks++ },
+                onMasterUnlock = {},
+                onVerifyTotp = {},
+                onSelectCandidate = {},
+            )
+        }
+
+        // Strict BIOMETRICS mode: ZERO Master Password input or Unlock button!
+        assertTextNodeUnclipped("Unlock with Biometrics")
+        assertTextNodeUnclipped("Biometrics Only unlock is active on this device.")
+        assertTextNodeUnclipped("Cancel")
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Master Password", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithText("Unlock", useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodes(hasSetTextAction(), useUnmergedTree = true).fetchSemanticsNodes().size,
+        )
+
+        composeRule.onNodeWithText("Unlock with Biometrics", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, biometricClicks)
+
+        // Switching plan to MASTER_PASSWORD_ONLY restores Master Password input and hides Biometrics button
+        composeRule.runOnIdle {
+            holder.unlockPlan = AutofillUnlockPolicy.defaultPlan()
+        }
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Master Password")
+        assertTextNodeUnclipped("Unlock")
         assertEquals(
             0,
             composeRule.onAllNodesWithText("Unlock with Biometrics", useUnmergedTree = true).fetchSemanticsNodes().size,

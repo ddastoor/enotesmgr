@@ -1915,6 +1915,10 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
                 "#btn-override-generate",
                 "#set-duress-box",
                 "#set-webauthn-section",
+                "#unlock-method-group",
+                "#unlock-opt-master",
+                "#unlock-opt-biometrics",
+                "#unlock-opt-both",
                 "#set-backup-import-section",
                 "#set-companion-section",
                 "#bookmarklet-link",
@@ -2126,8 +2130,8 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
                     },
                 });
             });
-            await page5.click("#btn-webauthn-enable");
-            const waMp1 = modal(page5, "Enable Passkey / Fingerprint");
+            await page5.click("#unlock-opt-biometrics");
+            const waMp1 = modal(page5, "Enable Biometrics Only");
             await waMp1.waitFor();
             await waMp1.locator("input").fill(MASTER_PW);
             await waMp1.locator(".modal-actions button", { hasText: "Continue" }).click();
@@ -2152,8 +2156,8 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
                     },
                 });
             });
-            await page5.click("#btn-webauthn-enable");
-            const waMp2 = modal(page5, "Enable Passkey / Fingerprint");
+            await page5.click("#unlock-opt-biometrics");
+            const waMp2 = modal(page5, "Enable Biometrics Only");
             await waMp2.waitFor();
             await waMp2.locator("input").fill(MASTER_PW);
             await waMp2.locator(".modal-actions button", { hasText: "Continue" }).click();

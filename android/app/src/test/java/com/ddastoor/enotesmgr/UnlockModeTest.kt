@@ -85,8 +85,8 @@ class UnlockModeTest {
         assertNull(VaultUnlockMode.fromWireValue(""))
         assertNull(VaultUnlockMode.fromWireValue("pin_only"))
 
-        assertEquals("Master Password", VaultUnlockMode.MASTER_PASSWORD_ONLY.displayLabel)
-        assertEquals("Biometrics", VaultUnlockMode.BIOMETRICS.displayLabel)
+        assertEquals("Master Password Only", VaultUnlockMode.MASTER_PASSWORD_ONLY.displayLabel)
+        assertEquals("Biometrics Only", VaultUnlockMode.BIOMETRICS.displayLabel)
         assertEquals("Master Password + Biometrics", VaultUnlockMode.MASTER_AND_BIOMETRICS.displayLabel)
     }
 
@@ -197,10 +197,12 @@ class UnlockModeTest {
         assertEquals(VaultUnlockMode.MASTER_PASSWORD_ONLY, plan.effectiveMode)
         assertFalse(plan.shouldAutoPromptBiometric)
         assertFalse(plan.showStandaloneBiometricButton)
+        assertTrue(plan.showMasterPasswordInput)
         assertFalse(plan.showTwoFactorBadge)
         assertFalse(plan.requireBiometricAfterMaster)
         assertFalse(plan.keyInvalidatedFallback)
         assertEquals("Unlock", plan.primaryButtonLabel)
+        assertTrue(AutofillUnlockPolicy.defaultPlan().showMasterPasswordInput)
     }
 
     @Test
@@ -216,10 +218,11 @@ class UnlockModeTest {
         assertEquals(VaultUnlockMode.BIOMETRICS, ready.effectiveMode)
         assertTrue(ready.shouldAutoPromptBiometric)
         assertTrue(ready.showStandaloneBiometricButton)
+        assertFalse(ready.showMasterPasswordInput)
         assertFalse(ready.showTwoFactorBadge)
         assertFalse(ready.requireBiometricAfterMaster)
         assertFalse(ready.keyInvalidatedFallback)
-        assertEquals("Unlock", ready.primaryButtonLabel)
+        assertEquals("Unlock with Biometrics", ready.primaryButtonLabel)
 
         val coolingDown = AutofillUnlockPolicy.resolve(
             configuredMode = VaultUnlockMode.BIOMETRICS,
@@ -232,6 +235,7 @@ class UnlockModeTest {
         assertEquals(VaultUnlockMode.BIOMETRICS, coolingDown.effectiveMode)
         assertFalse(coolingDown.shouldAutoPromptBiometric)
         assertTrue(coolingDown.showStandaloneBiometricButton)
+        assertFalse(coolingDown.showMasterPasswordInput)
 
         val lockedOut = AutofillUnlockPolicy.resolve(
             configuredMode = VaultUnlockMode.BIOMETRICS,
@@ -244,6 +248,7 @@ class UnlockModeTest {
         assertEquals(VaultUnlockMode.MASTER_PASSWORD_ONLY, lockedOut.effectiveMode)
         assertFalse(lockedOut.shouldAutoPromptBiometric)
         assertFalse(lockedOut.showStandaloneBiometricButton)
+        assertTrue(lockedOut.showMasterPasswordInput)
     }
 
     @Test
@@ -259,6 +264,7 @@ class UnlockModeTest {
         assertEquals(VaultUnlockMode.MASTER_AND_BIOMETRICS, plan.effectiveMode)
         assertFalse(plan.shouldAutoPromptBiometric)
         assertFalse(plan.showStandaloneBiometricButton)
+        assertTrue(plan.showMasterPasswordInput)
         assertTrue(plan.showTwoFactorBadge)
         assertTrue(plan.requireBiometricAfterMaster)
         assertFalse(plan.keyInvalidatedFallback)
@@ -280,6 +286,7 @@ class UnlockModeTest {
             assertTrue("Expected keyInvalidatedFallback=true for $mode", invalidated.keyInvalidatedFallback)
             assertFalse(invalidated.shouldAutoPromptBiometric)
             assertFalse(invalidated.showStandaloneBiometricButton)
+            assertTrue(invalidated.showMasterPasswordInput)
             assertFalse(invalidated.showTwoFactorBadge)
             assertFalse(invalidated.requireBiometricAfterMaster)
             assertEquals("Unlock", invalidated.primaryButtonLabel)
@@ -296,6 +303,7 @@ class UnlockModeTest {
         )
         assertEquals(VaultUnlockMode.MASTER_PASSWORD_ONLY, noHardware.effectiveMode)
         assertFalse(noHardware.keyInvalidatedFallback)
+        assertTrue(noHardware.showMasterPasswordInput)
         assertFalse(noHardware.requireBiometricAfterMaster)
         assertEquals("Unlock", noHardware.primaryButtonLabel)
     }

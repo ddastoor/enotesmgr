@@ -32,7 +32,7 @@ import {
 } from "../drive.js";
 import { requestAccessTokenWithHint } from "../lib/google.js";
 import { nowStamp, appMetaProps } from "../lib/meta.js";
-import { encryptVerified, decryptData } from "../crypto/crypto.js";
+import { cryptoReady, encryptVerified, decryptData } from "../crypto/crypto.js";
 import {
     showStatus,
     withStatus,
@@ -432,20 +432,35 @@ export function render(container) {
                 </div>
 
                 <div id="set-webauthn-section" class="settings-section">
-                    <h2 class="settings-section-title">Passkey / Fingerprint (WebAuthn PRF)</h2>
+                    <h2 class="settings-section-title">Unlock Method</h2>
                     <div id="webauthn-status" class="settings-status-row"></div>
-                    <div class="setting-row">
-                        <label class="field-label" for="set-webauthn-mode">Passkey Mode</label>
-                        <p class="settings-hint">Quick-Unlock lets you unlock this device's offline vault with a passkey, fingerprint, or hardware key (your Master Password always remains as fallback). Hardware 2FA requires your passkey after entering your Master Password.</p>
-                        <select id="set-webauthn-mode" class="text-input">
-                            <option value="unlock">Biometric / Passkey Quick-Unlock</option>
-                            <option value="2fa">Hardware 2FA after Master Password</option>
-                        </select>
+                    <div id="unlock-method-group" class="unlock-method-group" role="radiogroup" aria-label="Unlock Method">
+                        <button id="unlock-opt-master" type="button" class="unlock-method-option is-selected"
+                                data-unlock-mode="master_only" role="radio" aria-checked="true">
+                            <span class="unlock-method-radio" aria-hidden="true"></span>
+                            <span class="unlock-method-body">
+                                <span class="unlock-method-title">Master Password Only</span>
+                                <span class="unlock-method-desc">Always unlock with your Master Password. Disables biometric / passkey unlock on this browser.</span>
+                            </span>
+                        </button>
+                        <button id="unlock-opt-biometrics" type="button" class="unlock-method-option is-disabled"
+                                data-unlock-mode="unlock" role="radio" aria-checked="false" disabled>
+                            <span class="unlock-method-radio" aria-hidden="true"></span>
+                            <span class="unlock-method-body">
+                                <span class="unlock-method-title">Biometrics Only</span>
+                                <span class="unlock-method-desc">Unlock exclusively with Passkey / Fingerprint / Windows Hello online and offline. Automatically falls back to Master Password Only if passkey PRF fails or the cloud vault key rotates.</span>
+                            </span>
+                        </button>
+                        <button id="unlock-opt-both" type="button" class="unlock-method-option is-disabled"
+                                data-unlock-mode="2fa" role="radio" aria-checked="false" disabled>
+                            <span class="unlock-method-radio" aria-hidden="true"></span>
+                            <span class="unlock-method-body">
+                                <span class="unlock-method-title">Master Password + Biometrics</span>
+                                <span class="unlock-method-desc">Requires your Master Password AND Passkey / Fingerprint on every unlock.</span>
+                            </span>
+                        </button>
                     </div>
-                    <div class="settings-btn-row">
-                        <button id="btn-webauthn-enable" type="button" class="btn btn-tonal" disabled>Enable Passkey / Fingerprint</button>
-                        <button id="btn-webauthn-disable" type="button" class="btn btn-danger" hidden>Remove Passkey</button>
-                    </div>
+                    <p id="webauthn-unlock-hint" class="settings-hint" hidden></p>
                 </div>
 
                 <div id="set-account-security-section" class="settings-section">
@@ -593,9 +608,11 @@ export function render(container) {
         totpEnableBtn: container.querySelector("#btn-totp-enable"),
         totpDisableBtn: container.querySelector("#btn-totp-disable"),
         webauthnStatus: container.querySelector("#webauthn-status"),
-        webauthnModeSelect: container.querySelector("#set-webauthn-mode"),
-        webauthnEnableBtn: container.querySelector("#btn-webauthn-enable"),
-        webauthnDisableBtn: container.querySelector("#btn-webauthn-disable"),
+        unlockMethodGroup: container.querySelector("#unlock-method-group"),
+        unlockOptMaster: container.querySelector("#unlock-opt-master"),
+        unlockOptBiometrics: container.querySelector("#unlock-opt-biometrics"),
+        unlockOptBoth: container.querySelector("#unlock-opt-both"),
+        webauthnUnlockHint: container.querySelector("#webauthn-unlock-hint"),
         switchVaultBtn: container.querySelector("#btn-switch-vault"),
         changeMasterPwdBtn: container.querySelector("#btn-change-master-pwd"),
         paperRecoverySheetBtn: container.querySelector("#btn-paper-recovery-sheet"),
@@ -634,6 +651,12 @@ export function render(container) {
     let generation = ++loadGeneration;
     const wave5State = { hasOverrideKey: false };
     const consoleState = { loading: state.mode !== "offline" };
+    const unlockMethodState = {
+        mode: "master_only",
+        busy: false,
+        trustedForCurrent: false,
+        supported: isWebAuthnSupported(),
+    };
     const selectiveState = {
         selectedIds: new Set(),
         entries: Array.isArray(state.entries) ? state.entries.slice() : [],
@@ -867,14 +890,70 @@ export function render(container) {
         refs.hygieneTotp.textContent = enabled ? "Enabled" : "Not enabled";
     };
 
+    const applyUnlockMethodUi = ({ mode, supported, trustedForCurrent, busy }) => {
+        const canUseBiometrics = Boolean(trustedForCurrent) && supported;
+        const effectiveMode = supported && (mode === "unlock" || mode === "2fa") ? mode : "master_only";
+        unlockMethodState.mode = effectiveMode;
+        unlockMethodState.trustedForCurrent = Boolean(trustedForCurrent);
+        unlockMethodState.supported = Boolean(supported);
+
+        if (!supported) {
+            refs.webauthnStatus.textContent = "Not supported in this browser";
+        } else if (effectiveMode === "unlock") {
+            refs.webauthnStatus.textContent = "Active: Biometrics Only";
+        } else if (effectiveMode === "2fa") {
+            refs.webauthnStatus.textContent = "Active: Master Password + Biometrics";
+        } else {
+            refs.webauthnStatus.textContent = "Active: Master Password Only";
+        }
+
+        const options = [
+            [refs.unlockOptMaster, "master_only"],
+            [refs.unlockOptBiometrics, "unlock"],
+            [refs.unlockOptBoth, "2fa"],
+        ];
+        const trustTooltip =
+            supported && !trustedForCurrent
+                ? "Trust this device first to enable Biometrics Only or Master Password + Biometrics"
+                : "";
+        for (const [btn, optMode] of options) {
+            if (!btn) continue;
+            const selected = effectiveMode === optMode;
+            const isBioOption = optMode !== "master_only";
+            const disabled = Boolean(busy) || (isBioOption && !canUseBiometrics);
+            btn.setAttribute("aria-checked", String(selected));
+            btn.classList.toggle("is-selected", selected);
+            btn.disabled = disabled;
+            btn.classList.toggle("is-disabled", disabled);
+            btn.title = isBioOption ? trustTooltip : "";
+        }
+
+        if (refs.webauthnUnlockHint) {
+            if (!supported) {
+                refs.webauthnUnlockHint.textContent =
+                    "WebAuthn Passkey PRF is not supported in this browser. Your vault will unlock with Master Password Only.";
+                refs.webauthnUnlockHint.hidden = false;
+            } else if (!trustedForCurrent) {
+                refs.webauthnUnlockHint.textContent =
+                    'Enable "Trust this device" above first to use Biometrics Only or Master Password + Biometrics on this browser.';
+                refs.webauthnUnlockHint.hidden = false;
+            } else {
+                refs.webauthnUnlockHint.textContent = "";
+                refs.webauthnUnlockHint.hidden = true;
+            }
+        }
+    };
+
     const refreshWebAuthnUi = async (trustedForCurrent = Boolean(state.trustedDevice), acctKey = state.activeAccountKey) => {
         if (generation !== loadGeneration || !refs.webauthnStatus.isConnected) return;
         const supported = isWebAuthnSupported();
         if (!supported) {
-            refs.webauthnStatus.textContent = "Not supported in this browser";
-            refs.webauthnEnableBtn.disabled = true;
-            refs.webauthnModeSelect.disabled = true;
-            refs.webauthnDisableBtn.hidden = true;
+            applyUnlockMethodUi({
+                mode: "master_only",
+                supported: false,
+                trustedForCurrent: Boolean(trustedForCurrent),
+                busy: unlockMethodState.busy,
+            });
             return;
         }
         let record = null;
@@ -887,24 +966,18 @@ export function render(container) {
         }
         if (generation !== loadGeneration || !refs.webauthnStatus.isConnected) return;
 
-        if (record && record.mode === "2fa") {
-            refs.webauthnStatus.textContent = "Enabled (Hardware 2FA)";
-            refs.webauthnModeSelect.value = "2fa";
-        } else if (record && record.mode === "unlock") {
-            refs.webauthnStatus.textContent = "Enabled (Quick Unlock)";
-            refs.webauthnModeSelect.value = "unlock";
-        } else {
-            refs.webauthnStatus.textContent = "Not enabled";
-        }
-
-        const canEnroll = state.mode === "online" && Boolean(trustedForCurrent) && supported;
-        refs.webauthnEnableBtn.disabled = !canEnroll;
-        refs.webauthnEnableBtn.title = !trustedForCurrent
-            ? "Trust this device first to enable Passkey / Fingerprint unlock"
-            : "";
-        refs.webauthnModeSelect.disabled = !canEnroll;
-        refs.webauthnDisableBtn.hidden = !record;
-        refs.webauthnDisableBtn.disabled = !record;
+        const activeMode =
+            record && record.mode === "2fa"
+                ? "2fa"
+                : record && record.mode === "unlock"
+                    ? "unlock"
+                    : "master_only";
+        applyUnlockMethodUi({
+            mode: activeMode,
+            supported: true,
+            trustedForCurrent: Boolean(trustedForCurrent),
+            busy: unlockMethodState.busy,
+        });
     };
 
     const refreshOverrideKeyUi = async ({ fetchDrive = true } = {}) => {
@@ -1254,8 +1327,6 @@ export function render(container) {
             const onlineControls = getOnlineSettingControls(refs);
             const offlineManaged = new Set([
                 refs.trustSyncBtn,
-                refs.webauthnEnableBtn,
-                refs.webauthnModeSelect,
                 refs.revokeDevicesBtn,
                 refs.setAdminConsoleBtn,
                 refs.removeAdminConsoleBtn,
@@ -1534,8 +1605,32 @@ export function render(container) {
     refs.adminEscapeHatchBtn.addEventListener("click", () => openAdminEscapeHatchModal(refreshOfflineUi));
     refs.totpEnableBtn.addEventListener("click", () => onEnableTotp(refreshTotpUi, refreshOfflineUi));
     refs.totpDisableBtn.addEventListener("click", () => onDisableTotp(refreshTotpUi, refreshOfflineUi));
-    refs.webauthnEnableBtn.addEventListener("click", () => onEnableWebAuthn(refs, refreshOfflineUi));
-    refs.webauthnDisableBtn.addEventListener("click", () => onDisableWebAuthn(refreshOfflineUi));
+    refs.unlockOptMaster.addEventListener("click", () =>
+        onSelectUnlockMethod("master_only", unlockMethodState, applyUnlockMethodUi, refreshOfflineUi)
+    );
+    refs.unlockOptBiometrics.addEventListener("click", () =>
+        onSelectUnlockMethod("unlock", unlockMethodState, applyUnlockMethodUi, refreshOfflineUi)
+    );
+    refs.unlockOptBoth.addEventListener("click", () =>
+        onSelectUnlockMethod("2fa", unlockMethodState, applyUnlockMethodUi, refreshOfflineUi)
+    );
+    if (refs.unlockMethodGroup) {
+        refs.unlockMethodGroup.addEventListener("keydown", (e) => {
+            if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "ArrowRight" && e.key !== "ArrowLeft") {
+                return;
+            }
+            const opts = [refs.unlockOptMaster, refs.unlockOptBiometrics, refs.unlockOptBoth].filter(
+                (el) => el && !el.disabled
+            );
+            if (opts.length < 2) return;
+            const curIdx = opts.indexOf(document.activeElement);
+            if (curIdx === -1) return;
+            e.preventDefault();
+            const delta = e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : -1;
+            const next = opts[(curIdx + delta + opts.length) % opts.length];
+            if (next) next.focus();
+        });
+    }
     refs.switchVaultBtn.addEventListener("click", () => openVaultSwitcherModal());
     refs.changeMasterPwdBtn.addEventListener("click", () => onChangeMasterPassword(refreshOfflineUi, refreshHygieneUi));
     refs.paperRecoverySheetBtn.addEventListener("click", () => openRecoverySheetModal());
@@ -1769,8 +1864,6 @@ function getOnlineSettingControls(refs) {
         refs.adminEscapeHatchBtn,
         refs.totpEnableBtn,
         refs.totpDisableBtn,
-        refs.webauthnEnableBtn,
-        refs.webauthnModeSelect,
         refs.changeMasterPwdBtn,
         refs.revokeDevicesBtn,
         refs.maxFailedAttemptsSelect,
@@ -1860,8 +1953,6 @@ async function loadSettings(
             if (generation !== loadGeneration) return;
             const offlineManaged = new Set([
                 refs.trustSyncBtn,
-                refs.webauthnEnableBtn,
-                refs.webauthnModeSelect,
                 refs.revokeDevicesBtn,
                 refs.setAdminConsoleBtn,
                 refs.removeAdminConsoleBtn,
@@ -3324,6 +3415,7 @@ async function promptAndVerifyMasterPassword(title) {
         ok = await withStatus("Verifying...", async () => {
             const expectedFp = filePassword();
             if (state.mode === "offline") {
+                await cryptoReady;
                 const meta = await getTrustedDeviceMeta(state.activeAccountKey);
                 if (!meta || !meta.configCipher) return false;
                 try {
@@ -3803,16 +3895,156 @@ async function onDisableTotp(refreshTotpUi, refreshOfflineUi) {
     }
 }
 
-// ---- WebAuthn PRF Passkey / Fingerprint / Hardware 2FA (#7) -----------------
+// ---- Unlock Method / WebAuthn PRF Passkey / Fingerprint (#7) ----------------
 
-async function onEnableWebAuthn(refs, refreshOfflineUi) {
-    if (state.mode === "offline" || !state.trustedDevice || !isWebAuthnSupported()) return;
+async function verifyMasterPasswordForUnlockMethod(title) {
+    if (state.mode === "online") {
+        return verifyMasterPasswordAgainstDrive(title);
+    }
 
-    const verifiedMaster = await verifyMasterPasswordAgainstDrive("Enable Passkey / Fingerprint");
+    const body = document.createElement("div");
+    body.className = "modal-text";
+
+    const label = document.createElement("div");
+    label.textContent = "Enter your master password to continue:";
+    label.style.marginBottom = "10px";
+
+    const input = document.createElement("input");
+    input.type = "password";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.className = "text-input pwd-input";
+    input.placeholder = "Enter Master Password";
+
+    const err = document.createElement("div");
+    err.className = "inline-error";
+
+    body.append(label, input, err);
+    setTimeout(() => { if (input.isConnected) input.focus(); }, 0);
+
+    let verifying = false;
+    const setDisabled = (disabled) => {
+        input.disabled = disabled;
+        const card = input.closest(".modal-card");
+        if (card) {
+            card.querySelectorAll(".modal-actions .btn").forEach((b) => { b.disabled = disabled; });
+        }
+    };
+
+    const submit = () => {
+        if (verifying) return undefined;
+        const pwd = input.value;
+        if (!pwd) {
+            err.textContent = "Please enter your Master Password.";
+            input.focus();
+            return undefined;
+        }
+        verifying = true;
+        err.textContent = "";
+        setDisabled(true);
+        return (async () => {
+            try {
+                await cryptoReady;
+                const expectedFp = filePassword();
+                const meta = await getTrustedDeviceMeta(state.activeAccountKey);
+                if (!meta || !meta.configCipher || !expectedFp) {
+                    verifying = false;
+                    setDisabled(false);
+                    err.textContent = "Offline vault metadata is unavailable on this browser.";
+                    return undefined;
+                }
+                let ok = false;
+                try {
+                    const parsed = JSON.parse(decryptData(meta.configCipher, pwd));
+                    ok = Boolean(parsed && parsed.file_password === expectedFp);
+                } catch (_) {
+                    ok = false;
+                }
+                if (ok) return true;
+                verifying = false;
+                setDisabled(false);
+                err.textContent = "Incorrect master password. Try again.";
+                input.value = "";
+                input.focus();
+                return undefined;
+            } catch (e) {
+                console.error("Offline master password verification failed", e);
+                verifying = false;
+                setDisabled(false);
+                err.textContent = "Could not verify your Master Password. Try again.";
+                return undefined;
+            }
+        })();
+    };
+
+    const modalPromise = buildModal({
+        title,
+        body,
+        buttons: [
+            { label: "Cancel", value: false, variant: "btn-tonal", isCancel: true },
+            { label: "Continue", variant: "btn-filled", onClick: submit },
+        ],
+    });
+
+    input.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        if (verifying) return;
+        const card = input.closest(".modal-card");
+        const okBtn = card && card.querySelectorAll(".modal-actions .btn")[1];
+        if (okBtn && !okBtn.disabled) okBtn.click();
+    });
+
+    return (await modalPromise) === true;
+}
+
+async function onSelectUnlockMethod(targetMode, unlockMethodState, applyUnlockMethodUi, refreshOfflineUi) {
+    if (unlockMethodState.busy) return;
+    if (targetMode === unlockMethodState.mode) return;
+
+    if (targetMode === "master_only") {
+        const confirmed = await showConfirm(
+            "Switch to Master Password Only and remove the registered passkey / fingerprint from this browser? You will unlock with your Master Password.",
+            "Switch to Master Password Only"
+        );
+        if (!confirmed) return;
+
+        unlockMethodState.busy = true;
+        applyUnlockMethodUi({
+            mode: unlockMethodState.mode,
+            supported: unlockMethodState.supported,
+            trustedForCurrent: unlockMethodState.trustedForCurrent,
+            busy: true,
+        });
+        try {
+            await deleteWebAuthnKeyRecord(state.activeAccountKey);
+            unlockMethodState.busy = false;
+            await refreshOfflineUi();
+            await flashStatus("Unlock method set to Master Password Only");
+        } catch (e) {
+            unlockMethodState.busy = false;
+            console.error("Failed to remove WebAuthn key record", e);
+            await showAlert("Could not remove the passkey from this browser. Please try again.", "Error");
+            await refreshOfflineUi();
+        }
+        return;
+    }
+
+    if (targetMode !== "unlock" && targetMode !== "2fa") return;
+    if (!unlockMethodState.trustedForCurrent || !isWebAuthnSupported()) return;
+
+    const modalTitle =
+        targetMode === "2fa" ? "Enable Master Password + Biometrics" : "Enable Biometrics Only";
+    const verifiedMaster = await verifyMasterPasswordForUnlockMethod(modalTitle);
     if (!verifiedMaster) return;
 
-    const mode = refs.webauthnModeSelect.value === "2fa" ? "2fa" : "unlock";
-    refs.webauthnEnableBtn.disabled = true;
+    unlockMethodState.busy = true;
+    applyUnlockMethodUi({
+        mode: unlockMethodState.mode,
+        supported: unlockMethodState.supported,
+        trustedForCurrent: unlockMethodState.trustedForCurrent,
+        busy: true,
+    });
     try {
         const emailBytes = new TextEncoder().encode(state.userEmail || "vault");
         const digest = await crypto.subtle.digest("SHA-256", emailBytes);
@@ -3825,16 +4057,22 @@ async function onEnableWebAuthn(refs, refreshOfflineUi) {
                 email: state.userEmail,
                 userIdBytes,
                 filePassword: filePassword(),
-                mode,
+                mode: targetMode,
             });
         } finally {
             resumeSessionTimer();
         }
 
         await saveWebAuthnKeyRecord(record, state.activeAccountKey);
+        unlockMethodState.busy = false;
         await refreshOfflineUi();
-        await flashStatus(mode === "2fa" ? "Hardware 2FA passkey enabled" : "Passkey Quick-Unlock enabled");
+        await flashStatus(
+            targetMode === "2fa"
+                ? "Unlock method set to Master Password + Biometrics"
+                : "Unlock method set to Biometrics Only"
+        );
     } catch (err) {
+        unlockMethodState.busy = false;
         console.error("WebAuthn PRF enrollment failed", err);
         if (err && err.code === "PRF_UNSUPPORTED") {
             await showAlert(err.message, "Passkey PRF Not Supported");
@@ -3850,23 +4088,6 @@ async function onEnableWebAuthn(refs, refreshOfflineUi) {
             );
         }
         await refreshOfflineUi();
-    }
-}
-
-async function onDisableWebAuthn(refreshOfflineUi) {
-    const confirmed = await showConfirm(
-        "Remove the registered passkey / fingerprint from this device? You can still unlock your vault with your Master Password.",
-        "Remove Passkey"
-    );
-    if (!confirmed) return;
-
-    try {
-        await deleteWebAuthnKeyRecord(state.activeAccountKey);
-        await refreshOfflineUi();
-        await flashStatus("Passkey removed");
-    } catch (e) {
-        console.error("Failed to remove WebAuthn key record", e);
-        await showAlert("Could not remove the passkey from this device. Please try again.", "Error");
     }
 }
 

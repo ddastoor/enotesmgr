@@ -39,7 +39,6 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -103,6 +102,7 @@ internal data class AutofillUnlockPlan(
     val effectiveMode: VaultUnlockMode,
     val shouldAutoPromptBiometric: Boolean,
     val showStandaloneBiometricButton: Boolean,
+    val showMasterPasswordInput: Boolean,
     val showTwoFactorBadge: Boolean,
     val requireBiometricAfterMaster: Boolean,
     val primaryButtonLabel: String,
@@ -118,6 +118,7 @@ internal object AutofillUnlockPolicy {
         effectiveMode = VaultUnlockMode.MASTER_PASSWORD_ONLY,
         shouldAutoPromptBiometric = false,
         showStandaloneBiometricButton = false,
+        showMasterPasswordInput = true,
         showTwoFactorBadge = false,
         requireBiometricAfterMaster = false,
         primaryButtonLabel = "Unlock",
@@ -150,12 +151,13 @@ internal object AutofillUnlockPolicy {
             effectiveMode = effectiveMode,
             shouldAutoPromptBiometric = shouldAutoPrompt,
             showStandaloneBiometricButton = effectiveMode == VaultUnlockMode.BIOMETRICS,
+            showMasterPasswordInput = effectiveMode != VaultUnlockMode.BIOMETRICS,
             showTwoFactorBadge = effectiveMode == VaultUnlockMode.MASTER_AND_BIOMETRICS,
             requireBiometricAfterMaster = effectiveMode == VaultUnlockMode.MASTER_AND_BIOMETRICS,
-            primaryButtonLabel = if (effectiveMode == VaultUnlockMode.MASTER_AND_BIOMETRICS) {
-                "Continue to Biometrics"
-            } else {
-                "Unlock"
+            primaryButtonLabel = when (effectiveMode) {
+                VaultUnlockMode.MASTER_AND_BIOMETRICS -> "Continue to Biometrics"
+                VaultUnlockMode.BIOMETRICS -> "Unlock with Biometrics"
+                VaultUnlockMode.MASTER_PASSWORD_ONLY -> "Unlock"
             },
             keyInvalidatedFallback = keyInvalidatedFallback,
         )
@@ -492,7 +494,7 @@ class AutofillAuthActivity : FragmentActivity() {
             holder.unlockPlan = plan
             if (plan.keyInvalidatedFallback) {
                 resetBiometricKeyInvalidatedInAutofill(
-                    warning = "Biometric key invalidated. Unlock method reset to Master Password — enter your Master Password to continue.",
+                    warning = "Biometric key invalidated. Unlock method reset to Master Password Only — enter your Master Password to continue.",
                 )
             }
             holder.stage = AutofillAuthStage.UNLOCK
@@ -542,7 +544,7 @@ class AutofillAuthActivity : FragmentActivity() {
                     }.getOrNull()
                 } ?: run {
                     resetBiometricKeyInvalidatedInAutofill(
-                        warning = "Biometric key invalidated. Unlock method reset to Master Password — unlock with your Master Password.",
+                        warning = "Biometric key invalidated. Unlock method reset to Master Password Only — unlock with your Master Password.",
                     )
                     return@launch
                 }
@@ -551,7 +553,7 @@ class AutofillAuthActivity : FragmentActivity() {
                     activity = this@AutofillAuthActivity,
                     title = "Unlock eNotesMgr Autofill",
                     subtitle = "Verify identity for ${holder.targetLabel}",
-                    negativeText = "Use Master Password",
+                    negativeText = "Cancel",
                     cipher = cipher,
                 )
                 when (result) {
@@ -571,7 +573,7 @@ class AutofillAuthActivity : FragmentActivity() {
                         }
                         if (decryptedChars == null) {
                             resetBiometricKeyInvalidatedInAutofill(
-                                warning = "Could not unwrap biometric key. Unlock method reset to Master Password.",
+                                warning = "Could not unwrap biometric key. Unlock method reset to Master Password Only.",
                             )
                         } else {
                             completeVaultDecryptAfterAuth(decryptedChars, meta)
@@ -581,7 +583,7 @@ class AutofillAuthActivity : FragmentActivity() {
                     BiometricResult.Cancelled -> Unit
                     BiometricResult.KeyInvalidated -> {
                         resetBiometricKeyInvalidatedInAutofill(
-                            warning = "Biometric key invalidated. Unlock method reset to Master Password — unlock with your Master Password.",
+                            warning = "Biometric key invalidated. Unlock method reset to Master Password Only — unlock with your Master Password.",
                         )
                     }
                     is BiometricResult.Error -> {
@@ -596,6 +598,10 @@ class AutofillAuthActivity : FragmentActivity() {
 
     private fun submitMasterPasswordUnlock() {
         val meta = trustedMeta ?: return
+        if (!holder.unlockPlan.showMasterPasswordInput) {
+            holder.errorMessage = "Biometrics Only unlock is active. Tap Unlock with Biometrics."
+            return
+        }
         val input = holder.masterPassword
         if (input.isEmpty() || holder.isBusy) return
 
@@ -687,7 +693,7 @@ class AutofillAuthActivity : FragmentActivity() {
                     if (bioCipher == null || wrappedB64.isNullOrBlank()) {
                         Arrays.fill(filePassword, '\u0000')
                         resetBiometricKeyInvalidatedInAutofill(
-                            warning = "Biometric key invalidated or unavailable. Unlock method reset to Master Password — tap Unlock with your Master Password to continue.",
+                            warning = "Biometric key invalidated or unavailable. Unlock method reset to Master Password Only — tap Unlock with your Master Password to continue.",
                         )
                         return@launch
                     }
@@ -725,7 +731,7 @@ class AutofillAuthActivity : FragmentActivity() {
                                 }
                                 if (unwrappedChars == null) {
                                     resetBiometricKeyInvalidatedInAutofill(
-                                        warning = "Biometric key invalidated. Unlock method reset to Master Password — tap Unlock with your Master Password to continue.",
+                                        warning = "Biometric key invalidated. Unlock method reset to Master Password Only — tap Unlock with your Master Password to continue.",
                                     )
                                     return@launch
                                 }
@@ -748,7 +754,7 @@ class AutofillAuthActivity : FragmentActivity() {
                             BiometricResult.Cancelled -> Unit
                             BiometricResult.KeyInvalidated -> {
                                 resetBiometricKeyInvalidatedInAutofill(
-                                    warning = "Biometric key invalidated. Unlock method reset to Master Password — tap Unlock with your Master Password to continue.",
+                                    warning = "Biometric key invalidated. Unlock method reset to Master Password Only — tap Unlock with your Master Password to continue.",
                                 )
                             }
                             is BiometricResult.Error -> {
@@ -1093,7 +1099,7 @@ class AutofillAuthActivity : FragmentActivity() {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AutofillAuthOverlay(
+internal fun AutofillAuthOverlay(
     holder: AutofillAuthHolder,
     onDismiss: () -> Unit,
     onOpenMainApp: () -> Unit,
@@ -1238,38 +1244,82 @@ private fun AutofillAuthOverlay(
                                 }
                             }
                         }
-                        SecureOutlinedTextField(
-                            value = holder.masterPassword,
-                            onValueChange = {
-                                holder.masterPassword = it
-                                holder.errorMessage = null
-                            },
-                            label = { Text("Master Password") },
-                            isPassword = true,
-                            passwordVisible = holder.masterVisible,
-                            onTogglePasswordVisibility = { holder.masterVisible = !holder.masterVisible },
-                            singleLine = true,
-                            imeAction = ImeAction.Done,
-                            keyboardActions = KeyboardActions(onDone = { onMasterUnlock() }),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        holder.errorMessage?.let { err ->
-                            Text(
-                                text = err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
+                        if (holder.unlockPlan.showMasterPasswordInput) {
+                            SecureOutlinedTextField(
+                                value = holder.masterPassword,
+                                onValueChange = {
+                                    holder.masterPassword = it
+                                    holder.errorMessage = null
+                                },
+                                label = { Text("Master Password") },
+                                isPassword = true,
+                                passwordVisible = holder.masterVisible,
+                                onTogglePasswordVisibility = { holder.masterVisible = !holder.masterVisible },
+                                singleLine = true,
+                                imeAction = ImeAction.Done,
+                                keyboardActions = KeyboardActions(onDone = { onMasterUnlock() }),
+                                modifier = Modifier.fillMaxWidth(),
                             )
-                        }
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (holder.unlockPlan.showStandaloneBiometricButton) {
-                                FilledTonalButton(
-                                    onClick = onBiometricUnlock,
-                                    enabled = !holder.isBusy,
+                            holder.errorMessage?.let { err ->
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Button(
+                                    onClick = onMasterUnlock,
+                                    enabled = !holder.isBusy && holder.masterPassword.isNotEmpty(),
                                 ) {
+                                    Icon(
+                                        imageVector = if (holder.unlockPlan.requireBiometricAfterMaster) {
+                                            Icons.Rounded.Fingerprint
+                                        } else {
+                                            Icons.Rounded.Lock
+                                        },
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (holder.isBusy) {
+                                            if (holder.unlockPlan.requireBiometricAfterMaster) "Verifying..." else "Unlocking..."
+                                        } else {
+                                            holder.unlockPlan.primaryButtonLabel
+                                        },
+                                    )
+                                }
+                            }
+                        } else {
+                            holder.errorMessage?.let { err ->
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            Button(
+                                onClick = onBiometricUnlock,
+                                enabled = !holder.isBusy,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(14.dp),
+                            ) {
+                                if (holder.isBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Unlocking...")
+                                } else {
                                     Icon(
                                         imageVector = Icons.Rounded.Fingerprint,
                                         contentDescription = null,
@@ -1277,34 +1327,17 @@ private fun AutofillAuthOverlay(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Biometrics",
+                                        text = holder.unlockPlan.primaryButtonLabel,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
-                            Button(
-                                onClick = onMasterUnlock,
-                                enabled = !holder.isBusy && holder.masterPassword.isNotEmpty(),
-                            ) {
-                                Icon(
-                                    imageVector = if (holder.unlockPlan.requireBiometricAfterMaster) {
-                                        Icons.Rounded.Fingerprint
-                                    } else {
-                                        Icons.Rounded.Lock
-                                    },
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = if (holder.isBusy) {
-                                        if (holder.unlockPlan.requireBiometricAfterMaster) "Verifying..." else "Unlocking..."
-                                    } else {
-                                        holder.unlockPlan.primaryButtonLabel
-                                    },
-                                )
-                            }
+                            Text(
+                                text = "Biometrics Only unlock is active on this device.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),

@@ -737,7 +737,7 @@ const CORE_FORMAT_CODE = [
                         const db = req.result;
                         try {
                             const tx = db.transaction("webauthn_keys", "readwrite");
-                            tx.objectStore("webauthn_keys").put({ mode: "unlock", credentialId: "dummy-cred" }, "primary");
+                            tx.objectStore("webauthn_keys").put({ mode: "2fa", credentialId: "dummy-cred" }, "primary");
                             tx.oncomplete = () => { db.close(); resolve(); };
                             tx.onerror = () => { db.close(); reject(tx.error); };
                         } catch (e) {

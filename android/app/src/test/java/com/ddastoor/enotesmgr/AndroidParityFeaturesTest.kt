@@ -39,8 +39,11 @@ import com.ddastoor.enotesmgr.ui.main.spliceMediaIntoEditorSegments
 import com.ddastoor.enotesmgr.viewmodel.VaultViewModel
 import com.goterl.lazysodium.LazySodiumJava
 import com.goterl.lazysodium.SodiumJava
+import com.ddastoor.enotesmgr.autofill.AutofillUnlockPolicy
 import com.ddastoor.enotesmgr.core.crypto.SodiumCryptoEngine
 import com.ddastoor.enotesmgr.data.model.ConfigJson
+import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
+import org.junit.Assert.assertFalse
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -425,6 +428,50 @@ class AndroidParityFeaturesTest {
         val mergedText = (afterRemove[0] as EditorSegment.TextSegment).spanDoc
         assertEquals("Hello\n world", mergedText.text)
         assertEquals(2, RichTextSpanCodec.spanDocumentToBlocks(mergedText).size)
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Standardized 3-Option Unlock Method Labels & Autofill Strict Biometrics Policy
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun unlockMode_standardizedDisplayLabelsAndStrictBiometricsAutofillPolicy() {
+        assertEquals("Master Password Only", VaultUnlockMode.MASTER_PASSWORD_ONLY.displayLabel)
+        assertEquals("Biometrics Only", VaultUnlockMode.BIOMETRICS.displayLabel)
+        assertEquals("Master Password + Biometrics", VaultUnlockMode.MASTER_AND_BIOMETRICS.displayLabel)
+
+        val bioPlan = AutofillUnlockPolicy.resolve(
+            configuredMode = VaultUnlockMode.BIOMETRICS,
+            hasHardwareBiometrics = true,
+            hasWrappedBiometricBlob = true,
+            hasKeystoreBiometricKey = true,
+            isLockedOut = false,
+            cooldownRemainingMs = 0L,
+        )
+        assertFalse(bioPlan.showMasterPasswordInput)
+        assertEquals("Unlock with Biometrics", bioPlan.primaryButtonLabel)
+
+        val masterPlan = AutofillUnlockPolicy.resolve(
+            configuredMode = VaultUnlockMode.MASTER_PASSWORD_ONLY,
+            hasHardwareBiometrics = true,
+            hasWrappedBiometricBlob = true,
+            hasKeystoreBiometricKey = true,
+            isLockedOut = false,
+            cooldownRemainingMs = 0L,
+        )
+        assertTrue(masterPlan.showMasterPasswordInput)
+        assertEquals("Unlock", masterPlan.primaryButtonLabel)
+
+        val bothPlan = AutofillUnlockPolicy.resolve(
+            configuredMode = VaultUnlockMode.MASTER_AND_BIOMETRICS,
+            hasHardwareBiometrics = true,
+            hasWrappedBiometricBlob = true,
+            hasKeystoreBiometricKey = true,
+            isLockedOut = false,
+            cooldownRemainingMs = 0L,
+        )
+        assertTrue(bothPlan.showMasterPasswordInput)
+        assertEquals("Continue to Biometrics", bothPlan.primaryButtonLabel)
     }
 
     // ---- Minimal reflective AppContainer helper for Robolectric VaultViewModel tests ----

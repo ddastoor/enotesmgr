@@ -2466,16 +2466,75 @@ class VaultViewModelFlowTest {
                 val masterPwd = "UnlockMode#99"
                 setupNewVaultAndConfirmRecoveryCodes(harness, masterPwd, trustDevice = true)
 
-                // Enroll directly into BIOMETRICS mode
+                // Go completely OFFLINE first -> enroll BIOMETRICS offline (zero Drive calls required!)
+                vm.lockNow()
+                awaitState(harness, description = "locked before offline BIOMETRICS enrollment") {
+                    it.screen == VaultScreen.UNLOCK && it.mode == VaultMode.OFFLINE
+                }
+                harness.networkOnlineFlow.value = false
+                vm.unlockWithMasterPassword(masterPwd)
+                awaitState(harness, description = "unlocked offline before enrolling BIOMETRICS") {
+                    it.screen == VaultScreen.MAIN && it.mode == VaultMode.OFFLINE && it.busyMessage == null
+                }
+
                 vm.completeBiometricEnroll(bioStore.prepareEncryptCipher(), targetMode = VaultUnlockMode.BIOMETRICS)
-                val enrolledState = awaitState(harness, description = "BIOMETRICS enrolled") {
+                val enrolledState = awaitState(harness, description = "BIOMETRICS enrolled offline") {
                     it.biometricEnrolled && it.localSecurityPrefs.unlockMode == VaultUnlockMode.BIOMETRICS
                 }
                 assertFalse(enrolledState.localSecurityPrefs.requireMasterWithBiometrics)
                 assertEquals(VaultUnlockMode.BIOMETRICS, enrolledState.effectiveUnlockMode)
                 assertEquals(VaultUnlockMode.BIOMETRICS, harness.localVault.getLocalSecurityPrefs().unlockMode)
 
-                // Saving unrelated settings MUST preserve unlockMode == BIOMETRICS!
+                // Lock -> Offline Unlock: STRICT Biometrics Only MUST block Master Password bypass!
+                vm.lockNow()
+                awaitState(harness, description = "locked offline in BIOMETRICS mode") {
+                    it.screen == VaultScreen.UNLOCK &&
+                        it.mode == VaultMode.OFFLINE &&
+                        it.effectiveUnlockMode == VaultUnlockMode.BIOMETRICS
+                }
+                vm.unlockWithMasterPassword(masterPwd)
+                val blockedOffline = awaitState(harness, description = "offline Master Password blocked in BIOMETRICS mode") {
+                    it.inlineError == VaultViewModel.BIOMETRICS_ONLY_REQUIRED_ERROR
+                }
+                assertEquals(VaultScreen.UNLOCK, blockedOffline.screen)
+
+                // Offline unlock with Biometrics SUCCEEDS!
+                val offlineDecCipher = vm.prepareBiometricUnlockCipher()
+                assertNotNull("Expected valid offline biometric decrypt cipher", offlineDecCipher)
+                vm.completeBiometricUnlock(offlineDecCipher!!)
+                awaitState(harness, description = "unlocked offline via BIOMETRICS") {
+                    it.screen == VaultScreen.MAIN && it.mode == VaultMode.OFFLINE && it.busyMessage == null
+                }
+
+                // Lock -> Online Sign-in -> Online Unlock in BIOMETRICS mode:
+                // Master Password bypass MUST be blocked, Biometrics unlock MUST succeed!
+                harness.networkOnlineFlow.value = true
+                vm.lockNow()
+                awaitState(harness, description = "locked before online BIOMETRICS test") {
+                    it.screen == VaultScreen.UNLOCK
+                }
+                vm.onGoogleTokenAcquired("tok-t9-online")
+                awaitState(harness, description = "online UNLOCK in BIOMETRICS mode") {
+                    it.screen == VaultScreen.UNLOCK &&
+                        it.mode == VaultMode.ONLINE &&
+                        it.busyMessage == null &&
+                        it.effectiveUnlockMode == VaultUnlockMode.BIOMETRICS
+                }
+                vm.unlockWithMasterPassword(masterPwd)
+                val blockedOnline = awaitState(harness, description = "online Master Password blocked in BIOMETRICS mode") {
+                    it.inlineError == VaultViewModel.BIOMETRICS_ONLY_REQUIRED_ERROR
+                }
+                assertEquals(VaultScreen.UNLOCK, blockedOnline.screen)
+
+                val onlineDecCipher = vm.prepareBiometricUnlockCipher()
+                assertNotNull("Expected valid online biometric decrypt cipher", onlineDecCipher)
+                vm.completeBiometricUnlock(onlineDecCipher!!)
+                val onlineMain = awaitState(harness, description = "unlocked online via BIOMETRICS") {
+                    it.screen == VaultScreen.MAIN && it.mode == VaultMode.ONLINE && it.busyMessage == null
+                }
+                assertTrue("Online BIOMETRICS unlock must keep device trusted", onlineMain.trustedDevice)
+
+                // Saving unrelated settings online MUST preserve unlockMode == BIOMETRICS!
                 vm.saveSettings(
                     timeoutSeconds = 420,
                     theme = "Dark",
@@ -2494,29 +2553,90 @@ class VaultViewModelFlowTest {
                 assertEquals(VaultUnlockMode.BIOMETRICS, harness.localVault.getLocalSecurityPrefs().unlockMode)
                 assertEquals(VaultUnlockMode.BIOMETRICS, vm.uiState.value.localSecurityPrefs.unlockMode)
 
-                // Lock -> unlock with Biometrics succeeds!
+                // Remote cloud vault key rotation (SETTINGS_LOAD_FAILED during online BIOMETRICS unlock)
+                // MUST auto-revert to MASTER_PASSWORD_ONLY so Master Password unlocks cleanly!
                 vm.lockNow()
-                awaitState(harness, description = "locked in BIOMETRICS mode") {
-                    it.screen == VaultScreen.UNLOCK && it.effectiveUnlockMode == VaultUnlockMode.BIOMETRICS
-                }
-                val decCipher = vm.prepareBiometricUnlockCipher()
-                assertNotNull("Expected valid biometric decrypt cipher", decCipher)
-                vm.completeBiometricUnlock(decCipher!!)
-                awaitState(harness, description = "unlocked via BIOMETRICS") {
-                    it.screen == VaultScreen.MAIN && it.busyMessage == null
-                }
-
-                // Lock -> Master Password recovery fallback ALSO works in BIOMETRICS mode!
-                vm.lockNow()
-                awaitState(harness, description = "locked before Master Password fallback") {
+                awaitState(harness, description = "locked before cloud key rotation test") {
                     it.screen == VaultScreen.UNLOCK
                 }
-                vm.unlockWithMasterPassword(masterPwd)
-                awaitState(harness, description = "unlocked via Master Password fallback in BIOMETRICS mode") {
-                    it.screen == VaultScreen.MAIN && it.busyMessage == null
+                val rotatedFilePwd = "rotated-cloud-file-key-2026"
+                val rotatedConfigCipher = sharedCrypto.encryptData(
+                    VaultJson.encodeToString(ConfigJson.serializer(), ConfigJson(file_password = rotatedFilePwd)),
+                    masterPwd.toCharArray(),
+                )
+                val rotatedSettingsCipher = sharedCrypto.encryptData(
+                    SettingsJson(session_timeout_seconds = 420).toCanonicalJsonString(),
+                    rotatedFilePwd.toCharArray(),
+                )
+                drive.findByName(CONFIG_FILE_NAME)!!.content = rotatedConfigCipher
+                drive.findByName(SETTINGS_FILE_NAME)!!.content = rotatedSettingsCipher
+
+                vm.onGoogleTokenAcquired("tok-t9-rotated")
+                awaitState(harness, description = "online UNLOCK before rotated key biometric attempt") {
+                    it.screen == VaultScreen.UNLOCK &&
+                        it.mode == VaultMode.ONLINE &&
+                        it.busyMessage == null &&
+                        it.effectiveUnlockMode == VaultUnlockMode.BIOMETRICS
+                }
+                vm.completeBiometricUnlock(vm.prepareBiometricUnlockCipher()!!)
+                val revertedAfterRotation = awaitState(harness, description = "auto-reverted after cloud key rotation") {
+                    !it.biometricEnrolled &&
+                        it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_PASSWORD_ONLY &&
+                        it.inlineError?.contains("cloud vault key changed on another device", ignoreCase = true) == true
+                }
+                assertEquals(VaultUnlockMode.MASTER_PASSWORD_ONLY, revertedAfterRotation.effectiveUnlockMode)
+                assertNull(bioStore.secretKey)
+
+                // Now Master Password unlocks immediately on the same Online UnlockScreen!
+                vm.unlockWithMasterPassword(masterPwd, trustDevice = true)
+                awaitState(harness, description = "unlocked with Master Password after cloud key rotation") {
+                    it.screen == VaultScreen.MAIN && it.mode == VaultMode.ONLINE && it.busyMessage == null
                 }
 
-                // Switching to MASTER_PASSWORD_ONLY clears biometric enrollment & keystore key
+                // Re-enroll BIOMETRICS, go to Online UnlockScreen, and test "Forget this device" escape hatch!
+                vm.completeBiometricEnroll(bioStore.prepareEncryptCipher(), targetMode = VaultUnlockMode.BIOMETRICS)
+                awaitState(harness, description = "re-enrolled BIOMETRICS before online forget test") {
+                    it.biometricEnrolled && it.localSecurityPrefs.unlockMode == VaultUnlockMode.BIOMETRICS
+                }
+                vm.lockNow()
+                awaitState(harness, description = "locked before online forget test") {
+                    it.screen == VaultScreen.UNLOCK
+                }
+                vm.onGoogleTokenAcquired("tok-t9-forget")
+                awaitState(harness, description = "online UNLOCK in BIOMETRICS before forgetThisDevice") {
+                    it.screen == VaultScreen.UNLOCK &&
+                        it.mode == VaultMode.ONLINE &&
+                        it.busyMessage == null &&
+                        it.effectiveUnlockMode == VaultUnlockMode.BIOMETRICS
+                }
+                vm.forgetThisDevice()
+                val afterOnlineForget = awaitState(harness, description = "online forgetThisDevice restores Master Password on UNLOCK") {
+                    it.screen == VaultScreen.UNLOCK &&
+                        it.mode == VaultMode.ONLINE &&
+                        it.busyMessage == null &&
+                        !it.biometricEnrolled &&
+                        !it.trustedDevice &&
+                        !it.defaultTrustDeviceChecked &&
+                        it.effectiveUnlockMode == VaultUnlockMode.MASTER_PASSWORD_ONLY
+                }
+                assertNull(afterOnlineForget.inlineError)
+                assertTrue(
+                    afterOnlineForget.loginNotice?.contains("Master Password", ignoreCase = true) == true,
+                )
+                assertNull(bioStore.secretKey)
+                assertNull(harness.localVault.getTrustedDeviceMeta())
+
+                // Immediately unlock with Master Password on the same Online UnlockScreen (no second Google sign-in!)
+                vm.unlockWithMasterPassword(masterPwd, trustDevice = true)
+                awaitState(harness, description = "unlocked immediately after online forgetThisDevice") {
+                    it.screen == VaultScreen.MAIN && it.mode == VaultMode.ONLINE && it.busyMessage == null
+                }
+
+                // Re-enroll BIOMETRICS, then switching to MASTER_PASSWORD_ONLY clears biometric enrollment & keystore key
+                vm.completeBiometricEnroll(bioStore.prepareEncryptCipher(), targetMode = VaultUnlockMode.BIOMETRICS)
+                awaitState(harness, description = "re-enrolled BIOMETRICS before switch to MASTER_PASSWORD_ONLY") {
+                    it.biometricEnrolled && it.localSecurityPrefs.unlockMode == VaultUnlockMode.BIOMETRICS
+                }
                 vm.setUnlockMode(VaultUnlockMode.MASTER_PASSWORD_ONLY)
                 val masterOnlyState = awaitState(harness, description = "switched to MASTER_PASSWORD_ONLY") {
                     !it.biometricEnrolled && it.localSecurityPrefs.unlockMode == VaultUnlockMode.MASTER_PASSWORD_ONLY

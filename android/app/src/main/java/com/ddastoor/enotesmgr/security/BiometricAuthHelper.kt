@@ -46,7 +46,7 @@ object BiometricAuthHelper {
         activity: FragmentActivity,
         title: String,
         subtitle: String,
-        negativeText: String = "Use Master Password",
+        negativeText: String = "Cancel",
         cipher: Cipher,
     ): BiometricResult = withContext(Dispatchers.Main.immediate) {
         suspendCancellableCoroutine { continuation ->

@@ -1263,7 +1263,7 @@ class MainActivity : FragmentActivity() {
                     activity = this@MainActivity,
                     title = "Unlock eNotesMgr",
                     subtitle = "Verify your identity to unlock your encrypted vault",
-                    negativeText = "Use Master Password",
+                    negativeText = "Cancel",
                     cipher = cipher,
                 )
             } finally {
@@ -1296,7 +1296,7 @@ class MainActivity : FragmentActivity() {
         val promptTitle = if (targetMode == VaultUnlockMode.MASTER_AND_BIOMETRICS) {
             "Enable Master Password + Biometrics"
         } else {
-            "Enable Biometric Unlock"
+            "Enable Biometrics Only"
         }
         lifecycleScope.launch {
             container.sessionSecurity.suspendTimers()

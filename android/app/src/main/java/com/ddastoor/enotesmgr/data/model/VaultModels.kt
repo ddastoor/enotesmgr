@@ -1122,8 +1122,8 @@ enum class VaultUnlockMode(val wireValue: String) {
 
     val displayLabel: String
         get() = when (this) {
-            MASTER_PASSWORD_ONLY -> "Master Password"
-            BIOMETRICS -> "Biometrics"
+            MASTER_PASSWORD_ONLY -> "Master Password Only"
+            BIOMETRICS -> "Biometrics Only"
             MASTER_AND_BIOMETRICS -> "Master Password + Biometrics"
         }
 
