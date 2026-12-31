@@ -88,7 +88,7 @@ const NOTE_PW = "NotePass1";
     const step = async (kind, label, fn) => {
         await fn();
         await page.waitForTimeout(250);
-        const r = { label, ...(await counts()), focus: await page.evaluate(() => document.activeElement && document.activeElement.id) };
+        const r = { label, ...(await counts()), focus: await page.evaluate(() => (document.activeElement && document.activeElement.id === "editor" ? "editor" : "")) };
         results[kind].push(r);
         return r;
     };
@@ -108,7 +108,7 @@ const NOTE_PW = "NotePass1";
             await m.waitFor(); await m.locator("input").nth(0).fill(NOTE_PW); await m.locator("input").nth(1).fill(NOTE_PW);
             await clickModal(page, "Choose an extra password", "Create");
             await page.waitForTimeout(300);
-            if (await modal(page, "save the current note").count()) await clickModal(page, "save the current note", "No");
+            if (await modal(page, "Unsaved changes").count()) await clickModal(page, "Unsaved changes", "Discard");
         }
         await page.waitForFunction((n) => document.querySelector("#file-select").value === n, name); await status();
         // Straight after creating: Ctrl+V of an image, without clicking first.
@@ -160,6 +160,14 @@ const NOTE_PW = "NotePass1";
             await clickModal(page, "is a sensitive note", "Unlock");
         }
         await status();
+        const ro = await page.evaluate(() => ({
+            editable: document.getElementById("editor").contentEditable,
+            focus: document.activeElement && document.activeElement.id,
+            saveDisabled: document.getElementById("tb-save").disabled,
+            pressed: document.getElementById("btn-edit-toggle").getAttribute("aria-pressed"),
+        }));
+        ok(ro.editable === "false" && ro.focus !== "editor" && ro.saveDisabled && ro.pressed === "false",
+            `${kind}: reopened note starts Read-Only (no #editor focus, Save disabled)`);
         await step(kind, "after save + reopen", async () => {});
         ok(await savedHtml() === before, `${kind}: reopened note is exactly what was saved`);
         // Reopened: every real sample in it decodes / plays as itself (size, length, SHA-256); the browser-drawn
@@ -169,9 +177,10 @@ const NOTE_PW = "NotePass1";
         const broken = shown.filter(([f, look]) => (f === "?" ? !/^[1-9]\d*x[1-9]\d*$/.test(look) : `${f} ${look}` !== M.expectedLook(f)));
         ok(broken.length === 0 && shown.some(([f]) => f === "photo.jpg") && shown.some(([f]) => f === "picture.png"),
             `${kind}: reopened, every picture decodes at its size and every clip plays for its length (${M.looksOf(l).replace(/\?/g, "clipboard picture")})` + (broken.length ? ` - broken: ${JSON.stringify(broken)}` : ""));
-        // Reopened: paste once more without clicking, then save again.
+        // Reopened: enter Edit mode via #btn-edit-toggle (which focuses #editor), paste once more without clicking, then save again.
+        await step(kind, "enter Edit mode", () => page.click("#btn-edit-toggle"));
         await clipboardImage(4, 4);
-        await step(kind, "Ctrl+V image right after reopening", () => page.keyboard.press("Control+v"));
+        await step(kind, "Ctrl+V image right after entering Edit mode", () => page.keyboard.press("Control+v"));
         await step(kind, "Ctrl+S saves (focus leaves the editor)", async () => { await page.keyboard.press("Control+s"); await status(); });
         ok(!(await modal(page, "Could not save").count()), `${kind}: Ctrl+S works`);
         await page.click("#tb-save");
@@ -191,7 +200,7 @@ const NOTE_PW = "NotePass1";
     const fmt = results.sensitive.find((r) => r.label === "Underline button + type");
     ok(fmt.bold >= 1 && fmt.italic >= 1 && fmt.underline >= 1 && /BOLD.*ITAL.*UNDER/.test(fmt.text) && fmt.text.includes("pasted words"),
         `Bold / Italic / Underline really applied and pasted text is there (b ${fmt.bold}, i ${fmt.italic}, u ${fmt.underline})`);
-    ok(results.normal.at(-1).img === results.normal.find((r) => r.label === "after save + reopen").img + 1, "Ctrl+V after reopening works");
+    ok(results.normal.at(-1).img === results.normal.find((r) => r.label === "after save + reopen").img + 1, "Ctrl+V after entering Edit mode works");
     ok(results.normal.html === results.sensitive.html, "the two notes end with byte-identical content");
     const sStored = C.decryptData(fileByName("note-s").content, FP);
     const nStored = C.decryptData(fileByName("note-n").content, FP);
@@ -213,7 +222,8 @@ const NOTE_PW = "NotePass1";
         if (pw) { await modal(page, "is a sensitive note").waitFor(); await modal(page, "is a sensitive note").locator("input").fill(pw); await clickModal(page, "is a sensitive note", "Unlock"); }
         await page.waitForFunction((n) => document.querySelector("#file-select").value === n, name); await status();
         const found = (await savedHtml()) === results[kind].html;
-        // Rename.
+        // Rename (requires Edit mode for rich-text notes).
+        await page.click("#btn-edit-toggle");
         await page.click("#tb-rename");
         await modal(page, "new name").locator("input").fill(name + "-renamed");
         await clickModal(page, "new name", "OK"); await status();
@@ -236,9 +246,19 @@ const NOTE_PW = "NotePass1";
         `Download gives the same ${other.normal.file} for both (only the note name differs)`);
     for (const [name, pw] of [["note-n-renamed", null], ["note-s-renamed", NOTE_PW]]) {
         await openNote(name, pw);
-        await page.click("#tb-delete"); await clickModal(page, "cannot be undone", "OK"); await status();
+        await page.click("#btn-edit-toggle");
+        await page.click("#tb-delete"); await clickModal(page, "Move", "OK"); await status();
     }
-    ok(!fileByName("note-n-renamed") && !fileByName("note-s-renamed") && await page.inputValue("#file-select") === "", "Delete works for both");
+    {
+        const entriesFolder = [...drive.values()].find((f) => f.name === "Entries");
+        const trashFolder = [...drive.values()].find((f) => f.name === "Trash");
+        const inEntries = (n) => [...drive.values()].some((f) => f.name === n && (f.parents || []).includes(entriesFolder.id));
+        const inTrash = (n) => trashFolder && [...drive.values()].some((f) => f.name === n && (f.parents || []).includes(trashFolder.id));
+        ok(!inEntries("note-n-renamed") && !inEntries("note-s-renamed")
+            && inTrash("note-n-renamed") && inTrash("note-s-renamed")
+            && await page.inputValue("#file-select") === "",
+            "Delete moves both normal and sensitive notes to Trash");
+    }
 
     console.log("5. Mobile: the always-visible ✕ (with confirm) and tap-to-open work the same");
     // Two fresh notes with one (tappable, 200x150) real picture each, for the mobile checks.
@@ -265,11 +285,12 @@ const NOTE_PW = "NotePass1";
         if (pw) { await modal(mob, "is a sensitive note").waitFor(); await modal(mob, "is a sensitive note").locator("input").fill(pw); await clickModal(mob, "is a sensitive note", "Unlock"); }
         await mob.waitForFunction((n) => document.querySelector("#file-select").value === n, name);
         await mob.waitForFunction(() => { const s = document.querySelector(".status-overlay"); return !s || s.style.display === "none"; });
-        // Tapping the (only, 200x150) picture opens it in a new window.
+        // Tapping the (only, 200x150) picture opens it in a new window (works in Read-Only mode too).
         const [popup] = await Promise.all([mob.waitForEvent("popup", { timeout: 10000 }).catch(() => null), mob.locator("#editor .media-embed img").first().click({ position: { x: 10, y: 40 } })]);
         const opened = !!popup && await popup.evaluate(() => !!document.querySelector("img") && document.querySelector("img").src.startsWith("data:image/png"));
         if (popup) await popup.close();
-        // Insert a picture, then remove it with its always-visible ✕ (confirm).
+        // Enter Edit mode, insert a picture, then remove it with its always-visible ✕ (confirm).
+        await mob.click("#btn-edit-toggle");
         const before = await mob.locator("#editor .media-embed").count();
         await mob.setInputFiles("#hidden-ins-image", { name: "anim.gif", mimeType: GIF.mime, buffer: GIF.bytes });
         await mob.waitForFunction((c) => document.querySelectorAll("#editor .media-embed").length > c, before);
@@ -281,7 +302,7 @@ const NOTE_PW = "NotePass1";
         const bigLeft = await mob.locator("#editor .media-embed img").first().evaluate((i) => i.naturalWidth === 200);
         mobileResult[name] = [before, after, opened, bigLeft];
         await mob.selectOption("#file-select", "");
-        if (await modal(mob, "save the current note").count()) await clickModal(mob, "save the current note", "No");
+        if (await modal(mob, "Unsaved changes").count()) await clickModal(mob, "Unsaved changes", "Discard");
     }
     ok(JSON.stringify(mobileResult["mob-n"]) === JSON.stringify(mobileResult["mob-s"]) && mobileResult["mob-s"][0] === mobileResult["mob-s"][1] && mobileResult["mob-s"][2] === true && mobileResult["mob-s"][3] === true,
         `mobile: insert + ✕ with confirm removes a picture, tapping a picture opens it in a new window - the same in both (${JSON.stringify(mobileResult)})`);

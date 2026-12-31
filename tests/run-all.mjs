@@ -5,10 +5,13 @@
 //   node tests/run-all.mjs --only crypto   # one suite (repeat --only for more)
 //   node tests/run-all.mjs --jobs 1        # one suite at a time, output shown live
 //
-// Suites: verify, crypto, cli, sensitive, cli-options, cli-transfer, cli-regression, app-core, features, framing, password-rules,
-// recovery-lockout, data-safety, cli-roundtrip, sensitive-notes, cli-matrix, media-parity, new-user, transfer, google-signin, fonts. The browser suites run against the app in ./www served by
-// ./serve.py on a free local port, with Google sign-in stubbed and Google Drive
-// faked in memory - no real Google account is ever used.
+// Suites: verify, crypto, runner, cli, sensitive, cli-options, cli-transfer, cli-regression, cli-rotate, totp,
+// phase2-utils, phase3-wave1, phase3-wave2, phase3-wave3, phase3-wave4, phase3-wave5-lockout, phase4-wave6, phase4-wave7, phase5-wave8, device-console, app-core, features, framing, password-rules, recovery-lockout,
+// data-safety, cli-roundtrip, sensitive-notes, cli-matrix, media-parity, new-user, transfer, rotate, lifecycle,
+// google-signin, fonts, settings, readonly-edit, offline-trusted, totp-browser, phase2-security,
+// phase2-productivity, phase3-wave1-browser, phase3-wave2-browser, phase3-wave3-browser, phase3-wave4-browser, phase3-wave5-lockout-browser, phase4-wave6-browser, phase4-wave7-browser, phase5-wave8-browser, device-console-browser, real-world-stress. The browser suites run against the app in
+// ./www served by ./serve.py on a free local port, with Google sign-in stubbed and Google Drive faked in
+// memory - no real Google account is ever used.
 //
 // Several jobs run at once (--jobs N; default: one per CPU thread, see
 // lib/pool.mjs): each suite is its own process with its own temp folder and its
@@ -43,6 +46,17 @@ const NODE_SUITES = [
     { name: "cli-transfer", desc: "export CLI: -m export / -m import (moving notes to another account)", args: [path.join(TESTS, "cli/transfer.mjs")] },
     { name: "cli-regression", desc: "export CLI: the existing modes behave exactly as before -m export / -m import", args: [path.join(TESTS, "cli/regression.mjs")] },
     { name: "cli-rotate", desc: "export CLI: -m rotate - a new file password for the same account, nothing lost", args: [path.join(TESTS, "cli/rotate.mjs")] },
+    { name: "totp", desc: "TOTP (RFC 6238/4648), ISO/IEC 18004 QR encoder, and localVault helpers", args: [path.join(TESTS, "totp.test.mjs")] },
+    { name: "phase2-utils", desc: "Phase 2 utilities: wordlist, pwgen, templates, exported HTML CSP", args: [path.join(TESTS, "phase2-utils.test.mjs")] },
+    { name: "phase3-wave1", desc: "Phase 3 Wave 1 pure libs: multi-algo TOTP, QR capacity, smartNote parsers/tokenizer, mediaCapture helpers", args: [path.join(TESTS, "phase3-wave1.test.mjs")] },
+    { name: "phase3-wave2", desc: "Phase 3 Wave 2 pure libs & CLI Trash rotation: diff, expiry & .ics, breachAudit & HIBP k-Anonymity, deadDrop WASM round-trip, CLI -m rotate with Trash/", args: [path.join(TESTS, "phase3-wave2.test.mjs")] },
+    { name: "phase3-wave3", desc: "Phase 3 Wave 3 pure libs: IDB v3 multi-account isolation & offline outbox, WebAuthn PRF HKDF/AES-GCM wrap, encrypted backup & restore, password manager CSV importer", args: [path.join(TESTS, "phase3-wave3.test.mjs")] },
+    { name: "phase3-wave4", desc: "Phase 3 Wave 4 pure libs & MV3 companion: chrome-extension manifest/CSP/icon/stateless SW compliance, domain.js URL parsing, mocked MV3 service worker behavior", args: [path.join(TESTS, "phase3-wave4.test.mjs")] },
+    { name: "phase3-wave5-lockout", desc: "Phase 3 Wave 5 brute-force lockout & anti-tamper core: lockout.js, IDB v4 lockout_state/duress/overrideAuthorized, CLI -m rotate override.json/lockout.json handling", args: [path.join(TESTS, "phase3-wave5-lockout.test.mjs")] },
+    { name: "phase4-wave6", desc: "Phase 4 Wave 6 pure libs & IDB v5: edit_drafts double encryption & sensitive guard, selective offline caching scope, noteTools (TOC, duplicate, selection, sort, login relay)", args: [path.join(TESTS, "phase4-wave6.test.mjs")] },
+    { name: "phase4-wave7", desc: "Phase 4 Wave 7 pure libs & CLI: char grid, rotate password & archive exclusion, duplicate login detector, custom template secret guard, pdfViewer & pdfjs-dist audit, CLI -m rotate Phase 4 IDs & -m off backup decryption", args: [path.join(TESTS, "phase4-wave7.test.mjs")] },
+    { name: "phase5-wave8", desc: "Phase 5 Wave 8 pure libs, bridge security, MV3 audit & ZIP parity: loginParser (domain/public-suffix/anti-phishing, multi-login extraction, lossless conversion), extensionBridge (128-bit nonce, origin/domain/title guards, lock races), MV3 audit & deterministic ZIP byte parity", args: [path.join(TESTS, "phase5-wave8.test.mjs")] },
+    { name: "device-console", desc: "PC-Only Trusted Devices Admin Console & per-device revocation engine: unspoofable admin_device_ids access policy, single-device vs epoch revocation, anti-resurrection, 90-day pruning, 30-device cap & 0-byte settings parity", args: [path.join(TESTS, "device-console.test.mjs")] },
 ];
 const BROWSER_SUITES = [
     { name: "app-core", desc: "setup, unlock, notes, recovery, timeout, CSP, popup" },
@@ -62,6 +76,21 @@ const BROWSER_SUITES = [
     { name: "google-signin", desc: "real Google sign-in script works under the CSP (needs internet)" },
     { name: "fonts", desc: "self-hosted font: no Google Fonts, untampered, looks identical" },
     { name: "settings", desc: "Settings can't be changed while they load from Drive; a late load is ignored" },
+    { name: "readonly-edit", desc: "read-only / edit mode, smart dirty check, sensitive discard, exit guards" },
+    { name: "offline-trusted", desc: "trusted-device offline vault, zero-plaintext IDB, Connect & Sync, TTL, brute-force wipe, PWA/SW" },
+    { name: "totp-browser", file: "totp.test.cjs", desc: "TOTP 2FA: enrollment, online/offline unlock, fail-closed settings, lockout, recovery reset, disable" },
+    { name: "phase2-security", desc: "Phase 2 security: CSP img-src, paste sanitization, privacy curtain, Lock Now, sensitive relock, bg lock, 401 refresh, clipboard auto-clear, IDB v2 wrapping, device_epoch revoke, change master password" },
+    { name: "phase2-productivity", desc: "Phase 2 productivity: in-note Find, Quick-Copy, secret masking, password generator, writing tools, Note Info/Pin/Tags/Revisions, Search upgrades, hygiene, font size, online nudge" },
+    { name: "phase3-wave1-browser", file: "phase3-wave1.test.cjs", desc: "Phase 3 Wave 1 UI: desktop split sidebar, smart links & login combo, QR transfer & Wi-Fi QR, live 2FA, card grouping & Luhn check, [[wiki-links]] & backlinks, camera EXIF-strip scan, voice memo recorder" },
+    { name: "phase3-wave2-browser", file: "phase3-wave2.test.cjs", desc: "Phase 3 Wave 2 UI: 30-day Encrypted Trash, Revision Diff, Expiry Radar & safe .ics export, Emergency Paper Recovery Sheet & Shoulder-Surfing Mode, Local & HIBP Password Audit, offline Dead Drop HTML share" },
+    { name: "phase3-wave3-browser", file: "phase3-wave3.test.cjs", desc: "Phase 3 Wave 3 UI: multi-account/multi-vault switcher, WebAuthn PRF passkey unlock & hardware 2FA, encrypted offline edit outbox with conflict diff resolution, full encrypted backup/restore & local CSV import" },
+    { name: "phase3-wave4-browser", file: "phase3-wave4.test.cjs", desc: "Phase 3 Wave 4 UI: Web Share Target (SW POST -> #share, RAM-only single-read), Home Screen Shortcuts (#action=pwgen/new/search), #q=domain deep-link scrub & search, Settings Bookmarklet generator" },
+    { name: "phase3-wave5-lockout-browser", file: "phase3-wave5-lockout.test.cjs", desc: "Phase 3 Wave 5 UI: persistent cooldowns, configurable 3/5/10 thresholds, account-wide Config/lockout.json Privacy-Safe Lockout Screen, Recovery Code & Local Override Key/.key recovery, new-device Override gate, Intrusion Alert Banner, Panic/Duress silent wipe" },
+    { name: "phase4-wave6-browser", file: "phase4-wave6.test.cjs", desc: "Phase 4 Wave 6 UI (#21-#28): sticky Settings Connect & Sync, Selective Offline Caching, encrypted draft recovery, mobile Login Relay, Jump-to-Section TOC, Duplicate & Split Selection, Note Sort & Bulk Actions, PC Quick-Copy shortcuts" },
+    { name: "phase4-wave7-browser", file: "phase4-wave7.test.cjs", desc: "Phase 4 Wave 7 UI (#29-#34): Numbered Character Grid (#123), 1-Tap Rotate Password, in-RAM PDF.js & Front/Back ID Viewer, Quick Scratchpad, Duplicate Login Detector, Custom Encrypted Templates" },
+    { name: "phase5-wave8-browser", file: "phase5-wave8.test.cjs", desc: "Phase 5 Wave 8 UI & Companion E2E: Single + Batch Login Converter, Smart #q=domain Search, Live Extension Bridge Security/Nonce/Kill-Switch/Lock-Race, Closed Shadow-DOM inline-suggest.js (honeypots, 2-step, cross-origin iframe, 2FA 30s clipboard race, per-site mute), Side Panel auto-suggestions, and Settings PC .zip download & 5-step install guide" },
+    { name: "device-console-browser", file: "device-console.test.cjs", desc: "PC-Only Trusted Devices Admin Console & Per-Device Revocation E2E: PC admin setup, multi-device registration & rename, 1-click single-device revoke + Lost-Phone Checklist, mobile & Desktop-site spoofing defense, Recovery Code / Override Key / .key Escape Hatch, global Revoke All preserving PC passkey, offline read-only guard & Forget Device cleanup" },
+    { name: "real-world-stress", desc: "Real-world stress, fault-injection, Wave 1-5 negative paths & narrow-mobile (360x700) UI sweep in real Chromium IDB" },
 ];
 
 // --- what to run --------------------------------------------------------------
@@ -84,9 +113,9 @@ const LIVE = JOBS === 1 && !CHECK_PARTS;
 
 // Suites that can run in parts at once (each part its own process, chosen with the environment
 // variable ENOTES_TEST_PART; the suite passes when every part passes): those with a
-// "<suite>.parts.mjs" file next to them (see lib/pool.mjs). Only when several run at once - with
+// "<suite>.parts.mjs" file next to it (see lib/pool.mjs). Only when several run at once - with
 // --jobs 1 a suite runs whole, as always.
-const scriptOf = (s) => (s.browser ? path.join(TESTS, "browser", `${s.name}.test.cjs`) : s.args[0]);
+const scriptOf = (s) => (s.browser ? path.join(TESTS, "browser", s.file || `${s.name}.test.cjs`) : s.args[0]);
 const partEnv = (part) => (part ? { ENOTES_TEST_PART: part } : {});
 const PARTS = {};
 for (const s of ALL) {
@@ -102,24 +131,26 @@ const EXPECTED_SECONDS = {
     "cli-rotate [resume]": 43, "cli-rotate [settings-and-rest]": 27,
     "lifecycle [uploads-media-sensitive]": 112, "lifecycle [rich-sensitive]": 106, "lifecycle [uploads-media]": 85, "lifecycle [mixed]": 80,
     "lifecycle [uploads-files-sensitive]": 79, "lifecycle [rich]": 73, "lifecycle [uploads-files]": 65,
-    "rotate [uploads-media]": 98, "rotate [rich]": 95, "rotate [uploads-files]": 79,
-    "cli-options [mixed:offline]": 79, "cli-transfer [import-errors]": 69,
+    "real-world-stress": 120, "phase5-wave8-browser": 100, "phase4-wave7-browser": 100, "phase4-wave6-browser": 100, "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "phase2-security": 95, "phase2-productivity": 95, "phase3-wave3-browser": 95, "phase3-wave1-browser": 85, "phase3-wave2-browser": 85, "phase3-wave5-lockout-browser": 80, "device-console-browser": 80, "rotate [uploads-files]": 79,
+    "cli-options [mixed:offline]": 79, "readonly-edit": 70, "cli-transfer [import-errors]": 69, "totp-browser": 65,
     "cli-options [sensitive:offline]": 64, "cli-options [mixed:sensitive]": 58, "sensitive-notes": 57,
-    "cli-matrix": 55, "cli-options [sensitive:sensitive]": 54, "transfer": 51, "cli-transfer [import]": 50,
+    "cli-matrix": 55, "phase3-wave4-browser": 55, "cli-options [sensitive:sensitive]": 54, "transfer": 51, "cli-transfer [import]": 50,
     "cli-options [mixed:online]": 48, "cli-regression [mixed:off]": 47, "recovery-lockout [reset]": 47,
     "cli-transfer [export-errors]": 46, "new-user": 43, "cli-regression [mixed:sensitive]": 41,
     "cli-options [sensitive:online]": 39, "cli-regression [mixed:on]": 38, "cli-regression [none:off]": 36,
-    "data-safety": 36, "media-parity": 35, "cli": 35, "settings [change]": 33, "app-core": 33,
+    "data-safety": 36, "media-parity": 35, "cli": 35,
+    "settings [change]": 33, "app-core": 33,
     "cli-regression [none:on]": 32, "recovery-lockout [last-code]": 30, "settings [leave]": 30,
     "recovery-lockout [code-sets]": 29, "cli-options [clash:offline]": 28, "cli-transfer [export]": 27,
     "features": 24, "cli-transfer [rest]": 23, "cli-regression [sensitive:on]": 23,
     "recovery-lockout [setup]": 23, "cli-options [none:offline]": 20, "cli-options [clash:online]": 20,
     "cli-regression [none:sensitive]": 19, "cli-regression [sensitive:sensitive]": 19,
     "cli-regression [sensitive:off]": 18, "settings [fail-cancel]": 18, "cli-options [none:online]": 17,
-    "settings [loading]": 17, "cli-roundtrip": 15, "cli-options [mixed:offline-notes]": 14, "runner": 12,
+    "settings [loading]": 17, "cli-roundtrip": 15, "phase4-wave7": 15, "cli-options [mixed:offline-notes]": 14, "runner": 12, "totp": 12,
+    "phase3-wave2": 12, "phase3-wave3": 12, "phase3-wave5-lockout": 12, "phase4-wave6": 12, "phase5-wave8": 10, "device-console": 6,
     "fonts": 10, "cli-options [mixed:mirror]": 9, "cli-options [clash:sensitive]": 9, "password-rules": 9,
     "cli-options [sensitive:offline-notes]": 8, "cli-options [none:offline-notes]": 7,
-    "cli-options [sensitive:mirror]": 7, "cli-options [clash:offline-notes]": 5, "google-signin": 5,
+    "cli-options [sensitive:mirror]": 7, "phase2-utils": 6, "phase3-wave1": 6, "phase3-wave4": 6, "cli-options [clash:offline-notes]": 5, "google-signin": 5,
     "cli-options [none:mirror]": 3, "cli-options [none:sensitive]": 3, "cli-options [clash:mirror]": 3,
     "cli-regression [mixed:on-x]": 3, "crypto": 3, "cli-regression [none:on-x]": 2,
     "cli-regression [sensitive:on-x]": 2, "cli-options [rest]": 2, "sensitive": 2, "framing": 2,

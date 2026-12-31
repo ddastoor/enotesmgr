@@ -33,14 +33,14 @@ const NOTES = [
     { name: "photo.png", kind: "upload", file: "picture.png", mime: "image/png", view: "image" },
     { name: "scan", kind: "upload", file: "photo.jpg", mime: "", view: "image" }, // no extension: labelled by the browser, typed by content
     { name: "page.html", kind: "upload", file: "page.html", mime: "text/html", view: "download-message" },
-    { name: "doc.pdf", kind: "upload", file: "doc.pdf", mime: "application/pdf", view: "download-message" },
+    { name: "doc.pdf", kind: "upload", file: "doc.pdf", mime: "application/pdf", view: "pdf" },
     { name: "movie.mp4", kind: "upload", file: "movie.mp4", mime: "video/mp4", view: "download-message" },
     { name: "voice.mp3", kind: "upload", file: "voice.mp3", mime: "audio/mpeg", view: "audio" },
     { name: "s-text", kind: "new", pw: "SecretText1", body: [T("Secret PIN 2222 ✓")], view: "editor" },
     { name: "s-rich", kind: "new", pw: "SecretRich2", body: [T("Secret with a picture "), I("pic.webp"), T(" and a clip "), A("tone.wav"), T(" end")], view: "editor" },
     { name: "s-photo.png", kind: "upload", pw: "SecretPhoto3", file: "picture.png", mime: "image/png", view: "image" },
     { name: "s-noext", kind: "upload", pw: "SecretNoExt4", file: "anim.gif", mime: "", view: "image" },
-    { name: "s-doc.pdf", kind: "upload", pw: "SecretDoc55", file: "doc.pdf", mime: "application/pdf", view: "download-message" },
+    { name: "s-doc.pdf", kind: "upload", pw: "SecretDoc55", file: "doc.pdf", mime: "application/pdf", view: "pdf" },
     { name: "s-movie.webm", kind: "upload", pw: "SecretMovie6", file: "movie.webm", mime: "video/webm", view: "download-message" },
     { name: "s-clip.m4a", kind: "upload", pw: "SecretClip77", file: "clip.m4a", mime: "audio/mp4", view: "audio" },
 ];
@@ -74,11 +74,12 @@ function cli(args, input, driveFile) {
         if (v.hidden) return "editor";
         if (v.querySelector("img")) return "image";
         if (v.querySelector("audio")) return "audio";
+        if (v.querySelector("#pdf-viewer-host .pdf-page-canvas")) return "pdf";
         return v.textContent.includes("Download this note to view") ? "download-message" : "?";
     });
     const open = async (name, pw) => {
         await page.selectOption("#file-select", name);
-        if (await modal(page, "save the current note").count()) await clickModal(page, "save the current note", "No");
+        if (await modal(page, "Unsaved changes").count()) await clickModal(page, "Unsaved changes", "Discard");
         if (pw) { const m = modal(page, "is a sensitive note"); await m.waitFor(); await fillPw(m, pw); await clickModal(page, "is a sensitive note", "Unlock"); }
         await waitSel(name); await status();
     };
@@ -179,12 +180,14 @@ function cli(args, input, driveFile) {
         if (n.view !== "editor") ok(await page.isDisabled("#tb-save"), `'${nameInB(n)}': Save disabled, as for any upload`);
     }
     await open("s-text", "SecretText1");
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" edited in B");
     await page.click("#tb-save"); await status();
     const st = fileByName("s-text"), outer = C.decryptData(st.content, fpB);
     ok(outer.startsWith(PREFIX) && C.decryptData(outer.slice(PREFIX.length), "SecretText1").includes("edited in B") && st.appProperties.Sensitive === "yes",
         "an imported sensitive note edited and saved in B: still locked with its note password");
     await open("rich");
+    await page.click("#btn-edit-toggle");
     await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" more");
     await page.click("#tb-save"); await status();
     ok(C.decryptData(fileByName("rich").content, fpB).includes("more"), "an imported normal note edited and saved in B");

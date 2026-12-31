@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.72"
+        android:scaleY="0.72">
+
+        <!-- Note card outline with cutout lines and padlock silhouette -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M138,102 L310,102 A28,28 0 0,1 338,130 L338,256 A78,78 0 0,0 248,332 A78,78 0 0,0 265,382 L265,390 L138,390 A28,28 0 0,1 110,362 L110,130 A28,28 0 0,1 138,102 Z M156,160 A10,10 0 0,0 146,170 A10,10 0 0,0 156,180 L292,180 A10,10 0 0,0 302,170 A10,10 0 0,0 292,160 Z M154,208 A8,8 0 0,0 146,216 A8,8 0 0,0 154,224 L270,224 A8,8 0 0,0 278,216 A8,8 0 0,0 270,208 Z M154,250 A8,8 0 0,0 146,258 A8,8 0 0,0 154,266 L240,266 A8,8 0 0,0 248,258 A8,8 0 0,0 240,250 Z M154,292 A8,8 0 0,0 146,300 A8,8 0 0,0 154,308 L214,308 A8,8 0 0,0 222,300 A8,8 0 0,0 214,292 Z" />
+
+        <!-- Padlock shackle -->
+        <path
+            android:pathData="M300,326 L300,310 A26,26 0 0,1 352,310 L352,326"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="14" />
+
+        <!-- Padlock body with keyhole cutout -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M298,322 L354,322 A16,16 0 0,1 370,338 L370,370 A16,16 0 0,1 354,386 L298,386 A16,16 0 0,1 282,370 L282,338 A16,16 0 0,1 298,322 Z M317,349 A9,9 0 1,0 335,349 A9,9 0 1,0 317,349 Z M325,354 A4,4 0 0,0 321,358 L321,367 A4,4 0 0,0 325,371 L327,371 A4,4 0 0,0 331,367 L331,358 A4,4 0 0,0 327,354 Z" />
+
+    </group>
+
+</vector>

@@ -7,14 +7,19 @@ import sys
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 
 EXTRA_MIME_TYPES = {
-    ".wasm": "application/wasm",
-    ".js":   "application/javascript",
-    ".mjs":  "application/javascript",
+    ".wasm":        "application/wasm",
+    ".js":          "application/javascript",
+    ".mjs":         "application/javascript",
+    ".svg":         "image/svg+xml",
+    ".png":         "image/png",
+    ".json":        "application/json",
+    ".webmanifest": "application/manifest+json",
 }
 
 class SPAHandler(SimpleHTTPRequestHandler):
     def guess_type(self, path):
         _, ext = os.path.splitext(path)
+        ext = ext.lower()
         if ext in EXTRA_MIME_TYPES:
             return EXTRA_MIME_TYPES[ext]
         return super().guess_type(path)

@@ -29,21 +29,44 @@ const PRE_FEATURE_COMMIT = "0c53ab1"; // main before sensitive notes
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), "enotes-new-user-"));
 const MASTER = "Master123";
 const JPG = M.MEDIA["photo.jpg"], MP3 = M.MEDIA["voice.mp3"], PDF = M.MEDIA["doc.pdf"];
-// What a new user's setup (and normal use) runs: none of it may differ from main.
-// (Not www/js/pages/settings.js: changed on purpose since - while it re-reads the settings from
-// Drive they can't be changed, see settings.test.cjs. Its screen and what it saves are still
-// compared below, and must be identical.)
-const SETUP_CODE = ["www/index.html", "www/js/app.js", "www/js/state.js", "www/js/drive.js", "www/js/flow.js", "www/js/newUserLogin.js",
-    "www/js/recovery.js", "www/js/recoveryReminder.js", "www/js/pages/login.js", "www/js/pages/setup.js", "www/js/pages/masterPassword.js",
-    "www/js/pages/resetMasterPassword.js", "www/js/pages/recoveryCodes.js", "www/js/lib/meta.js",
-    "www/js/lib/driveConfig.js", "www/js/lib/google.js", "www/js/lib/fileType.js", "www/js/crypto/crypto.js", "www/js/crypto/crypto.wasm"];
+// Core crypto / metadata / Drive config / recovery files: byte-for-byte unchanged from main.
+// (www/js/crypto/crypto.js intentionally added the wasm_malloc === 0 OOM guard.)
+const CORE_FORMAT_CODE = ["www/js/crypto/crypto.wasm", "www/js/lib/meta.js",
+    "www/js/lib/driveConfig.js", "www/js/lib/fileType.js", "www/js/flow.js",
+    "www/js/recovery.js", "www/js/recoveryReminder.js", "www/js/pages/resetMasterPassword.js",
+    "www/js/pages/recoveryCodes.js"];
+
+// Strict normalization helper for comparing branch exported .html Downloads against
+// pre-feature commit 0c53ab1: verifies the exact CSP <meta> tag is present and
+// strips ONLY that CSP line + exact Phase 2 EDITOR_CSS rules inside <head>.
+const EXPORT_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:;" />`;
+const EXPORT_VIEWPORT_LINE = `<meta name="viewport" content="width=device-width, initial-scale=1" />\n`;
+const EXPORT_PHASE2_CSS = [
+    `  .mono-inline { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; font-size: 0.92em; background: #f0edf7; padding: 1px 5px; border-radius: 5px; }`,
+    `  .checklist-row { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0; }`,
+    `  .checklist-box { flex: 0 0 auto; width: 17px; height: 17px; margin: 4px 0 0; accent-color: #7c5fd0; }`,
+    `  .secret-mask { display: inline-block; background: #f0edf7; border: 1px dashed #b69df0; border-radius: 5px; padding: 0 5px; filter: blur(5px); cursor: pointer; transition: filter .15s; }`,
+    `  .secret-mask:hover, .secret-mask:focus { filter: none; }`,
+].join("\n");
+function normalizeNewHtmlForBaseline(buf) {
+    const text = buf.toString("utf8");
+    const headEnd = text.indexOf("</head>");
+    if (headEnd === -1) return { buf, hasCsp: false };
+    const head = text.slice(0, headEnd);
+    const cspAnchor = EXPORT_VIEWPORT_LINE + EXPORT_CSP_META + "\n";
+    const cssAnchor = `\n${EXPORT_PHASE2_CSS}\n</style>`;
+    const hasCsp = head.includes(cspAnchor);
+    if (!hasCsp || !head.includes(cssAnchor)) return { buf, hasCsp };
+    const normalizedHead = head.replace(cspAnchor, EXPORT_VIEWPORT_LINE).replace(cssAnchor, "\n</style>");
+    return { buf: Buffer.from(normalizedHead + text.slice(headEnd), "utf8"), hasCsp: true };
+}
 
 const freePort = () => new Promise((resolve) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
 
 (async () => {
-    console.log("1. The code a new user's setup runs is unchanged");
-    const diff = spawnSync("git", ["-C", ROOT, "diff", "--name-only", PRE_FEATURE_COMMIT, "--", ...SETUP_CODE], { encoding: "utf8" });
-    ok(diff.status === 0 && diff.stdout.trim() === "", `${SETUP_CODE.length} setup / login / unlock / recovery / crypto files byte-for-byte as on main` + (diff.stdout.trim() ? ": changed " + diff.stdout.trim().split("\n").join(", ") : ""));
+    console.log("1. Core crypto / metadata / recovery files are unchanged");
+    const diff = spawnSync("git", ["-C", ROOT, "diff", "--name-only", PRE_FEATURE_COMMIT, "--", ...CORE_FORMAT_CODE], { encoding: "utf8" });
+    ok(diff.status === 0 && diff.stdout.trim() === "", `${CORE_FORMAT_CODE.length} core crypto / format / recovery files byte-for-byte as on main` + (diff.stdout.trim() ? ": changed " + diff.stdout.trim().split("\n").join(", ") : ""));
 
     // Serve the pre-feature app (main) next to the current one.
     const oldDir = path.join(WORK, "old");
@@ -72,8 +95,12 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         page.status = () => page.waitForFunction(() => { const s = document.querySelector(".status-overlay"); return !s || s.style.display === "none"; });
         return page;
     };
-    // The app's screen, with things that differ per run (user-independent) kept.
-    const screen = (page) => page.evaluate(() => document.getElementById("app").innerHTML);
+    // The app's screen (optionally stripping known opt-in/new-feature elements for core diff).
+    const screen = (page, strip = []) => page.evaluate((sels) => {
+        const clone = document.getElementById("app").cloneNode(true);
+        for (const s of sels) clone.querySelectorAll(s).forEach((el) => el.remove());
+        return clone.innerHTML.replace(/>\s+</g, "><").trim();
+    }, strip);
     const normIds = (s) => s.replace(/\bf[0-9a-z]{7,}\b/g, "ID").replace(/recovery-[0-9a-f-]{36}/g, "recovery-UUID");
     // The Drive tree as stored: paths, types, metadata, content sizes.
     const treeShape = () => {
@@ -100,7 +127,11 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         const callsBefore = driveLog.length;
         await page.click("#login-btn");
         await page.waitForSelector("#su-pwd");
-        out.setupScreen = await screen(page);
+        out.setupScreen = await screen(page, [".trust-optin"]);
+        out.setupTrustChecked = await page.evaluate(() => {
+            const cb = document.getElementById("setup-trust-device");
+            return cb ? cb.checked : null;
+        });
         await page.fill("#su-pwd", MASTER); await page.fill("#su-pwd2", MASTER);
         const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#su-finish")]);
         out.codesFileName = dl.suggestedFilename().replace(/\d{4}-\d\d-\d\d/, "DATE");
@@ -136,7 +167,39 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         await page.click("#btn-settings"); await page.waitForSelector("#set-save");
         for (let i = 0; i < 100 && !driveLog.slice(before).some((l) => l.includes("alt=media")); i++) await page.waitForTimeout(50);
         await page.status();
-        out.settingsScreen = await screen(page);
+        await page.waitForFunction(() => !document.querySelector("#set-save").disabled);
+        await page.waitForFunction(() => !document.querySelector("#set-trust-status") || document.querySelector("#set-trust-status").textContent.trim().length > 0);
+        out.settingsScreen = await screen(page, [
+            "#set-offline-notice",
+            "#settings-sync-status-pill",
+            "#set-security-section",
+            "#set-offline-section",
+            "#set-webauthn-section",
+            "#set-totp-section",
+            "#set-account-security-section",
+            "#set-hygiene-section",
+            "#set-backup-import-section",
+            "#set-companion-section",
+        ]);
+        out.settingsExtra = await page.evaluate(() => ({
+            securitySection: !!document.getElementById("set-security-section"),
+            offlineSection: !!document.getElementById("set-offline-section"),
+            totpSection: !!document.getElementById("set-totp-section"),
+            accountSecuritySection: !!document.getElementById("set-account-security-section"),
+            hygieneSection: !!document.getElementById("set-hygiene-section"),
+            offlineNoticeHidden: document.getElementById("set-offline-notice") ? document.getElementById("set-offline-notice").hidden : null,
+            ttlDefault: document.getElementById("set-offline-ttl") ? document.getElementById("set-offline-ttl").value : null,
+            maxMbDefault: document.getElementById("set-offline-max-mb") ? document.getElementById("set-offline-max-mb").value : null,
+            offlineScopeDefault: document.getElementById("set-offline-scope") ? document.getElementById("set-offline-scope").value : null,
+            fontSizeDefault: document.getElementById("set-font-size") ? document.getElementById("set-font-size").value : null,
+            sensitiveRelockDefault: document.getElementById("set-sensitive-relock") ? document.getElementById("set-sensitive-relock").value : null,
+            bgLockDefault: document.getElementById("set-bg-lock") ? document.getElementById("set-bg-lock").value : null,
+            blurWindowDefault: document.getElementById("set-blur-window") ? document.getElementById("set-blur-window").checked : null,
+            trashDaysDefault: document.getElementById("set-trash-days") ? document.getElementById("set-trash-days").value : null,
+            shoulderSurfingDefault: document.getElementById("set-shoulder-surfing-default") ? document.getElementById("set-shoulder-surfing-default").checked : null,
+            trustStatus: document.getElementById("set-trust-status") ? document.getElementById("set-trust-status").textContent.trim() : null,
+            totpStatus: document.getElementById("set-totp-status") ? document.getElementById("set-totp-status").textContent.trim() : null,
+        }));
         await page.selectOption("#set-theme", "Dark"); await page.fill("#set-timeout", "600");
         await page.click("#set-save"); await onMain(page);
         await page.click("#btn-more"); await page.click('[data-action="recovery"]');
@@ -163,7 +226,19 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         await page.click("#tb-new");
         await modal(page, "Enter a name").locator("input").fill("temp");
         await clickModal(page, "Enter a name", "OK"); await page.status();
-        await page.click("#tb-delete"); await clickModal(page, "cannot be undone", "OK"); await page.status();
+        await page.click("#tb-delete");
+        if (label === "branch") {
+            await clickModal(page, "Move", "OK"); await page.status();
+            // Empty Trash so Drive entries & settings.json match main cleanly.
+            await page.click("#btn-more"); await page.waitForSelector("#menu-trash");
+            await page.click("#menu-trash"); await page.waitForSelector("#trash-modal");
+            await page.click("#btn-empty-trash");
+            await clickModal(page, "Permanently delete all", "OK");
+            await page.waitForSelector("#trash-modal .trash-empty"); await page.status();
+            await clickModal(page, "Trash", "Close");
+        } else {
+            await clickModal(page, "cannot be undone", "OK"); await page.status();
+        }
         out.options = await page.$$eval("#file-select option", (os) => os.map((o) => o.textContent));
         out.downloads = {};
         for (const n of ["first note", "renamed.pdf"]) {
@@ -177,12 +252,17 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
         // Log out and unlock again.
         await page.click("#btn-logout"); await page.waitForSelector("#login-btn");
         await page.click("#login-btn"); await page.waitForSelector("#mp-input");
-        out.unlockScreen = await screen(page);
+        out.unlockScreen = await screen(page, [".trust-optin", "#mp-account-email", ".mp-secondary-actions"]);
+        out.unlockTrustChecked = await page.evaluate(() => {
+            const cb = document.getElementById("mp-trust-device");
+            return cb ? cb.checked : null;
+        });
         await page.fill("#mp-input", MASTER); await page.press("#mp-input", "Enter");
         await onMain(page);
         out.theme = await page.evaluate(() => document.documentElement.dataset.theme);
         await page.selectOption("#file-select", "first note"); await page.status();
         out.reopened = await page.evaluate(() => document.getElementById("editor").innerHTML);
+        out.reopenedReadOnly = await page.evaluate(() => document.getElementById("editor").contentEditable === "false");
         out.drive = snapshotDrive();
         await page.context().close();
         return out;
@@ -193,7 +273,8 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const B = await journey(NEW_URL, "branch");
     const same = (k, label) => ok(JSON.stringify(A[k]) === JSON.stringify(B[k]), label + (JSON.stringify(A[k]) === JSON.stringify(B[k]) ? "" : `\n      main:   ${JSON.stringify(A[k]).slice(0, 400)}\n      branch: ${JSON.stringify(B[k]).slice(0, 400)}`));
     same("loginScreen", "login screen identical");
-    same("setupScreen", "setup screen identical");
+    same("setupScreen", "setup screen core identical (aside from opt-in trust checkbox)");
+    ok(B.setupTrustChecked === false, "setup screen: #setup-trust-device checkbox present and unchecked by default");
     same("codesFileName", `recovery-codes file has the same name (${B.codesFileName})`);
     same("codesShape", "recovery-codes file has the same layout");
     same("setupCalls", `setup makes the same Drive calls (${B.setupCalls.length})`);
@@ -203,35 +284,91 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     same("settings", "settings.json identical");
     same("recovery", `recovery: ${B.recovery.files} files, ${B.recovery.codes} codes, every code opens a file with the file password`);
     ok(B.recovery.files === 10 && B.recovery.allOpen, "10 recovery codes, all working");
-    same("settingsScreen", "settings screen identical");
+    same("settingsScreen", "settings screen core identical (aside from Security, Offline, TOTP, Account Security & Hygiene sections)");
+    ok(B.settingsExtra.securitySection && B.settingsExtra.offlineSection && B.settingsExtra.totpSection
+        && B.settingsExtra.accountSecuritySection && B.settingsExtra.hygieneSection
+        && B.settingsExtra.offlineNoticeHidden === true
+        && B.settingsExtra.ttlDefault === "30" && B.settingsExtra.maxMbDefault === "25"
+        && B.settingsExtra.offlineScopeDefault === "all"
+        && B.settingsExtra.fontSizeDefault === "Normal" && B.settingsExtra.sensitiveRelockDefault === "30"
+        && B.settingsExtra.bgLockDefault === "" && B.settingsExtra.blurWindowDefault === false
+        && B.settingsExtra.trashDaysDefault === "30" && B.settingsExtra.shoulderSurfingDefault === false
+        && B.settingsExtra.trustStatus === "Not trusted on this device"
+        && B.settingsExtra.totpStatus === "Status: Not enabled",
+        "settings screen: Security (Normal font, 30s relock, normal bg lock, blur off, 30d Trash, shoulder-surfing off), Offline (TTL 30, 25 MB cap, all scope, not trusted), TOTP (not enabled), Account Security & Hygiene defaults verified");
     same("recoveryScreen", "recovery-codes screen identical");
-    same("unlockScreen", "unlock screen identical");
+    same("unlockScreen", "unlock screen core identical (aside from opt-in trust checkbox)");
+    ok(B.unlockTrustChecked === false, "unlock screen: #mp-trust-device checkbox present and unchecked by default");
     same("settingsAfter", "saved settings identical");
     same("theme", "theme applied the same after login");
     same("options", "file list identical (no padlocks)");
-    same("downloads", "Downloads identical (rich text with picture and audio clip, renamed upload)");
+    {
+        const firstNoteRaw = Buffer.from(B.downloads["first note"][1], "base64");
+        const normFirstNote = normalizeNewHtmlForBaseline(firstNoteRaw);
+        const normBDownloads = {
+            ...B.downloads,
+            "first note": [B.downloads["first note"][0], normFirstNote.buf.toString("base64")],
+        };
+        ok(normFirstNote.hasCsp, "first note.html Download includes exact strict export CSP meta tag");
+        ok(JSON.stringify(A.downloads) === JSON.stringify(normBDownloads),
+            "Downloads identical to main once strict CSP & Phase 2 CSS are normalized (rich text with picture and audio clip, renamed upload)");
+    }
     {
         const html = Buffer.from(B.downloads["first note"][1], "base64").toString("utf8"), jpg = html.indexOf(JPG.b64), mp3 = html.indexOf(MP3.b64);
         ok(jpg > 0 && mp3 > jpg && M.sha(Buffer.from(B.downloads["renamed.pdf"][1], "base64")) === PDF.sha256,
             "the Downloads hold the real picture and clip byte for byte, in order, and the PDF is exactly the uploaded file (SHA-256)");
     }
     same("notes", "stored notes decrypt to byte-identical content");
-    same("usedTree", "after normal use the Drive tree is identical: names, metadata, sizes");
-    same("reopened", "reopened note identical");
+    {
+        const hasEmptyTrashFolder = B.usedTree.some(
+            (r) => r.path === "eNotes Manager/Trash" && r.mime === "application/vnd.google-apps.folder" && r.size === 0
+        );
+        const trashFiles = B.usedTree.filter((r) => r.path.startsWith("eNotes Manager/Trash/"));
+        const normBTree = B.usedTree.filter((r) => r.path !== "eNotes Manager/Trash");
+        ok(hasEmptyTrashFolder && trashFiles.length === 0 && JSON.stringify(A.usedTree) === JSON.stringify(normBTree),
+            "after normal use (and emptying Trash) the Drive tree is identical aside from the empty Trash folder");
+    }
+    same("reopened", "reopened note HTML identical");
+    ok(B.reopenedReadOnly === true, "reopened note opens in Read-Only mode on this branch");
     ok(B.drive.every((f) => !("Sensitive" in (f.appProperties || {}))), "no 'Sensitive' metadata anywhere for a user who doesn't create sensitive notes");
     const sameFormatAsBefore = B.drive.filter((f) => f.parents && fileByNameIn(B.drive, "Entries", f)).every((f) => !C.decryptData(f.content, JSON.parse(C.decryptData(B.drive.find((x) => x.name === "config.json").content, MASTER)).file_password).startsWith("<<eNotesMgr"));
     function fileByNameIn(list, folder, f) { const p = list.find((x) => x.id === f.parents[0]); return p && p.name === folder; }
     ok(sameFormatAsBefore, "every note is stored in the old format (no sensitive envelope)");
 
-    console.log("3. Only additions on the main page / menu / help");
+    console.log("3. Only intentional additions on the main page / menu / help");
     const added = (a, b) => b.filter((x) => !a.some((y) => JSON.stringify(y) === JSON.stringify(x)));
     const removed = (a, b) => a.filter((x) => !b.some((y) => JSON.stringify(y) === JSON.stringify(x)));
-    ok(removed(A.toolbar, B.toolbar).length === 0 && JSON.stringify(added(A.toolbar, B.toolbar).map((x) => x[0])) === JSON.stringify(["tb-new-sensitive", "tb-upload-sensitive"]),
-        "main page buttons: all of main's, unchanged, + the padlock New / Upload");
-    ok(removed(A.menu, B.menu).length === 0 && added(A.menu, B.menu).length === 1 && added(A.menu, B.menu)[0] === "Decrypt Sensitive File",
-        "menu: all of main's items, unchanged, + 'Decrypt Sensitive File'");
-    ok(removed(A.help, B.help).length === 0 && added(A.help, B.help).length === 2 && added(A.help, B.help).every((r) => r.startsWith("Alt + ")),
-        "keyboard help: all of main's rows, unchanged, + Alt + N / Alt + U");
+    const expectedAddedButtons = [
+        "btn-sync-offline", "btn-lock", "tb-new-sensitive", "tb-upload-sensitive",
+        "btn-edit-toggle", "btn-note-find", "btn-note-toc", "btn-copy-lines", "btn-id-front-back", "btn-note-info",
+        "btn-fmt-mono", "insertUnorderedList", "btn-ins-checklist",
+        "btn-ins-date", "btn-ins-template", "btn-mask-secret", "btn-pw-gen",
+        "btn-scan-photo", "btn-record-voice", "btn-split-selection", "btn-rotate-password",
+    ];
+    const actualAddedButtons = added(A.toolbar, B.toolbar).map((x) => x[0]);
+    ok(removed(A.toolbar, B.toolbar).length === 0 && JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons),
+        "main page buttons: all of main's, unchanged, + intentional Phase 1/2/3/4 controls" + (JSON.stringify(actualAddedButtons) === JSON.stringify(expectedAddedButtons) ? "" : ` (got ${JSON.stringify(actualAddedButtons)})`));
+    const expectedAddedMenu = [
+        "Password Generator",
+        "📝 Quick Scratchpad",
+        "Trash",
+        "Shoulder-Surfing Mode",
+        "Emergency Recovery Sheet",
+        "Switch Vault",
+        "Decrypt Sensitive File",
+    ];
+    const actualAddedMenu = added(A.menu, B.menu);
+    ok(removed(A.menu, B.menu).length === 0 && JSON.stringify(actualAddedMenu) === JSON.stringify(expectedAddedMenu),
+        "menu: all of main's items, unchanged, + Wave 2 & Sensitive File items" + (JSON.stringify(actualAddedMenu) === JSON.stringify(expectedAddedMenu) ? "" : ` (got ${JSON.stringify(actualAddedMenu)})`));
+    const addedHelp = added(A.help, B.help);
+    ok(removed(A.help, B.help).length === 0 && addedHelp.length === 7
+        && addedHelp.some((r) => r.startsWith("Ctrl + F") && r.includes("Find in"))
+        && addedHelp.some((r) => r.startsWith("E") && r.includes("Read-Only / Edit"))
+        && addedHelp.some((r) => r.startsWith("C") && r.includes("Quick-Copy"))
+        && addedHelp.some((r) => r.startsWith("1–9") && r.includes("Quick-Copy"))
+        && addedHelp.some((r) => r.startsWith("L") && r.includes("Lock now"))
+        && addedHelp.filter((r) => r.startsWith("Alt + ")).length === 2,
+        "keyboard help: all of main's rows (incl. Q -> Log out), unchanged, + Ctrl + F + E + C + 1–9 + L + Alt + N / Alt + U" + (addedHelp.length === 7 ? "" : ` (got ${JSON.stringify(addedHelp)})`));
 
     console.log("4. Data made by either version opens unchanged in the other");
     const crossCheck = async (snap, url, label, expect) => {

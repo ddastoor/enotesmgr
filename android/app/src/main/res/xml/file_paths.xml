@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Tightly scoped app-private cache dirs for ephemeral camera scans and Share Sheet (.ics / Dead Drop .html). -->
+    <cache-path
+        name="ephemeral_camera"
+        path="ephemeral_camera/" />
+    <cache-path
+        name="ephemeral_share"
+        path="ephemeral_share/" />
+</paths>

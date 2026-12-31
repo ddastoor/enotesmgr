@@ -9,7 +9,15 @@
 import { state, CONFIG_FILE_NAME } from "./state.js";
 import { listChildren, downloadText, deleteFile } from "./drive.js";
 import { decryptData } from "./crypto/crypto.js";
-import { showConfirm, showPrompt, showAlert, withStatus } from "./lib/dialogs.js";
+import { showConfirm, showPasswordPrompt, showAlert, withStatus } from "./lib/dialogs.js";
+import {
+    forgetDevice,
+    forgetAllDevices,
+    listTrustedAccounts,
+    clearLockoutState,
+    setOverrideAuthorized,
+    GLOBAL_LOCKOUT_SCOPE,
+} from "./lib/localVault.js";
 import { logout } from "./app.js";
 
 // The master password is never held in memory (only the file_password is), so we
@@ -30,6 +38,11 @@ async function verifyMasterPassword(masterPassword) {
 }
 
 export async function wipeAppData() {
+    if (state.mode === "offline") {
+        await showAlert("Connect to Google first to wipe your Google Drive data.", "Wipe all App Data");
+        return;
+    }
+
     // a) Confirm.
     const confirmed = await showConfirm(
         "This permanently deletes your entire 'eNotes Manager' folder and ALL its contents (notes, config and recovery codes) from Google Drive. This cannot be undone. Are you sure?",
@@ -38,10 +51,9 @@ export async function wipeAppData() {
     if (!confirmed) return;
 
     // b) Re-enter the master password; only proceed if it is correct.
-    const masterPassword = await showPrompt("Enter your master password to confirm:", {
+    //    Use showPasswordPrompt (never trims whitespace) so leading/trailing spaces are preserved.
+    const masterPassword = await showPasswordPrompt("Enter your master password to confirm:", {
         title: "Wipe all App Data",
-        type: "password",
-        placeholder: "Master password",
     });
     if (!masterPassword) return; // cancelled
 
@@ -68,6 +80,27 @@ export async function wipeAppData() {
         return;
     }
 
+    // Also clear the active account's local offline vault and lockout state in
+    // IndexedDB, preserving any other isolated accounts cached on this browser.
+    // When no other trusted accounts remain, wipe all stores including lockout_state.
+    const acctKeyToForget = state.activeAccountKey;
+    const emailScope = state.userEmail ? "email:" + state.userEmail.trim().toLowerCase() : null;
+    try {
+        await forgetDevice(acctKeyToForget);
+        await clearLockoutState(acctKeyToForget);
+        await clearLockoutState(GLOBAL_LOCKOUT_SCOPE);
+        await setOverrideAuthorized(false, acctKeyToForget);
+        if (emailScope) {
+            await setOverrideAuthorized(false, emailScope);
+        }
+        const remaining = await listTrustedAccounts().catch(() => []);
+        if (remaining.length === 0) {
+            await forgetAllDevices({ clearLockout: true });
+        }
+    } catch (e) {
+        console.error("Failed to clear local offline vault during wipe", e);
+    }
+
     await showAlert("You have to setup your eNotes Manager again", "App data wiped");
-    logout(); // drops the session and returns to the login screen
+    logout({ forceLogin: true }); // drops the session and returns to the login screen
 }

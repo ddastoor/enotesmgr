@@ -79,7 +79,7 @@ function cli(cwd, args, input, driveFile) {
     });
     const open = async (name, pw) => {
         await page.selectOption("#file-select", name);
-        if (await modal(page, "save the current note").count()) await clickModal(page, "save the current note", "No");
+        if (await modal(page, "Unsaved changes").count()) await clickModal(page, "Unsaved changes", "Discard");
         if (pw) { const m = modal(page, "is a sensitive note"); await m.waitFor(); await fillPw(m, pw); await clickModal(page, "is a sensitive note", "Unlock"); }
         await waitSel(name); await status();
     };
@@ -172,7 +172,7 @@ function cli(cwd, args, input, driveFile) {
     const printsDrive = NOTES.map((n) => { const f = fileByName(n.name); return `${n.name} | ${JSON.stringify(f.appProperties)} | ${sha(tryDec(f.content, newFp) || "")}`; }).sort();
     ok(JSON.stringify(printsDrive) === JSON.stringify(printsA.map((x) => x.split(" | ").slice(0, 3).join(" | ")).sort()),
         `SHA-256 of every note's stored content (with its name and metadata): the same before and after - ${NOTES.length} notes`);
-    ok(JSON.stringify(JSON.parse(tryDec(fileByName("settings.json").content, newFp))) === JSON.stringify({ session_timeout_seconds: 900, app_theme: "Dark" }), "settings.json: A's settings, under the new file password");
+    ok(JSON.stringify(JSON.parse(tryDec(fileByName("settings.json").content, newFp))) === JSON.stringify({ session_timeout_seconds: 900, app_theme: "Dark", device_epoch: 1 }), "settings.json: A's settings (with device_epoch bumped +1), under the new file password");
 
     console.log("5. In the app, everything is as it was");
     await login(page); await unlockInput(page, MASTER); await onMain(page);
@@ -198,6 +198,7 @@ function cli(cwd, args, input, driveFile) {
         `SHA-256 of every note's Download: the same before and after - ${NOTES.length} notes`);
     if (group === "rich") {
         await open("s-text", "NotePass0x");
+        await page.click("#btn-edit-toggle");
         await page.click("#editor"); await page.keyboard.press("End"); await page.keyboard.type(" edited after");
         await page.click("#tb-save"); await status();
         ok(C.decryptData(C.decryptData(fileByName("s-text").content, newFp).slice("<<eNotesMgr-sensitive-note-v1>>".length), "NotePass0x").includes("edited after"),

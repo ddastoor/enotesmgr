@@ -1,4 +1,5 @@
 import { runNewUserLogin } from "../newUserLogin.js";
+import { isLocalVaultSupported } from "../lib/localVault.js";
 
 // Master password must be >= 8 chars and contain at least one digit.
 export function validateMasterPassword(pwd) {
@@ -11,6 +12,14 @@ export function validateMasterPassword(pwd) {
 }
 
 export function render(container) {
+    const trustOptInHtml = isLocalVaultSupported()
+        ? `
+                <label class="trust-optin">
+                    <input id="setup-trust-device" type="checkbox" />
+                    <span>Trust this device (skip Google sign-in &amp; enable offline read-only access)</span>
+                </label>`
+        : "";
+
     container.innerHTML = `
         <div class="page page-centered">
             <div class="auth-card">
@@ -24,6 +33,7 @@ export function render(container) {
                 <input id="su-pwd2" type="password" class="text-input" autocomplete="new-password" />
 
                 <p class="muted small">10 recovery codes will be generated and downloaded. Use them if you ever forget your master password.</p>
+${trustOptInHtml}
 
                 <div id="su-error" class="inline-error"></div>
 
@@ -33,9 +43,12 @@ export function render(container) {
 
     const pwd = container.querySelector("#su-pwd");
     const pwd2 = container.querySelector("#su-pwd2");
+    const trustCb = container.querySelector("#setup-trust-device");
     const err = container.querySelector("#su-error");
+    const finishBtn = container.querySelector("#su-finish");
 
-    container.querySelector("#su-finish").addEventListener("click", async () => {
+    finishBtn.addEventListener("click", async () => {
+        if (finishBtn.disabled) return;
         err.textContent = "";
         const p1 = pwd.value;
         const p2 = pwd2.value;
@@ -44,13 +57,16 @@ export function render(container) {
         if (ruleError) { err.textContent = ruleError; return; }
         if (p1 !== p2) { err.textContent = "The two passwords do not match."; return; }
 
+        finishBtn.disabled = true;
         try {
-            await runNewUserLogin(p1);
+            await runNewUserLogin(p1, { trustDevice: Boolean(trustCb && trustCb.checked) });
         } catch (e) {
             console.error(e);
             err.textContent = e && e.message === "ENCRYPT_VERIFY_FAILED"
                 ? "Could not securely create your account (encryption self-check failed). Please try again."
                 : "Something went wrong creating your account. Please try again.";
+        } finally {
+            if (finishBtn.isConnected) finishBtn.disabled = false;
         }
     });
 }

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="eNotesMgr icon">
+  <defs>
+    <linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="512" y2="512">
+      <stop offset="0%" stop-color="#4f46e5" />
+      <stop offset="100%" stop-color="#7c3aed" />
+    </linearGradient>
+    <radialGradient id="sheen" gradientUnits="userSpaceOnUse" cx="110" cy="80" r="250">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Indigo-violet Material 3 rounded-square tile -->
+  <rect x="0" y="0" width="512" height="512" rx="104" ry="104" fill="url(#bg)" />
+  <rect x="0" y="0" width="512" height="512" rx="104" ry="104" fill="url(#sheen)" />
+
+  <!-- Subtle elevation shadow under the note card -->
+  <rect x="110" y="114" width="228" height="288" rx="28" ry="28" fill="#1e1b4b" fill-opacity="0.18" />
+
+  <!-- Encrypted note card -->
+  <rect x="110" y="102" width="228" height="288" rx="28" ry="28" fill="#ffffff" />
+
+  <!-- Note content lines -->
+  <rect x="146" y="160" width="156" height="20" rx="10" fill="#5b48e8" fill-opacity="0.86" />
+  <rect x="146" y="208" width="132" height="16" rx="8" fill="#6c5ae8" fill-opacity="0.46" />
+  <rect x="146" y="250" width="102" height="16" rx="8" fill="#6c5ae8" fill-opacity="0.46" />
+  <rect x="146" y="292" width="76" height="16" rx="8" fill="#6c5ae8" fill-opacity="0.34" />
+
+  <!-- Seamless cutout halo separating the padlock from the note sheet -->
+  <circle cx="326" cy="332" r="78" fill="url(#bg)" />
+
+  <!-- White padlock mark -->
+  <path
+    d="M300 326 V310 A26 26 0 0 1 352 310 V326"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="14"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <rect x="282" y="322" width="88" height="64" rx="16" ry="16" fill="#ffffff" />
+
+  <!-- Keyhole -->
+  <circle cx="326" cy="349" r="9" fill="url(#bg)" />
+  <rect x="321" y="354" width="10" height="17" rx="4" fill="url(#bg)" />
+</svg>

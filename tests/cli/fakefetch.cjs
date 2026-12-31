@@ -69,7 +69,46 @@ globalThis.fetch = async (url, opts = {}) => {
     fs.writeFileSync(process.env.FAKE_DRIVE, JSON.stringify(files));
     return json({ id: f.id, name: f.name });
   }
-  if (u.pathname === "/drive/v3/files") {
+  if ((mm = /^\/drive\/v3\/files\/([^/]+)$/.exec(u.pathname)) && opts.method === "PATCH") {
+    if (process.env.FAKE_FAIL_UPDATE) return json({ error: "injected failure" }, 500);
+    const f = files.find((x) => x.id === decodeURIComponent(mm[1]));
+    if (!f) return json({ error: "not found" }, 404);
+    const patch = opts.body ? JSON.parse(String(opts.body)) : {};
+    if (patch && typeof patch === "object") {
+      if (patch.name !== undefined) f.name = patch.name;
+      if (patch.appProperties && typeof patch.appProperties === "object") {
+        const nextProps = { ...(f.appProperties || {}) };
+        for (const [k, v] of Object.entries(patch.appProperties)) {
+          if (v === null) delete nextProps[k];
+          else nextProps[k] = v;
+        }
+        f.appProperties = nextProps;
+      }
+    }
+    const rem = (u.searchParams.get("removeParents") || "").split(",").map((s) => s.trim()).filter(Boolean);
+    const add = (u.searchParams.get("addParents") || "").split(",").map((s) => s.trim()).filter(Boolean);
+    if (rem.length || add.length) {
+      const nextParents = (Array.isArray(f.parents) ? f.parents : []).filter((pid) => !rem.includes(pid));
+      for (const pid of add) if (!nextParents.includes(pid)) nextParents.push(pid);
+      f.parents = nextParents;
+    }
+    save();
+    const fields = u.searchParams.get("fields") || "";
+    const resp = { id: f.id, name: f.name };
+    if (fields.includes("parents")) resp.parents = [...(f.parents || [])];
+    if (fields.includes("appProperties")) resp.appProperties = f.appProperties;
+    return json(resp);
+  }
+  if (u.pathname === "/drive/v3/files" && (opts.method || "GET") === "POST") {
+    const meta = JSON.parse(String(opts.body || "{}"));
+    if (failCreate.has(meta.name)) return json({ error: "injected failure" }, 500);
+    const f = { id: "created" + (++created) + "-" + Math.random().toString(36).slice(2, 8), name: meta.name, parents: meta.parents || [], mimeType: meta.mimeType || FOLDER, content: "" };
+    if (meta.appProperties) f.appProperties = meta.appProperties;
+    files.push(f);
+    save();
+    return json({ id: f.id, name: f.name });
+  }
+  if (u.pathname === "/drive/v3/files" && (opts.method || "GET") === "GET") {
     const q = u.searchParams.get("q");
     const parent = /'([^']+)' in parents/.exec(q)[1];
     const nm = /name='((?:\\.|[^'\\])*)'/.exec(q);

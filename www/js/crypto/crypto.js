@@ -59,7 +59,9 @@ export const cryptoReady = initWasm().catch((err) => {
 
 function wasm_malloc(size) {
     if (!wasmInstance) throw new Error("WASM not initialized");
-    return wasmInstance.exports.wasm_malloc(size);
+    const ptr = wasmInstance.exports.wasm_malloc(size);
+    if (!ptr) throw new Error("WASM memory allocation failed");
+    return ptr;
 }
 
 function wasm_free(ptr) {

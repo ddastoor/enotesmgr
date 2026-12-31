@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.78"
+        android:scaleY="0.78">
+
+        <!-- Subtle elevation shadow under the note card -->
+        <path
+            android:fillColor="#2E1E1B4B"
+            android:pathData="M138,114 L310,114 A28,28 0 0,1 338,142 L338,374 A28,28 0 0,1 310,402 L138,402 A28,28 0 0,1 110,374 L110,142 A28,28 0 0,1 138,114 Z" />
+
+        <!-- Encrypted note card -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M138,102 L310,102 A28,28 0 0,1 338,130 L338,362 A28,28 0 0,1 310,390 L138,390 A28,28 0 0,1 110,362 L110,130 A28,28 0 0,1 138,102 Z" />
+
+        <!-- Note content lines -->
+        <path
+            android:fillColor="#DB5B48E8"
+            android:pathData="M156,160 L292,160 A10,10 0 0,1 302,170 A10,10 0 0,1 292,180 L156,180 A10,10 0 0,1 146,170 A10,10 0 0,1 156,160 Z" />
+        <path
+            android:fillColor="#756C5AE8"
+            android:pathData="M154,208 L270,208 A8,8 0 0,1 278,216 A8,8 0 0,1 270,224 L154,224 A8,8 0 0,1 146,216 A8,8 0 0,1 154,208 Z" />
+        <path
+            android:fillColor="#756C5AE8"
+            android:pathData="M154,250 L240,250 A8,8 0 0,1 248,258 A8,8 0 0,1 240,266 L154,266 A8,8 0 0,1 146,258 A8,8 0 0,1 154,250 Z" />
+        <path
+            android:fillColor="#576C5AE8"
+            android:pathData="M154,292 L214,292 A8,8 0 0,1 222,300 A8,8 0 0,1 214,308 L154,308 A8,8 0 0,1 146,300 A8,8 0 0,1 154,292 Z" />
+
+        <!-- Seamless cutout halo separating the padlock from the note sheet -->
+        <path android:pathData="M248,332 A78,78 0 1,0 404,332 A78,78 0 1,0 248,332 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:endX="584"
+                    android:endY="584"
+                    android:startX="-72"
+                    android:startY="-72"
+                    android:type="linear">
+                    <item
+                        android:color="#FF4F46E5"
+                        android:offset="0.0" />
+                    <item
+                        android:color="#FF7C3AED"
+                        android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- White padlock shackle -->
+        <path
+            android:pathData="M300,326 L300,310 A26,26 0 0,1 352,310 L352,326"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="14" />
+
+        <!-- White padlock body -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M298,322 L354,322 A16,16 0 0,1 370,338 L370,370 A16,16 0 0,1 354,386 L298,386 A16,16 0 0,1 282,370 L282,338 A16,16 0 0,1 298,322 Z" />
+
+        <!-- Keyhole -->
+        <path
+            android:fillColor="#FF693FEB"
+            android:pathData="M317,349 A9,9 0 1,0 335,349 A9,9 0 1,0 317,349 Z" />
+        <path
+            android:fillColor="#FF693FEB"
+            android:pathData="M325,354 L327,354 A4,4 0 0,1 331,358 L331,367 A4,4 0 0,1 327,371 L325,371 A4,4 0 0,1 321,367 L321,358 A4,4 0 0,1 325,354 Z" />
+
+    </group>
+
+</vector>
