@@ -72,6 +72,7 @@ const {
 const {
   AUTO_SYNC_BACKOFF_MS,
   FOREGROUND_STALE_SYNC_MS,
+  PERIODIC_SYNC_INTERVAL_MS,
   CONNECTED_PILL_TTL_MS,
   NON_RETRYABLE_REASONS,
   createAutoSyncController,
@@ -4322,6 +4323,10 @@ console.log("\n=== 6. Smart Automatic Background Sync Controller (autoSync.js) =
     `FOREGROUND_STALE_SYNC_MS === 300000 (got ${FOREGROUND_STALE_SYNC_MS})`
   );
   ok(
+    PERIODIC_SYNC_INTERVAL_MS === 300000,
+    `PERIODIC_SYNC_INTERVAL_MS === 300000 (got ${PERIODIC_SYNC_INTERVAL_MS})`
+  );
+  ok(
     CONNECTED_PILL_TTL_MS === 3500,
     `CONNECTED_PILL_TTL_MS === 3500 (got ${CONNECTED_PILL_TTL_MS})`
   );
@@ -4786,6 +4791,220 @@ console.log("\n=== 6. Smart Automatic Background Sync Controller (autoSync.js) =
         hiddenSnap.kind === "hidden" &&
         timers.pending().length === 0,
       "notifyManualConnected cancels pending retry timer, emits connected, and auto-dismisses to hidden after 3500ms"
+    );
+    ctrl.destroy();
+  }
+
+  // 6J. Periodic sync disabled by default when periodicIntervalMs is omitted
+  {
+    const timers = createFakeTimers();
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      runSilentSyncFn: async () => ({ ok: true, changed: false }),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+    ctrl.startPeriodicSync();
+    ok(
+      timers.pending().length === 0 && timers.scheduledDelays().length === 0,
+      "periodic sync schedules 0 timers when periodicIntervalMs is omitted (default 0)"
+    );
+    ctrl.destroy();
+  }
+
+  // 6K. Quiet periodic tick: no-op keeps pill hidden (0 state changes), re-arms next tick; remote changes flash green pill
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    const calls = [];
+    let nextResult = { ok: true, changed: false, upgradedFromOffline: false, flushedCount: 0 };
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      isVisibleFn: () => true,
+      getPendingCountFn: () => 0,
+      periodicIntervalMs: PERIODIC_SYNC_INTERVAL_MS,
+      runSilentSyncFn: async (ctx) => {
+        calls.push(ctx);
+        return nextResult;
+      },
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.startPeriodicSync();
+    const initialDelay = timers.pendingDelays();
+
+    // Tick 1: quiet no-op -> ZERO connecting/connected states emitted, pill stays hidden, re-armed!
+    timers.fireNext();
+    await flushMicrotasks();
+    const statesAfterNoOp = states.slice();
+    const pendingAfterNoOp = timers.pendingDelays();
+
+    // Tick 2: remote changes pulled -> emits connected (NO connecting!) + schedules 3500ms auto-hide
+    nextResult = { ok: true, changed: true, upgradedFromOffline: false, flushedCount: 0 };
+    timers.fireNext();
+    await flushMicrotasks();
+    const kindsAfterChanged = states.map((s) => s.kind);
+    const pendingAfterChanged = timers.pendingDelays();
+
+    // Tick 3: pending timers include next periodic (300000) and hide timer (3500) -> fire hide timer
+    const hideEntry = timers.pending().find((t) => t.delayMs === CONNECTED_PILL_TTL_MS);
+    ok(
+      initialDelay.length === 1 &&
+        initialDelay[0] === PERIODIC_SYNC_INTERVAL_MS &&
+        calls.length === 2 &&
+        calls[0].trigger === "periodic" &&
+        calls[0].quiet === true &&
+        calls[0].attempt === 0 &&
+        calls[0].pendingCount === 0 &&
+        statesAfterNoOp.length === 0 &&
+        pendingAfterNoOp.length === 1 &&
+        pendingAfterNoOp[0] === PERIODIC_SYNC_INTERVAL_MS &&
+        kindsAfterChanged.join(" -> ") === "connected" &&
+        Boolean(hideEntry) &&
+        pendingAfterChanged.includes(PERIODIC_SYNC_INTERVAL_MS) &&
+        pendingAfterChanged.includes(CONNECTED_PILL_TTL_MS),
+      "periodic sync: quiet no-op keeps pill hidden (0 emissions) & re-arms; changed=true flashes connected without connecting & schedules auto-hide"
+    );
+
+    ctrl.destroy();
+    ok(
+      timers.pending().length === 0,
+      "periodic sync: destroy() cancels both periodic timer and connected auto-hide timer cleanly"
+    );
+  }
+
+  // 6L. Periodic tick with pendingCount > 0 shows connecting -> connected (flushedCount > 0) -> hidden
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    let pending = 2;
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      isVisibleFn: () => true,
+      getPendingCountFn: () => pending,
+      periodicIntervalMs: 60_000,
+      runSilentSyncFn: async () => {
+        pending = 0;
+        return { ok: true, changed: false, upgradedFromOffline: false, flushedCount: 2 };
+      },
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.startPeriodicSync();
+    timers.fireNext();
+    await flushMicrotasks();
+
+    const kinds = states.map((s) => s.kind);
+    const connectedMsg = states[states.length - 1]?.message || "";
+    ctrl.stopPeriodicSync();
+    const remainingAfterStop = timers.pendingDelays();
+
+    ok(
+      kinds.join(" -> ") === "connecting -> connected" &&
+        connectedMsg.includes("Synced 2 offline change(s)") &&
+        remainingAfterStop.length === 1 &&
+        remainingAfterStop[0] === CONNECTED_PILL_TTL_MS,
+      "periodic sync with pendingCount > 0 emits connecting -> connected with flushedCount, and stopPeriodicSync cancels only the periodic timer"
+    );
+    ctrl.destroy();
+  }
+
+  // 6M. Periodic tick skips when tab is hidden (isVisibleFn() === false) and stays quiet on retryable network error
+  {
+    const timers = createFakeTimers();
+    const states = [];
+    let visible = false;
+    let calls = 0;
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      isVisibleFn: () => visible,
+      getPendingCountFn: () => 0,
+      periodicIntervalMs: 60_000,
+      runSilentSyncFn: async () => {
+        calls++;
+        return { ok: false, reason: "network_error", retryable: true };
+      },
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.startPeriodicSync();
+    // Hidden tab -> skips sync cleanly while re-arming timer
+    timers.fireNext();
+    await flushMicrotasks();
+    const callsWhileHidden = calls;
+
+    // Visible tab + retryable network_error -> stays quietly hidden (no needs-action spam, no backoff retry timer)
+    visible = true;
+    timers.fireNext();
+    await flushMicrotasks();
+    const delaysAfterNetErr = timers.pendingDelays();
+
+    ok(
+      callsWhileHidden === 0 &&
+        calls === 1 &&
+        states.length === 0 &&
+        ctrl.getState().kind === "hidden" &&
+        delaysAfterNetErr.length === 1 &&
+        delaysAfterNetErr[0] === 60_000,
+      "periodic sync skips when tab hidden and stays quiet (0 needs-action / 0 backoff retries) on retryable network error"
+    );
+    ctrl.destroy();
+  }
+
+  // 6N. Periodic tick on oauth_required transitions cleanly to needs-action
+  {
+    const timers = createFakeTimers();
+    const states = [];
+
+    const ctrl = createAutoSyncController({
+      isOnlineFn: () => true,
+      canRunSilentFn: () => true,
+      isVisibleFn: () => true,
+      periodicIntervalMs: 60_000,
+      runSilentSyncFn: async () => ({ ok: false, reason: "oauth_required", retryable: false }),
+      onStateChange: (s) => states.push(s),
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+
+    ctrl.startPeriodicSync();
+    timers.fireNext();
+    await flushMicrotasks();
+    const st = ctrl.getState();
+
+    ok(
+      states.length === 1 &&
+        st.kind === "needs-action" &&
+        st.reason === "oauth_required",
+      "periodic sync on oauth_required transitions cleanly to needs-action (reason: oauth_required)"
+    );
+    ctrl.destroy();
+  }
+
+  // 6O. notifyManualConnected accepts object payload { flushedCount, message }
+  {
+    const timers = createFakeTimers();
+    const ctrl = createAutoSyncController({
+      scheduleTimer: timers.scheduleTimer,
+      clearTimer: timers.clearTimer,
+    });
+    const st = ctrl.notifyManualConnected({ flushedCount: 3 });
+    ok(
+      st.kind === "connected" && st.message.includes("Synced 3 offline change(s)"),
+      `notifyManualConnected({ flushedCount: 3 }) formats message cleanly ("${st.message}")`
     );
     ctrl.destroy();
   }

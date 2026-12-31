@@ -100,6 +100,16 @@ export async function requestAccessToken(options = {}) {
     });
 }
 
+export function preloadGisScript() {
+    return loadGisScript().catch(() => {});
+}
+
+// Single-shot hinted OAuth request (no fallback to select_account) for automatic
+// startup reconnect. Rejects cleanly if blocked, cancelled, or interaction is required.
+export function requestAccessTokenSilentAttempt(email) {
+    return requestAccessToken({ prompt: "", hint: email || "" });
+}
+
 // Attempts a hinted OAuth token request when an email is known; falls back to
 // the account chooser unless the user explicitly closed the popup.
 export async function requestAccessTokenWithHint(email) {

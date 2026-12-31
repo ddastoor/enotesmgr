@@ -213,8 +213,16 @@ const MASTER_PW = "Master123";
     await status();
     await page.selectOption("#file-select", "totp-note");
     await status();
+    const totpOfflineState = await page.evaluate(() => ({
+        barHidden: document.getElementById("offline-bar")?.hidden === true,
+        offlineBtn: document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync") === true,
+        uploadDisabled: document.getElementById("tb-upload")?.disabled === true,
+    }));
     ok(
-        (await page.isVisible("#offline-bar")) && (await page.textContent("#editor")).includes("Protected by 2FA"),
+        totpOfflineState.barHidden &&
+            totpOfflineState.offlineBtn &&
+            totpOfflineState.uploadDisabled &&
+            (await page.textContent("#editor")).includes("Protected by 2FA"),
         "offline Master Password + valid TOTP unlocks Cached Read-Only mode"
     );
 

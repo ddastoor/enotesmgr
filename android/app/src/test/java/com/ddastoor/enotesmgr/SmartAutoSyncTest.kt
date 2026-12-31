@@ -1387,4 +1387,202 @@ class SmartAutoSyncTest {
             }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Test 7: 5-minute periodic background sync (quiet no-op, pulls remote
+    // changes, stops in background & on lockNow, never resets inactivity lock)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun test7_periodicBackgroundSyncRunsQuietlyWhenOnlineStopsInBackgroundAndNeverResetsInactivityLock() = runViewModelTest {
+        val masterPwd = "AutoSync!Pass7"
+
+        FakeDriveServer().use { drive ->
+            ViewModelHarness(drive, tempFolder.newFolder("blobs_auto7"), initialOnline = true).use { harness ->
+                val vm = harness.vm
+                // 1. Default periodic sync interval is 5 minutes.
+                assertEquals(5L * 60_000L, vm.periodicSyncIntervalMs)
+
+                // Set up a trusted vault online, then lock and re-unlock online with fast test interval
+                // so finalizeOnlineUnlock -> startPeriodicBackgroundSync() is directly exercised.
+                setupTrustedVaultOnline(harness, masterPwd)
+
+                vm.lockNow()
+                awaitState(harness, description = "UNLOCK screen before online unlock") {
+                    it.screen == VaultScreen.UNLOCK && it.busyMessage == null
+                }
+
+                vm.periodicSyncIntervalMs = 250L
+                vm.connectedPillAutoHideMs = 150L
+                vm.silentReconnectBackoffMs = listOf(10L, 20L, 40L)
+
+                vm.onGoogleTokenAcquired("tok-periodic-online")
+                awaitState(harness, description = "online UNLOCK screen") {
+                    it.screen == VaultScreen.UNLOCK && it.mode == VaultMode.ONLINE && it.busyMessage == null
+                }
+                vm.unlockWithMasterPassword(masterPwd, trustDevice = true)
+                awaitState(harness, description = "MAIN screen with active periodicSyncJob after online unlock") {
+                    it.screen == VaultScreen.MAIN &&
+                        it.mode == VaultMode.ONLINE &&
+                        it.trustedDevice &&
+                        it.busyMessage == null &&
+                        getField<Job?>(vm, "periodicSyncJob")?.isActive == true
+                }
+                assertEquals(ConnectionPillKind.HIDDEN, vm.uiState.value.connectionPill.kind)
+
+                // Snapshot session inactivity lastActivityMs, then advance session & vault clocks.
+                val initialLastActivityMs = getField<Long>(harness.container.sessionSecurity, "lastActivityMs")
+                harness.sessionClockMs += 60_000L
+                harness.vaultClockMs += 5_000L
+
+                // 2. No-op periodic tick hits Drive quietly while keeping connectionPill HIDDEN
+                //    (never flickering CONNECTING or CONNECTED_SYNCED) and never resetting inactivity lock!
+                val observedNoOpPills = CopyOnWriteArrayList<ConnectionPillKind>()
+                val pillCollector = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                    vm.uiState.collect { observedNoOpPills.add(it.connectionPill.kind) }
+                }
+                try {
+                    val requestsBeforeNoOp = drive.totalRequests.get()
+                    testScheduler.advanceTimeBy(250L)
+                    testScheduler.runCurrent()
+                    awaitState(harness, description = "quiet no-op periodic tick completed") {
+                        !it.isSyncing && it.lastSyncAt == harness.vaultClockMs
+                    }
+                    assertTrue(
+                        "Expected periodic tick to hit Google Drive",
+                        drive.totalRequests.get() > requestsBeforeNoOp,
+                    )
+                    assertEquals(ConnectionPillKind.HIDDEN, vm.uiState.value.connectionPill.kind)
+                    assertTrue(
+                        "Routine no-op periodic sync must keep pill HIDDEN without flickering",
+                        observedNoOpPills.all { it == ConnectionPillKind.HIDDEN },
+                    )
+                    assertEquals(
+                        "Periodic background sync must NEVER extend session inactivity lastActivityMs",
+                        initialLastActivityMs,
+                        getField<Long>(harness.container.sessionSecurity, "lastActivityMs"),
+                    )
+                } finally {
+                    pillCollector.cancel()
+                }
+
+                // 3. Add a new remote note on FakeDriveServer -> next periodic tick (250ms) pulls it
+                //    into uiState.entries AND shows CONNECTED_SYNCED (which then auto-hides to HIDDEN)!
+                val filePassword = decryptDriveConfig(drive, masterPwd).file_password
+                val entriesFolder = drive.findByName(ENTRIES_FOLDER_NAME)
+                    ?: error("Entries folder missing on FakeDriveServer")
+                drive.simulateRemoteNewNote(
+                    entriesFolderId = entriesFolder.id,
+                    name = "Periodic Remote Note 1",
+                    cipherContent = sharedCrypto.encryptData(
+                        "<div>Remote note pulled by periodic background sync</div>",
+                        filePassword,
+                    ),
+                )
+                harness.vaultClockMs += 5_000L
+                harness.sessionClockMs += 30_000L
+
+                testScheduler.advanceTimeBy(250L)
+                testScheduler.runCurrent()
+                val afterRemotePull = awaitState(
+                    harness,
+                    description = "remote note pulled by periodic sync with CONNECTED_SYNCED pill",
+                ) {
+                    !it.isSyncing &&
+                        it.entries.any { e -> e.name == "Periodic Remote Note 1" } &&
+                        it.connectionPill.kind == ConnectionPillKind.CONNECTED_SYNCED
+                }
+                assertEquals(1, afterRemotePull.entries.size)
+                assertEquals(ConnectionPillKind.CONNECTED_SYNCED, afterRemotePull.connectionPill.kind)
+                assertEquals(
+                    "Periodic sync with remote changes must still NEVER reset inactivity auto-lock",
+                    initialLastActivityMs,
+                    getField<Long>(harness.container.sessionSecurity, "lastActivityMs"),
+                )
+
+                // Wait for connectedPillAutoHideMs (150ms) to hide pill cleanly before next 250ms tick.
+                testScheduler.advanceTimeBy(160L)
+                testScheduler.runCurrent()
+                assertEquals(ConnectionPillKind.HIDDEN, vm.uiState.value.connectionPill.kind)
+
+                // Wait for hygiene refresh triggered by the sync to settle before snapshotting Drive requests.
+                awaitState(harness, description = "hygiene refresh settled after remote note pull") {
+                    it.hygiene.cachedStats?.cachedEntryCount == 1
+                }
+
+                // 4. App enters background -> periodicSyncJob stops immediately; zero Drive requests while backgrounded!
+                vm.onAppEnteredBackground()
+                assertNull(
+                    "periodicSyncJob must be cancelled and null in background",
+                    getField<Job?>(vm, "periodicSyncJob"),
+                )
+                drive.simulateRemoteNewNote(
+                    entriesFolderId = entriesFolder.id,
+                    name = "Periodic Remote Note 2",
+                    cipherContent = sharedCrypto.encryptData(
+                        "<div>Added while Android app is backgrounded</div>",
+                        filePassword,
+                    ),
+                )
+                val requestsWhileBackgrounded = drive.totalRequests.get()
+
+                testScheduler.advanceTimeBy(1_000L)
+                testScheduler.runCurrent()
+                Thread.sleep(50L)
+                testScheduler.runCurrent()
+                assertEquals(
+                    "Expected ZERO Drive requests while app is in background",
+                    requestsWhileBackgrounded,
+                    drive.totalRequests.get(),
+                )
+                assertFalse(
+                    "Backgrounded app must not pull remote notes until returning to foreground",
+                    vm.uiState.value.entries.any { it.name == "Periodic Remote Note 2" },
+                )
+
+                // 5. Return to foreground (fresh lastSyncAt < foregroundStaleSyncMs) -> restarts periodicSyncJob cleanly!
+                vm.onAppReturnedToForeground()
+                assertTrue(
+                    "periodicSyncJob must restart cleanly on foreground return",
+                    getField<Job?>(vm, "periodicSyncJob")?.isActive == true,
+                )
+                harness.vaultClockMs += 5_000L
+                testScheduler.advanceTimeBy(250L)
+                testScheduler.runCurrent()
+                val afterForegroundPeriodic = awaitState(
+                    harness,
+                    description = "restarted periodic sync pulled Periodic Remote Note 2",
+                ) {
+                    !it.isSyncing &&
+                        it.entries.any { e -> e.name == "Periodic Remote Note 2" } &&
+                        it.connectionPill.kind == ConnectionPillKind.CONNECTED_SYNCED &&
+                        it.hygiene.cachedStats?.cachedEntryCount == 2
+                }
+                assertEquals(2, afterForegroundPeriodic.entries.size)
+
+                // 6. lockNow() cancels & nulls periodicSyncJob, and advancing 2_000ms makes zero Drive requests!
+                vm.lockNow()
+                assertNull(
+                    "periodicSyncJob must be cancelled and null synchronously on lockNow()",
+                    getField<Job?>(vm, "periodicSyncJob"),
+                )
+                awaitState(harness, description = "UNLOCK screen after lockNow()") {
+                    it.screen == VaultScreen.UNLOCK && it.busyMessage == null
+                }
+                val requestsAfterLock = drive.totalRequests.get()
+
+                testScheduler.advanceTimeBy(2_000L)
+                testScheduler.runCurrent()
+                Thread.sleep(50L)
+                testScheduler.runCurrent()
+                assertEquals(
+                    "Expected ZERO Drive requests after lockNow()",
+                    requestsAfterLock,
+                    drive.totalRequests.get(),
+                )
+
+                harness.assertNoUnexpectedCoroutineErrors()
+            }
+        }
+    }
 }

@@ -811,8 +811,12 @@ const isVaultEmpty = (d) =>
         // Re-sync online and verify IDB re-wraps cleanly with a fresh non-extractable device_key.
         drive.offline = false;
         drive.gisOffline = false;
-        await page.click("#btn-connect-sync");
-        await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+        await page.click("#btn-sync-offline");
+        await page.waitForFunction(
+            () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+            null,
+            { timeout: 15000 }
+        );
         await status();
         const dumpMigrated = await dumpVaultIdb(page);
         ok(
@@ -862,8 +866,8 @@ const isVaultEmpty = (d) =>
         await page2.context().close();
     }
 
-    // Context 1 (trusted offline with deviceEpoch === 0) taps Connect & Sync Google -> revoked & wiped!
-    await page.click("#btn-connect-sync");
+    // Context 1 (trusted offline with deviceEpoch === 0) taps #btn-sync-offline -> revoked & wiped!
+    await page.click("#btn-sync-offline");
     await modal(page, "This device was revoked from another session").waitFor({ timeout: 15000 });
     await clickModal(page, "This device was revoked from another session", "OK");
     await page.waitForSelector("#login-btn");

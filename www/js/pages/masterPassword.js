@@ -1,4 +1,5 @@
-import { navigate, logout, applyTheme, applyNoteFontSize } from "../app.js";
+import { navigate, logout, applyTheme, applyNoteFontSize, clearSoftLockAccessToken } from "../app.js";
+import { preloadGisScript } from "../lib/google.js";
 import {
     state,
     CONFIG_FILE_NAME,
@@ -207,6 +208,7 @@ async function tryDuressWipe(enteredPassword, acctKey, accountEmail = "") {
     if (!matched) return false;
 
     const emailScope = emailOverrideAuthScope(accountEmail || state.userEmail);
+    clearSoftLockAccessToken();
     try { await forgetDevice(acctKey); } catch (_) {}
     try { await clearLockoutState(acctKey); } catch (_) {}
     try { await clearLockoutState(GLOBAL_LOCKOUT_SCOPE); } catch (_) {}
@@ -415,7 +417,10 @@ function renderLockoutCard(container, gen, ctx) {
         signInBtn.type = "button";
         signInBtn.className = "btn-link";
         signInBtn.textContent = "Sign in with Google";
-        signInBtn.addEventListener("click", () => navigate("login"));
+        signInBtn.addEventListener("click", () => {
+            clearSoftLockAccessToken();
+            navigate("login");
+        });
         secondaryWrap.appendChild(signInBtn);
     }
     card.appendChild(secondaryWrap);
@@ -842,6 +847,7 @@ ${trustOptInHtml}
                         "Forget this device"
                     );
                     if (!confirmed || gen !== renderGen) return;
+                    clearSoftLockAccessToken();
                     try {
                         await forgetDevice(accountKey);
                     } catch (e) {
@@ -903,6 +909,7 @@ ${trustOptInHtml}
     });
     container.querySelector("#mp-cancel").addEventListener("click", () => exitToLogin());
     container.querySelector("#mp-use-another-account").addEventListener("click", () => {
+        clearSoftLockAccessToken();
         clearCooldownTimer();
         removeBackGuard();
         logout({
@@ -952,6 +959,9 @@ async function renderOffline(container, gen, { notice = "" } = {}) {
     }
 
     state.activeAccountKey = activeKey;
+    if (typeof navigator === "undefined" || navigator.onLine !== false) {
+        preloadGisScript();
+    }
 
     const threshold = resolveMaxFailedAttempts({ max_failed_attempts: meta.maxFailedAttempts });
     let localLockout = createEmptyLockoutRecord();
@@ -1052,6 +1062,7 @@ async function renderOffline(container, gen, { notice = "" } = {}) {
 
             pill.addEventListener("click", async () => {
                 if (submitting || acct.accountKey === activeKey) return;
+                clearSoftLockAccessToken();
                 try {
                     await setActiveAccountKey(acct.accountKey);
                     state.activeAccountKey = acct.accountKey;
@@ -1155,10 +1166,12 @@ async function renderOffline(container, gen, { notice = "" } = {}) {
     });
 
     container.querySelector("#mp-google-signin").addEventListener("click", () => {
+        clearSoftLockAccessToken();
         navigate("login");
     });
 
     container.querySelector("#mp-add-account").addEventListener("click", () => {
+        clearSoftLockAccessToken();
         navigate("login", {
             notice: "Click Login with Google to sign in with or add another Google account.",
         });
@@ -1170,6 +1183,7 @@ async function renderOffline(container, gen, { notice = "" } = {}) {
             "Forget this device"
         );
         if (!confirmed || gen !== renderGen) return;
+        clearSoftLockAccessToken();
         try {
             await forgetDevice(activeKey);
         } catch (e) {
@@ -2573,6 +2587,9 @@ async function submitOfflineWebAuthn(waRecord, activeKey, meta, err, gen, offlin
         state.mode = "offline";
         state.trustedDevice = true;
         state.activeAccountKey = activeKey;
+    if (typeof navigator === "undefined" || navigator.onLine !== false) {
+        preloadGisScript();
+    }
         state.userEmail = meta.accountEmail || "";
         state.username = meta.username || (meta.accountEmail ? meta.accountEmail.split("@")[0] : "user");
         state.fullName = meta.fullName || "";
@@ -2810,6 +2827,9 @@ async function submitOffline(input, err, gen, activeKeyParam, offlineLockoutCtx)
         state.mode = "offline";
         state.trustedDevice = true;
         state.activeAccountKey = activeKey;
+    if (typeof navigator === "undefined" || navigator.onLine !== false) {
+        preloadGisScript();
+    }
         state.userEmail = meta.accountEmail || "";
         state.username = meta.username || (meta.accountEmail ? meta.accountEmail.split("@")[0] : "user");
         state.fullName = meta.fullName || "";

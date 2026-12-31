@@ -7,6 +7,8 @@ import {
     resumeSessionTimer,
     isSessionSuspended,
     setBeforeAutoLockHandler,
+    consumeSoftLockAccessToken,
+    clearSoftLockAccessToken,
 } from "../app.js";
 import {
     state,
@@ -42,7 +44,7 @@ import {
     deleteConfigAuxJson,
 } from "../drive.js";
 import { ensureFolders } from "../flow.js";
-import { requestAccessTokenWithHint } from "../lib/google.js";
+import { requestAccessTokenWithHint, requestAccessTokenSilentAttempt } from "../lib/google.js";
 import { encryptData, encryptVerified, decryptData } from "../crypto/crypto.js";
 import {
     showStatus,
@@ -155,7 +157,7 @@ import {
     formatPartialSyncWarning,
     registerCurrentTrustedDeviceOnDrive,
 } from "../lib/reconnect.js";
-import { createAutoSyncController } from "../lib/autoSync.js";
+import { createAutoSyncController, PERIODIC_SYNC_INTERVAL_MS } from "../lib/autoSync.js";
 import {
     extractNoteHeadingsFromElement,
     buildDuplicateNoteName,
@@ -230,6 +232,8 @@ let reconcileTimer = null;
 let luhnCheckTimer = null;
 let handlingPopState = false;
 let connecting = false;
+let startupAutoConnectInFlight = false;
+let mainRenderGen = 0;
 let syncingOffline = false;
 let syncPromptOpen = false;
 let syncOfflineGen = 0;
@@ -378,6 +382,8 @@ function displayNote(meta, content) {
 
 // --- render ------------------------------------------------------------------
 export function render(container) {
+    const myRenderGen = ++mainRenderGen;
+    startupAutoConnectInFlight = false;
     container.innerHTML = `
         <div class="page main-page">
             <header class="app-header">
@@ -542,13 +548,13 @@ export function render(container) {
         if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before locking?"))) return;
         cancelDraftAutosave();
         if (activeDraftFlush) await activeDraftFlush.catch(() => {});
-        await logout({ purgeDrafts: true });
+        await logout({ purgeDrafts: true, softLock: true });
     });
     container.querySelector("#btn-logout").addEventListener("click", async () => {
         if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before logging out?"))) return;
         cancelDraftAutosave();
         if (activeDraftFlush) await activeDraftFlush.catch(() => {});
-        await logout({ purgeDrafts: true });
+        await logout({ purgeDrafts: true, softLock: false });
     });
 
     // Offline banner button & remote edit conflict banner actions
@@ -807,13 +813,17 @@ export function render(container) {
     container.querySelector("#hidden-ins-audio").addEventListener("change", onInsertAudio);
     container.querySelector("#scan-photo-input").addEventListener("change", onScanPhoto);
 
-    // Online / offline network banner & auto-reconnect pill engine.
+    // Online / offline network banner & auto-reconnect pill engine (+ 5-min periodic sync).
     autoSyncController = createAutoSyncController({
         isOnlineFn: () => (typeof navigator !== "undefined" ? navigator.onLine !== false : true),
         canRunSilentFn: () => Boolean(state.accessToken && filePassword()),
-        runSilentSyncFn: () => runSilentSyncAndApply(),
+        runSilentSyncFn: (ctx) => runSilentSyncAndApply(ctx),
         onStateChange: (pill) => renderSyncStatusPill(pill),
+        periodicIntervalMs: PERIODIC_SYNC_INTERVAL_MS,
+        isVisibleFn: () => typeof document === "undefined" || document.visibilityState === "visible",
+        getPendingCountFn: () => state.pendingOutboxCount || 0,
     });
+    autoSyncController.startPeriodicSync();
 
     networkOfflineHandler = () => {
         updateOfflineBar();
@@ -830,7 +840,7 @@ export function render(container) {
     window.addEventListener("offline", networkOfflineHandler);
     window.addEventListener("online", networkOnlineHandler);
 
-    if (typeof navigator !== "undefined" && navigator.onLine === false && state.mode === "online") {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
         autoSyncController.onNetworkOffline({ pendingCount: state.pendingOutboxCount });
     }
 
@@ -896,9 +906,16 @@ export function render(container) {
     applyShoulderSurfingUi({ skipRebuild: true });
     setEditMode(false);
     refreshEntries().then(() => {
-        if (!document.getElementById("file-select")) return;
+        if (myRenderGen !== mainRenderGen || !document.getElementById("file-select")) return;
         entriesLoaded = true;
         processPendingIntent();
+        if (
+            state.mode === "offline" &&
+            filePassword() &&
+            (typeof navigator === "undefined" || navigator.onLine !== false)
+        ) {
+            void runStartupAutoConnect(myRenderGen);
+        }
     });
 }
 
@@ -1113,6 +1130,8 @@ export function teardown() {
     hasUnsavedHistoryEntry = false;
     handlingPopState = false;
     connecting = false;
+    startupAutoConnectInFlight = false;
+    mainRenderGen++;
     syncingOffline = false;
     syncPromptOpen = false;
     syncOfflineGen++;
@@ -3909,8 +3928,14 @@ function renderSyncStatusPill(pill) {
         el.className = "sync-status-pill";
         return;
     }
-    // Avoid duplicate pills in cold offline mode where #offline-bar is already the compact pill.
-    if (state.mode === "offline" && (pill.kind === "offline" || pill.kind === "needs-action")) {
+    // When offline-cached & internet is available, keep routine oauth_required
+    // quiet and let #btn-sync-offline.is-offline-dot be the zero-clutter indicator.
+    // Actionable security errors (password_required, totp_required) still render.
+    if (
+        state.mode === "offline" &&
+        pill.kind === "needs-action" &&
+        (pill.reason === "oauth_required" || pill.reason === "consent_required")
+    ) {
         el.hidden = true;
         el.textContent = "";
         el.removeAttribute("data-state");
@@ -3930,7 +3955,7 @@ function renderSyncStatusPill(pill) {
         text.className = "sync-pill-text";
         text.textContent = pill.pendingCount > 0
             ? `Offline \u00B7 Pending sync (${pill.pendingCount})`
-            : "Offline \u00B7 Changes pause until back online";
+            : "Offline (no internet)";
         el.append(dot, text);
     } else if (pill.kind === "connecting") {
         const spinner = document.createElement("span");
@@ -4172,7 +4197,7 @@ async function silentlyRefreshCleanOpenNote(latest) {
     }
 }
 
-async function runSilentSyncAndApply() {
+async function runSilentSyncAndApply(ctx = {}) {
     const acctKey = state.activeAccountKey;
     const isDirtyOpen = () => Boolean(editMode && dirty && current);
     let openId = current ? current.id : null;
@@ -4180,10 +4205,15 @@ async function runSilentSyncAndApply() {
     const openModifiedTime = current ? (current.modifiedTime || current.baseModifiedTime || null) : null;
     const openDateTimeModified = current && current.meta ? (current.meta.DateTimeModified || null) : null;
     const openSavedHtml = savedContentHtml;
+    const prevEntrySignature = entries
+        .map((e) => `${e.id}:${e.modifiedTime || ""}:${e.md5Checksum || ""}`)
+        .sort()
+        .join("|");
 
     const res = await silentSyncOnlineSession({
         accountKey: acctKey,
         expectedEmail: state.userEmail,
+        prevEntrySignature,
         openNoteId: openId,
         openNoteModifiedTime: openModifiedTime,
         openNoteDateTimeModified: openDateTimeModified,
@@ -4213,7 +4243,11 @@ async function runSilentSyncAndApply() {
         return res;
     }
 
-    if (Array.isArray(res.entries)) {
+    const quietNoOp = Boolean(
+        ctx && ctx.quiet === true && res.changed === false && !res.upgradedFromOffline
+    );
+
+    if (!quietNoOp && Array.isArray(res.entries)) {
         entries = res.entries.map((f) => ({
             id: f.id,
             name: f.name,
@@ -4226,41 +4260,43 @@ async function runSilentSyncAndApply() {
         rebuildSelect(current ? current.name : "");
     }
 
-    const effectiveSettings = res.settingsJson || state.settingsJson;
-    if (effectiveSettings) {
-        currentSortOrder = resolveNoteSortOrder(effectiveSettings);
-        const sortEl = document.getElementById("sidebar-sort-select");
-        if (sortEl) sortEl.value = currentSortOrder;
-        applySidebarCollapsed(Boolean(effectiveSettings.sidebar_collapsed === true));
-    }
-
-    // Non-destructive Edit Mode guard: NEVER call loadNote() or mutate #editor / dirty while editing!
-    if (editMode && dirty && current) {
-        if (res.openNoteRemoteChanged) {
-            pendingRemoteConflictEntry =
-                res.remoteOpenEntry || entries.find((x) => x.id === current.id) || null;
-            showRemoteEditConflictBanner(
-                "This note changed on Google Drive while you were editing. Save to overwrite or Reload Remote."
-            );
+    if (!quietNoOp) {
+        const effectiveSettings = res.settingsJson || state.settingsJson;
+        if (effectiveSettings) {
+            currentSortOrder = resolveNoteSortOrder(effectiveSettings);
+            const sortEl = document.getElementById("sidebar-sort-select");
+            if (sortEl) sortEl.value = currentSortOrder;
+            applySidebarCollapsed(Boolean(effectiveSettings.sidebar_collapsed === true));
         }
-    } else if (current) {
-        const latest =
-            entries.find((x) => x.id === current.id) ||
-            (openId ? entries.find((x) => x.id === openId) : null);
-        if (latest) {
-            const remoteChanged = Boolean(
-                (latest.modifiedTime && current.modifiedTime && latest.modifiedTime !== current.modifiedTime) ||
-                (latest.meta &&
-                    latest.meta.DateTimeModified &&
-                    current.meta &&
-                    current.meta.DateTimeModified &&
-                    latest.meta.DateTimeModified !== current.meta.DateTimeModified) ||
-                current.cached === false
-            );
-            if (remoteChanged) {
-                await silentlyRefreshCleanOpenNote(latest);
-            } else if (latest.modifiedTime && !current.modifiedTime) {
-                current.modifiedTime = latest.modifiedTime;
+
+        // Non-destructive Edit Mode guard: NEVER call loadNote() or mutate #editor / dirty while editing!
+        if (editMode && dirty && current) {
+            if (res.openNoteRemoteChanged) {
+                pendingRemoteConflictEntry =
+                    res.remoteOpenEntry || entries.find((x) => x.id === current.id) || null;
+                showRemoteEditConflictBanner(
+                    "This note changed on Google Drive while you were editing. Save to overwrite or Reload Remote."
+                );
+            }
+        } else if (current) {
+            const latest =
+                entries.find((x) => x.id === current.id) ||
+                (openId ? entries.find((x) => x.id === openId) : null);
+            if (latest) {
+                const remoteChanged = Boolean(
+                    (latest.modifiedTime && current.modifiedTime && latest.modifiedTime !== current.modifiedTime) ||
+                    (latest.meta &&
+                        latest.meta.DateTimeModified &&
+                        current.meta &&
+                        current.meta.DateTimeModified &&
+                        latest.meta.DateTimeModified !== current.meta.DateTimeModified) ||
+                    current.cached === false
+                );
+                if (remoteChanged) {
+                    await silentlyRefreshCleanOpenNote(latest);
+                } else if (latest.modifiedTime && !current.modifiedTime) {
+                    current.modifiedTime = latest.modifiedTime;
+                }
             }
         }
     }
@@ -4269,6 +4305,176 @@ async function runSilentSyncAndApply() {
     updateButtons();
     updateSyncOfflineButton();
     return res;
+}
+
+async function runStartupAutoConnect(myGen) {
+    if (
+        myGen !== mainRenderGen ||
+        connecting ||
+        startupAutoConnectInFlight ||
+        state.mode !== "offline" ||
+        !filePassword()
+    ) {
+        return;
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return;
+    }
+
+    const handleStartupSyncFailure = (res) => {
+        if (myGen !== mainRenderGen || !document.getElementById("file-select")) return;
+        state.accessToken = null;
+        if (res && (res.loggedOut || res.reason === "revoked" || res.reason === "vault_not_found")) {
+            return;
+        }
+        if (res && (res.reason === "password_required" || res.reason === "totp_required")) {
+            renderSyncStatusPill({
+                kind: "needs-action",
+                message: res.reason === "password_required"
+                    ? "Vault changed \u00B7 Tap to verify Master Password"
+                    : "2FA verification required \u00B7 Tap to reconnect",
+                reason: res.reason,
+                attempt: 0,
+                pendingCount: state.pendingOutboxCount || 0,
+            });
+            updateOfflineBar();
+            updateSyncOfflineButton();
+            return;
+        }
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+            if (autoSyncController) {
+                autoSyncController.onNetworkOffline({ pendingCount: state.pendingOutboxCount });
+            }
+        } else {
+            renderSyncStatusPill({ kind: "hidden", message: "", reason: null, attempt: 0, pendingCount: 0 });
+        }
+        updateOfflineBar();
+        updateSyncOfflineButton();
+    };
+
+    // Step 1 (Soft-Lock RAM Token): 100% silent zero-popup upgrade on same-tab re-unlock.
+    const softToken = consumeSoftLockAccessToken(state.activeAccountKey, state.userEmail);
+    if (softToken) {
+        startupAutoConnectInFlight = true;
+        updateSyncOfflineButton();
+        renderSyncStatusPill({
+            kind: "connecting",
+            message: "Connecting & syncing\u2026",
+            reason: null,
+            attempt: 0,
+            pendingCount: state.pendingOutboxCount || 0,
+        });
+        state.accessToken = softToken;
+        let softRes = null;
+        try {
+            softRes = await runSilentSyncAndApply({ trigger: "startup" });
+        } catch (_) {
+            softRes = { ok: false, reason: "network_error", retryable: true };
+        } finally {
+            startupAutoConnectInFlight = false;
+        }
+
+        if (myGen !== mainRenderGen || !document.getElementById("file-select")) {
+            if (!softRes || !softRes.ok) state.accessToken = null;
+            return;
+        }
+        if (softRes && softRes.ok) {
+            if (autoSyncController) {
+                autoSyncController.notifyManualConnected({
+                    flushedCount: softRes.flushedCount || 0,
+                });
+            }
+            updateOfflineBar();
+            updateButtons();
+            updateSyncOfflineButton();
+            return;
+        }
+        // If expired on Google's side (401/403), clear token and fall through to Step 2.
+        if (softRes && softRes.reason === "oauth_required") {
+            state.accessToken = null;
+            clearSoftLockAccessToken();
+        } else {
+            handleStartupSyncFailure(softRes);
+            return;
+        }
+    }
+
+    // Step 2 (Cold Startup Single-Shot GIS): hinted prompt: "" without select_account fallback.
+    if (
+        myGen !== mainRenderGen ||
+        !document.getElementById("file-select") ||
+        state.mode !== "offline" ||
+        !filePassword()
+    ) {
+        return;
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return;
+    }
+
+    startupAutoConnectInFlight = true;
+    updateSyncOfflineButton();
+    renderSyncStatusPill({
+        kind: "connecting",
+        message: "Connecting to Google Drive\u2026",
+        reason: null,
+        attempt: 0,
+        pendingCount: state.pendingOutboxCount || 0,
+    });
+
+    let token = null;
+    try {
+        suspendSessionTimer();
+        try {
+            token = await requestAccessTokenSilentAttempt(state.userEmail || "");
+        } finally {
+            resumeSessionTimer();
+        }
+    } catch (_) {
+        token = null;
+    }
+
+    if (myGen !== mainRenderGen || !document.getElementById("file-select") || !filePassword()) {
+        startupAutoConnectInFlight = false;
+        return;
+    }
+
+    if (!token || state.mode !== "offline") {
+        startupAutoConnectInFlight = false;
+        if (state.mode === "offline") {
+            handleStartupSyncFailure({ ok: false, reason: "oauth_cancelled" });
+        }
+        return;
+    }
+
+    state.accessToken = token;
+    let syncRes = null;
+    try {
+        syncRes = await runSilentSyncAndApply({ trigger: "startup" });
+    } catch (_) {
+        syncRes = { ok: false, reason: "network_error", retryable: true };
+    } finally {
+        startupAutoConnectInFlight = false;
+    }
+
+    if (myGen !== mainRenderGen || !document.getElementById("file-select")) {
+        if (!syncRes || !syncRes.ok) state.accessToken = null;
+        return;
+    }
+
+    if (syncRes && syncRes.ok) {
+        if (autoSyncController) {
+            autoSyncController.notifyManualConnected({
+                flushedCount: syncRes.flushedCount || 0,
+            });
+        }
+        updateOfflineBar();
+        updateButtons();
+        updateSyncOfflineButton();
+        return;
+    }
+
+    handleStartupSyncFailure(syncRes);
 }
 
 async function onConnectAndSyncGoogle(reason = null) {
@@ -4452,25 +4658,37 @@ async function onConnectAndSyncGoogle(reason = null) {
 function updateOfflineBar() {
     const bar = document.getElementById("offline-bar");
     const status = document.getElementById("offline-sync-status");
-    if (!bar || !status) return;
-    if (state.mode === "offline") {
-        const ts = state.lastSyncAt ?? (cachedManifest && cachedManifest.syncedAt) ?? null;
-        const timeStr = formatLastSync(ts);
-        const pendingPart = state.pendingOutboxCount > 0
-            ? ` · Pending sync (${state.pendingOutboxCount})`
-            : "";
-        const isOnline = typeof navigator !== "undefined" ? navigator.onLine !== false : true;
-        if (!isOnline) {
-            status.textContent = `Offline (no internet) · Last synced ${timeStr}${pendingPart}`;
-            bar.classList.remove("is-online-nudge");
-        } else {
-            status.textContent = `Back online · Last synced ${timeStr}${pendingPart} — tap Connect & Sync Google`;
-            bar.classList.add("is-online-nudge");
-        }
-        bar.hidden = false;
-    } else {
+    const isOnline = typeof navigator !== "undefined" ? navigator.onLine !== false : true;
+    if (bar) {
+        // Clutter-free startup UI: keep the wide #offline-bar banner hidden;
+        // offline (no internet) uses the compact amber #sync-status-pill and
+        // online-unconnected uses the subtle amber dot on #btn-sync-offline.
         bar.classList.remove("is-online-nudge");
         bar.hidden = true;
+    }
+    if (status) {
+        if (state.mode === "offline") {
+            const ts = state.lastSyncAt ?? (cachedManifest && cachedManifest.syncedAt) ?? null;
+            const timeStr = formatLastSync(ts);
+            const pendingPart = state.pendingOutboxCount > 0
+                ? ` \u00B7 Pending sync (${state.pendingOutboxCount})`
+                : "";
+            status.textContent = !isOnline
+                ? `Offline (no internet) \u00B7 Last synced ${timeStr}${pendingPart}`
+                : `Offline cache \u00B7 Last synced ${timeStr}${pendingPart}`;
+        } else {
+            status.textContent = "";
+        }
+    }
+    if (!isOnline && autoSyncController) {
+        const pillState = autoSyncController.getState();
+        const pendingCount = state.pendingOutboxCount || 0;
+        if (
+            (pillState.kind === "offline" && pillState.pendingCount !== pendingCount) ||
+            pillState.kind === "hidden"
+        ) {
+            autoSyncController.onNetworkOffline({ pendingCount });
+        }
     }
     updateSyncOfflineButton();
 }
@@ -4770,7 +4988,7 @@ export async function flushOfflineOutboxBeforeSync({ fp, acctKey, openId = null,
 }
 
 async function onConnectAndSync() {
-    if (state.mode !== "offline" || connecting) return;
+    if (state.mode !== "offline" || connecting || startupAutoConnectInFlight) return;
     if (current && editMode && (await hasUnsavedChanges())) {
         if (!(await confirmLeaveIfDirty("You have unsaved offline changes. Save to the offline outbox before syncing?"))) {
             return;
@@ -4936,7 +5154,12 @@ async function onConnectAndSync() {
 
         updateButtons();
         if (autoSyncController) {
-            autoSyncController.notifyManualConnected("Connected & synced");
+            autoSyncController.notifyManualConnected({
+                flushedCount:
+                    res.flushResult && typeof res.flushResult.flushedCount === "number"
+                        ? res.flushResult.flushedCount
+                        : 0,
+            });
         }
         const syncResult = res.syncResult;
         if (syncResult && syncResult.partialFailures > 0) {
@@ -4964,18 +5187,42 @@ async function onConnectAndSync() {
 function updateSyncOfflineButton() {
     const btn = document.getElementById("btn-sync-offline");
     if (!btn) return;
-    const busy = syncingOffline || connecting;
+    const busy = syncingOffline || connecting || startupAutoConnectInFlight;
     const isOffline = state.mode === "offline";
+    const isOnline = typeof navigator !== "undefined" ? navigator.onLine !== false : true;
+    const pendingCount =
+        typeof state.pendingOutboxCount === "number" &&
+        Number.isFinite(state.pendingOutboxCount) &&
+        state.pendingOutboxCount > 0
+            ? Math.floor(state.pendingOutboxCount)
+            : 0;
+    const showOfflineDot = !busy && isOffline && isOnline;
+    const showPendingBadge = !busy && isOffline && pendingCount > 0;
+
     btn.disabled = busy;
     btn.setAttribute("aria-busy", String(busy));
     btn.classList.toggle("is-syncing", busy);
     btn.classList.toggle("is-offline-sync", !busy && isOffline);
+    btn.classList.toggle("is-offline-dot", showOfflineDot);
+    btn.classList.toggle("has-pending-badge", showPendingBadge);
+    if (showPendingBadge) {
+        btn.setAttribute("data-pending-count", String(pendingCount));
+    } else {
+        btn.removeAttribute("data-pending-count");
+    }
     btn.classList.toggle("is-trusted-sync", !busy && !isOffline && Boolean(state.trustedDevice));
     if (busy) {
         btn.title = "Syncing offline vault...";
         btn.setAttribute("aria-label", "Syncing offline vault");
-    } else if (isOffline) {
-        btn.title = "Connect & Sync Google";
+    } else if (isOffline && isOnline) {
+        btn.title = pendingCount > 0
+            ? `Offline \u00B7 ${pendingCount} pending change(s) \u00B7 Click to connect & sync`
+            : "Offline cache \u00B7 Click to connect & sync Google Drive";
+        btn.setAttribute("aria-label", "Sync offline vault");
+    } else if (isOffline && !isOnline) {
+        btn.title = pendingCount > 0
+            ? `Offline (no internet) \u00B7 ${pendingCount} pending change(s)`
+            : "Offline (no internet)";
         btn.setAttribute("aria-label", "Sync offline vault");
     } else if (state.trustedDevice) {
         btn.title = "Sync offline vault";
@@ -4987,7 +5234,7 @@ function updateSyncOfflineButton() {
 }
 
 async function onSyncOffline() {
-    if (syncingOffline || connecting || syncPromptOpen) return;
+    if (syncingOffline || connecting || startupAutoConnectInFlight || syncPromptOpen) return;
 
     // Offline mode: reuse the fail-closed Connect & Sync Google reconnect flow.
     if (state.mode === "offline") {

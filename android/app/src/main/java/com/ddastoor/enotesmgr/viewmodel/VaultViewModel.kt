@@ -116,6 +116,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -132,6 +133,7 @@ import java.time.temporal.ChronoUnit
 import java.util.Arrays
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 
 /**
@@ -203,6 +205,7 @@ class VaultViewModel(
     internal var silentReconnectBackoffMs: List<Long> = listOf(1_500L, 4_000L, 10_000L)
     internal var connectedPillAutoHideMs: Long = 3_500L
     internal var foregroundStaleSyncMs: Long = 5L * 60_000L
+    internal var periodicSyncIntervalMs: Long = 5L * 60_000L
 
     private val _uiState = MutableStateFlow(VaultUiState())
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
@@ -260,6 +263,8 @@ class VaultViewModel(
     private var batchLoginJob: Job? = null
     private var silentReconnectRetryJob: Job? = null
     private var connectedPillHideJob: Job? = null
+    private var periodicSyncJob: Job? = null
+    private var isAppInForeground: Boolean = true
     private var activeRemoteConflictEntry: DriveFileEntry? = null
     private var openNoteLoadedModifiedTime: String? = null
 
@@ -352,6 +357,10 @@ class VaultViewModel(
 
     private val reconnectMutex = Mutex()
     private val authOpMutex = Mutex()
+    private val settingsWriteMutex = Mutex()
+    private val settingsMutationVersion = AtomicLong(0L)
+    @Volatile
+    private var lastPersistedSettings: Pair<SettingsJson, String>? = null
 
     init {
         container.setSessionCallbacks(
@@ -1221,6 +1230,7 @@ class VaultViewModel(
                     }
                     hydrateAutofillBridgeFromLocalCache()
                     flushPendingPostUnlockActions()
+                    startPeriodicBackgroundSync()
                 }
             } catch (e: Exception) {
                 val msg = if (e.message == "ENCRYPT_VERIFY_FAILED") {
@@ -1657,6 +1667,7 @@ class VaultViewModel(
 
         checkMandatoryRecoveryReminder(folders.recovery)
         viewModelScope.launch { autoPurgeExpiredTrash() }
+        startPeriodicBackgroundSync()
     }
 
     fun confirmReplaceTrustedAccount(replace: Boolean) {
@@ -2050,6 +2061,7 @@ class VaultViewModel(
                 lastSyncAt = meta.lastSyncAt,
             )
         }
+        startPeriodicBackgroundSync()
     }
 
     // ---- TOTP Challenge Submission (Online, Offline, Reconnect) -------------
@@ -3442,10 +3454,139 @@ class VaultViewModel(
         }
     }
 
+    private fun stopPeriodicBackgroundSync() {
+        periodicSyncJob?.cancel()
+        periodicSyncJob = null
+    }
+
+    private fun startPeriodicBackgroundSync() {
+        stopPeriodicBackgroundSync()
+        if (filePasswordChars == null || !isAppInForeground || periodicSyncIntervalMs <= 0L) return
+
+        periodicSyncJob = viewModelScope.launch {
+            while (isActive && filePasswordChars != null && isAppInForeground) {
+                val intervalMs = periodicSyncIntervalMs
+                if (intervalMs <= 0L) break
+                delay(intervalMs)
+                if (filePasswordChars == null || !isAppInForeground) break
+                val preState = _uiState.value
+                if (preState.screen != VaultScreen.MAIN && preState.screen != VaultScreen.SETTINGS) {
+                    continue
+                }
+                if (
+                    !networkMonitor.isOnline.value ||
+                    preState.isSyncing ||
+                    silentReconnectRetryJob?.isActive == true
+                ) {
+                    continue
+                }
+
+                var wasOffline = false
+                var prevPendingOutbox = 0
+                var prevEntrySignature: List<Pair<String, String?>> = emptyList()
+                var prevPill = ConnectionPillState()
+                var showedConnectingPill = false
+
+                val outcome = reconnectMutex.withLock {
+                    if (filePasswordChars == null || !isAppInForeground) {
+                        return@withLock SyncAttemptOutcome.Skipped
+                    }
+                    val lockedState = _uiState.value
+                    if (
+                        !networkMonitor.isOnline.value ||
+                        lockedState.isSyncing ||
+                        silentReconnectRetryJob?.isActive == true
+                    ) {
+                        return@withLock SyncAttemptOutcome.Skipped
+                    }
+
+                    wasOffline = lockedState.mode == VaultMode.OFFLINE
+                    prevPendingOutbox = lockedState.pendingOutboxCount
+                    prevEntrySignature = lockedState.entries.map { it.id to it.modifiedTime }
+                    prevPill = lockedState.connectionPill
+
+                    if (wasOffline || prevPendingOutbox > 0) {
+                        showedConnectingPill = true
+                        _uiState.update {
+                            it.copy(
+                                connectionPill = ConnectionPillState(
+                                    kind = ConnectionPillKind.CONNECTING,
+                                    message = "Connecting to Google Drive…",
+                                    actionLabel = null,
+                                    pendingOutboxCount = it.pendingOutboxCount,
+                                ),
+                            )
+                        }
+                    }
+
+                    attemptConnectAndSyncInternal(appContext, silentOnly = true)
+                }
+
+                if (filePasswordChars == null || !isAppInForeground) break
+
+                when (outcome) {
+                    is SyncAttemptOutcome.Succeeded -> {
+                        val afterState = _uiState.value
+                        val newEntrySignature = afterState.entries.map { it.id to it.modifiedTime }
+                        val somethingChanged = wasOffline ||
+                            prevPendingOutbox > 0 ||
+                            newEntrySignature != prevEntrySignature ||
+                            afterState.remoteEditConflictNotice != null
+                        if (somethingChanged) {
+                            showConnectedSyncedPill(outcome.message, cancelRetryJob = false)
+                        } else if (showedConnectingPill) {
+                            _uiState.update { cur ->
+                                if (cur.connectionPill.kind == ConnectionPillKind.CONNECTING) {
+                                    cur.copy(connectionPill = ConnectionPillState())
+                                } else {
+                                    cur
+                                }
+                            }
+                        }
+                    }
+                    is SyncAttemptOutcome.NeedsInteractiveAction -> {
+                        if (filePasswordChars != null) {
+                            showNeedsActionPill(
+                                message = outcome.message,
+                                actionLabel = outcome.actionLabel,
+                                cancelRetryJob = false,
+                            )
+                        }
+                    }
+                    SyncAttemptOutcome.RetryableFailure,
+                    SyncAttemptOutcome.Skipped,
+                    -> {
+                        if (showedConnectingPill) {
+                            _uiState.update { cur ->
+                                if (cur.connectionPill.kind == ConnectionPillKind.CONNECTING) {
+                                    val restored = if (prevPill.kind == ConnectionPillKind.CONNECTING) {
+                                        ConnectionPillState()
+                                    } else {
+                                        prevPill
+                                    }
+                                    cur.copy(connectionPill = restored)
+                                } else {
+                                    cur
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun onAppEnteredBackground() {
+        isAppInForeground = false
+        stopPeriodicBackgroundSync()
+    }
+
     fun onAppReturnedToForeground() {
+        isAppInForeground = true
         if (filePasswordChars == null) return
         val state = _uiState.value
         if (state.screen != VaultScreen.MAIN && state.screen != VaultScreen.SETTINGS) return
+        startPeriodicBackgroundSync()
         if (!networkMonitor.isOnline.value) return
         if (state.isSyncing) return
         if (silentReconnectRetryJob?.isActive == true) return
@@ -3554,7 +3695,9 @@ class VaultViewModel(
                 busyMessage = if (!silentOnly) "Connecting to Google Drive..." else null,
             )
         }
-        sessionSecurity.suspendTimers()
+        if (!silentOnly) {
+            sessionSecurity.suspendTimers()
+        }
         val expectedAccount = _uiState.value.userEmail.trim().takeIf { it.isNotEmpty() }?.let {
             runCatching { Account(it, GoogleDriveAuthManager.GOOGLE_ACCOUNT_TYPE) }.getOrNull()
         }
@@ -3565,7 +3708,9 @@ class VaultViewModel(
             _uiState.update { it.copy(busyMessage = null, isSyncing = false, syncProgress = null) }
             throw e
         } finally {
-            sessionSecurity.resumeTimers()
+            if (!silentOnly) {
+                sessionSecurity.resumeTimers()
+            }
         }
 
         return when (authResult) {
@@ -3995,22 +4140,26 @@ class VaultViewModel(
             val localDeviceId = ctx.meta?.deviceId?.takeIf { it.isNotBlank() }
                 ?: DeviceConsolePolicy.generateTrustedDeviceId()
             val deviceInfo = currentAndroidDeviceDescriptor()
+            var capturedSettingsVersion = settingsMutationVersion.get()
             runCatching {
-                val (registeredSettings, registeredCipher) = readMergeWriteSettingsOnDrive { remote ->
-                    DeviceConsolePolicy.registerCurrentAndroidDevice(
-                        settings = remote,
-                        deviceId = localDeviceId,
-                        browserDeviceId = browserDeviceId,
-                        model = androidDeviceModel(),
-                        manufacturer = androidDeviceManufacturer(),
-                        apiLevel = androidDeviceApiLevel(),
-                        epoch = remote.device_epoch,
-                        nowMs = clock(),
-                        freshReTrust = false,
-                    )
+                settingsWriteMutex.withLock {
+                    val (registeredSettings, registeredCipher) = readMergeWriteSettingsOnDriveLocked { remote ->
+                        DeviceConsolePolicy.registerCurrentAndroidDevice(
+                            settings = remote,
+                            deviceId = localDeviceId,
+                            browserDeviceId = browserDeviceId,
+                            model = androidDeviceModel(),
+                            manufacturer = androidDeviceManufacturer(),
+                            apiLevel = androidDeviceApiLevel(),
+                            epoch = remote.device_epoch,
+                            nowMs = clock(),
+                            freshReTrust = false,
+                        )
+                    }
+                    effectiveSettings = registeredSettings
+                    effectiveSettingsCipher = registeredCipher
+                    capturedSettingsVersion = settingsMutationVersion.get()
                 }
-                effectiveSettings = registeredSettings
-                effectiveSettingsCipher = registeredCipher
             }
 
             val remoteEntries = driveApi.listChildrenForSync(folders.entries)
@@ -4037,7 +4186,28 @@ class VaultViewModel(
             )
 
             val syncedEntries = syncResult.manifest.entries
-            applySettingsToSession(effectiveSettings)
+            val settingsToCommit = settingsWriteMutex.withLock {
+                if (settingsMutationVersion.get() != capturedSettingsVersion) {
+                    val latest = lastPersistedSettings
+                    val curFp = filePasswordChars
+                    if (latest != null && curFp != null) {
+                        runCatching {
+                            localVault.cacheUpdatedSettings(
+                                filePassword = curFp,
+                                settingsCipher = latest.second,
+                                settingsJson = latest.first,
+                                accountKey = activeAccountKey,
+                            )
+                        }
+                        latest.first
+                    } else {
+                        _uiState.value.settings
+                    }
+                } else {
+                    effectiveSettings
+                }
+            }
+            applySettingsToSession(settingsToCommit)
             val now = clock()
             val prevOpen = _uiState.value.openNote
             val prevOpenEntry = prevOpen?.let { open -> prevEntries.firstOrNull { it.id == open.id } }
@@ -4071,13 +4241,13 @@ class VaultViewModel(
                     trustedDevice = true,
                     hasTrustedDeviceMeta = true,
                     trustedAccountEmail = state.userEmail,
-                    settings = effectiveSettings,
+                    settings = settingsToCommit,
                     lastSyncAt = now,
                     entries = syncedEntries,
                     pendingOutboxCount = remainingOutbox,
                     lockout = it.lockout.copy(
                         hasOverrideKeyConfigured = cachedOverrideVerifier != null,
-                        requireOverrideOnNewDevice = effectiveSettings.requireOverrideOnNewDevice,
+                        requireOverrideOnNewDevice = settingsToCommit.requireOverrideOnNewDevice,
                     ),
                     toastMessage = syncToast,
                 )
@@ -4238,22 +4408,26 @@ class VaultViewModel(
 
             var effectiveSettings = state.settings
             var effectiveSettingsCipher: String? = null
+            var capturedSettingsVersion = settingsMutationVersion.get()
             runCatching {
-                val (registered, regCipher) = readMergeWriteSettingsOnDrive { remote ->
-                    DeviceConsolePolicy.registerCurrentAndroidDevice(
-                        settings = remote,
-                        deviceId = assignedDeviceId,
-                        browserDeviceId = browserDeviceId,
-                        model = androidDeviceModel(),
-                        manufacturer = androidDeviceManufacturer(),
-                        apiLevel = androidDeviceApiLevel(),
-                        epoch = remote.device_epoch,
-                        nowMs = clock(),
-                        freshReTrust = existingMeta == null,
-                    )
+                settingsWriteMutex.withLock {
+                    val (registered, regCipher) = readMergeWriteSettingsOnDriveLocked { remote ->
+                        DeviceConsolePolicy.registerCurrentAndroidDevice(
+                            settings = remote,
+                            deviceId = assignedDeviceId,
+                            browserDeviceId = browserDeviceId,
+                            model = androidDeviceModel(),
+                            manufacturer = androidDeviceManufacturer(),
+                            apiLevel = androidDeviceApiLevel(),
+                            epoch = remote.device_epoch,
+                            nowMs = clock(),
+                            freshReTrust = existingMeta == null,
+                        )
+                    }
+                    effectiveSettings = registered
+                    effectiveSettingsCipher = regCipher
+                    capturedSettingsVersion = settingsMutationVersion.get()
                 }
-                effectiveSettings = registered
-                effectiveSettingsCipher = regCipher
             }
 
             val cf = driveApi.findChild(folders.config, CONFIG_FILE_NAME)
@@ -4286,6 +4460,27 @@ class VaultViewModel(
             )
 
             val syncedEntries = syncResult.manifest.entries
+            val settingsToCommit = settingsWriteMutex.withLock {
+                if (settingsMutationVersion.get() != capturedSettingsVersion) {
+                    val latest = lastPersistedSettings
+                    val curFp = filePasswordChars
+                    if (latest != null && curFp != null) {
+                        runCatching {
+                            localVault.cacheUpdatedSettings(
+                                filePassword = curFp,
+                                settingsCipher = latest.second,
+                                settingsJson = latest.first,
+                                accountKey = activeAccountKey,
+                            )
+                        }
+                        latest.first
+                    } else {
+                        _uiState.value.settings
+                    }
+                } else {
+                    effectiveSettings
+                }
+            }
             val now = clock()
             val prevOpen = _uiState.value.openNote
             val prevOpenEntry = prevOpen?.let { open -> prevEntries.firstOrNull { it.id == open.id } }
@@ -4307,7 +4502,7 @@ class VaultViewModel(
                     syncProgress = null,
                     activeAccountKey = activeAccountKey,
                     trustedAccounts = trustedAccounts,
-                    settings = effectiveSettings,
+                    settings = settingsToCommit,
                     trustedDevice = true,
                     hasTrustedDeviceMeta = true,
                     trustedAccountEmail = state.userEmail,
@@ -6485,6 +6680,7 @@ class VaultViewModel(
             viewModelScope.launch {
                 val folders = vaultFolders ?: return@launch
                 val fp = filePasswordChars ?: return@launch
+                val preVersion = settingsMutationVersion.get()
                 runCatching {
                     val sf = driveApi.findChild(folders.config, SETTINGS_FILE_NAME)
                     if (sf != null) {
@@ -6495,8 +6691,12 @@ class VaultViewModel(
                                 crypto.decryptData(cipher, fp),
                             )
                         }
-                        applySettingsToSession(latest)
-                        _uiState.update { it.copy(settings = latest) }
+                        settingsWriteMutex.withLock {
+                            if (settingsMutationVersion.get() == preVersion && filePasswordChars != null) {
+                                applySettingsToSession(latest)
+                                _uiState.update { it.copy(settings = latest) }
+                            }
+                        }
                     }
                 }
             }
@@ -7130,6 +7330,7 @@ class VaultViewModel(
                 )
             }
             refreshHygieneStats()
+            startPeriodicBackgroundSync()
         }
     }
 
@@ -7271,6 +7472,7 @@ class VaultViewModel(
     }
 
     fun lockNow() {
+        stopPeriodicBackgroundSync()
         val state = _uiState.value
         val hasTrusted = state.trustedDevice || state.hasTrustedDeviceMeta
         logout(forceLogin = !hasTrusted, notice = null)
@@ -7282,6 +7484,7 @@ class VaultViewModel(
         overrideScreen: VaultScreen? = null,
         openAccountPicker: Boolean = false,
     ) {
+        stopPeriodicBackgroundSync()
         ramSearchJob?.cancel()
         ramSearchJob = null
         characterGridJob?.cancel()
@@ -7304,6 +7507,8 @@ class VaultViewModel(
         connectedPillHideJob = null
         activeRemoteConflictEntry = null
         openNoteLoadedModifiedTime = null
+        lastPersistedSettings = null
+        settingsMutationVersion.incrementAndGet()
         autofillHydrateJob?.cancel()
         autofillHydrateJob = null
         autofillSaveMatchJob?.cancel()
@@ -10003,13 +10208,13 @@ class VaultViewModel(
         }
     }
 
-    private suspend fun readMergeWriteSettingsOnDrive(
+    private suspend fun readMergeWriteSettingsOnDriveLocked(
         mergeFn: (SettingsJson) -> SettingsJson,
     ): Pair<SettingsJson, String> {
         val folders = vaultFolders ?: throw IllegalStateException("Vault folders not initialized.")
         val fp = filePasswordChars ?: throw IllegalStateException("Vault is locked.")
         val meta = NoteExport.appMetaProps("settings")
-        return withContext(Dispatchers.Default) {
+        val result = withContext(Dispatchers.Default) {
             driveApi.readMergeWriteSettings(
                 configFolderId = folders.config,
                 decryptFn = { cipher -> crypto.decryptData(cipher, fp) },
@@ -10019,6 +10224,15 @@ class VaultViewModel(
                 updateProps = meta.update,
             )
         }
+        settingsMutationVersion.incrementAndGet()
+        lastPersistedSettings = result
+        return result
+    }
+
+    private suspend fun readMergeWriteSettingsOnDrive(
+        mergeFn: (SettingsJson) -> SettingsJson,
+    ): Pair<SettingsJson, String> = settingsWriteMutex.withLock {
+        readMergeWriteSettingsOnDriveLocked(mergeFn)
     }
 
     // =========================================================================
@@ -12603,8 +12817,8 @@ class VaultViewModel(
     private suspend fun persistMergedSettingsToDriveAndCache(
         totpEnabledOverride: Boolean? = null,
         mergeFn: (SettingsJson) -> SettingsJson,
-    ): SettingsJson {
-        val (mergedSettings, cipher) = readMergeWriteSettingsOnDrive(mergeFn)
+    ): SettingsJson = settingsWriteMutex.withLock {
+        val (mergedSettings, cipher) = readMergeWriteSettingsOnDriveLocked(mergeFn)
         applySettingsToSession(mergedSettings)
         val fp = filePasswordChars
         if (_uiState.value.trustedDevice && fp != null) {
@@ -12624,7 +12838,7 @@ class VaultViewModel(
                 lastSyncAt = if (it.trustedDevice) clock() else it.lastSyncAt,
             )
         }
-        return mergedSettings
+        mergedSettings
     }
 
     private suspend fun writeThroughUpsert(entry: DriveFileEntry, cipher: String): DriveFileEntry {
@@ -13863,6 +14077,7 @@ class VaultViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        stopPeriodicBackgroundSync()
         ramSearchJob?.cancel()
         characterGridJob?.cancel()
         draftSaveJob?.cancel()
@@ -13877,6 +14092,7 @@ class VaultViewModel(
         connectedPillHideJob = null
         activeRemoteConflictEntry = null
         openNoteLoadedModifiedTime = null
+        lastPersistedSettings = null
         autofillHydrateJob?.cancel()
         autofillSaveMatchJob?.cancel()
         cancelSecretRevealTimers()

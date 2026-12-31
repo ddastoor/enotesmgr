@@ -947,7 +947,11 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             const dbAfterQuota = await dumpVaultIdbMeta(page3);
             const staysOnlineAfterQuota = await page3.evaluate(() => {
                 const bar = document.getElementById("offline-bar");
-                return Boolean(document.getElementById("file-select")) && Boolean(bar && bar.hidden);
+                return (
+                    Boolean(document.getElementById("file-select")) &&
+                    !document.getElementById("tb-upload")?.disabled &&
+                    Boolean(bar && bar.hidden)
+                );
             });
             const forbiddenQuotaSecrets = [
                 MASTER_PW,
@@ -2334,7 +2338,7 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             drive.gisOffline = false;
             global.failConfigWrite = true;
             try {
-                await page5.click("#btn-connect-sync");
+                await page5.click("#btn-sync-offline");
                 const syncFailedModal = modal(page5, "Sync failed");
                 await syncFailedModal.waitFor({ timeout: 15000 });
                 await clickModal(page5, "Sync failed", "OK");
@@ -2343,7 +2347,9 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             }
             const outboxAfterFail = (await dumpVaultIdbMeta(page5)).outboxCount;
             const stillOfflineAfterFlushFail = await page5.evaluate(
-                () => !document.getElementById("offline-bar")?.hidden
+                () =>
+                    document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync") === true &&
+                    document.getElementById("tb-upload")?.disabled === true
             );
             ok(
                 outboxBeforeFail === 1 && outboxAfterFail === 1 && stillOfflineAfterFlushFail,
@@ -2351,10 +2357,12 @@ const DEFAULT_EMAIL = "stress@enotesmgr.test";
             );
 
             // Retry Connect & Sync cleanly -> queued edit flushes to Drive!
-            await page5.click("#btn-connect-sync");
-            await page5.waitForFunction(() => document.getElementById("offline-bar")?.hidden === true, null, {
-                timeout: 20000,
-            });
+            await page5.click("#btn-sync-offline");
+            await page5.waitForFunction(
+                () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+                null,
+                { timeout: 20000 }
+            );
             await waitStatusGone(page5);
             const outboxAfterRetry = (await dumpVaultIdbMeta(page5)).outboxCount;
             const driveBaselineDecrypted = C.decryptData(drive.get("neg-base-note-1").content, fp);

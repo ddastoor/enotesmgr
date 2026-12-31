@@ -270,8 +270,10 @@ const isVaultEmpty = (d) =>
 
     {
         const offlineUi = await page.evaluate(() => ({
-            barVisible: !document.getElementById("offline-bar").hidden,
-            barText: document.getElementById("offline-sync-status").textContent,
+            barHidden: document.getElementById("offline-bar").hidden === true,
+            pillHidden: document.getElementById("sync-status-pill").hidden === true,
+            hasOfflineClass: document.getElementById("btn-sync-offline").classList.contains("is-offline-sync"),
+            hasOfflineDot: document.getElementById("btn-sync-offline").classList.contains("is-offline-dot"),
             newDis: document.getElementById("tb-new").disabled,
             uploadDis: document.getElementById("tb-upload").disabled,
             newSensDis: document.getElementById("tb-new-sensitive").disabled,
@@ -281,12 +283,13 @@ const isVaultEmpty = (d) =>
             deleteDis: document.getElementById("tb-delete").disabled,
         }));
         ok(
-            offlineUi.barVisible &&
-            (offlineUi.barText.includes("Offline") || offlineUi.barText.includes("Back online")) &&
-            offlineUi.barText.includes("Last synced") &&
+            offlineUi.barHidden &&
+            offlineUi.pillHidden &&
+            offlineUi.hasOfflineClass &&
+            offlineUi.hasOfflineDot &&
             offlineUi.newDis && offlineUi.uploadDis && offlineUi.newSensDis && offlineUi.upSensDis &&
             offlineUi.saveDis && offlineUi.renameDis && offlineUi.deleteDis,
-            "offline unlock enters Cached Read-Only mode (#offline-bar visible, write toolbar buttons disabled)"
+            "offline unlock enters clutter-free Cached Read-Only mode (#offline-bar hidden, #btn-sync-offline.is-offline-dot active, write toolbar buttons disabled)"
         );
     }
 
@@ -338,20 +341,23 @@ const isVaultEmpty = (d) =>
 
     console.log("5. GIS offline-retry recovery, wrong email rejection, cancel safety & Connect & Sync Google");
     // 5a. Attempt Connect & Sync while STILL offline (fails GIS script load cleanly)
-    await page.click("#btn-connect-sync");
+    await page.click("#btn-sync-offline");
     await clickModal(page, "Google sign-in was cancelled or failed", "OK");
-    ok(await page.isVisible("#offline-bar"), "Connect & Sync while GIS offline fails gracefully without hanging");
+    ok(
+        await page.evaluate(() => document.getElementById("btn-sync-offline").classList.contains("is-offline-sync") && document.getElementById("tb-upload").disabled),
+        "Connect & Sync while GIS offline fails gracefully without hanging"
+    );
 
     // 5b. Go online WITHOUT reloading (proves google.js clears gisReadyPromise on script error!)
     drive.offline = false;
     drive.gisOffline = false;
     drive.userEmail = "other@gmail.com";
-    await page.click("#btn-connect-sync");
+    await page.click("#btn-sync-offline");
     await clickModal(page, "does not match the offline vault account", "OK");
     {
         const d = await dumpVaultIdb(page);
         ok(
-            (await page.isVisible("#offline-bar")) &&
+            (await page.evaluate(() => document.getElementById("btn-sync-offline").classList.contains("is-offline-sync") && document.getElementById("tb-upload").disabled)) &&
             d.device_meta.length === 1 &&
             d.device_meta[0].value.accountEmail === DEFAULT_EMAIL &&
             d.vault_entries.length === 4,
@@ -362,10 +368,13 @@ const isVaultEmpty = (d) =>
     // 5c. Second-login cancel (__gisFailNext = "popup_closed") does not hang
     drive.userEmail = DEFAULT_EMAIL;
     await page.evaluate(() => { window.__gisFailNext = "popup_closed"; });
-    await page.click("#btn-connect-sync");
+    await page.click("#btn-sync-offline");
     await modal(page, "Google sign-in was cancelled or failed").waitFor({ timeout: 5000 });
     await clickModal(page, "Google sign-in was cancelled or failed", "OK");
-    ok(await page.isVisible("#offline-bar"), "second-login popup_closed cancel settles cleanly without hanging");
+    ok(
+        await page.evaluate(() => document.getElementById("btn-sync-offline").classList.contains("is-offline-sync") && document.getElementById("tb-upload").disabled),
+        "second-login popup_closed cancel settles cleanly without hanging"
+    );
 
     // 5d. Matching account with hint + __gisFailPromptNone fallback to select_account + remote edit pull
     await page.selectOption("#file-select", "journal");
@@ -380,8 +389,12 @@ const isVaultEmpty = (d) =>
         window.__gisCalls = [];
         window.__gisFailPromptNone = true;
     });
-    await page.click("#btn-connect-sync");
-    await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+    await page.click("#btn-sync-offline");
+    await page.waitForFunction(
+        () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+        null,
+        { timeout: 15000 }
+    );
     await status();
     await page.evaluate(() => { window.__gisFailPromptNone = false; });
 
@@ -421,8 +434,12 @@ const isVaultEmpty = (d) =>
     // Sync Now compatibility, Connect & Sync viewer refresh, limitMb===0 uncached message, No limit (0))
     drive.offline = false;
     drive.gisOffline = false;
-    await page.click("#btn-connect-sync");
-    await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+    await page.click("#btn-sync-offline");
+    await page.waitForFunction(
+        () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+        null,
+        { timeout: 15000 }
+    );
     await status();
 
     await page.click("#btn-settings");
@@ -474,12 +491,12 @@ const isVaultEmpty = (d) =>
     // Connect & Sync while huge-backup.bin is open replaces the stale offline limit notice with the online download notice
     drive.offline = false;
     drive.gisOffline = false;
-    await page.click("#btn-connect-sync");
+    await page.click("#btn-sync-offline");
     await page.waitForFunction(() => {
-        const bar = document.getElementById("offline-bar");
+        const up = document.getElementById("tb-upload");
         const msg = document.querySelector("#media-viewer .viewer-message")?.textContent || "";
         const dl = document.getElementById("tb-download");
-        return Boolean(bar && bar.hidden && msg.includes("Download this note to view") && dl && !dl.disabled);
+        return Boolean(up && !up.disabled && msg.includes("Download this note to view") && dl && !dl.disabled);
     }, null, { timeout: 15000 });
     await status();
     {
@@ -536,12 +553,12 @@ const isVaultEmpty = (d) =>
     // Connect & Sync online, then verify raising limit (2 MB -> No limit (0)) auto-resyncs on Save + Sync Now compatibility
     drive.offline = false;
     drive.gisOffline = false;
-    await page.click("#btn-connect-sync");
+    await page.click("#btn-sync-offline");
     await page.waitForFunction(() => {
-        const bar = document.getElementById("offline-bar");
+        const up = document.getElementById("tb-upload");
         const msg = document.querySelector("#media-viewer .viewer-message")?.textContent || "";
         const dl = document.getElementById("tb-download");
-        return Boolean(bar && bar.hidden && msg.includes("Download this note to view") && dl && !dl.disabled);
+        return Boolean(up && !up.disabled && msg.includes("Download this note to view") && dl && !dl.disabled);
     }, null, { timeout: 15000 });
     await status();
 
@@ -607,7 +624,7 @@ const isVaultEmpty = (d) =>
     const settingsFile = fileByName("settings.json");
     const origSettingsContent = settingsFile.content;
     settingsFile.content = C.encryptData(JSON.stringify({ session_timeout_seconds: 300, app_theme: "Light" }), "rotated-new-file-password");
-    await page.click("#btn-connect-sync");
+    await page.click("#btn-sync-offline");
     await modal(page, "vault encryption key changed").waitFor({ timeout: 15000 });
     await clickModal(page, "vault encryption key changed", "OK");
     await page.waitForSelector("#login-btn");
@@ -1038,8 +1055,12 @@ const isVaultEmpty = (d) =>
         // must reuse v2-kept, download v2-new (with byteLength), and GC stale untagged v2 entry via streaming cursor!
         drive.offline = false;
         drive.gisOffline = false;
-        await page.click("#btn-connect-sync");
-        await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+        await page.click("#btn-sync-offline");
+        await page.waitForFunction(
+            () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+            null,
+            { timeout: 15000 }
+        );
         await status();
 
         // Also open Settings to exercise getCachedVaultStats() via streaming cursor
@@ -1336,7 +1357,10 @@ const isVaultEmpty = (d) =>
                     "tb-download", "tb-save", "tb-rename", "tb-new-sensitive", "tb-upload-sensitive",
                     "tb-delete", "btn-edit-toggle",
                 ];
-                if (expectOffline) requiredIds.push("btn-connect-sync");
+                if (expectOffline) {
+                    const bar = document.getElementById("offline-bar");
+                    if (!bar || !bar.hidden) issues.push("expected #offline-bar hidden in clutter-free offline mode");
+                }
                 for (const id of requiredIds) {
                     const el = document.getElementById(id);
                     if (!isVisible(el)) issues.push(`required control not visible: #${id}`);
@@ -1746,7 +1770,11 @@ const isVaultEmpty = (d) =>
         await page.selectOption("#file-select", "main-sync-remote-note");
         await status();
         await page.click("#btn-sync-offline");
-        await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+        await page.waitForFunction(
+            () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+            null,
+            { timeout: 15000 }
+        );
         await status();
         ok(
             !(await page.isDisabled("#tb-new")) &&
@@ -1817,7 +1845,11 @@ const isVaultEmpty = (d) =>
         drive.offline = false;
         drive.gisOffline = false;
         await mobilePage.click("#btn-sync-offline");
-        await mobilePage.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+        await mobilePage.waitForFunction(
+            () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+            null,
+            { timeout: 15000 }
+        );
         await mobileStatus();
         ok(
             !(await mobilePage.isDisabled("#tb-new")) &&
@@ -2729,7 +2761,8 @@ const isVaultEmpty = (d) =>
             await onMain(mobileSyncPage);
             await waitStatusFor(mobileSyncPage);
 
-            // 13D: Cold offline reload compact pill + manual 1-tap reconnect -> green pill (Mobile 360x640)
+            // 13D: Cold offline reload — clutter-free UI: #offline-bar hidden, compact amber #sync-status-pill when genuinely offline,
+            // subtle amber dot on #btn-sync-offline when online-unconnected, 1-tap #btn-sync-offline -> green pill (Mobile 360x640)
             drive.offline = true;
             drive.gisOffline = true;
             await mobileSyncPage.reload();
@@ -2739,38 +2772,63 @@ const isVaultEmpty = (d) =>
             await waitStatusFor(mobileSyncPage);
 
             await setPageOnline(mobileSyncPage, false);
-            const coldPillAudit = await mobileSyncPage.evaluate(() => {
+            await mobileSyncPage.waitForFunction(() => {
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(pill && !pill.hidden && pill.dataset.state === "offline");
+            }, null, { timeout: 5000 });
+            const coldOfflinePillAudit = await mobileSyncPage.evaluate(() => {
                 const bar = document.getElementById("offline-bar");
                 const syncPill = document.getElementById("sync-status-pill");
-                const rect = bar ? bar.getBoundingClientRect() : null;
-                const cs = bar ? getComputedStyle(bar) : null;
+                const btn = document.getElementById("btn-sync-offline");
+                const rect = syncPill ? syncPill.getBoundingClientRect() : null;
+                const cs = syncPill ? getComputedStyle(syncPill) : null;
                 return {
-                    barVisible: Boolean(bar && !bar.hidden),
+                    barHidden: Boolean(bar && bar.hidden === true),
+                    pillVisible: Boolean(syncPill && !syncPill.hidden),
+                    pillState: syncPill ? syncPill.dataset.state : "",
+                    pillText: syncPill ? syncPill.textContent.trim() : "",
                     radius: cs ? parseFloat(cs.borderRadius) || 0 : 0,
                     fits360: Boolean(rect && rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= 360),
                     noOverflow: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
-                    noDuplicatePill: Boolean(syncPill && syncPill.hidden === true),
+                    noDotWhileNoInternet: Boolean(btn && !btn.classList.contains("is-offline-dot")),
                 };
             });
             ok(
-                coldPillAudit.barVisible &&
-                coldPillAudit.radius >= 20 &&
-                coldPillAudit.fits360 &&
-                coldPillAudit.noOverflow &&
-                coldPillAudit.noDuplicatePill,
-                `Mobile 360x640 cold offline reload: #offline-bar renders as compact pill (borderRadius=${coldPillAudit.radius}px), fits 360px with 0 overflow and no duplicate #sync-status-pill`
+                coldOfflinePillAudit.barHidden &&
+                coldOfflinePillAudit.pillVisible &&
+                coldOfflinePillAudit.pillState === "offline" &&
+                coldOfflinePillAudit.pillText.includes("Offline (no internet)") &&
+                coldOfflinePillAudit.radius >= 20 &&
+                coldOfflinePillAudit.fits360 &&
+                coldOfflinePillAudit.noOverflow &&
+                coldOfflinePillAudit.noDotWhileNoInternet,
+                `Mobile 360x640 cold offline (no internet): #offline-bar hidden, compact amber #sync-status-pill ("${coldOfflinePillAudit.pillText}", radius=${coldOfflinePillAudit.radius}px) fits 360px with 0 overflow`
             );
 
-            // Restore network and tap 1-tap #btn-connect-sync -> hides #offline-bar & flashes green #sync-status-pill
+            // Restore network -> #sync-status-pill hides, #offline-bar stays hidden, #btn-sync-offline shows subtle amber dot
             drive.offline = false;
             drive.gisOffline = false;
             await setPageOnline(mobileSyncPage, true);
-            await mobileSyncPage.click("#btn-connect-sync");
             await mobileSyncPage.waitForFunction(() => {
-                const bar = document.getElementById("offline-bar");
+                const pill = document.getElementById("sync-status-pill");
+                const btn = document.getElementById("btn-sync-offline");
+                return Boolean(pill && pill.hidden === true && btn && btn.classList.contains("is-offline-dot"));
+            }, null, { timeout: 5000 });
+            ok(
+                await mobileSyncPage.evaluate(() =>
+                    document.getElementById("offline-bar")?.hidden === true &&
+                    document.documentElement.scrollWidth <= document.documentElement.clientWidth
+                ),
+                "Mobile 360x640 back online while offline-cached: #offline-bar & #sync-status-pill stay hidden, #btn-sync-offline shows .is-offline-dot with 0 overflow"
+            );
+
+            // Tap 1-tap #btn-sync-offline -> upgrades to online & flashes green #sync-status-pill
+            await mobileSyncPage.click("#btn-sync-offline");
+            await mobileSyncPage.waitForFunction(() => {
+                const up = document.getElementById("tb-upload");
                 const pill = document.getElementById("sync-status-pill");
                 return Boolean(
-                    bar && bar.hidden === true &&
+                    up && !up.disabled &&
                     pill && !pill.hidden && pill.dataset.state === "connected"
                 );
             }, null, { timeout: 15000 });
@@ -2778,9 +2836,11 @@ const isVaultEmpty = (d) =>
             const manualUpgradeAudit = await mobileSyncPage.evaluate(() => {
                 const bar = document.getElementById("offline-bar");
                 const pill = document.getElementById("sync-status-pill");
+                const btn = document.getElementById("btn-sync-offline");
                 const newBtn = document.getElementById("tb-new");
                 return {
                     barHidden: Boolean(bar && bar.hidden),
+                    dotCleared: Boolean(btn && !btn.classList.contains("is-offline-dot")),
                     pillState: pill ? pill.dataset.state : "",
                     pillText: pill ? pill.textContent.trim() : "",
                     onlineWritable: Boolean(newBtn && !newBtn.disabled),
@@ -2789,11 +2849,12 @@ const isVaultEmpty = (d) =>
             });
             ok(
                 manualUpgradeAudit.barHidden &&
+                manualUpgradeAudit.dotCleared &&
                 manualUpgradeAudit.pillState === "connected" &&
                 /(Connected|Synced)/i.test(manualUpgradeAudit.pillText) &&
                 manualUpgradeAudit.onlineWritable &&
                 manualUpgradeAudit.noOverflow,
-                `Mobile 360x640 cold offline 1-tap #btn-connect-sync: upgraded to online, hid #offline-bar, and flashed green pill ("${manualUpgradeAudit.pillText}")`
+                `Mobile 360x640 cold offline 1-tap #btn-sync-offline: upgraded to online, cleared dot, kept #offline-bar hidden, and flashed green pill ("${manualUpgradeAudit.pillText}")`
             );
 
             await waitStatusFor(mobileSyncPage);
@@ -2802,6 +2863,152 @@ const isVaultEmpty = (d) =>
                 return Boolean(pill && pill.hidden === true);
             }, null, { timeout: 8000 });
             ok(true, "Mobile 360x640 manual 1-tap reconnect: green #sync-status-pill auto-dismissed after ~3.5s");
+
+            // 13E: Automatic Cold-Startup Single-Shot GIS Connect + Quiet Popup-Blocked/Cancelled Fallback
+            const startupRemoteName = "AutoConnect-Cold-Startup-Note";
+            putRemoteDriveNote("autoconnect-cold-startup-id", startupRemoteName, "<div>Synced automatically on cold startup</div>", 240_000);
+            await mobileSyncPage.reload();
+            await mobileSyncPage.waitForSelector("#mp-offline-badge", { timeout: 15000 });
+            // Verify GIS script preloaded silently on Unlock screen
+            await mobileSyncPage.waitForFunction(() => Boolean(window.google?.accounts?.oauth2), null, { timeout: 10000 });
+            await mobileSyncPage.evaluate(() => { window.__gisCalls = []; });
+            await unlockInput(mobileSyncPage, MASTER_PW);
+            await onMain(mobileSyncPage);
+            await mobileSyncPage.waitForFunction(() => {
+                const up = document.getElementById("tb-upload");
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(up && !up.disabled && pill && !pill.hidden && pill.dataset.state === "connected");
+            }, null, { timeout: 15000 });
+
+            const coldAutoAudit = await mobileSyncPage.evaluate((expectedName) => {
+                const bar = document.getElementById("offline-bar");
+                const pill = document.getElementById("sync-status-pill");
+                const btn = document.getElementById("btn-sync-offline");
+                const inSelect = [...document.querySelectorAll("#file-select option")].some((o) => o.value === expectedName);
+                return {
+                    gisCalls: window.__gisCalls || [],
+                    barHidden: Boolean(bar && bar.hidden === true),
+                    dotCleared: Boolean(btn && !btn.classList.contains("is-offline-dot")),
+                    pillState: pill ? pill.dataset.state : "",
+                    pillText: pill ? pill.textContent.trim() : "",
+                    inSelect,
+                    modalCount: document.querySelectorAll(".modal-card").length,
+                };
+            }, startupRemoteName);
+            ok(
+                coldAutoAudit.gisCalls.length === 1 &&
+                coldAutoAudit.gisCalls[0].prompt === "" &&
+                coldAutoAudit.gisCalls[0].hint === DEFAULT_EMAIL &&
+                coldAutoAudit.barHidden &&
+                coldAutoAudit.dotCleared &&
+                coldAutoAudit.pillState === "connected" &&
+                coldAutoAudit.inSelect &&
+                coldAutoAudit.modalCount === 0,
+                `Cold startup online auto-connect: preloaded GIS, ran single-shot prompt="" with hint, pulled remote note, kept #offline-bar hidden, flashed green pill ("${coldAutoAudit.pillText}") with 0 modals`
+            );
+
+            // Cold startup with popup blocked (popup_failed_to_open) -> ZERO alert modals, subtle amber dot, 1-click #btn-sync-offline recovers!
+            await mobileSyncPage.reload();
+            await mobileSyncPage.waitForSelector("#mp-offline-badge", { timeout: 15000 });
+            await mobileSyncPage.waitForFunction(() => Boolean(window.google?.accounts?.oauth2), null, { timeout: 10000 });
+            await mobileSyncPage.evaluate(() => {
+                window.__gisCalls = [];
+                window.__gisFailNext = "popup_failed_to_open";
+            });
+            await unlockInput(mobileSyncPage, MASTER_PW);
+            await onMain(mobileSyncPage);
+            await mobileSyncPage.waitForFunction(() => {
+                const btn = document.getElementById("btn-sync-offline");
+                return Boolean(btn && !btn.disabled && btn.classList.contains("is-offline-dot"));
+            }, null, { timeout: 10000 });
+            const blockedStartupAudit = await mobileSyncPage.evaluate(() => ({
+                gisCalls: window.__gisCalls || [],
+                modalCount: document.querySelectorAll(".modal-card").length,
+                barHidden: document.getElementById("offline-bar")?.hidden === true,
+                pillHidden: document.getElementById("sync-status-pill")?.hidden === true,
+                hasDot: document.getElementById("btn-sync-offline")?.classList.contains("is-offline-dot") === true,
+                uploadDisabled: document.getElementById("tb-upload")?.disabled === true,
+            }));
+            ok(
+                blockedStartupAudit.gisCalls.length === 1 &&
+                blockedStartupAudit.gisCalls[0].prompt === "" &&
+                blockedStartupAudit.modalCount === 0 &&
+                blockedStartupAudit.barHidden &&
+                blockedStartupAudit.pillHidden &&
+                blockedStartupAudit.hasDot &&
+                blockedStartupAudit.uploadDisabled,
+                "Cold startup popup_failed_to_open: 0 alert modals, 0 select_account fallback, #offline-bar & #sync-status-pill hidden, #btn-sync-offline.is-offline-dot active"
+            );
+
+            // Clicking #btn-sync-offline after blocked startup runs full interactive reconnect + green pill
+            await mobileSyncPage.click("#btn-sync-offline");
+            await mobileSyncPage.waitForFunction(() => {
+                const up = document.getElementById("tb-upload");
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(up && !up.disabled && pill && !pill.hidden && pill.dataset.state === "connected");
+            }, null, { timeout: 15000 });
+            await waitStatusFor(mobileSyncPage);
+            ok(
+                await mobileSyncPage.evaluate(() => !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-dot")),
+                "Clicking #btn-sync-offline after blocked cold startup runs interactive reconnect, upgrades to online, and flashes green pill"
+            );
+
+            // 13F: Soft Lock (#btn-lock) reconnects 100% silently with 0 GIS calls; Full Logout (#btn-logout) clears RAM token!
+            await mobileSyncPage.evaluate(() => { window.__gisCalls = []; });
+            await mobileSyncPage.click("#btn-lock");
+            await mobileSyncPage.waitForSelector("#mp-offline-badge", { timeout: 15000 });
+            await unlockInput(mobileSyncPage, MASTER_PW);
+            await onMain(mobileSyncPage);
+            await mobileSyncPage.waitForFunction(() => {
+                const up = document.getElementById("tb-upload");
+                const pill = document.getElementById("sync-status-pill");
+                return Boolean(up && !up.disabled && pill && !pill.hidden && pill.dataset.state === "connected");
+            }, null, { timeout: 15000 });
+            const softLockAudit = await mobileSyncPage.evaluate(() => ({
+                gisCalls: window.__gisCalls || [],
+                barHidden: document.getElementById("offline-bar")?.hidden === true,
+                dotCleared: !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-dot"),
+                onlineWritable: !document.getElementById("tb-upload")?.disabled,
+            }));
+            ok(
+                softLockAudit.gisCalls.length === 0 &&
+                softLockAudit.barHidden &&
+                softLockAudit.dotCleared &&
+                softLockAudit.onlineWritable,
+                "Soft Lock (#btn-lock) + re-unlock on same tab reconnected 100% silently with ZERO GIS calls"
+            );
+
+            // Full Logout (#btn-logout) MUST clear the RAM token (falls through to single-shot GIS -> quiet fallback on popup_closed)
+            await mobileSyncPage.click("#btn-logout");
+            await mobileSyncPage.waitForSelector("#mp-offline-badge", { timeout: 15000 });
+            await mobileSyncPage.evaluate(() => {
+                window.__gisCalls = [];
+                window.__gisFailNext = "popup_closed";
+            });
+            await unlockInput(mobileSyncPage, MASTER_PW);
+            await onMain(mobileSyncPage);
+            await mobileSyncPage.waitForFunction(() => {
+                const btn = document.getElementById("btn-sync-offline");
+                return Boolean(btn && !btn.disabled && btn.classList.contains("is-offline-dot"));
+            }, null, { timeout: 10000 });
+            const fullLogoutAudit = await mobileSyncPage.evaluate(() => ({
+                gisCalls: window.__gisCalls || [],
+                modalCount: document.querySelectorAll(".modal-card").length,
+                barHidden: document.getElementById("offline-bar")?.hidden === true,
+                pillHidden: document.getElementById("sync-status-pill")?.hidden === true,
+                hasDot: document.getElementById("btn-sync-offline")?.classList.contains("is-offline-dot") === true,
+                uploadDisabled: document.getElementById("tb-upload")?.disabled === true,
+            }));
+            ok(
+                fullLogoutAudit.gisCalls.length === 1 &&
+                fullLogoutAudit.gisCalls[0].prompt === "" &&
+                fullLogoutAudit.modalCount === 0 &&
+                fullLogoutAudit.barHidden &&
+                fullLogoutAudit.pillHidden &&
+                fullLogoutAudit.hasDot &&
+                fullLogoutAudit.uploadDisabled,
+                "Full Logout (#btn-logout) cleared Soft-Lock RAM token (triggered single-shot GIS, quiet fallback on popup_closed with 0 modals & amber dot)"
+            );
         } finally {
             drive.offline = false;
             drive.gisOffline = false;

@@ -327,6 +327,50 @@ body {
 :root[data-theme="dark"] .icon-btn.is-offline-sync:hover:not(:disabled) {
     background: #553e17;
 }
+#btn-sync-offline {
+    position: relative;
+}
+#btn-sync-offline.is-offline-dot::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #d9820b;
+    box-shadow: 0 0 0 2px var(--surface);
+    pointer-events: none;
+}
+:root[data-theme="dark"] #btn-sync-offline.is-offline-dot::after {
+    background: #f5b841;
+    box-shadow: 0 0 0 2px var(--surface);
+}
+#btn-sync-offline.has-pending-badge::after {
+    content: attr(data-pending-count);
+    position: absolute;
+    top: -3px;
+    right: -3px;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: #d9820b;
+    color: #ffffff;
+    font-family: var(--font);
+    font-size: 10px;
+    font-weight: 800;
+    line-height: 17px;
+    text-align: center;
+    box-shadow: 0 0 0 2px var(--surface);
+    box-sizing: border-box;
+    pointer-events: none;
+}
+:root[data-theme="dark"] #btn-sync-offline.has-pending-badge::after {
+    background: #f5b841;
+    color: #241800;
+    box-shadow: 0 0 0 2px var(--surface);
+}
 
 .username {
     font-weight: 800;

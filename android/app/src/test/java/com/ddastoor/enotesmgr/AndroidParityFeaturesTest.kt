@@ -227,6 +227,8 @@ class AndroidParityFeaturesTest {
 
             val container = buildMinimalContainer(appContext, scope, crypto, localVault)
             val vm = VaultViewModel(container)
+            // Disable the infinite periodic sync loop so advanceUntilIdle() terminates deterministically.
+            vm.periodicSyncIntervalMs = 0L
             vm.graduatedIntegrityEvaluator = { hardBlock ->
                 IntegrityChecker.evaluateThreatPolicy(
                     com.ddastoor.enotesmgr.security.ThreatSignals(),

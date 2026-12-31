@@ -373,8 +373,11 @@ async function createAndSaveNote(page, name, text) {
         drive.offline = false;
         drive.gisOffline = false;
 
-        await page.click("#btn-connect-sync");
-        await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, { timeout: 20000 });
+        await page.click("#btn-sync-offline");
+        await page.waitForFunction(
+            () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+            { timeout: 20000 }
+        );
         await waitStatus(page);
         const bobSyncedOptions = await page.$$eval("#file-select option", (os) => os.map((o) => o.textContent.trim()));
         ok(
@@ -493,8 +496,11 @@ async function createAndSaveNote(page, name, text) {
         loadDriveSnapshot(aliceDriveSnap);
         drive.offline = false;
         drive.gisOffline = false;
-        await page.click("#btn-connect-sync");
-        await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, { timeout: 20000 });
+        await page.click("#btn-sync-offline");
+        await page.waitForFunction(
+            () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+            { timeout: 20000 }
+        );
         await waitStatus(page);
 
         await page.click("#btn-settings");
@@ -691,7 +697,7 @@ async function createAndSaveNote(page, name, text) {
         await onMain(page);
         await waitStatus(page);
         ok(
-            await page.evaluate(() => document.getElementById("offline-bar")?.hidden === true),
+            await page.evaluate(() => !document.getElementById("tb-upload")?.disabled && document.getElementById("offline-bar")?.hidden === true),
             "Tapping #btn-webauthn-unlock on Online Unlock unlocks online cleanly without typing Master Password"
         );
 
@@ -818,12 +824,20 @@ async function createAndSaveNote(page, name, text) {
         // Reconnect online and switch back to Master Password Only so Flows 3 & 4 run directly
         drive.offline = false;
         drive.gisOffline = false;
-        await page.click("#btn-connect-sync");
-        await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, { timeout: 20000 });
+        await page.click("#btn-sync-offline");
+        await page.waitForFunction(
+            () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+            { timeout: 20000 }
+        );
         await waitStatus(page);
         await page.click("#btn-settings");
         await page.waitForSelector("#unlock-opt-master");
         await waitStatus(page);
+        await page.waitForFunction(() => {
+            const st = document.getElementById("webauthn-status");
+            const opt = document.getElementById("unlock-opt-master");
+            return Boolean(st && st.textContent.includes("Master Password + Biometrics") && opt && !opt.disabled);
+        }, { timeout: 15000 });
         await page.click("#unlock-opt-master");
         await clickModal(page, "Switch to Master Password Only", "OK");
         await page.waitForFunction(() => {
@@ -889,12 +903,14 @@ async function createAndSaveNote(page, name, text) {
         await waitStatus(page);
 
         const status1 = (await page.locator("#offline-sync-status").textContent()).trim();
-        ok(status1.includes("Pending sync (1)"), `Offline banner displays "Pending sync (1)" ("${status1}")`);
+        const badge1 = await page.getAttribute("#btn-sync-offline", "data-pending-count");
+        ok(status1.includes("Pending sync (1)") && badge1 === "1", `Offline status & cloud badge display Pending sync (1) ("${status1}", badge="${badge1}")`);
 
         // 3b. Create a new note offline and save
         await createAndSaveNote(page, "Offline Created Note", "OFFLINE_NEW_SECRET_44444");
         const status2 = (await page.locator("#offline-sync-status").textContent()).trim();
-        ok(status2.includes("Pending sync (2)"), `Offline banner displays "Pending sync (2)" ("${status2}")`);
+        const badge2 = await page.getAttribute("#btn-sync-offline", "data-pending-count");
+        ok(status2.includes("Pending sync (2)") && badge2 === "2", `Offline status & cloud badge display Pending sync (2) ("${status2}", badge="${badge2}")`);
 
         // 3c. Audit raw IndexedDB offline_outbox for ZERO plaintext
         const idbOutbox = await dumpRawIdb(page);
@@ -921,7 +937,7 @@ async function createAndSaveNote(page, name, text) {
 
         drive.offline = false;
         drive.gisOffline = false;
-        await page.click("#btn-connect-sync");
+        await page.click("#btn-sync-offline");
         await page.waitForSelector("#outbox-conflict-modal", { timeout: 20000 });
 
         const conflictInfo = await page.evaluate(() => {
@@ -942,7 +958,10 @@ async function createAndSaveNote(page, name, text) {
 
         // Choose "Save Mine as Copy" -> verify Cloud original, Offline Copy, and Newly Created note all exist on Drive!
         await clickModal(page, "Sync Conflict", "Save Mine as Copy");
-        await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, { timeout: 20000 });
+        await page.waitForFunction(
+            () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+            { timeout: 20000 }
+        );
         await waitStatus(page);
 
         const cloudOrig = fileByName("Alice Secret Note");

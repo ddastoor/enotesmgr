@@ -19,6 +19,7 @@ import {
     applyNoteFontSize,
     suspendSessionTimer,
     resumeSessionTimer,
+    clearSoftLockAccessToken,
 } from "../app.js";
 import {
     state,
@@ -115,6 +116,47 @@ export function emitOnlineUpgrade(payload = {}) {
 function isAuthStatusError(err) {
     const status = err && typeof err.status === "number" ? err.status : null;
     return status === 401 || status === 403;
+}
+
+function buildEntrySignatureMap(list) {
+    const map = new Map();
+    for (const e of list) {
+        if (!e || !e.id) continue;
+        map.set(e.id, `${e.modifiedTime || ""}:${e.md5Checksum || ""}`);
+    }
+    return map;
+}
+
+function normalizeSignatureString(sig) {
+    if (!sig) return "";
+    return sig.split("|").filter(Boolean).sort().join("|");
+}
+
+function hasRemoteEntriesChanged(prevEntrySignature, remoteList) {
+    if (prevEntrySignature === undefined || prevEntrySignature === null) {
+        return true;
+    }
+    if (prevEntrySignature instanceof Map) {
+        const nextMap = buildEntrySignatureMap(remoteList);
+        if (prevEntrySignature.size !== nextMap.size) return true;
+        for (const [id, val] of nextMap.entries()) {
+            if (!prevEntrySignature.has(id)) return true;
+            const prevVal = prevEntrySignature.get(id);
+            if (prevVal !== val && prevVal !== val.replace(":", "|")) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (typeof prevEntrySignature === "string") {
+        const remoteSig = remoteList
+            .filter((e) => e && e.id)
+            .map((e) => `${e.id}:${e.modifiedTime || ""}:${e.md5Checksum || ""}`)
+            .sort()
+            .join("|");
+        return normalizeSignatureString(prevEntrySignature) !== remoteSig;
+    }
+    return true;
 }
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -956,6 +998,7 @@ export async function silentSyncOnlineSession(options = {}) {
     const syncVaultFn =
         typeof options.syncVaultFn === "function" ? options.syncVaultFn : syncVaultFromDrive;
     const wasOfflineMode = state.mode === "offline";
+    const prevSettingsJsonStr = JSON.stringify(state.settingsJson || null);
 
     try {
         // 1. Verify existing in-RAM OAuth token without invoking interactive 401 refresh popups.
@@ -965,6 +1008,7 @@ export async function silentSyncOnlineSession(options = {}) {
         } catch (err) {
             if (isAuthStatusError(err)) {
                 state.accessToken = null;
+                clearSoftLockAccessToken();
                 return { ok: false, reason: "oauth_required", retryable: false };
             }
             return { ok: false, reason: "network_error", retryable: true };
@@ -977,6 +1021,7 @@ export async function silentSyncOnlineSession(options = {}) {
             signedInEmail.toLowerCase() !== expectedEmail.toLowerCase()
         ) {
             state.accessToken = null;
+            clearSoftLockAccessToken();
             return { ok: false, reason: "account_mismatch", retryable: false };
         }
         if (userInfo.displayName) {
@@ -994,6 +1039,7 @@ export async function silentSyncOnlineSession(options = {}) {
         } catch (err) {
             if (isAuthStatusError(err)) {
                 state.accessToken = null;
+                clearSoftLockAccessToken();
                 return { ok: false, reason: "oauth_required", retryable: false };
             }
             return { ok: false, reason: "network_error", retryable: true };
@@ -1001,6 +1047,7 @@ export async function silentSyncOnlineSession(options = {}) {
 
         if (!folders || !folders.config || !folders.entries) {
             state.accessToken = null;
+            clearSoftLockAccessToken();
             await forgetDevice(acctKey).catch(() => {});
             logout({ forceLogin: true });
             return { ok: false, reason: "vault_not_found", retryable: false, loggedOut: true };
@@ -1040,6 +1087,7 @@ export async function silentSyncOnlineSession(options = {}) {
         } catch (err) {
             if (isAuthStatusError(err)) {
                 state.accessToken = null;
+                clearSoftLockAccessToken();
                 return { ok: false, reason: "oauth_required", retryable: false };
             }
             return { ok: false, reason: "network_error", retryable: true };
@@ -1047,6 +1095,7 @@ export async function silentSyncOnlineSession(options = {}) {
 
         if (!configFiles || configFiles.length === 0 || !driveConfigCipher) {
             state.accessToken = null;
+            clearSoftLockAccessToken();
             await forgetDevice(acctKey).catch(() => {});
             logout({ forceLogin: true });
             return { ok: false, reason: "vault_not_found", retryable: false, loggedOut: true };
@@ -1059,6 +1108,7 @@ export async function silentSyncOnlineSession(options = {}) {
                 driveSettings = JSON.parse(decryptData(driveSettingsCipher, currentFp));
             } catch (_) {
                 state.accessToken = null;
+                clearSoftLockAccessToken();
                 await forgetDevice(acctKey).catch(() => {});
                 logout({ forceLogin: true });
                 return { ok: false, reason: "revoked", retryable: false, loggedOut: true };
@@ -1086,6 +1136,7 @@ export async function silentSyncOnlineSession(options = {}) {
         });
         if (revCheck?.revoked || policyRevCheck.revoked || driveEpoch > localEpoch) {
             state.accessToken = null;
+            clearSoftLockAccessToken();
             await forgetDevice(acctKey).catch(() => {});
             logout({ forceLogin: true });
             return { ok: false, reason: "revoked", retryable: false, loggedOut: true };
@@ -1140,6 +1191,7 @@ export async function silentSyncOnlineSession(options = {}) {
             } catch (flushErr) {
                 if (isAuthStatusError(flushErr)) {
                     state.accessToken = null;
+                    clearSoftLockAccessToken();
                     return { ok: false, reason: "oauth_required", retryable: false };
                 }
                 return { ok: false, reason: "network_error", retryable: true };
@@ -1153,6 +1205,7 @@ export async function silentSyncOnlineSession(options = {}) {
         } catch (listErr) {
             if (isAuthStatusError(listErr)) {
                 state.accessToken = null;
+                clearSoftLockAccessToken();
                 return { ok: false, reason: "oauth_required", retryable: false };
             }
             return { ok: false, reason: "network_error", retryable: true };
@@ -1282,6 +1335,18 @@ export async function silentSyncOnlineSession(options = {}) {
             applyNoteFontSize();
         }
 
+        const remoteEntriesChanged = hasRemoteEntriesChanged(options.prevEntrySignature, safeEntries);
+        const settingsChanged = Boolean(
+            driveSettings !== null &&
+            prevSettingsJsonStr !== JSON.stringify(effectiveSettings || null)
+        );
+        const changed = Boolean(
+            remoteEntriesChanged ||
+            settingsChanged ||
+            flushedCount > 0 ||
+            openNoteRemoteChanged === true
+        );
+
         emitOnlineUpgrade({
             source: "silent",
             entries: safeEntries,
@@ -1290,6 +1355,8 @@ export async function silentSyncOnlineSession(options = {}) {
             openNoteRemoteChanged,
             remoteOpenEntry,
             settingsJson: finalSettings,
+            changed,
+            upgradedFromOffline: wasOfflineMode,
         });
 
         return {
@@ -1301,6 +1368,8 @@ export async function silentSyncOnlineSession(options = {}) {
             remoteOpenEntry,
             settingsJson: finalSettings,
             syncResult,
+            changed,
+            upgradedFromOffline: wasOfflineMode,
         };
     } finally {
         reconnecting = false;

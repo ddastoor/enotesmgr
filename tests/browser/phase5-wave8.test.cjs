@@ -923,7 +923,11 @@ document.getElementById("btn-next-step").addEventListener("click", () => {
                 await unlockInput(page, MASTER_PW);
                 await onMain(page);
                 await page.click("#btn-settings");
-                await page.waitForSelector("#btn-set-connect-sync, #set-offline-outbox");
+                await page.waitForFunction(() => {
+                    const isVis = (el) => Boolean(el && !el.hidden && el.offsetParent !== null);
+                    return isVis(document.getElementById("btn-set-connect-sync")) ||
+                        isVis(document.getElementById("set-offline-outbox"));
+                });
                 const connectBtn = page.locator("#btn-set-connect-sync");
                 if (await connectBtn.count() && await connectBtn.isVisible()) {
                     await connectBtn.click();

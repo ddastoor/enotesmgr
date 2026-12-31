@@ -777,9 +777,13 @@ const CORE_FORMAT_CODE = [
             // Reconnect online via main offline bar
             drive.offline = false;
             drive.gisOffline = false;
-            await page.click("#btn-connect-sync");
+            await page.click("#btn-sync-offline");
             await waitStatusGone(page);
-            await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, null, { timeout: 20000 });
+            await page.waitForFunction(
+                () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+                null,
+                { timeout: 20000 }
+            );
 
             // Pin/Unpin incremental cache update while in "pinned" mode
             await openNote(page, "Beta Note");
@@ -834,9 +838,13 @@ const CORE_FORMAT_CODE = [
 
             drive.offline = false;
             drive.gisOffline = false;
-            await page.click("#btn-connect-sync");
+            await page.click("#btn-sync-offline");
             await waitStatusGone(page);
-            await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, null, { timeout: 20000 });
+            await page.waitForFunction(
+                () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+                null,
+                { timeout: 20000 }
+            );
 
             // Happy: Switch to "selected", filter for "Gamma", check 1 note -> save -> verify only Gamma cached
             await openSettingsAndWait(page);
@@ -882,9 +890,13 @@ const CORE_FORMAT_CODE = [
             // Reconnect online & test deleting a selected note prunes its ID from offline_selected_ids
             drive.offline = false;
             drive.gisOffline = false;
-            await page.click("#btn-connect-sync");
+            await page.click("#btn-sync-offline");
             await waitStatusGone(page);
-            await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, null, { timeout: 20000 });
+            await page.waitForFunction(
+                () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+                null,
+                { timeout: 20000 }
+            );
 
             await createRichNoteUi(page, "Selective Delete Me", "Delete pruning test");
             const selDelId = entryChildByName("Selective Delete Me").id;
@@ -1582,9 +1594,13 @@ const CORE_FORMAT_CODE = [
             // Reconnect online
             drive.offline = false;
             drive.gisOffline = false;
-            await page.click("#btn-connect-sync");
+            await page.click("#btn-sync-offline");
             await waitStatusGone(page);
-            await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, null, { timeout: 20000 });
+            await page.waitForFunction(
+                () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+                null,
+                { timeout: 20000 }
+            );
 
             // 6b. Split Selection (negative collapsed, negative sensitive mismatch, happy formatted split)
             const splitSrcHtml =
@@ -1896,9 +1912,13 @@ const CORE_FORMAT_CODE = [
             // Reconnect online for #28
             drive.offline = false;
             drive.gisOffline = false;
-            await page.click("#btn-connect-sync");
+            await page.click("#btn-sync-offline");
             await waitStatusGone(page);
-            await page.waitForFunction(() => document.getElementById("offline-bar").hidden === true, null, { timeout: 20000 });
+            await page.waitForFunction(
+                () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+                null,
+                { timeout: 20000 }
+            );
             void aardRec;
         }
 

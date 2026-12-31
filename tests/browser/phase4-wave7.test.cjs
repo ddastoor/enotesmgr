@@ -1690,10 +1690,14 @@ function buildCorruptedPdf() {
             await page.keyboard.type("Offline Outbox scratchpad entry");
             await page.click("#tb-save");
             await waitStatus(page);
-            const offlinePendingText = await page.evaluate(() => document.getElementById("offline-bar")?.textContent || "");
+            const offlinePending = await page.evaluate(() => ({
+                text: document.getElementById("offline-sync-status")?.textContent || "",
+                badgeCount: document.getElementById("btn-sync-offline")?.getAttribute("data-pending-count") || "",
+                hasBadge: Boolean(document.getElementById("btn-sync-offline")?.classList.contains("has-pending-badge")),
+            }));
             ok(
-                outboxEdit && /Pending sync/i.test(offlinePendingText),
-                `#32 offline with Outbox ON: Quick Scratchpad opens in Edit mode and queues save cleanly ("${offlinePendingText.trim()}")`
+                outboxEdit && /Pending sync/i.test(offlinePending.text) && offlinePending.hasBadge && offlinePending.badgeCount === "1",
+                `#32 offline with Outbox ON: Quick Scratchpad opens in Edit mode and queues save cleanly ("${offlinePending.text.trim()}", badge=${offlinePending.badgeCount})`
             );
 
             drive.offline = false;

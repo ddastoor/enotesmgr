@@ -425,8 +425,12 @@ async function moveCaretToEndOfEditor(page) {
     // Reconnect online for remaining online tests.
     drive.offline = false;
     drive.gisOffline = false;
-    await page.click("#btn-connect-sync");
-    await page.waitForFunction(() => document.getElementById("offline-bar").hidden, null, { timeout: 15000 });
+    await page.click("#btn-sync-offline");
+    await page.waitForFunction(
+        () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+        null,
+        { timeout: 15000 }
+    );
     await status();
 
     console.log("6. Edit writing tools (Monospace, Checklist, Date stamp, 1-Tap Template)");
@@ -812,13 +816,25 @@ async function moveCaretToEndOfEditor(page) {
         window.dispatchEvent(new Event("offline"));
     });
     {
-        const offBar = await page.evaluate(() => ({
-            text: document.getElementById("offline-sync-status").textContent,
-            hasNudge: document.getElementById("offline-bar").classList.contains("is-online-nudge"),
-        }));
+        const offUi = await page.evaluate(() => {
+            const pill = document.getElementById("sync-status-pill");
+            const btn = document.getElementById("btn-sync-offline");
+            const bar = document.getElementById("offline-bar");
+            return {
+                barHidden: Boolean(bar && bar.hidden),
+                pillVisible: Boolean(pill && !pill.hidden),
+                pillState: pill ? pill.dataset.state : "",
+                pillText: pill ? pill.textContent.trim() : "",
+                hasDot: Boolean(btn && btn.classList.contains("is-offline-dot")),
+            };
+        });
         ok(
-            offBar.text.includes("Offline (no internet)") && !offBar.hasNudge,
-            `offline event updates #offline-sync-status to Offline (no internet) (${offBar.text})`
+            offUi.barHidden &&
+                offUi.pillVisible &&
+                offUi.pillState === "offline" &&
+                offUi.pillText.includes("Offline (no internet)") &&
+                !offUi.hasDot,
+            `offline event hides #offline-bar and shows compact #sync-status-pill ("${offUi.pillText}")`
         );
     }
 
@@ -827,13 +843,23 @@ async function moveCaretToEndOfEditor(page) {
         window.dispatchEvent(new Event("online"));
     });
     {
-        const onBar = await page.evaluate(() => ({
-            text: document.getElementById("offline-sync-status").textContent,
-            hasNudge: document.getElementById("offline-bar").classList.contains("is-online-nudge"),
-        }));
+        const onUi = await page.evaluate(() => {
+            const pill = document.getElementById("sync-status-pill");
+            const btn = document.getElementById("btn-sync-offline");
+            const bar = document.getElementById("offline-bar");
+            return {
+                barHidden: Boolean(bar && bar.hidden),
+                pillHidden: Boolean(pill && pill.hidden),
+                hasDot: Boolean(btn && btn.classList.contains("is-offline-dot")),
+                title: btn ? btn.title : "",
+            };
+        });
         ok(
-            onBar.text.includes("Back online") && onBar.hasNudge,
-            `online event updates #offline-sync-status to Back online nudge (${onBar.text})`
+            onUi.barHidden &&
+                onUi.pillHidden &&
+                onUi.hasDot &&
+                onUi.title.includes("Click to connect & sync"),
+            `online event hides #sync-status-pill & #offline-bar and activates subtle amber dot on #btn-sync-offline ("${onUi.title}")`
         );
     }
     await page.evaluate(() => { try { delete navigator.onLine; } catch (_) {} });

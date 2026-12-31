@@ -129,12 +129,14 @@ async function routeAfterVaultCheck(gen, fallbackNotice = "", { skipPlainLogin =
     if (gen !== navGen) return;
 
     if (!meta || !meta.configCipher) {
+        clearSoftLockAccessToken();
         if (skipPlainLogin && !fallbackNotice) return;
         navigate("login", fallbackNotice ? { notice: fallbackNotice } : {});
         return;
     }
 
     if (isTrustedVaultExpired(meta)) {
+        clearSoftLockAccessToken();
         const ttlDays = meta.ttlDays;
         try {
             await forgetDevice(acctKey);
@@ -150,6 +152,45 @@ async function routeAfterVaultCheck(gen, fallbackNotice = "", { skipPlainLogin =
 
     state.activeAccountKey = acctKey || "primary";
     navigate("masterPassword", { mode: "offline" });
+}
+
+// ---- Soft-Lock RAM-only OAuth Token Cache -----------------------------------
+// Held strictly in module RAM (never localStorage, sessionStorage, or IndexedDB)
+// across explicit Soft Lock / inactivity auto-lock for up to 55 minutes, bound
+// to the exact (accountKey, email) pair so re-unlocking the same tab stays
+// 100% silent with zero popups. Full Logout, Forget Device, Account Switch,
+// Duress Wipe, Remote Revocation, or Tab Close clears it immediately.
+
+const SOFT_LOCK_TOKEN_TTL_MS = 55 * 60 * 1000;
+let softLockAuthCache = null;
+
+export function clearSoftLockAccessToken() {
+    softLockAuthCache = null;
+}
+
+export function consumeSoftLockAccessToken(accountKey, expectedEmail) {
+    const entry = softLockAuthCache;
+    softLockAuthCache = null;
+    if (!entry || typeof entry.token !== "string" || !entry.token) {
+        return null;
+    }
+    if (
+        typeof entry.capturedAt !== "number" ||
+        Date.now() - entry.capturedAt >= SOFT_LOCK_TOKEN_TTL_MS
+    ) {
+        return null;
+    }
+    if (accountKey && entry.accountKey && entry.accountKey !== accountKey) {
+        return null;
+    }
+    const normExpected =
+        typeof expectedEmail === "string" ? expectedEmail.trim().toLowerCase() : "";
+    const normCached =
+        typeof entry.email === "string" ? entry.email.trim().toLowerCase() : "";
+    if (!normExpected || !normCached || normExpected !== normCached) {
+        return null;
+    }
+    return entry.token;
 }
 
 // ---- Logout & Encrypted Draft Lifecycle (#23) -------------------------------
@@ -176,6 +217,24 @@ export async function logout(options = {}) {
     const gen = ++navGen;
     logoutGen++;
     const prevAccountKey = state.activeAccountKey;
+
+    if (
+        opts.softLock === true &&
+        !opts.forceLogin &&
+        !opts.forgetDevice &&
+        !opts.targetAccountKey &&
+        state.accessToken &&
+        state.userEmail
+    ) {
+        softLockAuthCache = {
+            token: state.accessToken,
+            email: state.userEmail,
+            accountKey: prevAccountKey || null,
+            capturedAt: Date.now(),
+        };
+    } else {
+        clearSoftLockAccessToken();
+    }
 
     // Immediately notify the companion extension and purge RAM match tokens
     // synchronously BEFORE any async draft flush or key wipe so open autofill
@@ -404,7 +463,7 @@ function scheduleTimer() {
 }
 
 function autoLockLogout() {
-    logout({ purgeDrafts: false, flushDraftBeforeLock: true });
+    logout({ purgeDrafts: false, flushDraftBeforeLock: true, softLock: true });
 }
 
 // Timer fired, or the page woke up: log out if the timeout really has passed.

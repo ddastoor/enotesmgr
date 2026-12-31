@@ -7,6 +7,7 @@
 
 export const AUTO_SYNC_BACKOFF_MS = Object.freeze([1500, 4000, 10000]);
 export const FOREGROUND_STALE_SYNC_MS = 5 * 60 * 1000;
+export const PERIODIC_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 export const CONNECTED_PILL_TTL_MS = 3500;
 
 export const NON_RETRYABLE_REASONS = Object.freeze(new Set([
@@ -86,6 +87,9 @@ function formatConnectedMessage(res) {
  * @param {readonly number[]} [opts.backoffDelaysMs]
  * @param {number} [opts.connectedPillTtlMs]
  * @param {number} [opts.foregroundStaleMs]
+ * @param {number} [opts.periodicIntervalMs]
+ * @param {() => boolean} [opts.isVisibleFn]
+ * @param {() => number} [opts.getPendingCountFn]
  */
 export function createAutoSyncController(opts = {}) {
     const isOnlineFn =
@@ -119,12 +123,24 @@ export function createAutoSyncController(opts = {}) {
         opts.foregroundStaleMs >= 0
             ? opts.foregroundStaleMs
             : FOREGROUND_STALE_SYNC_MS;
+    const periodicIntervalMs =
+        typeof opts.periodicIntervalMs === "number" &&
+        Number.isFinite(opts.periodicIntervalMs) &&
+        opts.periodicIntervalMs > 0
+            ? opts.periodicIntervalMs
+            : 0;
+    const isVisibleFn =
+        typeof opts.isVisibleFn === "function" ? opts.isVisibleFn : () => true;
+    const getPendingCountFn =
+        typeof opts.getPendingCountFn === "function" ? opts.getPendingCountFn : () => 0;
 
     let destroyed = false;
     let gen = 0;
     let inFlight = false;
     let retryTimer = null;
     let connectedHideTimer = null;
+    let periodicTimer = null;
+    let periodicRunning = false;
 
     let currentState = {
         kind: "hidden",
@@ -153,6 +169,15 @@ export function createAutoSyncController(opts = {}) {
                 clearTimer(connectedHideTimer);
             } catch (_) {}
             connectedHideTimer = null;
+        }
+    }
+
+    function cancelPeriodicTimer() {
+        if (periodicTimer !== null) {
+            try {
+                clearTimer(periodicTimer);
+            } catch (_) {}
+            periodicTimer = null;
         }
     }
 
@@ -366,15 +391,153 @@ export function createAutoSyncController(opts = {}) {
         gen++;
         const myGen = gen;
         inFlight = false;
+        const text =
+            typeof message === "string"
+                ? (message.trim() || "Connected & synced")
+                : formatConnectedMessage(message);
         emit({
             kind: "connected",
-            message: typeof message === "string" && message.trim() ? message.trim() : "Connected & synced",
+            message: text,
             reason: null,
             attempt: 0,
             pendingCount: 0,
         });
         scheduleConnectedAutoHide(myGen);
         return getState();
+    }
+
+    async function executePeriodicTick() {
+        if (destroyed) return;
+        if (inFlight || retryTimer !== null) return;
+        if (!isOnlineFn() || !canRunSilentFn() || !isVisibleFn()) return;
+
+        const myGen = gen;
+        const pendingCount = normalizePendingCount(getPendingCountFn());
+        inFlight = true;
+
+        // Quiet periodic poll: do NOT emit "connecting" unless flushing pending outbox edits.
+        if (pendingCount > 0) {
+            emit({
+                kind: "connecting",
+                message: "Connecting & syncing\u2026",
+                reason: null,
+                attempt: 0,
+                pendingCount,
+            });
+        }
+
+        let res;
+        try {
+            res = await runSilentSyncFn({
+                attempt: 0,
+                pendingCount,
+                trigger: "periodic",
+                quiet: true,
+            });
+        } catch (err) {
+            res = {
+                ok: false,
+                reason: "network_error",
+                retryable: true,
+                error: err,
+            };
+        }
+
+        if (destroyed || myGen !== gen) return;
+        inFlight = false;
+
+        if (res && res.ok === true) {
+            const hasVisibleChange = Boolean(
+                res.changed === true ||
+                res.upgradedFromOffline === true ||
+                normalizePendingCount(res.flushedCount) > 0
+            );
+            if (hasVisibleChange) {
+                cancelAllTimers();
+                emit({
+                    kind: "connected",
+                    message: formatConnectedMessage(res),
+                    reason: null,
+                    attempt: 0,
+                    pendingCount: 0,
+                });
+                scheduleConnectedAutoHide(myGen);
+            } else if (currentState.kind === "connecting") {
+                emit({
+                    kind: "hidden",
+                    message: "",
+                    reason: null,
+                    attempt: 0,
+                    pendingCount: 0,
+                });
+            }
+            return;
+        }
+
+        if (!isOnlineFn()) {
+            cancelAllTimers();
+            emit({
+                kind: "offline",
+                message: formatOfflineMessage(pendingCount),
+                reason: "network_offline",
+                attempt: 0,
+                pendingCount,
+            });
+            return;
+        }
+
+        const reason =
+            res && typeof res.reason === "string" && res.reason
+                ? res.reason
+                : "sync_failed";
+        const isNonRetryable =
+            (res && res.retryable === false) ||
+            NON_RETRYABLE_REASONS.has(reason);
+
+        if (isNonRetryable) {
+            cancelAllTimers();
+            emit({
+                kind: "needs-action",
+                message: formatNeedsActionMessage(reason, res && res.message),
+                reason,
+                attempt: 0,
+                pendingCount,
+            });
+            return;
+        }
+
+        // Retryable network error on periodic tick: stay quiet (next tick or `online` event recovers).
+        if (currentState.kind === "connecting") {
+            emit({
+                kind: "hidden",
+                message: "",
+                reason: null,
+                attempt: 0,
+                pendingCount,
+            });
+        }
+    }
+
+    function scheduleNextPeriodicTick() {
+        cancelPeriodicTimer();
+        if (destroyed || !periodicRunning || periodicIntervalMs <= 0) return;
+        periodicTimer = scheduleTimer(() => {
+            periodicTimer = null;
+            if (destroyed || !periodicRunning) return;
+            scheduleNextPeriodicTick();
+            void executePeriodicTick();
+        }, periodicIntervalMs);
+    }
+
+    function startPeriodicSync() {
+        if (destroyed || periodicIntervalMs <= 0) return;
+        periodicRunning = true;
+        scheduleNextPeriodicTick();
+    }
+
+    function stopPeriodicSync() {
+        periodicRunning = false;
+        cancelPeriodicTimer();
     }
 
     function onForegroundReturn({ pendingOutboxCount = 0, lastSyncAt = null } = {}) {
@@ -405,6 +568,7 @@ export function createAutoSyncController(opts = {}) {
         destroyed = true;
         gen++;
         inFlight = false;
+        stopPeriodicSync();
         cancelAllTimers();
     }
 
@@ -414,6 +578,8 @@ export function createAutoSyncController(opts = {}) {
         onNetworkOnline,
         notifyManualConnected,
         onForegroundReturn,
+        startPeriodicSync,
+        stopPeriodicSync,
         destroy,
     };
 }

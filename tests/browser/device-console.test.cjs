@@ -1,7 +1,7 @@
 // Real-Chromium E2E & adversarial security tests for the PC-Only Trusted Devices Admin Console
 // and Per-Device Revocation Kill-Switch:
 //   1. Zero-byte fresh settings.json parity (untrusted setup creates no trusted_devices/admin_device_ids)
-//      + Service Worker enotesmgr-shell-v23 precaching ./js/lib/deviceConsole.js, ./js/lib/androidDownload.js & ./js/lib/autoSync.js
+//      + Service Worker enotesmgr-shell-v24 precaching ./js/lib/deviceConsole.js, ./js/lib/androidDownload.js & ./js/lib/autoSync.js
 //   2. PC Admin setup, automatic per-device registration, Master Password guard & Rename
 //   3. Multi-device registration (Admin PC + Mobile Phone + Work Laptop) with real separate IDB vaults
 //   4. 1-Click Single-Device Revoke (Lost Phone ONLY) without bumping device_epoch:
@@ -232,7 +232,7 @@ async function installWebAuthnMock(page) {
     await installWebAuthnMock(pcPage);
     await pcPage.reload();
 
-    // Verify SW registers & caches deviceConsole.js, androidDownload.js, csvImport.js, templates.js, autoSync.js in enotesmgr-shell-v23
+    // Verify SW registers & caches deviceConsole.js, androidDownload.js, csvImport.js, templates.js, autoSync.js in enotesmgr-shell-v24
     const swInfo = await pcPage.evaluate(async () => {
         if (!("serviceWorker" in navigator)) return { ok: false };
         const reg = await Promise.race([
@@ -240,14 +240,14 @@ async function installWebAuthnMock(page) {
             new Promise((_, rej) => setTimeout(() => rej(new Error("sw timeout")), 15000)),
         ]);
         const cacheNames = await caches.keys();
-        const v23 = cacheNames.find((n) => n === "enotesmgr-shell-v23");
+        const v24 = cacheNames.find((n) => n === "enotesmgr-shell-v24");
         let hasDeviceConsole = false;
         let hasAndroidDownload = false;
         let hasCsvImport = false;
         let hasTemplates = false;
         let hasAutoSync = false;
-        if (v23) {
-            const cache = await caches.open(v23);
+        if (v24) {
+            const cache = await caches.open(v24);
             const keys = await cache.keys();
             hasDeviceConsole = keys.some((r) => r.url.endsWith("/js/lib/deviceConsole.js"));
             hasAndroidDownload = keys.some((r) => r.url.endsWith("/js/lib/androidDownload.js"));
@@ -259,7 +259,7 @@ async function installWebAuthnMock(page) {
     });
     ok(
         swInfo.active && swInfo.hasDeviceConsole && swInfo.hasAndroidDownload && swInfo.hasCsvImport && swInfo.hasTemplates && swInfo.hasAutoSync,
-        `Service Worker active with enotesmgr-shell-v23 precaching deviceConsole.js, androidDownload.js, csvImport.js, templates.js, autoSync.js (caches: ${(swInfo.cacheNames || []).join(", ")})`
+        `Service Worker active with enotesmgr-shell-v24 precaching deviceConsole.js, androidDownload.js, csvImport.js, templates.js, autoSync.js (caches: ${(swInfo.cacheNames || []).join(", ")})`
     );
 
     await login(pcPage);
@@ -603,7 +603,7 @@ async function installWebAuthnMock(page) {
     }
 
     // Phone clicks Connect & Sync Google -> detects per-device revocation, wipes entire IDB + override_auth, forces logout!
-    await phonePage.click("#btn-connect-sync");
+    await phonePage.click("#btn-sync-offline");
     await modal(phonePage, "This device was revoked from another session").waitFor({ timeout: 15000 });
     const revAlertText = await modal(phonePage, "This device was revoked from another session").textContent();
     ok(
@@ -631,8 +631,12 @@ async function installWebAuthnMock(page) {
     }
 
     // Work Laptop clicks Connect & Sync Google -> reconnects & syncs 100% cleanly without wiping!
-    await laptopPage.click("#btn-connect-sync");
-    await laptopPage.waitForFunction(() => document.getElementById("offline-bar")?.hidden === true, null, { timeout: 15000 });
+    await laptopPage.click("#btn-sync-offline");
+    await laptopPage.waitForFunction(
+        () => !document.getElementById("tb-upload")?.disabled && !document.getElementById("btn-sync-offline")?.classList.contains("is-offline-sync"),
+        null,
+        { timeout: 15000 }
+    );
     await waitStatusDone(laptopPage);
     {
         const laptopIdbAfter = await dumpIdb(laptopPage);
@@ -931,7 +935,7 @@ async function installWebAuthnMock(page) {
     }
 
     // Work Laptop clicks Connect & Sync -> epoch kill-switch wipes it!
-    await laptopPage.click("#btn-connect-sync");
+    await laptopPage.click("#btn-sync-offline");
     await modal(laptopPage, "This device was revoked from another session").waitFor({ timeout: 15000 });
     await clickModal(laptopPage, "This device was revoked from another session", "OK");
     await laptopPage.waitForSelector("#login-btn", { timeout: 15000 });

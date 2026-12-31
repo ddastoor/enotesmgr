@@ -736,6 +736,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
+        viewModel.onAppEnteredBackground()
         if (!container.sessionSecurity.isSuspended()) {
             viewModel.invalidateEscapeHatchSession()
         }
