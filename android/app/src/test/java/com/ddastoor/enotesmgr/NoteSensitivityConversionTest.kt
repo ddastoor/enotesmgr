@@ -1007,17 +1007,18 @@ class NoteSensitivityConversionTest {
                     ),
                 )
                 awaitState(harness, description = "note marked dirty") { it.openNote?.isDirty == true }
-                // Wait for debounced encrypted draft write
+                // Wait for debounced encrypted draft write (Argon2id on Dispatchers.IO can exceed 300ms on slow CI VMs)
                 val fp = harness.getFilePasswordChars()!!.copyOf()
                 var draftPresent = false
-                for (i in 0 until 20) {
+                val draftDeadline = System.nanoTime() + 10_000L * 1_000_000L
+                while (System.nanoTime() < draftDeadline) {
                     testScheduler.advanceTimeBy(100L)
                     testScheduler.runCurrent()
-                    Thread.sleep(15L)
                     if (harness.localVault.loadEditDraft(oldId, fp) != null) {
                         draftPresent = true
                         break
                     }
+                    Thread.sleep(25L)
                 }
                 assertTrue("Expected encrypted edit draft for normal note before conversion", draftPresent)
 
