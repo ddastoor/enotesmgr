@@ -54,6 +54,7 @@ import com.ddastoor.enotesmgr.core.backup.BackupRestoreMode
 import com.ddastoor.enotesmgr.core.backup.BackupRestorePlan
 import com.ddastoor.enotesmgr.core.backup.ParsedVaultBackup
 import com.ddastoor.enotesmgr.core.backup.VaultBackupCodec
+import com.ddastoor.enotesmgr.core.crypto.NoteSensitivityAction
 import com.ddastoor.enotesmgr.core.login.BatchLoginCandidate
 import com.ddastoor.enotesmgr.core.login.BatchLoginScanReport
 import com.ddastoor.enotesmgr.core.login.InteractiveLoginMapper
@@ -79,6 +80,8 @@ import com.ddastoor.enotesmgr.ui.components.ClipboardCountdownBanner
 import com.ddastoor.enotesmgr.ui.main.ClipboardPayload
 import com.ddastoor.enotesmgr.ui.main.ConnectionStatusPill
 import com.ddastoor.enotesmgr.ui.main.FullscreenImageZoomDialog
+import com.ddastoor.enotesmgr.ui.main.NoteInfoActionsModal
+import com.ddastoor.enotesmgr.ui.main.NoteSensitivityDialog
 import com.ddastoor.enotesmgr.ui.main.NoteToolbarSection
 import com.ddastoor.enotesmgr.ui.main.PendingEditorInsertion
 import com.ddastoor.enotesmgr.ui.main.RichTextEditorPane
@@ -116,6 +119,7 @@ import com.ddastoor.enotesmgr.viewmodel.ConnectionPillState
 import com.ddastoor.enotesmgr.viewmodel.IncomingSharePromptState
 import com.ddastoor.enotesmgr.viewmodel.InteractiveLoginConverterState
 import com.ddastoor.enotesmgr.viewmodel.LockoutUiState
+import com.ddastoor.enotesmgr.viewmodel.NoteViewMode
 import com.ddastoor.enotesmgr.viewmodel.OfflineConflictItem
 import com.ddastoor.enotesmgr.viewmodel.OpenNoteState
 import com.ddastoor.enotesmgr.viewmodel.RamSearchResult
@@ -1824,6 +1828,214 @@ class NarrowPhoneUiLayoutTest {
         assertEquals(ConnectionPillKind.NEEDS_ACTION, offlineWithNet.kind)
         assertEquals("Offline mode · 1 pending", offlineWithNet.message)
         assertEquals("Reconnect", offlineWithNet.actionLabel)
+    }
+
+    // -------------------------------------------------------------------------
+    // Sensitive Note Conversion UI (NoteInfoActionsModal + NoteSensitivityDialog)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun noteInfoActionsModal_normalWrittenAndMediaNotesShowConvertToSensitiveUnclipped() {
+        var currentOpenNote by mutableStateOf(
+            OpenNoteState(
+                id = "note-normal-1",
+                name = "Monthly Budget",
+                meta = mapOf(
+                    "DateTimeCreated" to "2026-10-01T09:00",
+                    "DateTimeModified" to "2027-01-02T08:00",
+                    "FileType" to "richtext",
+                ),
+                isSensitive = false,
+                viewMode = NoteViewMode.RICH_TEXT,
+            ),
+        )
+        val requestedActions = mutableListOf<NoteSensitivityAction>()
+
+        setNarrowPhoneContent {
+            NoteInfoActionsModal(
+                openNote = currentOpenNote,
+                uiState = VaultUiState(
+                    screen = VaultScreen.MAIN,
+                    mode = VaultMode.ONLINE,
+                    openNote = currentOpenNote,
+                ),
+                onTogglePin = {},
+                onAddTag = {},
+                onRemoveTag = {},
+                onExport = {},
+                onOpenRevisions = {},
+                onDuplicateNote = {},
+                onRotatePassword = {},
+                onOpenExpiryEditor = {},
+                onSaveAsTemplate = {},
+                onCreateDeadDrop = {},
+                onSetAsScratchpad = {},
+                onToggleOfflineSelected = {},
+                onLoadBacklinks = {},
+                onOpenBacklink = {},
+                onRequestSensitivityAction = { requestedActions.add(it) },
+                onDismiss = {},
+            )
+        }
+
+        // 1) Normal written note shows Convert to Sensitive Note & Set as Scratchpad
+        assertTextNodeUnclipped("Sensitive Protection 🔒")
+        assertTextNodeUnclipped("Convert to Sensitive Note")
+        assertTextNodeUnclipped("Set as Scratchpad")
+        composeRule.onNodeWithTag("btn_convert_to_sensitive", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(NoteSensitivityAction.CONVERT_TO_SENSITIVE), requestedActions)
+
+        // 2) Normal uploaded media note ALSO shows Convert to Sensitive Note cleanly
+        composeRule.runOnIdle {
+            currentOpenNote = OpenNoteState(
+                id = "note-media-1",
+                name = "Passport Scan.png",
+                meta = mapOf(
+                    "DateTimeCreated" to "2026-10-01T09:00",
+                    "DateTimeModified" to "2027-01-02T08:00",
+                    "CreationMethod" to "upload",
+                    "FileType" to "image",
+                ),
+                isSensitive = false,
+                viewMode = NoteViewMode.IMAGE,
+                mediaDataUrl = TEST_TINY_PNG_DATA_URL,
+                mediaMimeType = "image/png",
+            )
+        }
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Convert to Sensitive Note")
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithTag("btn_change_note_password", useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+    }
+
+    @Test
+    fun noteInfoActionsModal_sensitiveNoteShowsChangePasswordAndConvertToNormalAndHidesScratchpad() {
+        val sensitiveOpenNote = OpenNoteState(
+            id = "note-sens-1",
+            name = "Crypto Seed Phrase",
+            meta = mapOf(
+                "DateTimeCreated" to "2026-10-01T09:00",
+                "DateTimeModified" to "2027-01-02T08:00",
+                "FileType" to "richtext",
+                "Sensitive" to "yes",
+            ),
+            isSensitive = true,
+            viewMode = NoteViewMode.RICH_TEXT,
+        )
+        val requestedActions = mutableListOf<NoteSensitivityAction>()
+
+        setNarrowPhoneContent {
+            NoteInfoActionsModal(
+                openNote = sensitiveOpenNote,
+                uiState = VaultUiState(
+                    screen = VaultScreen.MAIN,
+                    mode = VaultMode.ONLINE,
+                    openNote = sensitiveOpenNote,
+                ),
+                onTogglePin = {},
+                onAddTag = {},
+                onRemoveTag = {},
+                onExport = {},
+                onOpenRevisions = {},
+                onDuplicateNote = {},
+                onRotatePassword = {},
+                onOpenExpiryEditor = {},
+                onSaveAsTemplate = {},
+                onCreateDeadDrop = {},
+                onSetAsScratchpad = {},
+                onToggleOfflineSelected = {},
+                onLoadBacklinks = {},
+                onOpenBacklink = {},
+                onRequestSensitivityAction = { requestedActions.add(it) },
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Sensitive Protection 🔒")
+        assertTextNodeUnclipped("Change Note Password")
+        assertTextNodeUnclipped("Convert to Normal Note")
+        assertEquals(
+            "Set as Scratchpad MUST be hidden on Sensitive Notes",
+            0,
+            composeRule.onAllNodesWithText("Set as Scratchpad", useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodesWithTag("btn_convert_to_sensitive", useUnmergedTree = true)
+                .fetchSemanticsNodes().size,
+        )
+
+        composeRule.onNodeWithTag("btn_change_note_password", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("btn_convert_to_normal", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(
+            listOf(NoteSensitivityAction.CHANGE_PASSWORD, NoteSensitivityAction.CONVERT_TO_NORMAL),
+            requestedActions,
+        )
+    }
+
+    @Test
+    fun noteSensitivityDialog_rendersAllThreeModesWithScratchpadNoticeAndErrorsAt130PercentFontScale() {
+        var activeAction by mutableStateOf(NoteSensitivityAction.CONVERT_TO_SENSITIVE)
+        var scratchpad by mutableStateOf(true)
+        var media by mutableStateOf(false)
+
+        setNarrowPhoneContent {
+            NoteSensitivityDialog(
+                action = activeAction,
+                noteName = "Scratchpad",
+                isMediaNote = media,
+                isScratchpadNote = scratchpad,
+                onSubmit = { _, _, _, onResult -> onResult("Current note password is incorrect.") },
+                onDismiss = {},
+            )
+        }
+
+        // 1) CONVERT_TO_SENSITIVE with Scratchpad detachment warning + inline validation error
+        assertTextNodeUnclipped("Convert to Sensitive Note")
+        assertTextNodeUnclipped("Quick Scratchpad will be detached", substring = true)
+        assertTextNodeUnclipped("Convert to Sensitive")
+        assertTextNodeUnclipped("Cancel")
+
+        // Trigger validation error by submitting empty password
+        composeRule.onNodeWithTag("btn_sens_confirm", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("The password must be at least 8 characters long.")
+
+        // 2) CHANGE_PASSWORD mode
+        composeRule.runOnIdle {
+            activeAction = NoteSensitivityAction.CHANGE_PASSWORD
+            scratchpad = false
+            media = true
+        }
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Change Note Password")
+        assertTextNodeUnclipped("Update Password")
+        assertTextNodeUnclipped("Cancel")
+        composeRule.onNodeWithTag("btn_sens_confirm", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Please enter the current note password.")
+
+        // 3) CONVERT_TO_NORMAL mode + server-side wrong-password inline error
+        composeRule.runOnIdle {
+            activeAction = NoteSensitivityAction.CONVERT_TO_NORMAL
+            media = false
+        }
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Convert to Normal Note")
+        assertTextNodeUnclipped("Convert to Normal")
+        composeRule.onNodeWithTag("input_sens_current_pwd", useUnmergedTree = true)
+            .performTextInput("WrongPass123")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("btn_sens_confirm", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Current note password is incorrect.")
     }
 
     private companion object {

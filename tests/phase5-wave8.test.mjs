@@ -8,6 +8,7 @@
 //   4. Extension MV3 Security Audit, Pure-Node ZIP Parser, Byte-Parity & Branding Guardrail
 //   5. Mobile Web -> Native Android App APK Download Helpers (www/js/lib/androidDownload.js)
 //   6. Smart Automatic Background Sync Controller (www/js/lib/autoSync.js)
+//   7. Sensitive Note Conversion & Password Rotation Policy (www/js/lib/noteSensitivity.js)
 //
 // Usage: node tests/phase5-wave8.test.mjs
 
@@ -77,6 +78,15 @@ const {
   NON_RETRYABLE_REASONS,
   createAutoSyncController,
 } = await imp("www/js/lib/autoSync.js");
+
+const {
+  SENSITIVE_MIN_PASSWORD_LENGTH,
+  validateNotePasswordRule,
+  validateSensitivityTransitionInputs,
+  buildConvertedNoteMeta,
+  remapSettingsForNoteReplacement,
+  isScratchpadNoteEntry,
+} = await imp("www/js/lib/noteSensitivity.js");
 
 let passed = 0;
 let failures = 0;
@@ -5008,6 +5018,327 @@ console.log("\n=== 6. Smart Automatic Background Sync Controller (autoSync.js) =
     );
     ctrl.destroy();
   }
+}
+
+// ============================================================================
+// SECTION 7 — Sensitive Note Conversion & Password Rotation Policy
+// ============================================================================
+console.log("\n=== 7. Sensitive Note Conversion & Password Rotation Policy (noteSensitivity.js) ===");
+
+{
+  // 7A. Password rule validation
+  ok(SENSITIVE_MIN_PASSWORD_LENGTH === 8, "SENSITIVE_MIN_PASSWORD_LENGTH is 8");
+  ok(
+    validateNotePasswordRule("") === "The password must be at least 8 characters long." &&
+      validateNotePasswordRule("1234567") === "The password must be at least 8 characters long." &&
+      validateNotePasswordRule(null) === "The password must be at least 8 characters long." &&
+      validateNotePasswordRule(undefined) === "The password must be at least 8 characters long.",
+    "validateNotePasswordRule rejects empty, short (< 8), null, and undefined passwords"
+  );
+  ok(
+    validateNotePasswordRule("12345678") === null &&
+      validateNotePasswordRule("        ") === null &&
+      validateNotePasswordRule("Long#Pass!2026") === null,
+    "validateNotePasswordRule accepts >= 8 char passwords without trimming whitespace"
+  );
+
+  // 7B. Transition input validation across all 3 actions
+  ok(
+    validateSensitivityTransitionInputs({
+      action: "to-sensitive",
+      newPassword: "short",
+      confirmPassword: "short",
+    }) === "The password must be at least 8 characters long.",
+    "to-sensitive rejects newPassword < 8 chars"
+  );
+  ok(
+    validateSensitivityTransitionInputs({
+      action: "to-sensitive",
+      newPassword: "ValidPass1",
+      confirmPassword: "ValidPass2",
+    }) === "The two passwords don't match.",
+    "to-sensitive rejects mismatched confirmPassword"
+  );
+  ok(
+    validateSensitivityTransitionInputs({
+      action: "to-sensitive",
+      newPassword: "ValidPass1",
+      confirmPassword: "ValidPass1",
+    }) === null,
+    "to-sensitive accepts matching >= 8 char passwords"
+  );
+
+  ok(
+    validateSensitivityTransitionInputs({
+      action: "change-password",
+      currentPassword: "",
+      newPassword: "NewValid1!",
+      confirmPassword: "NewValid1!",
+    }) === "Please enter the current note password.",
+    "change-password requires non-empty currentPassword"
+  );
+  ok(
+    validateSensitivityTransitionInputs({
+      action: "change-password",
+      currentPassword: "OldValid1!",
+      newPassword: "short77",
+      confirmPassword: "short77",
+    }) === "The password must be at least 8 characters long.",
+    "change-password rejects short newPassword"
+  );
+  ok(
+    validateSensitivityTransitionInputs({
+      action: "change-password",
+      currentPassword: "OldValid1!",
+      newPassword: "NewValid1!",
+      confirmPassword: "NewValid2!",
+    }) === "The two passwords don't match.",
+    "change-password rejects mismatched confirmPassword"
+  );
+  ok(
+    validateSensitivityTransitionInputs({
+      action: "change-password",
+      currentPassword: "SamePass1!",
+      newPassword: "SamePass1!",
+      confirmPassword: "SamePass1!",
+    }) === "The new password must be different from the current password.",
+    "change-password rejects newPassword === currentPassword"
+  );
+  ok(
+    validateSensitivityTransitionInputs({
+      action: "change-password",
+      currentPassword: "OldValid1!",
+      newPassword: "NewValid2@",
+      confirmPassword: "NewValid2@",
+    }) === null,
+    "change-password accepts valid distinct current and new passwords"
+  );
+
+  ok(
+    validateSensitivityTransitionInputs({
+      action: "to-normal",
+      currentPassword: "",
+    }) === "Please enter the current note password.",
+    "to-normal requires non-empty currentPassword"
+  );
+  ok(
+    validateSensitivityTransitionInputs({
+      action: "to-normal",
+      currentPassword: "CurrentPw1",
+    }) === null,
+    "to-normal accepts non-empty currentPassword"
+  );
+  ok(
+    typeof validateSensitivityTransitionInputs({ action: "unknown-op" }) === "string",
+    "unknown transition action returns a non-empty error"
+  );
+
+  // 7C. buildConvertedNoteMeta across written, uploaded media/binary, and legacy notes
+  const originalRich = {
+    DateTimeCreated: "2025-02-10T09:15",
+    DateTimeModified: "2025-03-01T11:20",
+    CreationMethod: "new",
+    FileType: "richtext",
+  };
+  const richToSens = buildConvertedNoteMeta(originalRich, {
+    targetSensitive: true,
+    isMedia: false,
+    stamp: "2026-04-20T14:30",
+  });
+  ok(
+    richToSens.DateTimeCreated === "2025-02-10T09:15" &&
+      richToSens.DateTimeModified === "2026-04-20T14:30" &&
+      richToSens.CreationMethod === "new" &&
+      richToSens.FileType === "richtext" &&
+      richToSens.Sensitive === "yes" &&
+      !("Sensitive" in originalRich),
+    "buildConvertedNoteMeta (rich-text -> sensitive) preserves DateTimeCreated, sets Sensitive='yes', and does not mutate input"
+  );
+
+  const sensToNormal = buildConvertedNoteMeta(richToSens, {
+    targetSensitive: false,
+    isMedia: false,
+    stamp: "2026-04-21T08:00",
+  });
+  ok(
+    sensToNormal.DateTimeCreated === "2025-02-10T09:15" &&
+      sensToNormal.DateTimeModified === "2026-04-21T08:00" &&
+      sensToNormal.CreationMethod === "new" &&
+      sensToNormal.FileType === "richtext" &&
+      !("Sensitive" in sensToNormal),
+    "buildConvertedNoteMeta (sensitive -> normal) strictly omits Sensitive property"
+  );
+
+  for (const [label, ft] of [
+    ["image", "image"],
+    ["audio", "audio"],
+    ["pdf", "application/pdf"],
+    ["binary", "UNKNOWN"],
+  ]) {
+    const mediaMeta = buildConvertedNoteMeta(
+      { DateTimeCreated: "2025-01-05T10:00", CreationMethod: "upload", FileType: ft },
+      { targetSensitive: true, isMedia: true, fallbackFileType: "UNKNOWN", stamp: "2026-04-20T15:00" }
+    );
+    const mediaNormal = buildConvertedNoteMeta(mediaMeta, {
+      targetSensitive: false,
+      isMedia: true,
+      fallbackFileType: "UNKNOWN",
+      stamp: "2026-04-20T16:00",
+    });
+    ok(
+      mediaMeta.CreationMethod === "upload" &&
+        mediaMeta.FileType === ft &&
+        mediaMeta.Sensitive === "yes" &&
+        mediaMeta.DateTimeCreated === "2025-01-05T10:00" &&
+        mediaNormal.CreationMethod === "upload" &&
+        mediaNormal.FileType === ft &&
+        !("Sensitive" in mediaNormal),
+      `buildConvertedNoteMeta preserves upload metadata for ${label} (${ft}) in both directions`
+    );
+  }
+
+  const legacyMeta = buildConvertedNoteMeta(
+    { DateTimeCreated: "", DateTimeModified: "" },
+    { targetSensitive: true, isMedia: false, stamp: "2026-04-20T17:00" }
+  );
+  ok(
+    legacyMeta.DateTimeCreated === "2026-04-20T17:00" &&
+      legacyMeta.DateTimeModified === "2026-04-20T17:00" &&
+      legacyMeta.CreationMethod === "new" &&
+      legacyMeta.FileType === "richtext" &&
+      legacyMeta.Sensitive === "yes",
+    "buildConvertedNoteMeta fills missing legacy DateTimeCreated/FileType/CreationMethod cleanly"
+  );
+
+  const legacyUploadMeta = buildConvertedNoteMeta(null, {
+    targetSensitive: false,
+    isMedia: true,
+    fallbackFileType: "application/pdf",
+    stamp: "2026-04-20T18:00",
+  });
+  ok(
+    legacyUploadMeta.CreationMethod === "upload" &&
+      legacyUploadMeta.FileType === "application/pdf" &&
+      legacyUploadMeta.DateTimeCreated === "2026-04-20T18:00" &&
+      !("Sensitive" in legacyUploadMeta),
+    "buildConvertedNoteMeta handles null existingMeta for media uploads using fallbackFileType"
+  );
+
+  // 7D. remapSettingsForNoteReplacement — lossless remapping, dedup, Scratchpad detachment, no-op
+  const richSettings = {
+    app_theme: "Dark",
+    session_timeout_seconds: 900,
+    trusted_devices: { "dev-1": { label: "Admin PC", isMobile: false, revokedAt: null } },
+    admin_device_ids: ["dev-1"],
+    totp: { secret: "JBSWY3DPEHPK3PXP", digits: 6, period: 30 },
+    custom_templates: [{ id: "tpl-1", name: "Server", html: "<div>Host:</div>" }],
+    future_unknown_field: { nested: [1, 2, 3], flag: true },
+    pinned_ids: ["keep-1", "old-id", "keep-2", "new-id"],
+    note_tags: {
+      "old-id": ["Finance", "Urgent"],
+      "new-id": ["urgent", "Extra"],
+      "other-id": ["Work"],
+    },
+    note_expiries: {
+      "old-id": [{ date: "2029-01-15", label: "Passport" }],
+      "other-id": [{ date: "2030-05-01", label: "License" }],
+    },
+    offline_cache_scope: "selected",
+    offline_selected_ids: ["old-id", "keep-1", "new-id"],
+    scratchpad_note_id: "old-id",
+  };
+  const beforeSnapshot = JSON.stringify(richSettings);
+
+  const remappedDetach = remapSettingsForNoteReplacement(richSettings, "old-id", "new-id", {
+    detachScratchpad: true,
+  });
+  ok(
+    JSON.stringify(richSettings) === beforeSnapshot,
+    "remapSettingsForNoteReplacement never mutates the input settings object"
+  );
+  ok(
+    remappedDetach.changed === true &&
+      remappedDetach.detachedScratchpad === true &&
+      !("scratchpad_note_id" in remappedDetach.settings),
+    "remapSettingsForNoteReplacement detaches scratchpad_note_id when detachScratchpad=true"
+  );
+  ok(
+    JSON.stringify(remappedDetach.settings.pinned_ids) === JSON.stringify(["keep-1", "new-id", "keep-2"]) &&
+      JSON.stringify(remappedDetach.settings.offline_selected_ids) === JSON.stringify(["new-id", "keep-1"]),
+    "remapSettingsForNoteReplacement remaps pinned_ids and offline_selected_ids preserving order and deduplicating"
+  );
+  ok(
+    !("old-id" in remappedDetach.settings.note_tags) &&
+      JSON.stringify(remappedDetach.settings.note_tags["new-id"]) === JSON.stringify(["Finance", "Urgent", "Extra"]) &&
+      JSON.stringify(remappedDetach.settings.note_tags["other-id"]) === JSON.stringify(["Work"]),
+    "remapSettingsForNoteReplacement moves note_tags key and merges/deduplicates existing newId tags"
+  );
+  ok(
+    !("old-id" in remappedDetach.settings.note_expiries) &&
+      remappedDetach.settings.note_expiries["new-id"]?.[0]?.date === "2029-01-15" &&
+      remappedDetach.settings.note_expiries["other-id"]?.[0]?.date === "2030-05-01",
+    "remapSettingsForNoteReplacement moves note_expiries cleanly while preserving other notes"
+  );
+  ok(
+    remappedDetach.settings.app_theme === "Dark" &&
+      remappedDetach.settings.trusted_devices?.["dev-1"]?.label === "Admin PC" &&
+      JSON.stringify(remappedDetach.settings.admin_device_ids) === JSON.stringify(["dev-1"]) &&
+      remappedDetach.settings.totp?.secret === "JBSWY3DPEHPK3PXP" &&
+      remappedDetach.settings.custom_templates?.length === 1 &&
+      remappedDetach.settings.future_unknown_field?.flag === true,
+    "remapSettingsForNoteReplacement losslessly preserves all unrelated & unknown settings keys"
+  );
+
+  const remappedKeepSp = remapSettingsForNoteReplacement(richSettings, "old-id", "new-id", {
+    detachScratchpad: false,
+  });
+  ok(
+    remappedKeepSp.changed === true &&
+      remappedKeepSp.detachedScratchpad === false &&
+      remappedKeepSp.settings.scratchpad_note_id === "new-id",
+    "remapSettingsForNoteReplacement remaps scratchpad_note_id to newId when detachScratchpad=false"
+  );
+
+  const noopRes = remapSettingsForNoteReplacement(richSettings, "unreferenced-id", "new-id", {
+    detachScratchpad: true,
+  });
+  ok(
+    noopRes.changed === false &&
+      noopRes.detachedScratchpad === false &&
+      noopRes.settings.scratchpad_note_id === "old-id",
+    "remapSettingsForNoteReplacement reports changed=false when oldId is unreferenced"
+  );
+
+  // 7E. isScratchpadNoteEntry detection
+  ok(
+    isScratchpadNoteEntry({ id: "n1", name: "Daily Inbox", meta: { FileType: "richtext" } }, { scratchpad_note_id: "n1" }) === true,
+    "isScratchpadNoteEntry returns true when settings.scratchpad_note_id matches entry.id"
+  );
+  ok(
+    isScratchpadNoteEntry({ id: "n2", name: "Scratchpad", meta: { FileType: "richtext" } }, { scratchpad_note_id: "n1" }) === false,
+    "isScratchpadNoteEntry returns false for fallback name when another note is explicitly designated"
+  );
+  ok(
+    isScratchpadNoteEntry({ id: "n2", name: "  Scratchpad ", meta: { FileType: "richtext" } }, {}) === true &&
+      isScratchpadNoteEntry({ id: "n3", name: "Quick Scratchpad", meta: { FileType: "richtext" } }, null) === true,
+    "isScratchpadNoteEntry detects fallback 'Scratchpad' and 'Quick Scratchpad' when scratchpad_note_id is unset"
+  );
+  ok(
+    isScratchpadNoteEntry({ id: "n4", name: "Scratchpad", meta: { FileType: "richtext", Sensitive: "yes" } }, {}) === false &&
+      isScratchpadNoteEntry({ id: "n5", name: "Scratchpad", sensitive: true, meta: { FileType: "richtext" } }, {}) === false &&
+      isScratchpadNoteEntry({ id: "n6", name: "Scratchpad", meta: { FileType: "image" } }, {}) === false &&
+      isScratchpadNoteEntry({ id: "n7", name: "Regular Note", meta: { FileType: "richtext" } }, {}) === false,
+    "isScratchpadNoteEntry rejects sensitive notes, uploaded media, and non-scratchpad titles"
+  );
+  const spList = [
+    { id: "sp-a", name: "Scratchpad", meta: { FileType: "richtext" } },
+    { id: "sp-b", name: "Quick Scratchpad", meta: { FileType: "richtext" } },
+  ];
+  ok(
+    isScratchpadNoteEntry(spList[0], {}, spList) === true &&
+      isScratchpadNoteEntry(spList[1], {}, spList) === false,
+    "isScratchpadNoteEntry prefers active 'Scratchpad' fallback over 'Quick Scratchpad' when both exist in allEntries"
+  );
 }
 
 console.log(`\nSummary: ${passed} passed, ${failures} failed`);

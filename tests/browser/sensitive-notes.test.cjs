@@ -12,6 +12,7 @@ const {
 } = require("./lib/harness.cjs");
 const path = require("path");
 const os = require("os");
+const nodeCrypto = require("crypto");
 const { spawnSync } = require("child_process");
 const { pathToFileURL } = require("url");
 const M = require("../lib/media.cjs"); // real sample files (tests/fixtures/media)
@@ -154,7 +155,7 @@ function cli(cliPath, args, input, driveFile) {
     await clickModal(page, "new sensitive note", "OK");
     await pwModal().waitFor();
     const warn = await pwModal().textContent();
-    ok(warn.includes("can NOT be recovered") && warn.includes("can't be switched off later"), "the password dialog warns: unrecoverable if forgotten, can't be switched off");
+    ok(warn.includes("can NOT be recovered") && warn.includes("Note Info & Actions"), "the password dialog warns: unrecoverable if forgotten and notes Note Info & Actions lifecycle controls");
     await fillPw(pwModal(), "short1", "short1");
     await clickModal(page, "Choose an extra password", "Create");
     ok((await pwModal().locator(".inline-error").textContent()).includes("at least 8"), "a password under 8 characters is refused");
@@ -506,6 +507,469 @@ function cli(cliPath, args, input, driveFile) {
 
     console.log("13. Existing / ordinary notes were never touched");
     ok(snapshot(ordinary) === ordinaryBefore, "plain and doc.pdf: Drive id, name, content and metadata byte-for-byte unchanged after everything above");
+
+    console.log("14. Convert Existing Notes to/from Sensitive Notes & Change Note Password (PC + Mobile + Uploads + Scratchpad + Offline + CLI)");
+    const sha256Buf = (buf) => nodeCrypto.createHash("sha256").update(buf).digest("hex");
+    const readDriveSettings = () => {
+        const sf = fileByName("settings.json");
+        return sf ? JSON.parse(C.decryptData(sf.content, FP)) : {};
+    };
+    const dumpAllIndexedDb = (p) => p.evaluate(async () => {
+        const dbs = typeof indexedDB.databases === "function" ? await indexedDB.databases().catch(() => []) : [];
+        if (dbs.length && !dbs.some((d) => d.name === "enotesmgr-vault")) return "";
+        return new Promise((resolve) => {
+            const req = indexedDB.open("enotesmgr-vault");
+            req.onerror = () => resolve("");
+            req.onsuccess = async () => {
+                const db = req.result;
+                try {
+                    const out = [];
+                    for (const name of Array.from(db.objectStoreNames)) {
+                        const rows = await new Promise((res) => {
+                            try {
+                                const tx = db.transaction(name, "readonly");
+                                const st = tx.objectStore(name);
+                                const list = [];
+                                const c = st.openCursor();
+                                c.onsuccess = (ev) => {
+                                    const cur = ev.target.result;
+                                    if (!cur) return res(list);
+                                    try { list.push(JSON.stringify(cur.value)); } catch { list.push(String(cur.value)); }
+                                    cur.continue();
+                                };
+                                c.onerror = () => res(list);
+                            } catch { res([]); }
+                        });
+                        out.push(name + ":" + rows.join(","));
+                    }
+                    resolve(out.join("\n"));
+                } finally {
+                    db.close();
+                }
+            };
+        });
+    });
+
+    // Trust desktop browser so IndexedDB offline cache is actively exercised during conversion + offline guard tests
+    await page.click("#btn-settings");
+    await page.waitForSelector("#btn-trust-sync");
+    await status();
+    await page.click("#btn-trust-sync");
+    await page.waitForSelector("#btn-forget-device:not([hidden])", { timeout: 15000 });
+    await status();
+    await page.click("#set-cancel");
+    await page.waitForSelector("#file-select");
+    await status();
+
+    // 14A. Written Note (with unsaved edits + pin + tag + expiry) -> Convert to Sensitive Note
+    await newNote("conv-text", "Initial body secret-alpha");
+    await page.click("#btn-note-info");
+    await page.waitForSelector("#btn-info-pin");
+    await page.click("#btn-info-pin");
+    await page.waitForFunction(() => document.querySelector("#btn-info-pin")?.classList.contains("is-pinned"));
+    await page.fill("#info-tag-input", "VaultTag");
+    await page.click("#btn-info-add-tag");
+    await page.waitForFunction(() => (document.querySelector(".info-tags-list")?.textContent || "").includes("VaultTag"));
+    await page.fill("#info-expiry-date", "2029-06-15");
+    await page.fill("#info-expiry-label", "Renewal");
+    await page.click("#btn-info-add-expiry");
+    await page.waitForFunction(() => (document.querySelector("#info-expiry-list")?.textContent || "").includes("2029-06-15"));
+    await clickModal(page, "Note Info & Actions", "Close");
+
+    const origConvFile = fileByName("conv-text");
+    const origConvId = origConvFile.id;
+    const origConvCreated = origConvFile.appProperties.DateTimeCreated;
+
+    // Make unsaved edits in Edit mode (do NOT press Save!)
+    if (!(await page.locator("#editor-wrap.is-editing").count())) {
+        await page.click("#btn-edit-toggle");
+    }
+    await page.click("#editor");
+    await page.keyboard.press("End");
+    await page.keyboard.type(" UNSAVED-CONV-999");
+
+    // Open Note Info & Actions -> Convert to Sensitive Note
+    await page.click("#btn-note-info");
+    await page.waitForSelector("#info-sensitivity-section");
+    ok(await page.isVisible("#btn-convert-to-sensitive") && !(await page.isDisabled("#btn-convert-to-sensitive")),
+        "14A: Note Info shows enabled Convert to Sensitive Note button for normal rich-text note");
+    await page.click("#btn-convert-to-sensitive");
+    await page.waitForSelector("#note-sensitivity-modal");
+    const toSensText = await page.textContent("#note-sensitivity-modal");
+    ok(toSensText.includes("Previous Versions") && toSensText.includes("can NOT be recovered"),
+        "14A: Convert to Sensitive modal warns about Previous Versions removal and unrecoverable password");
+
+    // Show/Hide password toggle check
+    await page.click("#btn-sens-toggle-pw");
+    ok((await page.getAttribute("#sens-new-pwd", "type")) === "text" &&
+        (await page.getAttribute("#btn-sens-toggle-pw", "aria-pressed")) === "true",
+        "14A: Show/Hide toggle reveals password fields and sets aria-pressed='true'");
+    await page.click("#btn-sens-toggle-pw");
+    ok((await page.getAttribute("#sens-new-pwd", "type")) === "password" &&
+        (await page.getAttribute("#btn-sens-toggle-pw", "aria-pressed")) === "false",
+        "14A: Show/Hide toggle hides password fields again");
+
+    // Validation: < 8 chars & mismatch
+    await page.fill("#sens-new-pwd", "short1");
+    await page.fill("#sens-confirm-pwd", "short1");
+    await clickModal(page, "Convert to Sensitive Note", "Convert to Sensitive");
+    ok((await page.textContent("#sens-error")).includes("at least 8") && await page.isVisible("#note-sensitivity-modal"),
+        "14A: Convert to Sensitive refuses passwords shorter than 8 characters inline");
+
+    await page.fill("#sens-new-pwd", "ConvPass1!");
+    await page.fill("#sens-confirm-pwd", "Different1!");
+    await clickModal(page, "Convert to Sensitive Note", "Convert to Sensitive");
+    ok((await page.textContent("#sens-error")).includes("don't match") && await page.isVisible("#note-sensitivity-modal"),
+        "14A: Convert to Sensitive refuses mismatched passwords inline");
+
+    // Valid conversion
+    await page.fill("#sens-new-pwd", "ConvPass1!");
+    await page.fill("#sens-confirm-pwd", "ConvPass1!");
+    await clickModal(page, "Convert to Sensitive Note", "Convert to Sensitive");
+    await page.waitForSelector("#note-sensitivity-modal", { state: "detached" });
+    await status();
+
+    const sensConvFile = fileByName("conv-text");
+    const sensSettings = readDriveSettings();
+    ok(sensConvFile && sensConvFile.id !== origConvId && !drive.has(origConvId) && (sensConvFile.revisions || []).length === 1,
+        "14A: Clean-slate replacement created new Drive file, permanently deleted old Drive file (0 unprotected revisions remain)");
+    ok(sensConvFile.appProperties.Sensitive === "yes" && sensConvFile.appProperties.DateTimeCreated === origConvCreated &&
+        sensConvFile.appProperties.CreationMethod === "new" && sensConvFile.appProperties.FileType === "richtext",
+        "14A: Converted note metadata has Sensitive='yes' while preserving DateTimeCreated, CreationMethod, FileType");
+    ok(outer("conv-text").startsWith(PREFIX) && !outer("conv-text").includes("UNSAVED-CONV-999") &&
+        (inner("conv-text", "ConvPass1!") || "").includes("Initial body secret-alpha") &&
+        (inner("conv-text", "ConvPass1!") || "").includes("UNSAVED-CONV-999"),
+        "14A: Drive file is double-encrypted with unsaved edits preserved inside inner layer");
+    ok((sensSettings.pinned_ids || []).includes(sensConvFile.id) && !(sensSettings.pinned_ids || []).includes(origConvId) &&
+        (sensSettings.note_tags?.[sensConvFile.id] || []).includes("VaultTag") && !(origConvId in (sensSettings.note_tags || {})) &&
+        (sensSettings.note_expiries?.[sensConvFile.id] || []).some((e) => e.date === "2029-06-15") && !(origConvId in (sensSettings.note_expiries || {})),
+        "14A: settings.json atomically remapped pin, tag, and expiry from oldId to newId");
+    ok(await sel() === "conv-text" && (await optionText("conv-text")).includes(LOCK) && (await editorText()).includes("UNSAVED-CONV-999"),
+        "14A: Note stays open with lock badge and preserved edits immediately after conversion");
+
+    // Verify RAM full-text search & raw IndexedDB contain zero plaintext
+    await page.click("#tb-search");
+    await page.waitForSelector("#btn-ram-fulltext");
+    await page.click("#btn-ram-fulltext");
+    await page.fill(".search-input", "UNSAVED-CONV-999");
+    await page.waitForTimeout(500);
+    const ramSensHits = await page.$$eval(".search-item", (lis) => lis.map((li) => li.textContent));
+    ok(ramSensHits.length === 0, "14A: RAM full-text search scrubbed converted Sensitive note (0 matches)");
+    await page.click(".search-cancel");
+
+    const idbDumpAfterSens = await dumpAllIndexedDb(page);
+    ok(!idbDumpAfterSens.includes("UNSAVED-CONV-999") && !idbDumpAfterSens.includes("secret-alpha"),
+        "14A: Raw IndexedDB contains zero plaintext after conversion to Sensitive Note");
+
+    // Switch away (must NOT ask Unsaved changes) and re-open requiring new password
+    await open("plain");
+    await page.selectOption("#file-select", "conv-text");
+    await abortOpen("WrongPass9");
+    ok(await sel() === "plain", "14A: Wrong password refuses to unlock converted Sensitive note");
+    await open("conv-text", "ConvPass1!");
+    ok((await editorText()).includes("Initial body secret-alpha UNSAVED-CONV-999"),
+        "14A: Right password unlocks converted Sensitive note with unsaved edits intact");
+
+    // 14B. Change Note Password
+    await page.click("#btn-note-info");
+    await page.waitForSelector("#btn-change-note-password");
+    ok(await page.isVisible("#btn-change-note-password") && await page.isVisible("#btn-convert-to-normal"),
+        "14B: Note Info shows Change Note Password and Convert to Normal Note on unlocked Sensitive note");
+    await page.click("#btn-change-note-password");
+    await page.waitForSelector("#note-sensitivity-modal");
+
+    const beforeChangeId = fileByName("conv-text").id;
+    await page.fill("#sens-current-pwd", "WrongCur9!");
+    await page.fill("#sens-new-pwd", "RotatedPw2#");
+    await page.fill("#sens-confirm-pwd", "RotatedPw2#");
+    await clickModal(page, "Change Note Password", "Update Password");
+    await page.waitForFunction(() => (document.querySelector("#sens-error")?.textContent || "").includes("incorrect"));
+    ok(await page.isVisible("#note-sensitivity-modal") && fileByName("conv-text").id === beforeChangeId,
+        "14B: Wrong current password rejected inline without closing modal or modifying Drive");
+
+    await page.fill("#sens-current-pwd", "ConvPass1!");
+    await page.fill("#sens-new-pwd", "ConvPass1!");
+    await page.fill("#sens-confirm-pwd", "ConvPass1!");
+    await clickModal(page, "Change Note Password", "Update Password");
+    await page.waitForFunction(() => (document.querySelector("#sens-error")?.textContent || "").includes("different"));
+    ok(await page.isVisible("#note-sensitivity-modal"), "14B: Same password as current is rejected inline");
+
+    await page.fill("#sens-current-pwd", "ConvPass1!");
+    await page.fill("#sens-new-pwd", "RotatedPw2#");
+    await page.fill("#sens-confirm-pwd", "RotatedPw2#");
+    await clickModal(page, "Change Note Password", "Update Password");
+    await page.waitForSelector("#note-sensitivity-modal", { state: "detached" });
+    await status();
+
+    const afterChangeFile = fileByName("conv-text");
+    ok(afterChangeFile && afterChangeFile.id !== beforeChangeId && !drive.has(beforeChangeId),
+        "14B: Change Note Password replaced Drive file and permanently deleted old-password Drive file");
+    ok(inner("conv-text", "ConvPass1!") === null && (inner("conv-text", "RotatedPw2#") || "").includes("UNSAVED-CONV-999"),
+        "14B: Old note password no longer decrypts; new password decrypts cleanly");
+
+    await open("plain");
+    await page.selectOption("#file-select", "conv-text");
+    await abortOpen("ConvPass1!");
+    await open("conv-text", "RotatedPw2#");
+    ok((await editorText()).includes("UNSAVED-CONV-999"), "14B: Re-opening rejects old password and unlocks with rotated password");
+
+    // 14C. Convert to Normal Note
+    await page.click("#btn-note-info");
+    await page.waitForSelector("#btn-convert-to-normal");
+    await page.click("#btn-convert-to-normal");
+    await page.waitForSelector("#note-sensitivity-modal");
+
+    const beforeNormalId = fileByName("conv-text").id;
+    await page.fill("#sens-current-pwd", "WrongCur9!");
+    await clickModal(page, "Convert to Normal Note", "Convert to Normal");
+    await page.waitForFunction(() => (document.querySelector("#sens-error")?.textContent || "").includes("incorrect"));
+    ok(await page.isVisible("#note-sensitivity-modal") && fileByName("conv-text").id === beforeNormalId,
+        "14C: Convert to Normal rejects wrong current password inline and leaves Drive untouched");
+
+    await page.fill("#sens-current-pwd", "RotatedPw2#");
+    await clickModal(page, "Convert to Normal Note", "Convert to Normal");
+    await page.waitForSelector("#note-sensitivity-modal", { state: "detached" });
+    await status();
+
+    const normalConvFile = fileByName("conv-text");
+    const normalSettings = readDriveSettings();
+    ok(normalConvFile && normalConvFile.id !== beforeNormalId && !drive.has(beforeNormalId) &&
+        !("Sensitive" in normalConvFile.appProperties) && !outer("conv-text").startsWith(PREFIX) &&
+        outer("conv-text").includes("UNSAVED-CONV-999"),
+        "14C: Convert to Normal deleted old Drive file, stripped Sensitive metadata & envelope");
+    ok((normalSettings.pinned_ids || []).includes(normalConvFile.id) &&
+        (normalSettings.note_tags?.[normalConvFile.id] || []).includes("VaultTag") &&
+        (normalSettings.note_expiries?.[normalConvFile.id] || []).some((e) => e.date === "2029-06-15"),
+        "14C: Pin, tag, and expiry preserved across Sensitive -> Normal conversion");
+    ok(!(await optionText("conv-text")).includes(LOCK), "14C: Padlock removed from dropdown label");
+
+    // Verify RAM full-text search finds it again
+    await page.click("#tb-search");
+    await page.waitForSelector("#btn-ram-fulltext");
+    await page.click("#btn-ram-fulltext");
+    await page.fill(".search-input", "UNSAVED-CONV-999");
+    await page.waitForFunction(() =>
+        Array.from(document.querySelectorAll(".search-item")).some((el) => (el.textContent || "").includes("conv-text"))
+    );
+    ok(true, "14C: RAM full-text search re-enabled after converting back to Normal Note");
+    await page.click(".search-cancel");
+
+    await open("plain");
+    await open("conv-text");
+    ok(await unlockModal().count() === 0 && (await editorText()).includes("UNSAVED-CONV-999"),
+        "14C: Re-opening converted Normal note requires no password prompt");
+
+    // 14D. Uploaded file notes: PNG image AND generic binary (.bin) via #btn-media-info
+    const BIN_PAYLOAD = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33, 0x99, 0xaa, 0xbb, 0xcc, 0x42, 0x7f]);
+    const PNG_SHA = sha256Buf(PNG);
+    const BIN_SHA = sha256Buf(BIN_PAYLOAD);
+
+    const testMediaLifecycle = async (fileName, mimeType, bytes, expectedSha, pw1, pw2) => {
+        await page.setInputFiles("#hidden-upload", { name: fileName, mimeType, buffer: bytes });
+        await page.waitForFunction((n) => document.querySelector("#file-select").value === n, fileName);
+        await status();
+        const origId = fileByName(fileName).id;
+        const origFileType = fileByName(fileName).appProperties.FileType;
+
+        // Normal -> Sensitive via #btn-media-info
+        await page.waitForSelector("#btn-media-info");
+        await page.click("#btn-media-info");
+        await page.waitForSelector("#btn-convert-to-sensitive");
+        await page.click("#btn-convert-to-sensitive");
+        await page.waitForSelector("#note-sensitivity-modal");
+        await page.fill("#sens-new-pwd", pw1);
+        await page.fill("#sens-confirm-pwd", pw1);
+        await clickModal(page, "Convert to Sensitive Note", "Convert to Sensitive");
+        await page.waitForSelector("#note-sensitivity-modal", { state: "detached" });
+        await status();
+
+        const sensId = fileByName(fileName).id;
+        ok(sensId !== origId && !drive.has(origId) &&
+            fileByName(fileName).appProperties.Sensitive === "yes" &&
+            fileByName(fileName).appProperties.CreationMethod === "upload" &&
+            fileByName(fileName).appProperties.FileType === origFileType &&
+            outer(fileName).startsWith(PREFIX),
+            `14D (${fileName}): uploaded file converted to Sensitive preserving FileType=${origFileType} & deleting old Drive file`);
+
+        // Lock/unlock + Download SHA-256 check
+        await open("plain");
+        await open(fileName, pw1);
+        const [dlSens] = await Promise.all([page.waitForEvent("download"), (async () => {
+            await page.click("#tb-download");
+            await clickModal(page, "will NOT be encrypted", "OK");
+        })()]);
+        ok(sha256Buf(fs.readFileSync(await dlSens.path())) === expectedSha,
+            `14D (${fileName}): unlocked Sensitive upload downloads with identical SHA-256`);
+
+        // Change password
+        await page.click("#btn-media-info");
+        await page.waitForSelector("#btn-change-note-password");
+        await page.click("#btn-change-note-password");
+        await page.waitForSelector("#note-sensitivity-modal");
+        await page.fill("#sens-current-pwd", pw1);
+        await page.fill("#sens-new-pwd", pw2);
+        await page.fill("#sens-confirm-pwd", pw2);
+        await clickModal(page, "Change Note Password", "Update Password");
+        await page.waitForSelector("#note-sensitivity-modal", { state: "detached" });
+        await status();
+        const rotId = fileByName(fileName).id;
+        ok(rotId !== sensId && !drive.has(sensId) && inner(fileName, pw1) === null && inner(fileName, pw2) !== null,
+            `14D (${fileName}): uploaded Sensitive note password changed cleanly`);
+
+        // Convert back to Normal
+        await page.click("#btn-media-info");
+        await page.waitForSelector("#btn-convert-to-normal");
+        await page.click("#btn-convert-to-normal");
+        await page.waitForSelector("#note-sensitivity-modal");
+        await page.fill("#sens-current-pwd", pw2);
+        await clickModal(page, "Convert to Normal Note", "Convert to Normal");
+        await page.waitForSelector("#note-sensitivity-modal", { state: "detached" });
+        await status();
+        const normId = fileByName(fileName).id;
+        ok(normId !== rotId && !drive.has(rotId) && !("Sensitive" in fileByName(fileName).appProperties) && !outer(fileName).startsWith(PREFIX),
+            `14D (${fileName}): uploaded file converted back to Normal cleanly`);
+
+        await open("plain");
+        await open(fileName);
+        const [dlNorm] = await Promise.all([page.waitForEvent("download"), page.click("#tb-download")]);
+        ok(sha256Buf(fs.readFileSync(await dlNorm.path())) === expectedSha,
+            `14D (${fileName}): converted-back Normal upload downloads with identical SHA-256`);
+    };
+
+    await testMediaLifecycle("conv-pic.png", "image/png", PNG, PNG_SHA, "MediaPw1!", "MediaPw2@");
+    await testMediaLifecycle("payload.bin", "application/octet-stream", BIN_PAYLOAD, BIN_SHA, "BinPass1!", "BinPass2@");
+
+    // 14E. Quick Scratchpad -> Convert to Sensitive (Detachment + Fresh "Scratchpad 2")
+    await page.click("#btn-more");
+    await page.waitForSelector("#menu-scratchpad");
+    await page.click("#menu-scratchpad");
+    await page.waitForFunction(() => document.querySelector("#file-select").value === "Scratchpad");
+    await status();
+    await page.keyboard.type("scratch secret note");
+    await page.click("#tb-save");
+    await status();
+    const spOrigId = fileByName("Scratchpad").id;
+
+    // Explicitly designate "Scratchpad" in Settings so scratchpad_note_id is written to settings.json
+    await page.click("#btn-settings");
+    await page.waitForSelector(`#set-scratchpad-note option[value="${spOrigId}"]`, { state: "attached", timeout: 15000 });
+    await status();
+    await page.selectOption("#set-scratchpad-note", spOrigId);
+    await page.click("#set-save");
+    await page.waitForSelector("#file-select");
+    await status();
+    ok(readDriveSettings().scratchpad_note_id === spOrigId, "14E: scratchpad_note_id set in Drive settings.json");
+
+    await open("Scratchpad");
+    await page.click("#btn-note-info");
+    await page.waitForSelector("#btn-convert-to-sensitive");
+    await page.click("#btn-convert-to-sensitive");
+    await page.waitForSelector("#note-sensitivity-modal");
+    const spWarnVisible = await page.isVisible(".sensitivity-scratchpad-notice");
+    const spWarnText = spWarnVisible ? await page.textContent(".sensitivity-scratchpad-notice") : "";
+    ok(spWarnVisible && spWarnText.includes("Quick Scratchpad"),
+        "14E: Convert to Sensitive displays Quick Scratchpad detachment warning callout");
+
+    await page.fill("#sens-new-pwd", "ScratchPw1!");
+    await page.fill("#sens-confirm-pwd", "ScratchPw1!");
+    await clickModal(page, "Convert to Sensitive Note", "Convert to Sensitive");
+    await page.waitForSelector("#note-sensitivity-modal", { state: "detached" });
+    await status();
+
+    ok(!("scratchpad_note_id" in readDriveSettings()) &&
+        fileByName("Scratchpad").appProperties.Sensitive === "yes" &&
+        !drive.has(spOrigId),
+        "14E: Converting Quick Scratchpad to Sensitive clears scratchpad_note_id and replaces Drive file");
+
+    // Invoking Quick Scratchpad again cleanly creates fresh normal "Scratchpad 2"
+    await page.click("#btn-more");
+    await page.waitForSelector("#menu-scratchpad");
+    await page.click("#menu-scratchpad");
+    await page.waitForFunction(() => document.querySelector("#file-select").value === "Scratchpad 2");
+    await status();
+    ok(fileByName("Scratchpad 2") && !("Sensitive" in fileByName("Scratchpad 2").appProperties) &&
+        fileByName("Scratchpad").appProperties.Sensitive === "yes",
+        "14E: Next Quick Scratchpad capture cleanly creates fresh normal 'Scratchpad 2' while 'Scratchpad' stays Sensitive");
+
+    // 14F. Export CLI interoperability on converted notes
+    const convDriveFile = dumpDrive();
+    const convCli = cli(CLI, ["-m", "on", "-t", "GOODTOKEN"], "Master123\n", convDriveFile);
+    const spExport = convCli.files["Scratchpad.sensitive"];
+    const convTextExport = convCli.files["conv-text.html"];
+    const binExport = convCli.files["payload.bin"];
+    ok(convCli.code === 0 && Boolean(spExport) && spExport.toString().startsWith(PREFIX) &&
+        (tryDec(spExport.toString().slice(PREFIX.length), "ScratchPw1!") || "").includes("scratch secret note"),
+        "14F: Export CLI exports converted Sensitive note as Scratchpad.sensitive and decrypts cleanly");
+    ok(Boolean(convTextExport) && !("conv-text.sensitive" in convCli.files) &&
+        convTextExport.toString().includes("UNSAVED-CONV-999") &&
+        Boolean(binExport) && !("payload.bin.sensitive" in convCli.files) &&
+        sha256Buf(binExport) === BIN_SHA,
+        "14F: Export CLI exports converted-back Normal text & binary notes cleanly without .sensitive");
+
+    // 14G. Offline Guard (both Normal and unlocked Sensitive notes disable sensitivity buttons when offline)
+    await page.click("#btn-sync-offline");
+    await page.waitForFunction(() => document.querySelector("#btn-sync-offline")?.getAttribute("aria-busy") === "false", null, { timeout: 15000 });
+    await status();
+    drive.offline = true;
+    drive.gisOffline = true;
+    await page.reload();
+    await page.waitForSelector("#mp-offline-badge");
+    await unlockInput(page, "Master123");
+    await onMain(page);
+    await status();
+
+    await open("conv-text");
+    await page.click("#btn-note-info");
+    await page.waitForSelector("#btn-convert-to-sensitive");
+    ok(await page.isDisabled("#btn-convert-to-sensitive"),
+        "14G: Offline mode disables Convert to Sensitive Note button in Note Info");
+    await clickModal(page, "Note Info & Actions", "Close");
+
+    await open("Scratchpad", "ScratchPw1!");
+    await page.click("#btn-note-info");
+    await page.waitForSelector("#btn-change-note-password");
+    ok((await page.isDisabled("#btn-change-note-password")) && (await page.isDisabled("#btn-convert-to-normal")),
+        "14G: Offline mode disables Change Note Password and Convert to Normal Note buttons in Note Info");
+    await clickModal(page, "Note Info & Actions", "Close");
+    drive.offline = false;
+    drive.gisOffline = false;
+
+    // 14H. Mobile viewport (390x844) end-to-end conversion + zero horizontal overflow
+    const mob2 = await newPage(browser, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const mob2Status = () => mob2.waitForFunction(() => { const s = document.querySelector(".status-overlay"); return !s || s.style.display === "none"; });
+    await login(mob2);
+    await unlockInput(mob2, "Master123");
+    await onMain(mob2);
+    await mob2Status();
+    await mob2.selectOption("#file-select", "conv-text");
+    await mob2.waitForFunction(() => (document.querySelector("#editor")?.textContent || "").includes("UNSAVED-CONV-999"));
+    await mob2Status();
+    await mob2.waitForSelector("#btn-note-info:not([hidden])");
+    await mob2.click("#btn-note-info");
+    await mob2.waitForSelector("#btn-convert-to-sensitive");
+    const mobInfoOverflow = await mob2.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+    ok(!mobInfoOverflow, "14H: Mobile (390x844) Note Info & Actions with Sensitive Protection has zero horizontal overflow");
+    await mob2.click("#btn-convert-to-sensitive");
+    await mob2.waitForSelector("#note-sensitivity-modal");
+    const mobModalOverflow = await mob2.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+    ok(!mobModalOverflow, "14H: Mobile (390x844) sensitivity modal has zero horizontal overflow");
+    await mob2.fill("#sens-new-pwd", "MobPass1!");
+    await mob2.fill("#sens-confirm-pwd", "MobPass1!");
+    await clickModal(mob2, "Convert to Sensitive Note", "Convert to Sensitive");
+    await mob2.waitForSelector("#note-sensitivity-modal", { state: "detached" });
+    await mob2Status();
+    ok(fileByName("conv-text").appProperties.Sensitive === "yes" && (inner("conv-text", "MobPass1!") || "").includes("UNSAVED-CONV-999"),
+        "14H: Mobile (390x844) Convert to Sensitive Note works end-to-end");
+    await mob2.click("#btn-note-info");
+    await mob2.waitForSelector("#btn-convert-to-normal");
+    await mob2.click("#btn-convert-to-normal");
+    await mob2.waitForSelector("#note-sensitivity-modal");
+    await mob2.fill("#sens-current-pwd", "MobPass1!");
+    await clickModal(mob2, "Convert to Normal Note", "Convert to Normal");
+    await mob2.waitForSelector("#note-sensitivity-modal", { state: "detached" });
+    await mob2Status();
+    ok(!("Sensitive" in fileByName("conv-text").appProperties),
+        "14H: Mobile (390x844) Convert to Normal Note works end-to-end");
 
     await browser.close();
     fs.rmSync(WORK, { recursive: true, force: true });

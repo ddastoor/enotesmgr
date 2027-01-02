@@ -231,6 +231,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.ddastoor.enotesmgr.core.crypto.NoteSensitivityAction
+import com.ddastoor.enotesmgr.core.crypto.NoteSensitivityPolicy
 import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
 import com.ddastoor.enotesmgr.core.diff.DiffLineType
 import com.ddastoor.enotesmgr.core.export.ExportedNote
@@ -372,6 +374,7 @@ private class MainScreenModalState {
     // Wave 3 modals (strictly volatile RAM-only)
     var showAccountSwitcherDialog by mutableStateOf(false)
     var showConflictResolverDialog by mutableStateOf(false)
+    var activeSensitivityDialog by mutableStateOf<NoteSensitivityAction?>(null)
 
     // Local unsaved-changes guard & pending editor insertion
     var localGuardedPrompt by mutableStateOf<LocalGuardedPrompt?>(null)
@@ -387,7 +390,8 @@ private class MainScreenModalState {
             showSaveTemplateDialog || showVoiceRecorderDialog || showWifiQrDialog ||
             showExpiryEditorDialog || showDeadDropDialog || showPrintEmergencyDialog ||
             showBulkTagDialog || showScanChooserDialog || activePdfSheet != null ||
-            showIdCardViewer || showAccountSwitcherDialog || showConflictResolverDialog
+            showIdCardViewer || showAccountSwitcherDialog || showConflictResolverDialog ||
+            activeSensitivityDialog != null
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -1661,7 +1665,56 @@ private fun MainScreenModals(
                 modals.showInfoSheet = false
                 uiState.entries.firstOrNull { it.id == id }?.let { viewModel.selectNote(it) }
             },
+            onRequestSensitivityAction = { action ->
+                modals.showInfoSheet = false
+                modals.activeSensitivityDialog = action
+            },
             onDismiss = { modals.showInfoSheet = false },
+        )
+    }
+
+    val activeSensitivityAction = modals.activeSensitivityDialog
+    if (activeSensitivityAction != null && openNote != null) {
+        val isScratchpadNote = remember(openNote.id, uiState.settings.scratchpadNoteId, uiState.entries) {
+            viewModel.isCurrentNoteActiveScratchpad()
+        }
+        NoteSensitivityDialog(
+            action = activeSensitivityAction,
+            noteName = openNote.name,
+            isMediaNote = openNote.isMediaNote,
+            isScratchpadNote = isScratchpadNote,
+            onSubmit = { currentPwd, newPwd, confirmPwd, onResult ->
+                when (activeSensitivityAction) {
+                    NoteSensitivityAction.CONVERT_TO_SENSITIVE ->
+                        viewModel.convertCurrentNoteToSensitive(
+                            newPassword = newPwd,
+                            confirmPassword = confirmPwd,
+                            onResult = { err ->
+                                onResult(err)
+                                if (err == null) modals.activeSensitivityDialog = null
+                            },
+                        )
+                    NoteSensitivityAction.CHANGE_PASSWORD ->
+                        viewModel.changeCurrentNotePassword(
+                            currentPassword = currentPwd,
+                            newPassword = newPwd,
+                            confirmPassword = confirmPwd,
+                            onResult = { err ->
+                                onResult(err)
+                                if (err == null) modals.activeSensitivityDialog = null
+                            },
+                        )
+                    NoteSensitivityAction.CONVERT_TO_NORMAL ->
+                        viewModel.convertCurrentNoteToNormal(
+                            currentPassword = currentPwd,
+                            onResult = { err ->
+                                onResult(err)
+                                if (err == null) modals.activeSensitivityDialog = null
+                            },
+                        )
+                }
+            },
+            onDismiss = { modals.activeSensitivityDialog = null },
         )
     }
 
@@ -6809,7 +6862,7 @@ private fun NativeAudioPlayerCard(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun NoteInfoActionsModal(
+internal fun NoteInfoActionsModal(
     openNote: OpenNoteState,
     uiState: VaultUiState,
     onTogglePin: () -> Unit,
@@ -6826,6 +6879,7 @@ private fun NoteInfoActionsModal(
     onToggleOfflineSelected: () -> Unit,
     onLoadBacklinks: () -> Unit,
     onOpenBacklink: (String) -> Unit,
+    onRequestSensitivityAction: (NoteSensitivityAction) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -6927,6 +6981,99 @@ private fun NoteInfoActionsModal(
                         enabled = !isOffline,
                     ) {
                         Text(if (isPinned) "Unpin" else "Pin ★")
+                    }
+                }
+            }
+
+            // Sensitive Protection 🔒 (supported for rich-text, uploaded media/files, and Scratchpad notes)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("section_sensitive_protection"),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (openNote.isSensitive) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                            contentDescription = null,
+                            tint = if (openNote.isSensitive) extended.sensitive else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Sensitive Protection 🔒",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                    }
+                    val canManageSensitivity = !isOffline && openNote.viewMode != NoteViewMode.OFFLINE_NOT_CACHED
+                    if (!openNote.isSensitive) {
+                        Text(
+                            text = if (isOffline) {
+                                "Connect online to convert to a Sensitive Note"
+                            } else {
+                                "Lock this note with its own separate password on top of your Master Password."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FilledTonalButton(
+                            onClick = { onRequestSensitivityAction(NoteSensitivityAction.CONVERT_TO_SENSITIVE) },
+                            enabled = canManageSensitivity,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("btn_convert_to_sensitive"),
+                        ) {
+                            Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Convert to Sensitive Note")
+                        }
+                    } else {
+                        Text(
+                            text = if (isOffline) {
+                                "Connect online to change sensitive protection"
+                            } else {
+                                "Protected with its own note password. Changes replace the Drive file cleanly."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = { onRequestSensitivityAction(NoteSensitivityAction.CHANGE_PASSWORD) },
+                                enabled = canManageSensitivity,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("btn_change_note_password"),
+                            ) {
+                                Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Change Note Password")
+                            }
+                            OutlinedButton(
+                                onClick = { onRequestSensitivityAction(NoteSensitivityAction.CONVERT_TO_NORMAL) },
+                                enabled = canManageSensitivity,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("btn_convert_to_normal"),
+                            ) {
+                                Icon(Icons.Rounded.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Convert to Normal Note")
+                            }
+                        }
                     }
                 }
             }
@@ -7054,11 +7201,13 @@ private fun NoteInfoActionsModal(
                                 leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp)) },
                                 label = { Text("Save as Template") },
                             )
-                            AssistChip(
-                                onClick = onSetAsScratchpad,
-                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.StickyNote2, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                                label = { Text(if (isScratchpad) "Unset Scratchpad" else "Set as Scratchpad") },
-                            )
+                            if (!openNote.isSensitive) {
+                                AssistChip(
+                                    onClick = onSetAsScratchpad,
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Rounded.StickyNote2, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                    label = { Text(if (isScratchpad) "Unset Scratchpad" else "Set as Scratchpad") },
+                                )
+                            }
                         }
                         if (!isOffline) {
                             AssistChip(
@@ -7714,6 +7863,283 @@ private fun NewNoteDialog(
                     }
                     Button(onClick = { submit() }) {
                         Text("Create")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Stable
+private class SensitivityDialogFormState(initialError: String? = null) {
+    var currentPassword by mutableStateOf("")
+    var newPassword by mutableStateOf("")
+    var confirmPassword by mutableStateOf("")
+    var passwordVisible by mutableStateOf(false)
+    var isSubmitting by mutableStateOf(false)
+    var error by mutableStateOf<String?>(initialError)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun NoteSensitivityDialog(
+    action: NoteSensitivityAction,
+    noteName: String,
+    isMediaNote: Boolean = false,
+    isScratchpadNote: Boolean = false,
+    initialError: String? = null,
+    onSubmit: (
+        currentPassword: String,
+        newPassword: String,
+        confirmPassword: String,
+        onResult: (String?) -> Unit,
+    ) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val form = remember(action, noteName) { SensitivityDialogFormState(initialError) }
+    val extended = LocalENotesExtendedColors.current
+
+    val title = when (action) {
+        NoteSensitivityAction.CONVERT_TO_SENSITIVE -> "Convert to Sensitive Note"
+        NoteSensitivityAction.CHANGE_PASSWORD -> "Change Note Password"
+        NoteSensitivityAction.CONVERT_TO_NORMAL -> "Convert to Normal Note"
+    }
+    val headerIcon = when (action) {
+        NoteSensitivityAction.CONVERT_TO_SENSITIVE -> Icons.Rounded.Lock
+        NoteSensitivityAction.CHANGE_PASSWORD -> Icons.Rounded.Key
+        NoteSensitivityAction.CONVERT_TO_NORMAL -> Icons.Rounded.LockOpen
+    }
+    val headerTint = when (action) {
+        NoteSensitivityAction.CONVERT_TO_NORMAL -> MaterialTheme.colorScheme.primary
+        else -> extended.sensitive
+    }
+    val confirmLabel = when (action) {
+        NoteSensitivityAction.CONVERT_TO_SENSITIVE -> "Convert to Sensitive"
+        NoteSensitivityAction.CHANGE_PASSWORD -> "Update Password"
+        NoteSensitivityAction.CONVERT_TO_NORMAL -> "Convert to Normal"
+    }
+    val warningText = when (action) {
+        NoteSensitivityAction.CONVERT_TO_SENSITIVE ->
+            "Forgotten note passwords can NOT be recovered (recovery codes only restore your Master Password). " +
+                "Existing Google Drive Previous Versions will be permanently deleted so no unprotected copy remains."
+        NoteSensitivityAction.CHANGE_PASSWORD ->
+            "Re-encrypts this note as a fresh Google Drive file and permanently removes previous versions encrypted with the old password. " +
+                "Forgotten note passwords can NOT be recovered."
+        NoteSensitivityAction.CONVERT_TO_NORMAL ->
+            "Removes the extra per-note password (protected only by your Master Password) and replaces the Drive file so prior Previous Versions are cleared." +
+                if (!isMediaNote) " RAM search and Autofill indexing will be re-enabled." else ""
+    }
+
+    fun submit() {
+        if (form.isSubmitting) return
+        val validationError = NoteSensitivityPolicy.validateTransitionInputs(
+            action = action,
+            currentPassword = form.currentPassword,
+            newPassword = form.newPassword,
+            confirmPassword = form.confirmPassword,
+        )
+        if (validationError != null) {
+            form.error = validationError
+            return
+        }
+        form.error = null
+        form.isSubmitting = true
+        onSubmit(form.currentPassword, form.newPassword, form.confirmPassword) { resultError ->
+            form.isSubmitting = false
+            if (resultError != null) {
+                form.error = resultError
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = { if (!form.isSubmitting) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .imePadding()
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 460.dp)
+                .testTag("dialog_note_sensitivity"),
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = headerIcon,
+                        contentDescription = null,
+                        tint = headerTint,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.headlineSmall,
+                        )
+                        Text(
+                            text = "$noteName · ${if (isMediaNote) "Uploaded file" else "Written note"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (action == NoteSensitivityAction.CONVERT_TO_NORMAL) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        extended.sensitiveContainer
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = warningText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (action == NoteSensitivityAction.CONVERT_TO_NORMAL) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            extended.onSensitiveContainer
+                        },
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+
+                if (action == NoteSensitivityAction.CONVERT_TO_SENSITIVE && isScratchpadNote) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sensitivity_scratchpad_warning"),
+                    ) {
+                        Text(
+                            text = "Quick Scratchpad will be detached: this note will become a standalone Sensitive Note, " +
+                                "and your next Quick Scratchpad capture will create a fresh normal Scratchpad note.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
+
+                if (action != NoteSensitivityAction.CONVERT_TO_SENSITIVE) {
+                    SecureOutlinedTextField(
+                        value = form.currentPassword,
+                        onValueChange = {
+                            form.currentPassword = it
+                            form.error = null
+                        },
+                        label = { Text("Current note password") },
+                        isPassword = true,
+                        passwordVisible = form.passwordVisible,
+                        onTogglePasswordVisibility = { form.passwordVisible = !form.passwordVisible },
+                        enabled = !form.isSubmitting,
+                        singleLine = true,
+                        imeAction = if (action == NoteSensitivityAction.CONVERT_TO_NORMAL) {
+                            ImeAction.Done
+                        } else {
+                            ImeAction.Next
+                        },
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                if (action == NoteSensitivityAction.CONVERT_TO_NORMAL) submit()
+                            },
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_sens_current_pwd"),
+                    )
+                }
+
+                if (action != NoteSensitivityAction.CONVERT_TO_NORMAL) {
+                    SecureOutlinedTextField(
+                        value = form.newPassword,
+                        onValueChange = {
+                            form.newPassword = it
+                            form.error = null
+                        },
+                        label = { Text("New note password (8+ chars)") },
+                        isPassword = true,
+                        passwordVisible = form.passwordVisible,
+                        onTogglePasswordVisibility = { form.passwordVisible = !form.passwordVisible },
+                        enabled = !form.isSubmitting,
+                        singleLine = true,
+                        imeAction = ImeAction.Next,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_sens_new_pwd"),
+                    )
+                    SecureOutlinedTextField(
+                        value = form.confirmPassword,
+                        onValueChange = {
+                            form.confirmPassword = it
+                            form.error = null
+                        },
+                        label = { Text("Confirm note password") },
+                        isPassword = true,
+                        passwordVisible = form.passwordVisible,
+                        onTogglePasswordVisibility = { form.passwordVisible = !form.passwordVisible },
+                        enabled = !form.isSubmitting,
+                        singleLine = true,
+                        imeAction = ImeAction.Done,
+                        keyboardActions = KeyboardActions(onDone = { submit() }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("input_sens_confirm_pwd"),
+                    )
+                }
+
+                form.error?.let { errMsg ->
+                    Text(
+                        text = errMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("text_sens_error"),
+                    )
+                }
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        enabled = !form.isSubmitting,
+                        modifier = Modifier.testTag("btn_sens_cancel"),
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = { submit() },
+                        enabled = !form.isSubmitting,
+                        modifier = Modifier.testTag("btn_sens_confirm"),
+                    ) {
+                        if (form.isSubmitting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Working…")
+                        } else {
+                            Text(confirmLabel)
+                        }
                     }
                 }
             }

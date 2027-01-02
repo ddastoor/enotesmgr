@@ -25,6 +25,8 @@ import com.ddastoor.enotesmgr.core.backup.BackupRestoreMode
 import com.ddastoor.enotesmgr.core.backup.CsvImporter
 import com.ddastoor.enotesmgr.core.backup.VaultBackupCodec
 import com.ddastoor.enotesmgr.core.backup.VaultBackupException
+import com.ddastoor.enotesmgr.core.crypto.NoteSensitivityAction
+import com.ddastoor.enotesmgr.core.crypto.NoteSensitivityPolicy
 import com.ddastoor.enotesmgr.core.crypto.PasswordRules
 import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
 import com.ddastoor.enotesmgr.core.crypto.decryptData
@@ -9560,8 +9562,18 @@ class VaultViewModel(
 
     fun setScratchpadNote(noteId: String?) {
         onUserActivity()
-        if (_uiState.value.mode == VaultMode.OFFLINE) return
+        val state = _uiState.value
+        if (state.mode == VaultMode.OFFLINE) return
         val cleanId = noteId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanId != null) {
+            val matchingEntry = state.entries.firstOrNull { it.id == cleanId }
+            val isSensitiveTarget = matchingEntry?.appProperties?.get("Sensitive") == "yes" ||
+                (state.openNote?.id == cleanId && state.openNote.isSensitive)
+            if (isSensitiveTarget) {
+                _uiState.update { it.copy(toastMessage = "Sensitive notes cannot be set as Quick Scratchpad.") }
+                return
+            }
+        }
         viewModelScope.launch {
             try {
                 persistMergedSettingsToDriveAndCache { remote ->
@@ -9578,6 +9590,396 @@ class VaultViewModel(
                 }
             } catch (_: Exception) {
                 _uiState.update { it.copy(toastMessage = "Could not update Scratchpad setting.") }
+            }
+        }
+    }
+
+    fun isCurrentNoteActiveScratchpad(): Boolean {
+        val state = _uiState.value
+        val open = state.openNote ?: return false
+        val entry = state.entries.firstOrNull { it.id == open.id }
+            ?: DriveFileEntry(id = open.id, name = open.name, appProperties = open.meta)
+        return NoteSensitivityPolicy.isDesignatedOrActiveScratchpad(
+            entry = entry,
+            settings = state.settings,
+            allEntries = state.entries,
+        )
+    }
+
+    // ---- Sensitive Note Lifecycle: Convert to/from Sensitive & Change Password ----
+
+    fun convertCurrentNoteToSensitive(
+        newPassword: String,
+        confirmPassword: String,
+        onResult: (String?) -> Unit = {},
+    ) {
+        executeNoteSensitivityTransition(
+            action = NoteSensitivityAction.CONVERT_TO_SENSITIVE,
+            currentPassword = "",
+            newPassword = newPassword,
+            confirmPassword = confirmPassword,
+            onResult = onResult,
+        )
+    }
+
+    fun changeCurrentNotePassword(
+        currentPassword: String,
+        newPassword: String,
+        confirmPassword: String,
+        onResult: (String?) -> Unit = {},
+    ) {
+        executeNoteSensitivityTransition(
+            action = NoteSensitivityAction.CHANGE_PASSWORD,
+            currentPassword = currentPassword,
+            newPassword = newPassword,
+            confirmPassword = confirmPassword,
+            onResult = onResult,
+        )
+    }
+
+    fun convertCurrentNoteToNormal(
+        currentPassword: String,
+        onResult: (String?) -> Unit = {},
+    ) {
+        executeNoteSensitivityTransition(
+            action = NoteSensitivityAction.CONVERT_TO_NORMAL,
+            currentPassword = currentPassword,
+            newPassword = "",
+            confirmPassword = "",
+            onResult = onResult,
+        )
+    }
+
+    private fun executeNoteSensitivityTransition(
+        action: NoteSensitivityAction,
+        currentPassword: String,
+        newPassword: String,
+        confirmPassword: String,
+        onResult: (String?) -> Unit,
+    ) {
+        onUserActivity()
+        val state = _uiState.value
+        val folders = vaultFolders
+        if (state.mode != VaultMode.ONLINE || folders == null) {
+            onResult("Connect & Sync Google to change sensitive protection.")
+            return
+        }
+        val fpSnapshot = filePasswordChars?.copyOf()
+        if (fpSnapshot == null) {
+            onResult("Vault is locked.")
+            return
+        }
+        val open = state.openNote
+        if (open == null ||
+            open.viewMode == NoteViewMode.OFFLINE_NOT_CACHED ||
+            open.viewMode == NoteViewMode.EMPTY
+        ) {
+            wipeCharArray(fpSnapshot)
+            onResult("Open a note first to change sensitive protection.")
+            return
+        }
+        if (action == NoteSensitivityAction.CONVERT_TO_SENSITIVE && open.isSensitive) {
+            wipeCharArray(fpSnapshot)
+            onResult("This note is already a Sensitive Note.")
+            return
+        }
+        if (action != NoteSensitivityAction.CONVERT_TO_SENSITIVE && !open.isSensitive) {
+            wipeCharArray(fpSnapshot)
+            onResult("This note is not a Sensitive Note.")
+            return
+        }
+        val inputError = NoteSensitivityPolicy.validateTransitionInputs(
+            action = action,
+            currentPassword = currentPassword,
+            newPassword = newPassword,
+            confirmPassword = confirmPassword,
+        )
+        if (inputError != null) {
+            wipeCharArray(fpSnapshot)
+            onResult(inputError)
+            return
+        }
+
+        val currentPwdChars = if (action != NoteSensitivityAction.CONVERT_TO_SENSITIVE) {
+            currentPassword.toCharArray()
+        } else {
+            null
+        }
+        val newPwdChars = if (action != NoteSensitivityAction.CONVERT_TO_NORMAL) {
+            newPassword.toCharArray()
+        } else {
+            null
+        }
+
+        viewModelScope.launch {
+            val targetSensitive = action != NoteSensitivityAction.CONVERT_TO_NORMAL
+            val oldId = open.id
+            val existingEntry = _uiState.value.entries.firstOrNull { it.id == oldId }
+            val existingMeta = buildMap {
+                existingEntry?.appProperties?.let { putAll(it) }
+                putAll(open.meta)
+            }
+            val hasExplicitFileType = !existingMeta["FileType"].isNullOrBlank()
+            val busyLabel = when (action) {
+                NoteSensitivityAction.CONVERT_TO_SENSITIVE -> "Converting to Sensitive Note..."
+                NoteSensitivityAction.CHANGE_PASSWORD -> "Updating note password..."
+                NoteSensitivityAction.CONVERT_TO_NORMAL -> "Converting to Normal Note..."
+            }
+            _uiState.update { it.copy(busyMessage = busyLabel) }
+
+            try {
+                // Cryptographically verify current note password against Google Drive ciphertext
+                val verifiedDriveInnerPlain: String? = if (action != NoteSensitivityAction.CONVERT_TO_SENSITIVE) {
+                    val driveCipher = driveApi.downloadText(oldId)
+                    val verified = withContext(Dispatchers.Default) {
+                        val storedOuter = crypto.decryptData(driveCipher, fpSnapshot)
+                        val innerCipher = SensitiveNote.unwrapSensitiveOrNull(storedOuter)
+                            ?: return@withContext null to false
+                        val decryptedInner = runCatching {
+                            crypto.decryptData(innerCipher, currentPwdChars!!)
+                        }.getOrNull()
+                        decryptedInner to true
+                    }
+                    if (!verified.second) {
+                        _uiState.update { it.copy(busyMessage = null) }
+                        onResult("Could not verify sensitive note format on Google Drive.")
+                        return@launch
+                    }
+                    if (verified.first == null) {
+                        _uiState.update { it.copy(busyMessage = null) }
+                        onResult("Current note password is incorrect.")
+                        return@launch
+                    }
+                    verified.first
+                } else {
+                    null
+                }
+
+                // Resolve authoritative plaintext body (including unsaved rich-text edits)
+                val rawBody: String = when (open.viewMode) {
+                    NoteViewMode.RICH_TEXT -> HtmlCodec.serializeBlocksToHtml(open.blocks)
+                    else -> {
+                        val rawMedia = if (action != NoteSensitivityAction.CONVERT_TO_SENSITIVE) {
+                            verifiedDriveInnerPlain.orEmpty()
+                        } else {
+                            open.mediaDataUrl ?: run {
+                                val driveCipher = driveApi.downloadText(oldId)
+                                withContext(Dispatchers.Default) {
+                                    crypto.decryptData(driveCipher, fpSnapshot)
+                                }
+                            }
+                        }
+                        if (hasExplicitFileType) rawMedia else HtmlCodec.parseLegacyNote(rawMedia).second
+                    }
+                }
+
+                val isMedia = open.isMediaNote || isMediaMeta(existingMeta, rawBody)
+                val fallbackFileType = when {
+                    !existingMeta["FileType"].isNullOrBlank() -> existingMeta["FileType"]!!
+                    open.viewMode == NoteViewMode.IMAGE -> "image"
+                    open.viewMode == NoteViewMode.AUDIO -> "audio"
+                    open.viewMode == NoteViewMode.PDF -> "application/pdf"
+                    !open.mediaMimeType.isNullOrBlank() -> open.mediaMimeType
+                    isMedia -> "UNKNOWN"
+                    else -> "richtext"
+                }
+                val targetMeta = NoteSensitivityPolicy.buildConvertedNoteMeta(
+                    existingMeta = existingMeta,
+                    targetSensitive = targetSensitive,
+                    isMedia = isMedia,
+                    fallbackFileType = fallbackFileType,
+                )
+
+                // Encrypt & self-verify full round-trip in RAM before mutating Google Drive
+                val outerCipher = withContext(Dispatchers.Default) {
+                    val sealed = if (targetSensitive) {
+                        SensitiveNote.wrapSensitive(crypto.encryptVerified(rawBody, newPwdChars!!))
+                    } else {
+                        rawBody
+                    }
+                    val encryptedOuter = crypto.encryptData(sealed, fpSnapshot)
+                    val checkOuter = crypto.decryptData(encryptedOuter, fpSnapshot)
+                    if (SensitiveNote.isSensitiveContent(checkOuter) != targetSensitive) {
+                        throw IllegalStateException("ENCRYPT_VERIFY_FAILED")
+                    }
+                    val checkPlain = if (targetSensitive) {
+                        val inner = SensitiveNote.unwrapSensitive(checkOuter)
+                        crypto.decryptData(inner, newPwdChars!!)
+                    } else {
+                        checkOuter
+                    }
+                    if (checkPlain != rawBody) {
+                        throw IllegalStateException("ENCRYPT_VERIFY_FAILED")
+                    }
+                    encryptedOuter
+                }
+                val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+
+                // Step 1: Create fresh replacement Drive file (zero prior revision history)
+                val created = driveApi.createTextFile(
+                    name = open.name,
+                    content = outerCipher,
+                    parentId = folders.entries,
+                    appProperties = targetMeta,
+                )
+                val newId = created.id
+
+                // Step 2: Atomically remap settings.json ID references (rollback newId on failure)
+                try {
+                    settingsWriteMutex.withLock {
+                        val existingSettingsFile = driveApi.findChild(folders.config, SETTINGS_FILE_NAME)
+                        val remoteSettings = if (existingSettingsFile != null && existingSettingsFile.id.isNotBlank()) {
+                            val remoteCipher = driveApi.downloadText(existingSettingsFile.id)
+                            withContext(Dispatchers.Default) {
+                                SettingsJson.fromJson(crypto.decryptData(remoteCipher, fpSnapshot))
+                            }
+                        } else {
+                            _uiState.value.settings
+                        }
+                        val checkRemap = NoteSensitivityPolicy.remapSettingsForNoteReplacement(
+                            settings = remoteSettings,
+                            oldId = oldId,
+                            newId = newId,
+                            detachScratchpad = targetSensitive,
+                        )
+                        if (checkRemap.changed) {
+                            val (mergedSettings, settingsCipher) = readMergeWriteSettingsOnDriveLocked { remote ->
+                                NoteSensitivityPolicy.remapSettingsForNoteReplacement(
+                                    settings = remote,
+                                    oldId = oldId,
+                                    newId = newId,
+                                    detachScratchpad = targetSensitive,
+                                ).settings
+                            }
+                            applySettingsToSession(mergedSettings)
+                            if (_uiState.value.trustedDevice) {
+                                runCatching {
+                                    localVault.cacheUpdatedSettings(
+                                        filePassword = fpSnapshot,
+                                        settingsCipher = settingsCipher,
+                                        settingsJson = mergedSettings,
+                                        accountKey = activeAccountKey,
+                                    )
+                                }
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    settings = mergedSettings,
+                                    lastSyncAt = if (it.trustedDevice) clock() else it.lastSyncAt,
+                                )
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    runCatching { driveApi.deleteFile(newId) }
+                    _uiState.update { it.copy(busyMessage = null) }
+                    onResult("Could not update vault settings. Your original note was not changed.")
+                    return@launch
+                }
+
+                // Step 3: Permanently delete old Drive file (bypass Trash; treat 404 as already deleted)
+                var oldDeleteWarning: String? = null
+                try {
+                    driveApi.deleteFile(oldId)
+                } catch (e: DriveApiException) {
+                    if (e.statusCode != 404) {
+                        oldDeleteWarning =
+                            "The converted note was saved, but the old Google Drive file could not be deleted automatically. " +
+                                "Please remove any duplicate copy of \"${open.name}\" from your vault."
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    oldDeleteWarning =
+                        "The converted note was saved, but the old Google Drive file could not be deleted automatically. " +
+                            "Please remove any duplicate copy of \"${open.name}\" from your vault."
+                }
+
+                // Step 4: Purge local draft & old cached note, write-through cache new entry
+                draftSaveJob?.cancel()
+                draftSaveJob = null
+                runCatching { localVault.deleteEditDraft(oldId, activeAccountKey) }
+                if (_uiState.value.trustedDevice) {
+                    runCatching { localVault.cacheDeletedNote(fpSnapshot, oldId, activeAccountKey) }
+                }
+                val baseNewEntry = created.copy(
+                    name = open.name,
+                    appProperties = targetMeta,
+                    modifiedTime = created.modifiedTime ?: Instant.ofEpochMilli(clock()).toString(),
+                    size = cipherBytes,
+                    cached = true,
+                    pendingOfflineSync = false,
+                )
+                val newEntry = writeThroughUpsert(baseNewEntry, outerCipher)
+
+                // Step 5: Scrub old Autofill entry, replace oldId in entries & recentNoteIds
+                autofillBridge.removeEntry(oldId)
+                _uiState.update { cur ->
+                    val updatedEntries = if (cur.entries.any { it.id == oldId }) {
+                        cur.entries.map { if (it.id == oldId) newEntry else it }
+                    } else {
+                        cur.entries + newEntry
+                    }
+                    val updatedRecent = cur.recentNoteIds
+                        .map { if (it == oldId) newId else it }
+                        .distinct()
+                    cur.copy(
+                        busyMessage = null,
+                        entries = updatedEntries,
+                        recentNoteIds = updatedRecent,
+                        revisionsState = null,
+                        lastSyncAt = if (cur.trustedDevice) clock() else cur.lastSyncAt,
+                    )
+                }
+
+                // Step 6: Keep note open in its new state (updates password, auto-relock & Autofill)
+                applyLoadedNoteToState(
+                    entry = newEntry,
+                    decryptedContent = rawBody,
+                    isSensitive = targetSensitive,
+                    notePassword = newPwdChars?.copyOf(),
+                    approxBytes = cipherBytes,
+                    openInEditMode = open.viewMode == NoteViewMode.RICH_TEXT && open.editMode,
+                )
+
+                // Step 7: Surface success toast (or non-404 old-delete warning) & close dialog
+                val successMessage = when (action) {
+                    NoteSensitivityAction.CONVERT_TO_SENSITIVE -> "Converted to Sensitive Note"
+                    NoteSensitivityAction.CHANGE_PASSWORD -> "Note password updated"
+                    NoteSensitivityAction.CONVERT_TO_NORMAL -> "Converted to Normal Note"
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        toastMessage = if (oldDeleteWarning == null) successMessage else cur.toastMessage,
+                        alertDialog = if (oldDeleteWarning != null) {
+                            AlertDialogState(title = successMessage, message = oldDeleteWarning)
+                        } else {
+                            cur.alertDialog
+                        },
+                    )
+                }
+                onResult(null)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                val errorMessage = if (e.message == "ENCRYPT_VERIFY_FAILED") {
+                    "Encryption self-check failed. Your original note was not changed."
+                } else {
+                    when (action) {
+                        NoteSensitivityAction.CONVERT_TO_SENSITIVE ->
+                            "Could not convert this note to a Sensitive Note."
+                        NoteSensitivityAction.CHANGE_PASSWORD ->
+                            "Could not update the note password."
+                        NoteSensitivityAction.CONVERT_TO_NORMAL ->
+                            "Could not convert this note to a Normal Note."
+                    }
+                }
+                _uiState.update { it.copy(busyMessage = null) }
+                onResult(errorMessage)
+            } finally {
+                wipeCharArray(fpSnapshot)
+                wipeCharArray(currentPwdChars)
+                wipeCharArray(newPwdChars)
             }
         }
     }

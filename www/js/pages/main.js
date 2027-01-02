@@ -64,6 +64,13 @@ import { buildNoteExport, sanitizeName } from "../lib/noteExport.js";
 import { showNoteSearch } from "../lib/searchDialog.js";
 import { isSensitiveContent, wrapSensitive, unwrapSensitive } from "../lib/sensitiveNote.js";
 import {
+    validateNotePasswordRule,
+    validateSensitivityTransitionInputs,
+    buildConvertedNoteMeta,
+    remapSettingsForNoteReplacement,
+    isScratchpadNoteEntry,
+} from "../lib/noteSensitivity.js";
+import {
     isLocalVaultSupported,
     getTrustedDeviceMeta,
     resolveAccountKeyForEmail,
@@ -1893,7 +1900,7 @@ async function fetchNoteContent(note) {
 // Sensitive note password rule (it is the only protection of a note exported by
 // the export utility, so it can't be trivially short).
 function validateNotePassword(pwd) {
-    return pwd.length < 8 ? "The password must be at least 8 characters long." : null;
+    return validateNotePasswordRule(pwd);
 }
 
 // Whether a note's metadata says it was created sensitive (appProperty
@@ -1914,7 +1921,7 @@ function askNewNotePassword(name) {
             validate: validateNotePassword,
             warning: "Keep this password safe: if you forget it, this note can NOT be recovered " +
                 "(recovery codes only restore your master password, not note passwords). " +
-                "A note is sensitive for its whole life: this can't be switched off later.",
+                "You can change this password or convert back to a normal note later in Note Info & Actions (requires entering the current note password).",
         });
 }
 
@@ -7657,6 +7664,9 @@ async function openNoteInfoModal() {
     let openSaveTemplateAfter = false;
     let openConvertLoginAfter = false;
     let duplicateNoteAfter = false;
+    let convertToSensitiveAfter = false;
+    let changeNotePasswordAfter = false;
+    let convertToNormalAfter = false;
     let openCalendarIcsAfter = null;
     let jumpToNoteAfter = null;
 
@@ -7856,6 +7866,97 @@ async function openNoteInfoModal() {
     actionsRow.appendChild(convertLoginBtn);
 
     body.appendChild(actionsRow);
+
+    // Sensitive Protection section (all note types: written, uploaded files/media, Scratchpad)
+    const sensitivitySection = document.createElement("div");
+    sensitivitySection.id = "info-sensitivity-section";
+    sensitivitySection.className = "note-info-sensitivity-section";
+
+    const sensitivityHeading = document.createElement("div");
+    sensitivityHeading.className = "field-label";
+    sensitivityHeading.textContent = "\u{1F512} Sensitive Protection";
+    sensitivitySection.appendChild(sensitivityHeading);
+
+    const sensitivityBtnRow = document.createElement("div");
+    sensitivityBtnRow.className = "settings-btn-row note-info-sensitivity-actions";
+
+    const sensitivityDisabled = isOffline || note.cached === false;
+
+    if (!note.sensitive && !isMarkedSensitive(note.meta)) {
+        const toSensBtn = document.createElement("button");
+        toSensBtn.id = "btn-convert-to-sensitive";
+        toSensBtn.type = "button";
+        toSensBtn.className = "btn btn-tonal btn-sm btn-sensitivity-protect";
+        toSensBtn.textContent = "\u{1F512} Convert to Sensitive Note";
+        toSensBtn.disabled = sensitivityDisabled;
+        if (isOffline) {
+            toSensBtn.title = "Connect & Sync Google to convert this note to a Sensitive Note";
+        } else if (note.cached === false) {
+            toSensBtn.title = "Note content is not available locally";
+        }
+        toSensBtn.addEventListener("click", () => {
+            if (toSensBtn.disabled || state.mode === "offline") return;
+            convertToSensitiveAfter = true;
+            closeThisModal();
+        });
+        sensitivityBtnRow.appendChild(toSensBtn);
+        sensitivitySection.appendChild(sensitivityBtnRow);
+
+        if (isOffline) {
+            const hint = document.createElement("div");
+            hint.className = "muted small note-info-sensitivity-hint";
+            hint.textContent = "Connect & Sync Google to convert this note to a Sensitive Note";
+            sensitivitySection.appendChild(hint);
+        }
+    } else if (note.sensitive && !isLockedSensitive) {
+        const changePwBtn = document.createElement("button");
+        changePwBtn.id = "btn-change-note-password";
+        changePwBtn.type = "button";
+        changePwBtn.className = "btn btn-tonal btn-sm btn-sensitivity-protect";
+        changePwBtn.textContent = "\u{1F511} Change Note Password";
+        changePwBtn.disabled = sensitivityDisabled;
+        if (isOffline) {
+            changePwBtn.title = "Connect & Sync Google to change this note's password";
+        } else if (note.cached === false) {
+            changePwBtn.title = "Note content is not available locally";
+        }
+        changePwBtn.addEventListener("click", () => {
+            if (changePwBtn.disabled || state.mode === "offline") return;
+            changeNotePasswordAfter = true;
+            closeThisModal();
+        });
+
+        const toNormalBtn = document.createElement("button");
+        toNormalBtn.id = "btn-convert-to-normal";
+        toNormalBtn.type = "button";
+        toNormalBtn.className = "btn btn-secondary btn-sm btn-sensitivity-unprotect";
+        toNormalBtn.textContent = "\u{1F513} Convert to Normal Note";
+        toNormalBtn.disabled = sensitivityDisabled;
+        if (isOffline) {
+            toNormalBtn.title = "Connect & Sync Google to convert this note to a Normal Note";
+        } else if (note.cached === false) {
+            toNormalBtn.title = "Note content is not available locally";
+        }
+        toNormalBtn.addEventListener("click", () => {
+            if (toNormalBtn.disabled || state.mode === "offline") return;
+            convertToNormalAfter = true;
+            closeThisModal();
+        });
+
+        sensitivityBtnRow.append(changePwBtn, toNormalBtn);
+        sensitivitySection.appendChild(sensitivityBtnRow);
+
+        if (isOffline) {
+            const hint = document.createElement("div");
+            hint.className = "muted small note-info-sensitivity-hint";
+            hint.textContent = "Connect & Sync Google to manage Sensitive Protection";
+            sensitivitySection.appendChild(hint);
+        }
+    }
+
+    if (sensitivityBtnRow.childElementCount > 0) {
+        body.appendChild(sensitivitySection);
+    }
 
     // Encrypted Tags section
     const tagsSection = document.createElement("div");
@@ -8271,6 +8372,12 @@ async function openNoteInfoModal() {
         selectNoteByName(jumpToNoteAfter);
     } else if (duplicateNoteAfter) {
         await duplicateNote(note);
+    } else if (convertToSensitiveAfter) {
+        await openSensitivityActionModal(note, "to-sensitive");
+    } else if (changeNotePasswordAfter) {
+        await openSensitivityActionModal(note, "change-password");
+    } else if (convertToNormalAfter) {
+        await openSensitivityActionModal(note, "to-normal");
     } else if (openRevisionsAfter) {
         await openRevisionsModal(note);
     } else if (openDeadDropAfter) {
@@ -8282,6 +8389,526 @@ async function openNoteInfoModal() {
     } else if (openCalendarIcsAfter) {
         await openCalendarIcsModal(openCalendarIcsAfter);
     }
+}
+
+async function openSensitivityActionModal(note, action) {
+    if (!note || !current || current.id !== note.id || state.mode === "offline") return;
+
+    const isToSensitive = action === "to-sensitive";
+    const isChangePassword = action === "change-password";
+    const isToNormal = action === "to-normal";
+    if (!isToSensitive && !isChangePassword && !isToNormal) return;
+
+    const title = isToSensitive
+        ? "Convert to Sensitive Note"
+        : isChangePassword
+            ? "Change Note Password"
+            : "Convert to Normal Note";
+    const okLabel = isToSensitive
+        ? "Convert to Sensitive"
+        : isChangePassword
+            ? "Update Password"
+            : "Convert to Normal";
+
+    const introText = isToSensitive
+        ? `Add an extra per-note password to "${note.name}". You will need to enter this password every time you open this note.`
+        : isChangePassword
+            ? `Re-encrypt "${note.name}" with a new per-note password.`
+            : `Remove the extra per-note password from "${note.name}". It will remain protected by your Master Password and re-enable in-RAM search for text notes.`;
+
+    const warningText = isToSensitive
+        ? "Keep this password safe: if you forget it, this note can NOT be recovered " +
+          "(recovery codes only restore your master password, not note passwords). " +
+          "For security, converting replaces this note with a new Google Drive file and permanently clears prior Google Drive \"Previous Versions\"."
+        : isChangePassword
+            ? "Keep your new password safe: if you forget it, this note can NOT be recovered " +
+              "(recovery codes only restore your master password, not note passwords). " +
+              "For security, this replaces the Google Drive file so prior \"Previous Versions\" encrypted with the old password are permanently deleted."
+            : "For security, this replaces the Google Drive file and permanently clears prior Google Drive \"Previous Versions\". " +
+              "Enter the current note password to confirm.";
+
+    const body = document.createElement("div");
+    body.id = "note-sensitivity-modal";
+    body.className = "modal-text note-sensitivity-modal";
+
+    const intro = document.createElement("p");
+    intro.className = "note-sensitivity-intro";
+    intro.textContent = introText;
+    body.appendChild(intro);
+
+    const warn = document.createElement("div");
+    warn.className = "modal-warning";
+    warn.textContent = warningText;
+    body.appendChild(warn);
+
+    if (isToSensitive && isScratchpadNoteEntry(note, state.settingsJson, entries)) {
+        const spNotice = document.createElement("div");
+        spNotice.className = "sensitivity-scratchpad-notice";
+        spNotice.setAttribute("role", "note");
+        spNotice.textContent =
+            "This note is currently your Quick Scratchpad. Converting it to a Sensitive Note will detach it from Quick Scratchpad (your next Quick Scratchpad capture will create a fresh normal Scratchpad note).";
+        body.appendChild(spNotice);
+    }
+
+    const pwHeaderRow = document.createElement("div");
+    pwHeaderRow.className = "sensitivity-modal-pw-row";
+
+    const pwHeaderLabel = document.createElement("span");
+    pwHeaderLabel.className = "sensitivity-modal-pw-label";
+    pwHeaderLabel.textContent = isToNormal ? "Note Password" : "Note Passwords";
+
+    const togglePwBtn = document.createElement("button");
+    togglePwBtn.id = "btn-sens-toggle-pw";
+    togglePwBtn.type = "button";
+    togglePwBtn.className = "btn btn-tonal btn-sm sensitivity-modal-toggle-btn";
+    togglePwBtn.setAttribute("aria-pressed", "false");
+    togglePwBtn.textContent = isToNormal ? "Show password" : "Show passwords";
+
+    pwHeaderRow.append(pwHeaderLabel, togglePwBtn);
+    body.appendChild(pwHeaderRow);
+
+    const fieldsWrap = document.createElement("div");
+    fieldsWrap.className = "sensitivity-modal-fields";
+
+    const inputs = [];
+    const makeField = ({ id, labelText, placeholder, autocomplete }) => {
+        const wrap = document.createElement("div");
+        wrap.className = "sensitivity-modal-field";
+        const lbl = document.createElement("label");
+        lbl.htmlFor = id;
+        lbl.textContent = labelText;
+        const input = document.createElement("input");
+        input.id = id;
+        input.type = "password";
+        input.autocomplete = autocomplete;
+        input.spellcheck = false;
+        input.className = "text-input pwd-input";
+        input.placeholder = placeholder;
+        wrap.append(lbl, input);
+        fieldsWrap.appendChild(wrap);
+        inputs.push(input);
+        return input;
+    };
+
+    const currentPwdInput = (isChangePassword || isToNormal)
+        ? makeField({
+            id: "sens-current-pwd",
+            labelText: "Current note password",
+            placeholder: "Enter current note password",
+            autocomplete: "off",
+        })
+        : null;
+
+    const newPwdInput = (isToSensitive || isChangePassword)
+        ? makeField({
+            id: "sens-new-pwd",
+            labelText: "New note password",
+            placeholder: "At least 8 characters",
+            autocomplete: "new-password",
+        })
+        : null;
+
+    const confirmPwdInput = (isToSensitive || isChangePassword)
+        ? makeField({
+            id: "sens-confirm-pwd",
+            labelText: "Confirm new note password",
+            placeholder: "Re-enter new note password",
+            autocomplete: "new-password",
+        })
+        : null;
+
+    body.appendChild(fieldsWrap);
+
+    const errEl = document.createElement("div");
+    errEl.id = "sens-error";
+    errEl.className = "inline-error";
+    errEl.setAttribute("role", "alert");
+    body.appendChild(errEl);
+
+    let showPasswords = false;
+    togglePwBtn.addEventListener("click", () => {
+        showPasswords = !showPasswords;
+        togglePwBtn.setAttribute("aria-pressed", String(showPasswords));
+        togglePwBtn.textContent = showPasswords
+            ? (isToNormal ? "Hide password" : "Hide passwords")
+            : (isToNormal ? "Show password" : "Show passwords");
+        for (const inp of inputs) {
+            inp.type = showPasswords ? "text" : "password";
+        }
+    });
+
+    setTimeout(() => {
+        if (inputs[0]) inputs[0].focus();
+    }, 0);
+
+    let busy = false;
+    const setControlsDisabled = (disabled) => {
+        for (const inp of inputs) inp.disabled = disabled;
+        togglePwBtn.disabled = disabled;
+        const card = body.closest(".modal-card");
+        if (card) {
+            card.querySelectorAll(".modal-actions .btn").forEach((b) => {
+                b.disabled = disabled;
+            });
+        }
+    };
+
+    const submit = () => {
+        if (busy) return undefined;
+        errEl.textContent = "";
+        const currentPassword = currentPwdInput ? currentPwdInput.value : "";
+        const newPassword = newPwdInput ? newPwdInput.value : "";
+        const confirmPassword = confirmPwdInput ? confirmPwdInput.value : "";
+
+        const validationErr = validateSensitivityTransitionInputs({
+            action,
+            currentPassword,
+            newPassword,
+            confirmPassword,
+        });
+        if (validationErr) {
+            errEl.textContent = validationErr;
+            if (currentPwdInput && !currentPassword) currentPwdInput.focus();
+            else if (newPwdInput) newPwdInput.focus();
+            return undefined;
+        }
+
+        busy = true;
+        setControlsDisabled(true);
+        return (async () => {
+            try {
+                const res = await executeNoteSensitivityTransition({
+                    note,
+                    action,
+                    currentPassword,
+                    newPassword,
+                });
+                if (res && res.ok) return res;
+                busy = false;
+                setControlsDisabled(false);
+                errEl.textContent = (res && res.error) || "Could not update Sensitive Protection.";
+                if (currentPwdInput && res && res.wrongCurrentPassword) {
+                    currentPwdInput.focus();
+                    currentPwdInput.select();
+                }
+                return undefined;
+            } catch (err) {
+                console.error("Sensitive protection transition failed", err);
+                busy = false;
+                setControlsDisabled(false);
+                errEl.textContent = (err && err.message) || "Could not update Sensitive Protection. Please try again.";
+                return undefined;
+            }
+        })();
+    };
+
+    const modalPromise = buildModal({
+        title,
+        body,
+        buttons: [
+            { label: "Cancel", value: null, variant: "btn-tonal", isCancel: true },
+            { label: okLabel, variant: "btn-filled", onClick: submit },
+        ],
+    });
+
+    inputs.forEach((inp, idx) => {
+        inp.addEventListener("keydown", (e) => {
+            if (e.key !== "Enter") return;
+            e.preventDefault();
+            if (busy) return;
+            const nextInput = inputs[idx + 1];
+            if (nextInput && !nextInput.value) {
+                nextInput.focus();
+                return;
+            }
+            const card = inp.closest(".modal-card");
+            const okBtn = card && card.querySelectorAll(".modal-actions .btn")[1];
+            if (okBtn && !okBtn.disabled) okBtn.click();
+        });
+    });
+
+    const outcome = await modalPromise;
+    if (!outcome || !outcome.ok) return;
+
+    if (outcome.oldDeleteFailed) {
+        await showAlert(
+            "The note was updated successfully, but the previous Google Drive file could not be deleted automatically. " +
+                "Please check your Google Drive folder and remove any duplicate old copy.",
+            "Cleanup warning"
+        );
+    } else if (isToSensitive) {
+        await flashStatus(
+            outcome.detachedScratchpad
+                ? "Converted to Sensitive Note (Quick Scratchpad detached)"
+                : "Converted to Sensitive Note",
+            1600
+        );
+    } else if (isChangePassword) {
+        await flashStatus("Note password updated", 1400);
+    } else {
+        await flashStatus("Converted to Normal Note", 1400);
+    }
+}
+
+async function executeNoteSensitivityTransition({
+    note,
+    action,
+    currentPassword = "",
+    newPassword = "",
+}) {
+    if (state.mode === "offline") {
+        return { ok: false, error: "Connect & Sync Google to change Sensitive Protection." };
+    }
+    const fp = filePassword();
+    if (!fp || !state.folders || !state.folders.entries) {
+        return { ok: false, error: "Vault is not ready. Please reconnect and try again." };
+    }
+    if (!note || !current || current.id !== note.id) {
+        return { ok: false, error: "The active note changed before conversion started." };
+    }
+
+    const oldId = note.id;
+    const targetSensitive = action === "to-sensitive" || action === "change-password";
+    const isMedia = isMediaType(note.meta);
+    const wasEditMode = !isMedia && editMode;
+    const wasScratchpad = action === "to-sensitive" && isScratchpadNoteEntry(note, state.settingsJson, entries);
+
+    const statusLabel = action === "to-sensitive"
+        ? "Converting to Sensitive Note..."
+        : action === "change-password"
+            ? "Updating note password..."
+            : "Converting to Normal Note...";
+
+    return withStatus(statusLabel, async () => {
+        // Step 0: Fetch authoritative Drive ciphertext and verify currentPassword when required.
+        const driveCipher = await downloadText(oldId);
+        const stored = decryptData(driveCipher, fp);
+
+        let decryptedMedia = null;
+        if (action === "change-password" || action === "to-normal") {
+            const innerCipher = unwrapSensitive(stored);
+            if (!innerCipher) {
+                return {
+                    ok: false,
+                    error: "This note does not contain a valid sensitive envelope on Google Drive.",
+                };
+            }
+            try {
+                decryptedMedia = decryptData(innerCipher, currentPassword);
+            } catch (_) {
+                return {
+                    ok: false,
+                    wrongCurrentPassword: true,
+                    error: "Current note password is incorrect.",
+                };
+            }
+        } else {
+            if (isSensitiveContent(stored)) {
+                return {
+                    ok: false,
+                    error: "This note is already a Sensitive Note on Google Drive. Please refresh.",
+                };
+            }
+            decryptedMedia = stored;
+        }
+
+        // Resolve authoritative plaintext / data: URL content.
+        let rawContent;
+        let baseMeta = note.meta || {};
+        if (isMedia) {
+            if (note.meta && note.meta.FileType) {
+                rawContent = decryptedMedia;
+            } else {
+                const parsed = parseNote(decryptedMedia);
+                baseMeta = parsed.meta || baseMeta;
+                rawContent = parsed.content;
+            }
+        } else {
+            rawContent = readEditorContent();
+        }
+
+        const stamp = nowStamp();
+        const targetMeta = buildConvertedNoteMeta(baseMeta, {
+            targetSensitive,
+            isMedia,
+            fallbackFileType: (baseMeta && baseMeta.FileType) || "UNKNOWN",
+            stamp,
+        });
+
+        // Encrypt & self-verify round-trip in RAM before touching Google Drive.
+        const sealed = targetSensitive
+            ? wrapSensitive(encryptVerified(rawContent, newPassword))
+            : rawContent;
+        const outerCipher = encryptData(sealed, fp);
+        const verifyOuter = decryptData(outerCipher, fp);
+        if (isSensitiveContent(verifyOuter) !== targetSensitive) {
+            throw new Error("Encryption self-verification failed.");
+        }
+        if (targetSensitive) {
+            const verifyInner = unwrapSensitive(verifyOuter);
+            if (!verifyInner || decryptData(verifyInner, newPassword) !== rawContent) {
+                throw new Error("Sensitive encryption self-verification failed.");
+            }
+        } else if (verifyOuter !== rawContent) {
+            throw new Error("Normal encryption self-verification failed.");
+        }
+        const cipherBytes = utf8Encoder.encode(outerCipher).byteLength;
+
+        // Step 1: Create new clean-slate Drive file under Entries.
+        const created = await createTextFile(note.name, outerCipher, state.folders.entries, targetMeta);
+        const newId = created && created.id;
+        if (!newId) {
+            throw new Error("Google Drive did not return a file ID for the converted note.");
+        }
+
+        // Step 2: Fetch freshest remote settings.json, remap oldId -> newId (and detach Scratchpad if converting to Sensitive).
+        let detachedScratchpad = wasScratchpad;
+        try {
+            let freshSettings = state.settingsJson || DEFAULT_SETTINGS;
+            if (state.folders.config) {
+                try {
+                    const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+                    if (sf && sf.id) {
+                        const remoteCipher = await downloadText(sf.id);
+                        const parsed = JSON.parse(decryptData(remoteCipher, fp));
+                        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                            freshSettings = parsed;
+                        }
+                    }
+                } catch (readErr) {
+                    console.warn("Could not read remote settings.json before remap; using local state", readErr);
+                }
+            }
+            const remap = remapSettingsForNoteReplacement(freshSettings, oldId, newId, {
+                detachScratchpad: targetSensitive,
+            });
+            if (remap.detachedScratchpad) detachedScratchpad = true;
+            if (remap.changed) {
+                await persistSettingsJson(remap.settings, { silent: true });
+            }
+        } catch (settingsErr) {
+            // Rollback newly created Drive file so oldId remains 100% untouched.
+            await deleteFile(newId).catch(() => {});
+            throw settingsErr;
+        }
+
+        // Step 3: Permanently delete oldId on Google Drive (bypasses Trash; clears unprotected/old-password revisions).
+        let oldDeleteFailed = false;
+        try {
+            await deleteFile(oldId);
+        } catch (delErr) {
+            if (!(delErr && delErr.status === 404)) {
+                console.error("Failed to delete old Drive file during sensitivity conversion", delErr);
+                oldDeleteFailed = true;
+            }
+        }
+
+        // Step 4: Purge old draft & local cache entry, write-through cache newId.
+        cancelDraftAutosave();
+        lastDraftedKey = null;
+        hideDraftRecoveryBanner();
+        hideRemoteEditConflictBanner();
+        await purgeNoteDraft(oldId);
+
+        if (state.mode === "online" && state.trustedDevice) {
+            state.lastSyncAt = Date.now();
+            await cacheDeletedNote({
+                accountKey: state.activeAccountKey,
+                filePassword: fp,
+                id: oldId,
+            }).catch(() => {});
+        }
+        await writeThroughUpsert(newId, note.name, targetMeta, outerCipher);
+
+        // Step 5: Update in-RAM entries, recentNoteIds, current, and RAM search caches.
+        const modifiedIso = (created && created.modifiedTime) || new Date().toISOString();
+        const newEntry = {
+            id: newId,
+            name: note.name,
+            meta: targetMeta,
+            appProperties: targetMeta,
+            cached: true,
+            skipReason: null,
+            localKey: null,
+            size: cipherBytes,
+            modifiedTime: modifiedIso,
+        };
+        const oldIdx = entries.findIndex((e) => e.id === oldId);
+        if (oldIdx !== -1) {
+            entries[oldIdx] = newEntry;
+        } else {
+            entries.push(newEntry);
+        }
+
+        if (Array.isArray(state.recentNoteIds)) {
+            const seenRecent = new Set();
+            const remappedRecent = [];
+            for (const id of state.recentNoteIds) {
+                const mapped = id === oldId ? newId : id;
+                if (!mapped || seenRecent.has(mapped)) continue;
+                seenRecent.add(mapped);
+                remappedRecent.push(mapped);
+            }
+            state.recentNoteIds = remappedRecent;
+        }
+        if (sidebarSelectedIds.has(oldId)) {
+            sidebarSelectedIds.delete(oldId);
+            sidebarSelectedIds.add(newId);
+        }
+
+        notePlainTextCache.delete(oldId);
+        if (state.ramNoteTexts) state.ramNoteTexts.delete(oldId);
+
+        current = {
+            id: newId,
+            name: note.name,
+            meta: targetMeta,
+            sensitive: targetSensitive,
+            notePassword: targetSensitive ? newPassword : null,
+            cached: true,
+            skipReason: null,
+            localKey: null,
+            approxBytes: cipherBytes,
+            modifiedTime: modifiedIso,
+            baseModifiedTime: modifiedIso,
+            baseMd5Checksum: null,
+            baseContentHash: null,
+            pendingOfflineSync: false,
+        };
+        state.currentNoteId = newId;
+        sensitiveHiddenAt = null;
+
+        if (targetSensitive) {
+            notePlainTextCache.delete(newId);
+            if (state.ramNoteTexts) state.ramNoteTexts.delete(newId);
+        } else if (!isMedia) {
+            notePlainTextCache.set(newId, htmlToPlainText(rawContent));
+            if (state.ramNoteTexts) state.ramNoteTexts.set(newId, rawContent);
+        }
+
+        // Step 6: Refresh UI and keep the converted note open cleanly.
+        sortEntries();
+        rebuildSelect(note.name);
+        shownSelection = note.name;
+        if (isMedia) {
+            displayNote(targetMeta, rawContent);
+            savedContentHash = null;
+            savedContentHtml = null;
+            dirty = false;
+            disarmUnsavedGuards();
+            setEditMode(false);
+        } else {
+            savedContentHtml = rawContent;
+            await snapshotContentHash();
+            current.baseContentHash = savedContentHash;
+            dirty = false;
+            disarmUnsavedGuards();
+            editMode = wasEditMode;
+        }
+        updateButtons();
+
+        return { ok: true, oldId, newId, oldDeleteFailed, detachedScratchpad, action };
+    });
 }
 
 function closeSaveTemplateModal() {

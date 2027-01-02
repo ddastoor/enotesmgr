@@ -4816,7 +4816,9 @@ svg.privacy-curtain-icon {
     #share-target-modal,
     .share-target-modal,
     #split-note-modal,
-    .split-note-modal {
+    .split-note-modal,
+    #note-sensitivity-modal,
+    .note-sensitivity-modal {
         min-width: 0;
         width: 100%;
         max-width: 100%;
@@ -7124,6 +7126,132 @@ dialog.login-convert-dialog .modal-actions {
         text-align: center;
     }
 }
+
+/* ============================================================================
+   Sensitive Protection Section & Transition Modal (Convert / Change Password)
+   ============================================================================ */
+.note-info-sensitivity-section {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+}
+.note-info-sensitivity-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+}
+.note-info-sensitivity-hint {
+    margin-top: 6px;
+    line-height: 1.4;
+}
+.btn-sensitivity-protect {
+    background: #fbe7c4;
+    color: #6b4708;
+    border: 1px solid rgba(182, 134, 46, 0.36);
+}
+.btn-sensitivity-protect:hover:not(:disabled) {
+    background: #f6d49a;
+}
+:root[data-theme="dark"] .btn-sensitivity-protect {
+    background: #4a3612;
+    color: #ffd98f;
+    border-color: rgba(255, 217, 143, 0.28);
+}
+:root[data-theme="dark"] .btn-sensitivity-protect:hover:not(:disabled) {
+    background: #5c4417;
+}
+.btn-sensitivity-unprotect {
+    border-color: var(--outline);
+}
+.note-sensitivity-modal {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    max-width: 100%;
+}
+.note-sensitivity-intro {
+    margin: 0;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+.note-sensitivity-modal .modal-warning {
+    margin: 0;
+}
+.sensitivity-scratchpad-notice {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: #fff3cd;
+    border: 1px solid rgba(180, 122, 14, 0.45);
+    color: #5f3d04;
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.45;
+}
+:root[data-theme="dark"] .sensitivity-scratchpad-notice {
+    background: #45310f;
+    border-color: rgba(255, 206, 107, 0.42);
+    color: #ffe3a6;
+}
+.sensitivity-modal-pw-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.sensitivity-modal-pw-label {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--on-surface-muted);
+}
+.sensitivity-modal-toggle-btn {
+    padding: 5px 12px;
+    font-size: 12.5px;
+}
+.sensitivity-modal-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+}
+.sensitivity-modal-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+.sensitivity-modal-field label {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--on-surface-muted);
+}
+.sensitivity-modal-field .text-input {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+}
+@media (max-width: 480px) {
+    .note-info-sensitivity-actions {
+        flex-direction: column;
+        align-items: stretch;
+    }
+    .note-info-sensitivity-actions .btn {
+        width: 100%;
+        max-width: 100%;
+        white-space: normal;
+        text-align: center;
+    }
+    .sensitivity-modal-pw-row {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+    .sensitivity-modal-toggle-btn {
+        max-width: 100%;
+    }
+}
+
 
 
 
