@@ -75,6 +75,16 @@
 -keep class com.google.android.gms.common.** { *; }
 -dontwarn com.google.android.gms.**
 
+# Phase 6 Wave C: WorkManager workers, Quick Settings tiles & pure-Java ZXing QR decoder
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+-keep class com.ddastoor.enotesmgr.worker.** { *; }
+-keep class * extends android.service.quicksettings.TileService { *; }
+-keep class com.ddastoor.enotesmgr.tiles.** { *; }
+-keep class com.google.zxing.** { *; }
+-dontwarn com.google.zxing.**
+
 # Strip verbose/debug/info logs in release builds
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
@@ -1306,6 +1307,7 @@ fun AuthenticatorHubDialog(
     onCopyCode: (code: String, label: String) -> Unit,
     onOpenNote: (String) -> Unit,
     onDismiss: () -> Unit,
+    onScanQr: (() -> Unit)? = null,
 ) {
     val extended = LocalENotesExtendedColors.current
     var query by remember { mutableStateOf("") }
@@ -1360,6 +1362,19 @@ fun AuthenticatorHubDialog(
                     navigationIcon = {
                         IconButton(onClick = onDismiss) {
                             Icon(Icons.Filled.Close, contentDescription = "Close 2FA Hub")
+                        }
+                    },
+                    actions = {
+                        if (onScanQr != null) {
+                            TextButton(onClick = onScanQr) {
+                                Icon(
+                                    Icons.Filled.QrCodeScanner,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Scan QR", maxLines = 1, softWrap = false)
+                            }
                         }
                     },
                 )

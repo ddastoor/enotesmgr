@@ -122,6 +122,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PostAdd
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
@@ -235,6 +236,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.ddastoor.enotesmgr.BuildConfig
 import com.ddastoor.enotesmgr.core.crypto.NoteSensitivityAction
 import com.ddastoor.enotesmgr.core.crypto.NoteSensitivityPolicy
 import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
@@ -256,6 +258,7 @@ import com.ddastoor.enotesmgr.core.richtext.RichTextSpanDocument
 import com.ddastoor.enotesmgr.core.richtext.SpanEditResult
 import com.ddastoor.enotesmgr.core.richtext.StyledSegment
 import com.ddastoor.enotesmgr.core.richtext.newBlockId
+import com.ddastoor.enotesmgr.core.shortcuts.PinnedNoteShortcutManager
 import com.ddastoor.enotesmgr.core.smart.LineActionType
 import com.ddastoor.enotesmgr.core.smart.NoteHeading
 import com.ddastoor.enotesmgr.core.smart.NoteSortMode
@@ -266,6 +269,7 @@ import com.ddastoor.enotesmgr.core.smart.SmartFieldType
 import com.ddastoor.enotesmgr.core.smart.SmartNoteFilter
 import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
 import com.ddastoor.enotesmgr.core.smart.TotpSpec
+import com.ddastoor.enotesmgr.core.update.AppUpdateChecker
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
 import com.ddastoor.enotesmgr.data.model.DriveFileEntry
 import com.ddastoor.enotesmgr.ui.components.IncognitoKeyboardHost
@@ -284,9 +288,12 @@ import com.ddastoor.enotesmgr.ui.tools.EncryptedBackupRestoreDialog
 import com.ddastoor.enotesmgr.ui.tools.ExpiryRadarDialog
 import com.ddastoor.enotesmgr.ui.tools.IncomingShareTargetDialog
 import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
+import com.ddastoor.enotesmgr.ui.tools.MultiPageScanDialog
 import com.ddastoor.enotesmgr.ui.tools.OfflineConflictResolverDialog
 import com.ddastoor.enotesmgr.ui.tools.PasswordGeneratorDialog
+import com.ddastoor.enotesmgr.ui.tools.PinHomeShortcutDialog
 import com.ddastoor.enotesmgr.ui.tools.PrintEmergencySheetDialog
+import com.ddastoor.enotesmgr.ui.tools.QrScanDialog
 import com.ddastoor.enotesmgr.ui.tools.SecurityAuditDialog
 import com.ddastoor.enotesmgr.ui.tools.StorageAnalyzerDialog
 import com.ddastoor.enotesmgr.ui.tools.TemplatePickerDialog
@@ -379,10 +386,11 @@ private class MainScreenModalState {
     var activePdfSheet by mutableStateOf<Pair<String, String>?>(null)
     var showIdCardViewer by mutableStateOf(false)
 
-    // Wave 3 modals (strictly volatile RAM-only)
+    // Wave 3 & Wave C modals (strictly volatile RAM-only)
     var showAccountSwitcherDialog by mutableStateOf(false)
     var showConflictResolverDialog by mutableStateOf(false)
     var activeSensitivityDialog by mutableStateOf<NoteSensitivityAction?>(null)
+    var showPinShortcutDialog by mutableStateOf(false)
 
     // Local unsaved-changes guard & pending editor insertion
     var localGuardedPrompt by mutableStateOf<LocalGuardedPrompt?>(null)
@@ -399,7 +407,7 @@ private class MainScreenModalState {
             showExpiryEditorDialog || showDeadDropDialog || showPrintEmergencyDialog ||
             showBulkTagDialog || showScanChooserDialog || activePdfSheet != null ||
             showIdCardViewer || showAccountSwitcherDialog || showConflictResolverDialog ||
-            activeSensitivityDialog != null
+            activeSensitivityDialog != null || showPinShortcutDialog
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -420,6 +428,11 @@ fun MainScreen(
     onConnectSync: () -> Unit,
     onPickBackupFile: () -> Unit = {},
     onPickCsvFile: () -> Unit = {},
+    onMultiPageCameraCapture: () -> Unit = {},
+    onMultiPageGalleryPick: () -> Unit = {},
+    onQrCameraCapture: () -> Unit = {},
+    onQrGalleryPick: () -> Unit = {},
+    onGuestLockBiometricExit: () -> Unit = {},
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -504,7 +517,104 @@ fun MainScreen(
         uiState.expiryRadarState.isOpen || uiState.securityAuditState.isOpen ||
         uiState.scratchpadState.isOpen || uiState.revisionsState != null ||
         uiState.authenticatorHubState.isOpen || uiState.storageAnalyzerState.isOpen ||
-        uiState.emergencyBinderState.isOpen
+        uiState.emergencyBinderState.isOpen || uiState.multiPageScanState.isOpen ||
+        uiState.qrScanState.isOpen
+
+    // #13 Single-Note Hand-Over / Guest Lock Overlay — strictly isolates a single note with zero
+    // drawer, toolbar, settings, or secret-reveal access until Biometrics or Master Password verified.
+    if (uiState.isGuestLockActive && openNote != null) {
+        GuestLockOverlay(
+            openNote = openNote,
+            showExitPrompt = uiState.showGuestLockExitPrompt,
+            exitError = uiState.guestLockExitError,
+            biometricAvailableAndEnrolled = uiState.biometricAvailable && uiState.biometricEnrolled,
+            onRequestExit = { viewModel.requestExitGuestLock() },
+            onDismissExitPrompt = { viewModel.dismissGuestLockExitPrompt() },
+            onVerifyMasterPassword = { pwd -> viewModel.verifyMasterPasswordForGuestExit(pwd) },
+            onUseBiometrics = onGuestLockBiometricExit,
+        ) {
+            when (openNote.viewMode) {
+                NoteViewMode.RICH_TEXT -> {
+                    NativeRichTextReadOnlyView(
+                        openNote = openNote.copy(revealedSecretKeys = emptySet()),
+                        fontScale = uiState.fontScale,
+                        shoulderSurfingMode = true,
+                        isPrivacyCurtainActive = isPrivacyCurtainActive,
+                        backlinksState = BacklinksState(),
+                        tocJumpEvent = null,
+                        onRevealSecret = {},
+                        onCopySecret = {},
+                        onOpenCharGrid = { _, _ -> },
+                        onJumpWikiLink = {},
+                        onClickInlineTag = {},
+                        onOpenExternalUri = {},
+                        onLoadBacklinks = {},
+                        onOpenBacklinkEntry = {},
+                        onOpenEmbeddedPdf = {},
+                        onOpenIdCardViewer = {},
+                        onZoomImage = {},
+                    )
+                }
+                NoteViewMode.IMAGE -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        PinchToZoomImageCanvas(
+                            dataUrl = openNote.mediaDataUrl.orEmpty(),
+                            modifier = Modifier.fillMaxSize(),
+                            isPrivacyCurtainActive = isPrivacyCurtainActive,
+                            onOpenFullscreen = {},
+                            onLongPressImage = {},
+                        )
+                    }
+                }
+                NoteViewMode.PDF -> {
+                    PdfViewerContent(
+                        title = openNote.name,
+                        pdfDataUri = openNote.mediaDataUrl,
+                        isPrivacyCurtainActive = isPrivacyCurtainActive,
+                        showCloseButton = false,
+                        onExportDownload = null,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                NoteViewMode.AUDIO -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        NativeAudioPlayerCard(
+                            dataUrl = openNote.mediaDataUrl.orEmpty(),
+                            title = openNote.name,
+                            isPrivacyCurtainActive = isPrivacyCurtainActive,
+                            showDelete = false,
+                            onDelete = {},
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                else -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = openNote.name,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -970,6 +1080,10 @@ fun MainScreen(
                         ) {
                             when {
                                 openNote == null -> {
+                                    val updateBannerVersion = uiState.availableUpdate?.versionName
+                                        ?: uiState.localSecurityPrefs.latestKnownReleaseVersion?.takeIf { candidate ->
+                                            AppUpdateChecker.compareSemver(BuildConfig.VERSION_NAME, candidate) < 0
+                                        }
                                     HomeDashboardView(
                                         model = uiState.homeDashboard,
                                         isOffline = uiState.isOffline,
@@ -986,6 +1100,9 @@ fun MainScreen(
                                             modals.newNoteSensitive = false
                                             modals.showNewNoteDialog = true
                                         },
+                                        availableUpdateVersion = updateBannerVersion,
+                                        onOpenUpdateDownload = { viewModel.downloadAndInstallUpdate() },
+                                        onOpenMultiPageScan = { viewModel.openMultiPageScanDialog() },
                                     )
                                 }
 
@@ -1059,6 +1176,7 @@ fun MainScreen(
                                         onOpenTemplates = { modals.showTemplatePicker = true },
                                         onOpenPasswordGen = { modals.showPasswordGenerator = true },
                                         onOpenRotatePassword = { modals.showRotatePasswordDialog = true },
+                                        onScanTotpQr = { viewModel.openQrScanDialog() },
                                         onRequestSplitSelection = { spanDoc, start, end ->
                                             val preview = SmartNoteParser.splitRichDocumentSelection(
                                                 doc = spanDoc,
@@ -1088,6 +1206,7 @@ fun MainScreen(
                                         maxOfflineMb = LocalVaultRepository.resolveMaxOfflineFileMb(uiState.settings),
                                         isPrivacyCurtainActive = isPrivacyCurtainActive,
                                         onOpenInfo = { modals.showInfoSheet = true },
+                                        onEnterGuestLock = { viewModel.enterGuestLockMode() },
                                         onExport = { exportCurrentNote() },
                                         onConnectSync = onConnectSync,
                                         onOpenFullscreenPdf = { title, dataUri -> modals.activePdfSheet = title to dataUri },
@@ -1117,6 +1236,10 @@ fun MainScreen(
         onScanDocumentGallery = onScanDocumentGallery,
         onPickBackupFile = onPickBackupFile,
         onPickCsvFile = onPickCsvFile,
+        onMultiPageCameraCapture = onMultiPageCameraCapture,
+        onMultiPageGalleryPick = onMultiPageGalleryPick,
+        onQrCameraCapture = onQrCameraCapture,
+        onQrGalleryPick = onQrGalleryPick,
     )
 }
 
@@ -1467,6 +1590,30 @@ private fun MainScreenDrawerContent(
             )
 
             NavigationDrawerItem(
+                label = { Text("Multi-Page PDF Scan") },
+                selected = false,
+                onClick = {
+                    if (!uiState.isOffline) {
+                        onCloseDrawer()
+                        viewModel.openMultiPageScanDialog()
+                    }
+                },
+                icon = { Icon(Icons.Rounded.DocumentScanner, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Scan 2FA QR Code") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.openQrScanDialog()
+                },
+                icon = { Icon(Icons.Rounded.QrCodeScanner, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
                 label = { Text("Vault Storage & Compressor") },
                 selected = false,
                 onClick = {
@@ -1660,7 +1807,12 @@ private fun MainScreenModals(
     onScanDocumentGallery: () -> Unit,
     onPickBackupFile: () -> Unit,
     onPickCsvFile: () -> Unit,
+    onMultiPageCameraCapture: () -> Unit,
+    onMultiPageGalleryPick: () -> Unit,
+    onQrCameraCapture: () -> Unit,
+    onQrGalleryPick: () -> Unit,
 ) {
+    val context = LocalContext.current
     if (modals.showSearchDialog) {
         SearchDialog(
             uiState = uiState,
@@ -1834,7 +1986,75 @@ private fun MainScreenModals(
                 modals.showInfoSheet = false
                 modals.activeSensitivityDialog = action
             },
+            onEnterGuestLock = {
+                modals.showInfoSheet = false
+                viewModel.enterGuestLockMode()
+            },
+            onPinHomeShortcut = {
+                modals.showInfoSheet = false
+                modals.showPinShortcutDialog = true
+            },
+            onScanTotpQr = {
+                modals.showInfoSheet = false
+                viewModel.openQrScanDialog()
+            },
             onDismiss = { modals.showInfoSheet = false },
+        )
+    }
+
+    if (modals.showPinShortcutDialog && openNote != null) {
+        PinHomeShortcutDialog(
+            noteName = openNote.name,
+            onConfirmPin = { label, iconStyle ->
+                modals.showPinShortcutDialog = false
+                val ok = PinnedNoteShortcutManager.requestPinNoteShortcut(
+                    context = context,
+                    noteId = openNote.id,
+                    label = label,
+                    iconStyle = iconStyle,
+                )
+                viewModel.showToast(
+                    if (ok) {
+                        "Pinned shortcut \"$label\" requested on Home Screen."
+                    } else {
+                        "Your launcher does not support pinned Home Screen shortcuts."
+                    },
+                )
+            },
+            onDismiss = { modals.showPinShortcutDialog = false },
+        )
+    }
+
+    if (uiState.multiPageScanState.isOpen) {
+        MultiPageScanDialog(
+            state = uiState.multiPageScanState,
+            onAddFromCamera = onMultiPageCameraCapture,
+            onAddFromGallery = onMultiPageGalleryPick,
+            onMovePageUp = { idx -> viewModel.moveMultiPageScanPageUp(idx) },
+            onMovePageDown = { idx -> viewModel.moveMultiPageScanPageDown(idx) },
+            onRemovePage = { pageId -> viewModel.removeMultiPageScanPage(pageId) },
+            onUploadPdf = { fileName, sensitive, pwd ->
+                viewModel.assembleAndUploadScannedPdf(
+                    fileName = fileName,
+                    sensitive = sensitive,
+                    notePassword = pwd,
+                )
+            },
+            onDismiss = { viewModel.closeMultiPageScanDialog() },
+        )
+    }
+
+    if (uiState.qrScanState.isOpen) {
+        QrScanDialog(
+            state = uiState.qrScanState,
+            canInsertIntoCurrentNote = openNote != null && isRichText && uiState.canEditInCurrentMode,
+            currentNoteName = openNote?.name,
+            canCreateNewNote = uiState.canEditInCurrentMode,
+            onCaptureWithCamera = onQrCameraCapture,
+            onPickFromGallery = onQrGalleryPick,
+            onInsertIntoCurrentNote = { valid -> viewModel.insertScannedTotpIntoCurrentNote(valid) },
+            onCreateNewLoginNote = { valid -> viewModel.createLoginNoteFromScannedTotp(valid) },
+            onDismiss = { viewModel.closeQrScanDialog() },
         )
     }
 
@@ -2117,6 +2337,20 @@ private fun MainScreenModals(
                     ) {
                         Text("Gallery (Strip EXIF)")
                     }
+                    if (isOnlineMode) {
+                        FilledTonalButton(
+                            onClick = {
+                                modals.showScanChooserDialog = false
+                                viewModel.openMultiPageScanDialog()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Multi-Page PDF Scan (1–10 pages)")
+                        }
+                    }
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -2165,6 +2399,10 @@ private fun MainScreenModals(
                 uiState.entries.firstOrNull { it.id == noteId }?.let { viewModel.selectNote(it) }
             },
             onDismiss = { viewModel.closeAuthenticatorHub() },
+            onScanQr = {
+                viewModel.closeAuthenticatorHub()
+                viewModel.openQrScanDialog()
+            },
         )
     }
 
@@ -5241,6 +5479,7 @@ internal fun RichTextEditorPane(
     onOpenTemplates: () -> Unit = {},
     onOpenPasswordGen: () -> Unit = {},
     onOpenRotatePassword: () -> Unit = {},
+    onScanTotpQr: () -> Unit = {},
     onRequestSplitSelection: (doc: RichTextSpanDocument, start: Int, end: Int) -> Unit = { _, _, _ -> },
     onOpenEmbeddedPdf: (EmbeddedPdfItem) -> Unit = {},
     onOpenIdCardViewer: () -> Unit = {},
@@ -5805,6 +6044,11 @@ internal fun RichTextEditorPane(
                     onClick = onScanDocument,
                 )
                 FormatIconButton(
+                    icon = Icons.Rounded.QrCodeScanner,
+                    contentDescription = "Scan 2FA QR Code",
+                    onClick = onScanTotpQr,
+                )
+                FormatIconButton(
                     icon = Icons.Rounded.Mic,
                     contentDescription = "Record encrypted voice memo",
                     onClick = onRecordVoiceMemo,
@@ -6306,6 +6550,7 @@ private fun UploadedMediaViewer(
     maxOfflineMb: Int,
     isPrivacyCurtainActive: Boolean,
     onOpenInfo: () -> Unit,
+    onEnterGuestLock: () -> Unit = {},
     onExport: () -> Unit,
     onConnectSync: () -> Unit,
     onOpenFullscreenPdf: (title: String, dataUri: String) -> Unit,
@@ -6366,6 +6611,20 @@ private fun UploadedMediaViewer(
                             )
                         },
                         label = { Text("Fullscreen") },
+                    )
+                }
+                if (openNote.viewMode != NoteViewMode.OFFLINE_NOT_CACHED) {
+                    AssistChip(
+                        onClick = onEnterGuestLock,
+                        modifier = Modifier.testTag("btn_media_guest_lock"),
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text("Hand-Over Lock") },
                     )
                 }
                 AssistChip(
@@ -7110,6 +7369,9 @@ internal fun NoteInfoActionsModal(
     onLoadBacklinks: () -> Unit,
     onOpenBacklink: (String) -> Unit,
     onRequestSensitivityAction: (NoteSensitivityAction) -> Unit = {},
+    onEnterGuestLock: () -> Unit = {},
+    onPinHomeShortcut: () -> Unit = {},
+    onScanTotpQr: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -7452,7 +7714,28 @@ internal fun NoteInfoActionsModal(
                                 leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp)) },
                                 label = { Text("Dead Drop Share") },
                             )
+                            if (uiState.canEditInCurrentMode) {
+                                AssistChip(
+                                    onClick = onScanTotpQr,
+                                    leadingIcon = { Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                    label = { Text("Scan 2FA QR") },
+                                )
+                            }
                         }
+                        if (openNote.viewMode != NoteViewMode.OFFLINE_NOT_CACHED) {
+                            AssistChip(
+                                onClick = onEnterGuestLock,
+                                modifier = Modifier.testTag("btn_guest_lock"),
+                                leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("Hand-Over / Guest Lock") },
+                            )
+                        }
+                        AssistChip(
+                            onClick = onPinHomeShortcut,
+                            modifier = Modifier.testTag("btn_pin_home_shortcut"),
+                            leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Pin to Home Screen") },
+                        )
                         if (!isOffline && uiState.settings.offlineCacheScope == "selected") {
                             FilterChip(
                                 selected = isOfflineSelected,

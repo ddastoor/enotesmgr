@@ -166,6 +166,7 @@ object MediaCaptureHelper {
     const val EPHEMERAL_MEDIA_DIR_NAME: String = "ephemeral_media"
     const val EPHEMERAL_CAMERA_DIR_NAME: String = "ephemeral_camera"
     const val EPHEMERAL_SHARE_DIR_NAME: String = "ephemeral_share"
+    const val EPHEMERAL_APK_DIR_NAME: String = "ephemeral_apk"
 
     val ALLOWED_IMAGE_MIMES: Set<String> = setOf(
         "image/jpeg",
@@ -679,6 +680,9 @@ object MediaCaptureHelper {
     fun getEphemeralShareDir(context: Context): File =
         resolveCacheEphemeralDir(context, EPHEMERAL_SHARE_DIR_NAME)
 
+    fun getEphemeralApkDir(context: Context): File =
+        resolveCacheEphemeralDir(context, EPHEMERAL_APK_DIR_NAME)
+
     internal fun resolvePrivateEphemeralDir(context: Context, subdirName: String): File {
         val base = context.noBackupFilesDir ?: context.cacheDir
         val dir = File(base, subdirName)
@@ -831,6 +835,7 @@ object MediaCaptureHelper {
         total += runCatching { sweepStaleEphemeralFiles(getEphemeralMediaDir(context)) }.getOrDefault(0)
         total += runCatching { sweepStaleEphemeralFiles(getEphemeralCameraDir(context)) }.getOrDefault(0)
         total += runCatching { sweepStaleEphemeralFiles(getEphemeralShareDir(context)) }.getOrDefault(0)
+        total += runCatching { sweepStaleEphemeralFiles(getEphemeralApkDir(context)) }.getOrDefault(0)
         return total
     }
 

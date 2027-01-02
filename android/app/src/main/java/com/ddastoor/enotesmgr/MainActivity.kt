@@ -20,6 +20,7 @@ import android.print.PrintDocumentInfo
 import android.print.PrintManager
 import android.print.pdf.PrintedPdfDocument
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.MotionEvent
 import android.view.View
 import androidx.activity.compose.setContent
@@ -77,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -84,7 +86,10 @@ import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
 import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.export.NoteExport
 import com.ddastoor.enotesmgr.core.media.MediaCaptureHelper
+import com.ddastoor.enotesmgr.core.media.MultiPagePdfScanner
 import com.ddastoor.enotesmgr.core.share.ShareIntentParser
+import com.ddastoor.enotesmgr.core.shortcuts.PinnedNoteShortcutManager
+import com.ddastoor.enotesmgr.core.totp.QrTotpScanner
 import com.ddastoor.enotesmgr.data.model.VaultUnlockMode
 import com.ddastoor.enotesmgr.security.BiometricAuthHelper
 import com.ddastoor.enotesmgr.security.BiometricResult
@@ -122,6 +127,8 @@ private enum class OpenDocumentPurpose {
     UPLOAD_SENSITIVE,
     INLINE_IMAGE,
     SCAN_GALLERY,
+    SCAN_PDF_GALLERY,
+    QR_SCAN_GALLERY,
     INLINE_AUDIO,
     ATTACH_PDF,
     DECRYPT_SENSITIVE,
@@ -129,6 +136,12 @@ private enum class OpenDocumentPurpose {
     IMPORT_CSV,
     PICK_OVERRIDE_KEY_LOCKOUT,
     PICK_OVERRIDE_KEY_ESCAPE,
+}
+
+private enum class CameraCapturePurpose {
+    DOCUMENT_SCAN,
+    MULTI_PAGE_PDF,
+    QR_TOTP_SCAN,
 }
 
 private data class PendingSensitiveUpload(
@@ -152,7 +165,9 @@ class MainActivity : FragmentActivity() {
     private var pendingRecoveryContent: String? = null
     private var pendingRecoveryFilename: String? = null
     private var pendingCameraFile: File? = null
+    private var pendingCameraPurpose: CameraCapturePurpose = CameraCapturePurpose.DOCUMENT_SCAN
     private var pendingAudioPermissionGranted: (() -> Unit)? = null
+    private var pendingNotificationPermissionGranted: (() -> Unit)? = null
 
     // Compose-observable Activity-level transient UI states
     private var showDecryptSensitiveDialog by mutableStateOf(false)
@@ -169,6 +184,7 @@ class MainActivity : FragmentActivity() {
     private lateinit var requestCameraPermissionLauncher: ActivityResultLauncher<String>
     private lateinit var takePictureLauncher: ActivityResultLauncher<Uri>
     private lateinit var requestAudioPermissionLauncher: ActivityResultLauncher<String>
+    private lateinit var requestNotificationPermissionLauncher: ActivityResultLauncher<String>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -266,6 +282,13 @@ class MainActivity : FragmentActivity() {
                 val event = uiState.pendingPrintEvent ?: return@LaunchedEffect
                 viewModel.consumePendingPrintEvent()
                 printEmergencyRecoverySheet(event)
+            }
+
+            // Launch verified signed APK installer via FileProvider (#1)
+            LaunchedEffect(uiState.pendingInstallApkEvent) {
+                val apkFile = uiState.pendingInstallApkEvent ?: return@LaunchedEffect
+                viewModel.consumePendingInstallApkEvent()
+                launchVerifiedApkInstaller(apkFile)
             }
 
             // Surface ViewModel toast messages as Material 3 Snackbars
@@ -487,6 +510,27 @@ class MainActivity : FragmentActivity() {
                                                         mimeTypes = arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*"),
                                                     )
                                                 },
+                                                onMultiPageCameraCapture = {
+                                                    requestAndLaunchCameraScan(CameraCapturePurpose.MULTI_PAGE_PDF)
+                                                },
+                                                onMultiPageGalleryPick = {
+                                                    launchOpenDocument(
+                                                        purpose = OpenDocumentPurpose.SCAN_PDF_GALLERY,
+                                                        mimeTypes = arrayOf("image/*"),
+                                                    )
+                                                },
+                                                onQrCameraCapture = {
+                                                    requestAndLaunchCameraScan(CameraCapturePurpose.QR_TOTP_SCAN)
+                                                },
+                                                onQrGalleryPick = {
+                                                    launchOpenDocument(
+                                                        purpose = OpenDocumentPurpose.QR_SCAN_GALLERY,
+                                                        mimeTypes = arrayOf("image/*"),
+                                                    )
+                                                },
+                                                onGuestLockBiometricExit = {
+                                                    launchGuestLockBiometricExit()
+                                                },
                                             )
                                         }
 
@@ -522,6 +566,9 @@ class MainActivity : FragmentActivity() {
                                                         purpose = OpenDocumentPurpose.PICK_OVERRIDE_KEY_ESCAPE,
                                                         mimeTypes = arrayOf("*/*"),
                                                     )
+                                                },
+                                                onRequestNotificationPermission = { onGranted ->
+                                                    requestNotificationPermissionIfNeeded(onGranted)
                                                 },
                                             )
                                         }
@@ -707,7 +754,15 @@ class MainActivity : FragmentActivity() {
         if (incoming == null) return
         val action = incoming.action
 
-        // 1. Static launcher App Shortcuts (Quick Search, Quick Scratchpad, New Note, Lock Vault)
+        // 1. Pinned Note Home-Screen Shortcut (#16 — strictly requires vault unlock!)
+        val pinnedNoteId = PinnedNoteShortcutManager.parsePinnedNoteIdFromIntent(incoming)
+        if (pinnedNoteId != null) {
+            viewModel.handlePinnedNoteShortcut(pinnedNoteId)
+            incoming.action = Intent.ACTION_MAIN
+            return
+        }
+
+        // 2. Static launcher App Shortcuts & Quick Settings Tiles (Quick Search, Scratchpad, New Note, Lock Vault)
         val shortcut = ShareIntentParser.parseShortcutAction(action)
         if (shortcut != null) {
             viewModel.handleLauncherShortcut(shortcut)
@@ -829,9 +884,9 @@ class MainActivity : FragmentActivity() {
         ) { granted ->
             container.sessionSecurity.resumeTimers()
             if (granted) {
-                launchCameraCapture()
+                launchCameraCapture(pendingCameraPurpose)
             } else {
-                activitySnackbarEvent = "Camera permission is required to scan documents."
+                activitySnackbarEvent = "Camera permission is required to scan documents or QR codes."
             }
         }
 
@@ -840,24 +895,61 @@ class MainActivity : FragmentActivity() {
         ) { success ->
             container.sessionSecurity.resumeTimers()
             val capturedFile = pendingCameraFile
+            val purpose = pendingCameraPurpose
             pendingCameraFile = null
+            pendingCameraPurpose = CameraCapturePurpose.DOCUMENT_SCAN
             if (capturedFile == null) return@registerForActivityResult
             lifecycleScope.launch {
-                val processed = withContext(Dispatchers.IO) {
-                    try {
-                        if (success && capturedFile.exists() && capturedFile.length() > 0L) {
-                            runCatching { MediaCaptureHelper.processAndWipeCapturedFile(capturedFile) }.getOrNull()
-                        } else {
-                            null
+                when (purpose) {
+                    CameraCapturePurpose.DOCUMENT_SCAN -> {
+                        val processed = withContext(Dispatchers.IO) {
+                            try {
+                                if (success && capturedFile.exists() && capturedFile.length() > 0L) {
+                                    runCatching { MediaCaptureHelper.processAndWipeCapturedFile(capturedFile) }.getOrNull()
+                                } else {
+                                    null
+                                }
+                            } finally {
+                                MediaCaptureHelper.secureWipeFile(capturedFile)
+                            }
                         }
-                    } finally {
-                        MediaCaptureHelper.secureWipeFile(capturedFile)
+                        if (processed != null) {
+                            viewModel.insertScannedImage(processed)
+                        } else if (success) {
+                            activitySnackbarEvent = "Could not process scanned photo."
+                        }
                     }
-                }
-                if (processed != null) {
-                    viewModel.insertScannedImage(processed)
-                } else if (success) {
-                    activitySnackbarEvent = "Could not process scanned photo."
+
+                    CameraCapturePurpose.MULTI_PAGE_PDF -> {
+                        val page = withContext(Dispatchers.IO) {
+                            try {
+                                if (success && capturedFile.exists() && capturedFile.length() > 0L) {
+                                    runCatching { MultiPagePdfScanner.optimizePageFromCapturedFile(capturedFile) }.getOrNull()
+                                } else {
+                                    null
+                                }
+                            } finally {
+                                MediaCaptureHelper.secureWipeFile(capturedFile)
+                            }
+                        }
+                        if (page != null) {
+                            viewModel.addMultiPageScanPage(page)
+                        } else if (success) {
+                            activitySnackbarEvent = "Could not process captured PDF page."
+                        }
+                    }
+
+                    CameraCapturePurpose.QR_TOTP_SCAN -> {
+                        if (!success || !capturedFile.exists() || capturedFile.length() <= 0L) {
+                            withContext(Dispatchers.IO) { MediaCaptureHelper.secureWipeFile(capturedFile) }
+                            return@launch
+                        }
+                        viewModel.setQrScanInProgress(true)
+                        val result = withContext(Dispatchers.IO) {
+                            QrTotpScanner.decodeQrFromCapturedFileAndWipe(capturedFile)
+                        }
+                        viewModel.onQrScanResult(result)
+                    }
                 }
             }
         }
@@ -874,13 +966,29 @@ class MainActivity : FragmentActivity() {
                 activitySnackbarEvent = "Microphone permission is required to record voice memos."
             }
         }
+
+        requestNotificationPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestPermission(),
+        ) { granted ->
+            container.sessionSecurity.resumeTimers()
+            val callback = pendingNotificationPermissionGranted
+            pendingNotificationPermissionGranted = null
+            if (granted) {
+                callback?.invoke()
+            } else {
+                activitySnackbarEvent = "Notification permission is required for expiry reminders."
+            }
+        }
     }
 
-    private fun requestAndLaunchCameraScan() {
+    private fun requestAndLaunchCameraScan(
+        purpose: CameraCapturePurpose = CameraCapturePurpose.DOCUMENT_SCAN,
+    ) {
+        pendingCameraPurpose = purpose
         val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
         if (hasCamera) {
-            launchCameraCapture()
+            launchCameraCapture(purpose)
         } else {
             container.sessionSecurity.suspendTimers()
             try {
@@ -892,7 +1000,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun launchCameraCapture() {
+    private fun launchCameraCapture(purpose: CameraCapturePurpose) {
         val authority = "${applicationContext.packageName}.fileprovider"
         val (file, uri) = runCatching {
             MediaCaptureHelper.createEphemeralCaptureUri(this, authority)
@@ -901,6 +1009,7 @@ class MainActivity : FragmentActivity() {
             return
         }
         pendingCameraFile = file
+        pendingCameraPurpose = purpose
         container.sessionSecurity.suspendTimers()
         try {
             takePictureLauncher.launch(uri)
@@ -909,6 +1018,106 @@ class MainActivity : FragmentActivity() {
             MediaCaptureHelper.secureWipeFile(file)
             container.sessionSecurity.resumeTimers()
             activitySnackbarEvent = "No camera app available on this device."
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded(onGranted: () -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            onGranted()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            onGranted()
+        } else {
+            pendingNotificationPermissionGranted = onGranted
+            container.sessionSecurity.suspendTimers()
+            try {
+                requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } catch (_: Exception) {
+                pendingNotificationPermissionGranted = null
+                container.sessionSecurity.resumeTimers()
+                activitySnackbarEvent = "Could not request notification permission."
+            }
+        }
+    }
+
+    private fun launchVerifiedApkInstaller(apkFile: File) {
+        if (!apkFile.isFile || apkFile.length() <= 0L) {
+            activitySnackbarEvent = "Verified APK file is no longer available."
+            return
+        }
+        if (!packageManager.canRequestPackageInstalls()) {
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName"),
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            container.sessionSecurity.suspendTimers()
+            try {
+                startActivity(settingsIntent)
+                activitySnackbarEvent = "Allow 'Install unknown apps' for eNotesMgr, then tap Download & Install again."
+            } catch (_: Exception) {
+                activitySnackbarEvent = "Enable 'Install unknown apps' for eNotesMgr in Android Settings."
+            } finally {
+                container.sessionSecurity.resumeTimers()
+            }
+            return
+        }
+        val authority = "${applicationContext.packageName}.fileprovider"
+        val apkUri = runCatching {
+            FileProvider.getUriForFile(this, authority, apkFile)
+        }.getOrNull()
+        if (apkUri == null) {
+            activitySnackbarEvent = "Could not prepare APK URI for installation."
+            return
+        }
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(apkUri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        container.sessionSecurity.suspendTimers()
+        try {
+            startActivity(installIntent)
+        } catch (_: Exception) {
+            activitySnackbarEvent = "No Android package installer available."
+        } finally {
+            container.sessionSecurity.resumeTimers()
+        }
+    }
+
+    private fun launchGuestLockBiometricExit() {
+        val cipher = viewModel.prepareBiometricUnlockCipher() ?: run {
+            activitySnackbarEvent = "Biometric verification unavailable. Use Master Password."
+            return
+        }
+        lifecycleScope.launch {
+            container.sessionSecurity.suspendTimers()
+            val result = try {
+                BiometricAuthHelper.authenticate(
+                    activity = this@MainActivity,
+                    title = "Exit Hand-Over Guest Lock",
+                    subtitle = "Confirm biometrics to unlock the rest of your vault",
+                    negativeText = "Use Master Password",
+                    cipher = cipher,
+                )
+            } finally {
+                container.sessionSecurity.resumeTimers()
+            }
+            when (result) {
+                is BiometricResult.Success -> viewModel.completeGuestLockBiometricExit()
+                BiometricResult.Cancelled -> Unit
+                BiometricResult.KeyInvalidated -> {
+                    activitySnackbarEvent = "Biometric key changed. Verify with Master Password."
+                }
+                is BiometricResult.Error -> {
+                    activitySnackbarEvent = result.message
+                }
+            }
         }
     }
 
@@ -1065,6 +1274,29 @@ class MainActivity : FragmentActivity() {
 
     private fun handlePickedDocument(uri: Uri, purpose: OpenDocumentPurpose) {
         lifecycleScope.launch {
+            if (purpose == OpenDocumentPurpose.SCAN_PDF_GALLERY) {
+                val page = withContext(Dispatchers.IO) {
+                    runCatching {
+                        MultiPagePdfScanner.optimizePageFromUri(this@MainActivity, uri)
+                    }.getOrNull()
+                }
+                if (page != null) {
+                    viewModel.addMultiPageScanPage(page)
+                } else {
+                    activitySnackbarEvent = "Could not decode and optimize selected page."
+                }
+                return@launch
+            }
+
+            if (purpose == OpenDocumentPurpose.QR_SCAN_GALLERY) {
+                viewModel.setQrScanInProgress(true)
+                val result = withContext(Dispatchers.IO) {
+                    QrTotpScanner.decodeQrFromUri(this@MainActivity, uri)
+                }
+                viewModel.onQrScanResult(result)
+                return@launch
+            }
+
             if (
                 purpose == OpenDocumentPurpose.SCAN_GALLERY ||
                 (purpose == OpenDocumentPurpose.INLINE_IMAGE && viewModel.uiState.value.settings.stripGalleryExif)
@@ -1119,6 +1351,8 @@ class MainActivity : FragmentActivity() {
 
                 OpenDocumentPurpose.INLINE_IMAGE,
                 OpenDocumentPurpose.SCAN_GALLERY,
+                OpenDocumentPurpose.SCAN_PDF_GALLERY,
+                OpenDocumentPurpose.QR_SCAN_GALLERY,
                 -> {
                     val resolvedMime = mime.takeIf { it.startsWith("image/", ignoreCase = true) }
                         ?: NoteExport.detectMimeType(bytes, fileName)

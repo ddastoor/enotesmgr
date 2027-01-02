@@ -120,6 +120,10 @@ interface VaultMetadataStore {
     suspend fun saveEditDraft(entity: EditDraftEntity) {}
     suspend fun deleteEditDraft(draftKey: String) {}
     suspend fun clearEditDrafts(accountKey: String): Int = 0
+
+    suspend fun getExpirySchedule(): List<ExpiryScheduleEntity> = emptyList()
+    suspend fun replaceExpirySchedule(entries: List<ExpiryScheduleEntity>) {}
+    suspend fun clearExpirySchedule() {}
 }
 
 class RoomVaultMetadataStore(
@@ -131,6 +135,7 @@ class RoomVaultMetadataStore(
     private val outboxDao = database.offlineOutboxDao()
     private val lockoutDao = database.lockoutStateDao()
     private val editDraftDao = database.editDraftDao()
+    private val expiryScheduleDao = database.expiryScheduleDao()
 
     override suspend fun getDeviceMeta(): DeviceMetaEntity? = deviceMetaDao.getPrimary()
 
@@ -208,6 +213,7 @@ class RoomVaultMetadataStore(
             manifestDao.clear()
             outboxDao.clear()
             editDraftDao.clear()
+            expiryScheduleDao.clear()
             val prefs = localPrefsDao.getAll()
             for (pref in prefs) {
                 if (
@@ -266,6 +272,14 @@ class RoomVaultMetadataStore(
         editDraftDao.deleteByAccount(accountKey)
         return count
     }
+
+    override suspend fun getExpirySchedule(): List<ExpiryScheduleEntity> =
+        expiryScheduleDao.getAll()
+
+    override suspend fun replaceExpirySchedule(entries: List<ExpiryScheduleEntity>) =
+        expiryScheduleDao.replaceAll(entries)
+
+    override suspend fun clearExpirySchedule() = expiryScheduleDao.clear()
 }
 
 class InMemoryVaultMetadataStore : VaultMetadataStore {
@@ -276,6 +290,7 @@ class InMemoryVaultMetadataStore : VaultMetadataStore {
     private val outboxOps = LinkedHashMap<String, OfflineOutboxEntity>()
     private val lockoutStates = LinkedHashMap<String, LockoutStateEntity>()
     private val editDrafts = LinkedHashMap<String, EditDraftEntity>()
+    private val expirySchedule = LinkedHashMap<Long, ExpiryScheduleEntity>()
 
     override suspend fun getDeviceMeta(): DeviceMetaEntity? =
         lock.withLock { deviceMetas[PRIMARY_ROW_ID] }
@@ -376,6 +391,7 @@ class InMemoryVaultMetadataStore : VaultMetadataStore {
             manifests.clear()
             outboxOps.clear()
             editDrafts.clear()
+            expirySchedule.clear()
             prefs.entries.removeIf { (id, _) ->
                 id == LocalVaultRepository.PREF_BROWSER_DEVICE_ID ||
                     id == LocalVaultRepository.PREF_ACTIVE_ACCOUNT_KEY ||
@@ -450,6 +466,23 @@ class InMemoryVaultMetadataStore : VaultMetadataStore {
         val toRemove = editDrafts.values.filter { it.accountKey == accountKey }.map { it.draftKey }
         toRemove.forEach { editDrafts.remove(it) }
         toRemove.size
+    }
+
+    override suspend fun getExpirySchedule(): List<ExpiryScheduleEntity> = lock.withLock {
+        expirySchedule.values.sortedBy { it.dueDateEpochDay }
+    }
+
+    override suspend fun replaceExpirySchedule(entries: List<ExpiryScheduleEntity>) {
+        lock.withLock {
+            expirySchedule.clear()
+            entries.forEach { entry ->
+                expirySchedule[entry.dueDateEpochDay] = entry
+            }
+        }
+    }
+
+    override suspend fun clearExpirySchedule() {
+        lock.withLock { expirySchedule.clear() }
     }
 }
 
@@ -768,6 +801,8 @@ class LocalVaultRepository(
 
         val remainingAccounts = runCatching { store.getAllDeviceMeta() }.getOrDefault(emptyList())
         if (remainingAccounts.isEmpty()) {
+            runCatching { store.clearExpirySchedule() }
+                .onFailure { firstError = firstError ?: it }
             runCatching { blobProtector.destroyAllKeys() }
                 .onFailure { firstError = firstError ?: it }
         } else if (getActiveAccountKey() == acctKey) {
@@ -2474,12 +2509,27 @@ class LocalVaultRepository(
                 VaultUnlockMode.MASTER_PASSWORD_ONLY
             }
         }
+        val expiryNotificationsEnabled = store.getPref(PREF_EXPIRY_NOTIFICATIONS)?.prefValue
+            ?.trim()?.equals("true", ignoreCase = true) == true
+        val dailyUpdateCheckEnabled = store.getPref(PREF_DAILY_UPDATE_CHECK)?.prefValue
+            ?.trim()?.equals("true", ignoreCase = true) == true
+        val lastUpdateCheckAtMs = store.getPref(PREF_LAST_UPDATE_CHECK_AT)?.prefValue
+            ?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val latestKnownReleaseTag = store.getPref(PREF_LATEST_RELEASE_TAG)?.prefValue
+            ?.trim()?.takeIf { it.isNotEmpty() }
+        val latestKnownReleaseVersion = store.getPref(PREF_LATEST_RELEASE_VERSION)?.prefValue
+            ?.trim()?.takeIf { it.isNotEmpty() }
         return LocalSecurityPrefs(
             requireMasterWithBiometrics = unlockMode == VaultUnlockMode.MASTER_AND_BIOMETRICS,
             blockOnRootTamper = entity?.blockOnRootTamper ?: false,
             autofillSavePromptEnabled = savePromptEnabled,
             blockScreenshots = blockScreenshots,
             unlockMode = unlockMode,
+            expiryNotificationsEnabled = expiryNotificationsEnabled,
+            dailyUpdateCheckEnabled = dailyUpdateCheckEnabled,
+            lastUpdateCheckAtMs = lastUpdateCheckAtMs,
+            latestKnownReleaseTag = latestKnownReleaseTag,
+            latestKnownReleaseVersion = latestKnownReleaseVersion,
         )
     }
 
@@ -2520,6 +2570,47 @@ class LocalVaultRepository(
                 prefValue = if (prefs.blockScreenshots) "true" else "false",
             ),
         )
+        store.savePref(
+            LocalPrefsEntity(
+                id = PREF_EXPIRY_NOTIFICATIONS,
+                prefValue = if (prefs.expiryNotificationsEnabled) "true" else "false",
+            ),
+        )
+        store.savePref(
+            LocalPrefsEntity(
+                id = PREF_DAILY_UPDATE_CHECK,
+                prefValue = if (prefs.dailyUpdateCheckEnabled) "true" else "false",
+            ),
+        )
+        store.savePref(
+            LocalPrefsEntity(
+                id = PREF_LAST_UPDATE_CHECK_AT,
+                prefValue = prefs.lastUpdateCheckAtMs.coerceAtLeast(0L).toString(),
+            ),
+        )
+        val cleanTag = prefs.latestKnownReleaseTag?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanTag != null) {
+            store.savePref(LocalPrefsEntity(id = PREF_LATEST_RELEASE_TAG, prefValue = cleanTag))
+        } else {
+            store.deletePref(PREF_LATEST_RELEASE_TAG)
+        }
+        val cleanVer = prefs.latestKnownReleaseVersion?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanVer != null) {
+            store.savePref(LocalPrefsEntity(id = PREF_LATEST_RELEASE_VERSION, prefValue = cleanVer))
+        } else {
+            store.deletePref(PREF_LATEST_RELEASE_VERSION)
+        }
+    }
+
+    suspend fun getExpiryNotificationSchedule(): List<ExpiryScheduleEntity> =
+        store.getExpirySchedule()
+
+    suspend fun replaceExpiryNotificationSchedule(entries: List<ExpiryScheduleEntity>) {
+        store.replaceExpirySchedule(entries)
+    }
+
+    suspend fun clearExpiryNotificationSchedule() {
+        store.clearExpirySchedule()
     }
 
     suspend fun isAutofillSavePromptEnabled(): Boolean {
@@ -2708,6 +2799,11 @@ class LocalVaultRepository(
         internal const val PREF_AUTOFILL_SAVE_PROMPT: String = "autofill_save_prompt_enabled"
         internal const val PREF_BLOCK_SCREENSHOTS: String = "block_screenshots"
         internal const val PREF_UNLOCK_MODE: String = "unlock_mode"
+        internal const val PREF_EXPIRY_NOTIFICATIONS: String = "expiry_notifications_enabled"
+        internal const val PREF_DAILY_UPDATE_CHECK: String = "daily_update_check_enabled"
+        internal const val PREF_LAST_UPDATE_CHECK_AT: String = "last_update_check_at_ms"
+        internal const val PREF_LATEST_RELEASE_TAG: String = "latest_known_release_tag"
+        internal const val PREF_LATEST_RELEASE_VERSION: String = "latest_known_release_version"
 
         private const val MS_PER_DAY: Long = 24L * 60L * 60L * 1000L
         private const val BYTES_PER_MB: Long = 1024L * 1024L

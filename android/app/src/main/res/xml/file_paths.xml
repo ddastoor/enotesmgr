@@ -7,4 +7,7 @@
     <cache-path
         name="ephemeral_share"
         path="ephemeral_share/" />
+    <cache-path
+        name="ephemeral_apk"
+        path="ephemeral_apk/" />
 </paths>

@@ -37,8 +37,11 @@ import com.ddastoor.enotesmgr.core.device.AndroidDeviceDescriptor
 import com.ddastoor.enotesmgr.core.device.DeviceConsolePolicy
 import com.ddastoor.enotesmgr.core.device.EscapeHatchSession
 import com.ddastoor.enotesmgr.core.diff.LineDiff
+import com.ddastoor.enotesmgr.BuildConfig
+import com.ddastoor.enotesmgr.core.expiry.ExpiryNotificationPolicy
 import com.ddastoor.enotesmgr.core.expiry.ExpiryRadar
 import com.ddastoor.enotesmgr.core.expiry.ExpiryStatus
+import com.ddastoor.enotesmgr.core.expiry.VaultExpiryItem
 import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.export.NoteExport
 import com.ddastoor.enotesmgr.core.lockout.LockoutManager
@@ -50,6 +53,8 @@ import com.ddastoor.enotesmgr.core.login.LoginParser
 import com.ddastoor.enotesmgr.core.login.VaultLoginScanInput
 import com.ddastoor.enotesmgr.core.media.CapturedImageResult
 import com.ddastoor.enotesmgr.core.media.MediaCaptureHelper
+import com.ddastoor.enotesmgr.core.media.MultiPagePdfScanner
+import com.ddastoor.enotesmgr.core.media.ScannedPdfPage
 import com.ddastoor.enotesmgr.core.media.VaultStorageAnalyzer
 import com.ddastoor.enotesmgr.core.media.VoiceMemoResult
 import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
@@ -85,12 +90,21 @@ import com.ddastoor.enotesmgr.core.templates.TemplateValidationResult
 import com.ddastoor.enotesmgr.core.totp.ActiveUnlockedNoteSnapshot
 import com.ddastoor.enotesmgr.core.totp.AuthenticatorHub
 import com.ddastoor.enotesmgr.core.totp.QrGenerator
+import com.ddastoor.enotesmgr.core.totp.QrTotpScanner
 import com.ddastoor.enotesmgr.core.totp.TotpEngine
+import com.ddastoor.enotesmgr.core.totp.TotpQrResult
+import com.ddastoor.enotesmgr.core.update.ApkDownloadResult
+import com.ddastoor.enotesmgr.core.update.AppUpdateChecker
+import com.ddastoor.enotesmgr.core.update.UpdateCheckResult
 import com.ddastoor.enotesmgr.data.auth.AuthResolutionResult
 import com.ddastoor.enotesmgr.data.auth.AuthResult
 import com.ddastoor.enotesmgr.data.auth.GoogleDriveAuthManager
 import com.ddastoor.enotesmgr.data.drive.DriveApiException
+import com.ddastoor.enotesmgr.data.local.ExpiryScheduleEntity
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
+import com.ddastoor.enotesmgr.worker.DailyUpdateCheckWorker
+import com.ddastoor.enotesmgr.worker.ExpiryReminderWorker
+import java.io.File
 import com.ddastoor.enotesmgr.data.model.CONFIG_FILE_NAME
 import com.ddastoor.enotesmgr.data.model.ConfigJson
 import com.ddastoor.enotesmgr.data.model.DriveFileEntry
@@ -209,6 +223,16 @@ class VaultViewModel(
 
     internal var hibpFetcher: HibpRangeFetcher = OkHttpHibpRangeFetcher()
     internal var embeddedImageCompressor: (String) -> String? = VaultStorageAnalyzer::defaultAndroidImageCompressor
+    internal var updateCheckBaseUrl: String = AppUpdateChecker.DEFAULT_API_BASE_URL
+    internal var updateAllowLocalhostHttp: Boolean = false
+    internal var updateExpectedCertSha256Override: String? = null
+    internal var updateApkCertExtractorOverride: ((File) -> String?)? = null
+    internal var expiryScheduleWorkerSyncer: (Boolean) -> Unit = { enabled ->
+        ExpiryReminderWorker.syncSchedule(appContext, enabled)
+    }
+    internal var updateCheckWorkerSyncer: (Boolean) -> Unit = { enabled ->
+        DailyUpdateCheckWorker.syncSchedule(appContext, enabled)
+    }
     internal var characterGridTimeoutSeconds: Int = DEFAULT_CHAR_GRID_TIMEOUT_SECONDS
     internal var draftDebounceMs: Long = DEFAULT_DRAFT_DEBOUNCE_MS
     internal var clock: () -> Long = System::currentTimeMillis
@@ -235,8 +259,9 @@ class VaultViewModel(
     private var cachedLockoutRecord: LockoutRecord = LockoutManager.createEmptyLockoutRecord()
     private var lockoutFileExistedOnDrive: Boolean = false
 
-    // Wave 4 volatile RAM-only queues (NEVER persisted to disk or Bundle)
+    // Wave 4 & Wave C volatile RAM-only queues (NEVER persisted to disk or Bundle)
     private var queuedShortcutAction: LauncherShortcutAction? = null
+    private var queuedShortcutNoteId: String? = null
     private var queuedIncomingShare: IncomingSharePayload? = null
     private var autofillHydrateJob: Job? = null
     private var autofillSaveMatchJob: Job? = null
@@ -4594,6 +4619,7 @@ class VaultViewModel(
 
     fun selectNote(entry: DriveFileEntry) {
         onUserActivity()
+        if (_uiState.value.guestLockNoteId != null) return
         if (hasUnsavedChanges()) {
             _uiState.update {
                 it.copy(
@@ -6689,6 +6715,7 @@ class VaultViewModel(
 
     fun navigateToSettings() {
         onUserActivity()
+        if (_uiState.value.guestLockNoteId != null) return
         if (hasUnsavedChanges()) {
             _uiState.update {
                 it.copy(
@@ -7576,6 +7603,7 @@ class VaultViewModel(
             queuedIncomingShare?.wipeSensitiveBytes()
             queuedIncomingShare = null
             queuedShortcutAction = null
+            queuedShortcutNoteId = null
         }
 
         // Zeroize all RAM-held secrets immediately.
@@ -9105,6 +9133,7 @@ class VaultViewModel(
                         ),
                     )
                 }
+                syncZeroSecretExpiryScheduleIfEnabled(report.items)
             } catch (_: Exception) {
                 _uiState.update { cur ->
                     cur.copy(
@@ -9150,6 +9179,7 @@ class VaultViewModel(
                     remote.copy(noteExpiries = remote.noteExpiries + (noteId to updatedMeta))
                 }
                 _uiState.update { it.copy(toastMessage = "Saved expiry $iso") }
+                syncZeroSecretExpiryScheduleIfEnabled()
             } catch (_: Exception) {
                 _uiState.update { it.copy(toastMessage = "Could not save expiry date.") }
             }
@@ -9179,6 +9209,7 @@ class VaultViewModel(
                     remote.copy(noteExpiries = nextMap)
                 }
                 _uiState.update { it.copy(toastMessage = "Removed expiry $isoDate") }
+                syncZeroSecretExpiryScheduleIfEnabled()
             } catch (_: Exception) {
                 _uiState.update { it.copy(toastMessage = "Could not remove expiry date.") }
             }
@@ -13640,6 +13671,7 @@ class VaultViewModel(
     fun handleLauncherShortcut(action: LauncherShortcutAction) {
         if (action == LauncherShortcutAction.LOCK_VAULT) {
             queuedShortcutAction = null
+            queuedShortcutNoteId = null
             queuedIncomingShare?.wipeSensitiveBytes()
             queuedIncomingShare = null
             autofillSaveMatchJob?.cancel()
@@ -14112,9 +14144,13 @@ class VaultViewModel(
     }
 
     private fun flushPendingPostUnlockActions() {
+        val shortcutNoteId = queuedShortcutNoteId
+        queuedShortcutNoteId = null
         val shortcut = queuedShortcutAction
         queuedShortcutAction = null
-        if (shortcut != null) {
+        if (shortcutNoteId != null) {
+            openPinnedShortcutTarget(shortcutNoteId)
+        } else if (shortcut != null) {
             executeUnlockedShortcut(shortcut)
         }
         if (queuedIncomingShare != null) {
@@ -14545,6 +14581,7 @@ class VaultViewModel(
 
     fun returnToHomeDashboard() {
         onUserActivity()
+        if (_uiState.value.guestLockNoteId != null) return
         if (_uiState.value.openNote == null) return
         if (hasUnsavedChanges()) {
             _uiState.update {
@@ -14617,6 +14654,9 @@ class VaultViewModel(
                         dashboardExpiringSoon = expiringSoon,
                         dashboardTotpCount = totpCount,
                     )
+                }
+                if (_uiState.value.localSecurityPrefs.expiryNotificationsEnabled) {
+                    syncZeroSecretExpiryScheduleIfEnabled(expiringSoon)
                 }
             } catch (_: CancellationException) {
                 throw CancellationException()
@@ -15303,6 +15343,747 @@ class VaultViewModel(
         }
     }
 
+    // =========================================================================
+    // Phase 6 Wave C — Native Android Power Tools (#1, #2, #3, #4, #13, #14, #16)
+    // =========================================================================
+
+    // ---- #1 In-App Signed APK Updater ---------------------------------------
+
+    fun checkForAppUpdate() {
+        onUserActivity()
+        if (_uiState.value.updateCheckInProgress || _uiState.value.isDownloadingUpdate) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    updateCheckInProgress = true,
+                    updateStatusMessage = "Checking GitHub Releases for updates...",
+                )
+            }
+            val result = withContext(Dispatchers.IO) {
+                AppUpdateChecker.checkForUpdate(
+                    apiBaseUrl = updateCheckBaseUrl,
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    allowLocalhostHttp = updateAllowLocalhostHttp,
+                )
+            }
+            val now = clock()
+            val curPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+            when (result) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    val updatedPrefs = curPrefs.copy(
+                        lastUpdateCheckAtMs = now,
+                        latestKnownReleaseTag = result.release.tagName,
+                        latestKnownReleaseVersion = result.release.versionName,
+                    )
+                    runCatching { localVault.saveLocalSecurityPrefs(updatedPrefs) }
+                    _uiState.update {
+                        it.copy(
+                            updateCheckInProgress = false,
+                            availableUpdate = result.release,
+                            localSecurityPrefs = updatedPrefs,
+                            updateStatusMessage = "Update available: v${result.release.versionName} (current v${result.currentVersion})",
+                            toastMessage = "eNotesMgr v${result.release.versionName} is available.",
+                        )
+                    }
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    val updatedPrefs = curPrefs.copy(
+                        lastUpdateCheckAtMs = now,
+                        latestKnownReleaseTag = null,
+                        latestKnownReleaseVersion = result.latestVersion,
+                    )
+                    runCatching { localVault.saveLocalSecurityPrefs(updatedPrefs) }
+                    _uiState.update {
+                        it.copy(
+                            updateCheckInProgress = false,
+                            availableUpdate = null,
+                            localSecurityPrefs = updatedPrefs,
+                            updateStatusMessage = "You are up to date (v${result.currentVersion}).",
+                            toastMessage = "eNotesMgr is up to date (v${result.currentVersion}).",
+                        )
+                    }
+                }
+                is UpdateCheckResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            updateCheckInProgress = false,
+                            updateStatusMessage = result.message,
+                            toastMessage = result.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun setDailyUpdateCheckEnabled(enabled: Boolean) {
+        onUserActivity()
+        viewModelScope.launch {
+            val curPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+            val updated = curPrefs.copy(dailyUpdateCheckEnabled = enabled)
+            runCatching { localVault.saveLocalSecurityPrefs(updated) }
+            runCatching { updateCheckWorkerSyncer(enabled) }
+            _uiState.update {
+                it.copy(
+                    localSecurityPrefs = updated,
+                    toastMessage = if (enabled) {
+                        "Quiet daily update check enabled."
+                    } else {
+                        "Daily update check disabled."
+                    },
+                )
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        onUserActivity()
+        if (_uiState.value.isDownloadingUpdate) return
+        viewModelScope.launch {
+            var release = _uiState.value.availableUpdate
+            if (release == null) {
+                _uiState.update {
+                    it.copy(
+                        isDownloadingUpdate = true,
+                        updateStatusMessage = "Fetching latest release details...",
+                    )
+                }
+                val check = withContext(Dispatchers.IO) {
+                    AppUpdateChecker.checkForUpdate(
+                        apiBaseUrl = updateCheckBaseUrl,
+                        currentVersion = BuildConfig.VERSION_NAME,
+                        allowLocalhostHttp = updateAllowLocalhostHttp,
+                    )
+                }
+                release = (check as? UpdateCheckResult.UpdateAvailable)?.release
+                if (release == null) {
+                    val msg = (check as? UpdateCheckResult.Error)?.message
+                        ?: "No newer update is currently available."
+                    _uiState.update {
+                        it.copy(
+                            isDownloadingUpdate = false,
+                            updateStatusMessage = msg,
+                            toastMessage = msg,
+                        )
+                    }
+                    return@launch
+                }
+                _uiState.update { it.copy(availableUpdate = release) }
+            }
+
+            _uiState.update {
+                it.copy(
+                    isDownloadingUpdate = true,
+                    updateStatusMessage = "Downloading & verifying signed APK (SHA-256 + signing cert)...",
+                )
+            }
+            val expectedCert = updateExpectedCertSha256Override
+                ?: AppUpdateChecker.resolveExpectedSigningCertSha256(appContext)
+            val certExtractor: (File) -> String? = updateApkCertExtractorOverride
+                ?: { apkFile -> AppUpdateChecker.extractApkArchiveSigningCertSha256(appContext, apkFile) }
+            val targetDir = MediaCaptureHelper.getEphemeralApkDir(appContext)
+
+            val downloadResult = withContext(Dispatchers.IO) {
+                AppUpdateChecker.downloadAndVerifySignedApk(
+                    apkUrl = release.apkDownloadUrl,
+                    sha256Url = release.sha256AssetUrl,
+                    targetDir = targetDir,
+                    expectedCertSha256 = expectedCert,
+                    apkCertExtractor = certExtractor,
+                    allowLocalhostHttp = updateAllowLocalhostHttp,
+                )
+            }
+
+            when (downloadResult) {
+                is ApkDownloadResult.Verified -> {
+                    _uiState.update {
+                        it.copy(
+                            isDownloadingUpdate = false,
+                            updateStatusMessage = "Verified SHA-256 & signing key. Launching Android installer...",
+                            pendingInstallApkEvent = downloadResult.apkFile,
+                        )
+                    }
+                }
+                is ApkDownloadResult.Rejected -> {
+                    _uiState.update {
+                        it.copy(
+                            isDownloadingUpdate = false,
+                            updateStatusMessage = downloadResult.reason,
+                            alertDialog = AlertDialogState("Update Verification Failed", downloadResult.reason),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun consumePendingInstallApkEvent() {
+        _uiState.update { it.copy(pendingInstallApkEvent = null) }
+    }
+
+    // ---- #2 Multi-Page Camera Scan -> Single Encrypted PDF ------------------
+
+    fun openMultiPageScanDialog() {
+        onUserActivity()
+        if (_uiState.value.mode == VaultMode.OFFLINE) {
+            _uiState.update {
+                it.copy(toastMessage = "Uploading scanned PDFs requires an online connection.")
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                multiPageScanState = MultiPageScanDialogState(
+                    isOpen = true,
+                    pages = emptyList(),
+                    isBuilding = false,
+                    error = null,
+                ),
+            )
+        }
+    }
+
+    fun closeMultiPageScanDialog() {
+        _uiState.update { it.copy(multiPageScanState = MultiPageScanDialogState()) }
+    }
+
+    fun addMultiPageScanPage(page: ScannedPdfPage) {
+        onUserActivity()
+        _uiState.update { cur ->
+            val current = cur.multiPageScanState
+            val res = MultiPagePdfScanner.addPage(current.pages, page)
+            if (res.isSuccess) {
+                cur.copy(
+                    multiPageScanState = current.copy(
+                        pages = res.getOrThrow(),
+                        error = null,
+                    ),
+                )
+            } else {
+                cur.copy(
+                    multiPageScanState = current.copy(
+                        error = res.exceptionOrNull()?.message ?: "Maximum ${MultiPagePdfScanner.MAX_PAGES} pages reached.",
+                    ),
+                )
+            }
+        }
+    }
+
+    fun removeMultiPageScanPage(pageId: String) {
+        onUserActivity()
+        _uiState.update { cur ->
+            val current = cur.multiPageScanState
+            cur.copy(
+                multiPageScanState = current.copy(
+                    pages = MultiPagePdfScanner.removePage(current.pages, pageId),
+                    error = null,
+                ),
+            )
+        }
+    }
+
+    fun moveMultiPageScanPageUp(index: Int) {
+        onUserActivity()
+        _uiState.update { cur ->
+            val current = cur.multiPageScanState
+            cur.copy(
+                multiPageScanState = current.copy(
+                    pages = MultiPagePdfScanner.movePageUp(current.pages, index),
+                ),
+            )
+        }
+    }
+
+    fun moveMultiPageScanPageDown(index: Int) {
+        onUserActivity()
+        _uiState.update { cur ->
+            val current = cur.multiPageScanState
+            cur.copy(
+                multiPageScanState = current.copy(
+                    pages = MultiPagePdfScanner.movePageDown(current.pages, index),
+                ),
+            )
+        }
+    }
+
+    fun assembleAndUploadScannedPdf(
+        fileName: String,
+        sensitive: Boolean = false,
+        notePassword: String? = null,
+    ) {
+        onUserActivity()
+        val state = _uiState.value
+        val pages = state.multiPageScanState.pages
+        if (pages.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    multiPageScanState = it.multiPageScanState.copy(
+                        error = "Capture or pick at least 1 page first.",
+                    ),
+                )
+            }
+            return
+        }
+        if (state.mode == VaultMode.OFFLINE) {
+            _uiState.update {
+                it.copy(
+                    multiPageScanState = it.multiPageScanState.copy(
+                        error = "Uploading PDF notes requires an online connection.",
+                    ),
+                )
+            }
+            return
+        }
+        if (sensitive) {
+            val pwdErr = SensitiveNote.validateNotePassword(notePassword.orEmpty())
+            if (pwdErr != null) {
+                _uiState.update {
+                    it.copy(multiPageScanState = it.multiPageScanState.copy(error = pwdErr))
+                }
+                return
+            }
+        }
+        val normalized = MultiPagePdfScanner.normalizePdfFileName(fileName)
+        val baseWithoutPdf = normalized.removeSuffix(".pdf")
+        val uniqueBase = deduplicateNoteTitle(baseWithoutPdf, state.entries.map { stripExtension(it.name) })
+        val finalName = "$uniqueBase.pdf"
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    multiPageScanState = it.multiPageScanState.copy(
+                        isBuilding = true,
+                        error = null,
+                    ),
+                )
+            }
+            val built = withContext(Dispatchers.Default) {
+                MultiPagePdfScanner.buildPdfFromPages(pages)
+            }
+            if (built.isFailure) {
+                _uiState.update {
+                    it.copy(
+                        multiPageScanState = it.multiPageScanState.copy(
+                            isBuilding = false,
+                            error = built.exceptionOrNull()?.message ?: "Could not assemble PDF document.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val pdfBytes = built.getOrThrow()
+            _uiState.update { it.copy(multiPageScanState = MultiPageScanDialogState()) }
+            uploadFile(
+                fileName = finalName,
+                bytes = pdfBytes,
+                sensitive = sensitive,
+                notePassword = notePassword,
+            )
+        }
+    }
+
+    // ---- #3 Zero-Secret Expiry Radar Notifications --------------------------
+
+    fun setExpiryNotificationsEnabled(enabled: Boolean) {
+        onUserActivity()
+        viewModelScope.launch {
+            val curPrefs = runCatching { localVault.getLocalSecurityPrefs() }
+                .getOrDefault(_uiState.value.localSecurityPrefs)
+            val updated = curPrefs.copy(expiryNotificationsEnabled = enabled)
+            runCatching { localVault.saveLocalSecurityPrefs(updated) }
+            _uiState.update { it.copy(localSecurityPrefs = updated) }
+            if (enabled) {
+                syncZeroSecretExpiryScheduleInternal(precomputedItems = null)
+                runCatching { expiryScheduleWorkerSyncer(true) }
+                _uiState.update {
+                    it.copy(toastMessage = "Zero-secret expiry reminder notifications enabled.")
+                }
+            } else {
+                runCatching { expiryScheduleWorkerSyncer(false) }
+                runCatching { localVault.clearExpiryNotificationSchedule() }
+                _uiState.update {
+                    it.copy(toastMessage = "Expiry reminder notifications disabled and schedule cleared.")
+                }
+            }
+        }
+    }
+
+    private fun syncZeroSecretExpiryScheduleIfEnabled(precomputedItems: List<VaultExpiryItem>? = null) {
+        if (!_uiState.value.localSecurityPrefs.expiryNotificationsEnabled) return
+        viewModelScope.launch {
+            syncZeroSecretExpiryScheduleInternal(precomputedItems)
+        }
+    }
+
+    private suspend fun syncZeroSecretExpiryScheduleInternal(precomputedItems: List<VaultExpiryItem>?) {
+        if (filePasswordChars == null) return
+        val items = precomputedItems ?: run {
+            val normalHtmlMap = decryptCachedNormalNotesOnly()
+            val textMap = normalHtmlMap.mapValues { (_, html) -> HtmlCodec.extractPlainText(html) }
+            ExpiryRadar.collectVaultExpiries(
+                entries = _uiState.value.entries,
+                settings = _uiState.value.settings,
+                decryptedTexts = textMap,
+            ).items
+        }
+        val schedule = ExpiryNotificationPolicy.buildZeroSecretSchedule(items)
+        val entities = schedule.map { entry ->
+            ExpiryScheduleEntity(
+                dueDateEpochDay = entry.dueDateEpochDay,
+                itemCount = entry.itemCount,
+            )
+        }
+        runCatching { localVault.replaceExpiryNotificationSchedule(entities) }
+    }
+
+    // ---- #13 Single-Note Hand-Over / Guest Lock Mode ------------------------
+
+    fun enterGuestLockMode() {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return
+        if (open.viewMode == NoteViewMode.OFFLINE_NOT_CACHED) {
+            _uiState.update {
+                it.copy(toastMessage = "Connect online to load this note before enabling Hand-Over Lock.")
+            }
+            return
+        }
+        if (open.editMode && hasUnsavedChanges()) {
+            _uiState.update {
+                it.copy(toastMessage = "Save or discard edits before entering Hand-Over Guest Lock.")
+            }
+            return
+        }
+        cancelSecretRevealTimers()
+        closeCharacterGrid()
+        _uiState.update { cur ->
+            cur.copy(
+                guestLockNoteId = open.id,
+                showGuestLockExitPrompt = false,
+                guestLockExitError = null,
+                openNote = open.copy(
+                    editMode = false,
+                    quickCopyMode = false,
+                    findOpen = false,
+                    revealedSecretKeys = emptySet(),
+                ),
+            )
+        }
+    }
+
+    fun requestExitGuestLock() {
+        if (_uiState.value.guestLockNoteId == null) return
+        _uiState.update {
+            it.copy(
+                showGuestLockExitPrompt = true,
+                guestLockExitError = null,
+            )
+        }
+    }
+
+    fun dismissGuestLockExitPrompt() {
+        _uiState.update {
+            it.copy(
+                showGuestLockExitPrompt = false,
+                guestLockExitError = null,
+            )
+        }
+    }
+
+    fun completeGuestLockBiometricExit() {
+        if (_uiState.value.guestLockNoteId == null) return
+        onUserActivity()
+        _uiState.update {
+            it.copy(
+                guestLockNoteId = null,
+                showGuestLockExitPrompt = false,
+                guestLockExitError = null,
+                toastMessage = "Exited Hand-Over Guest Lock.",
+            )
+        }
+    }
+
+    fun verifyMasterPasswordForGuestExit(masterPassword: String) {
+        if (_uiState.value.guestLockNoteId == null) return
+        if (masterPassword.isEmpty()) {
+            _uiState.update { it.copy(guestLockExitError = "Enter your Master Password.") }
+            return
+        }
+        viewModelScope.launch {
+            val verified = verifyMasterPasswordLocallyOrDrive(masterPassword)
+            if (verified) {
+                onUserActivity()
+                _uiState.update {
+                    it.copy(
+                        guestLockNoteId = null,
+                        showGuestLockExitPrompt = false,
+                        guestLockExitError = null,
+                        toastMessage = "Exited Hand-Over Guest Lock.",
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(guestLockExitError = "Incorrect Master Password. Guest Lock remains active.")
+                }
+            }
+        }
+    }
+
+    private suspend fun verifyMasterPasswordLocallyOrDrive(masterPassword: String): Boolean {
+        val expectedFp = filePasswordChars ?: return false
+        val mpChars = masterPassword.toCharArray()
+        return try {
+            val localMeta = runCatching { localVault.getTrustedDeviceMeta(activeAccountKey) }.getOrNull()
+            if (localMeta != null && localMeta.configCipher.isNotBlank()) {
+                val localMatch = withContext(Dispatchers.Default) {
+                    runCatching {
+                        val plain = crypto.decryptData(localMeta.configCipher, mpChars)
+                        val cfg = VaultJson.decodeFromString(ConfigJson.serializer(), plain)
+                        val candidate = cfg.file_password.toCharArray()
+                        try {
+                            candidate.contentEquals(expectedFp)
+                        } finally {
+                            Arrays.fill(candidate, '\u0000')
+                        }
+                    }.getOrDefault(false)
+                }
+                if (localMatch) return true
+            }
+            if (_uiState.value.mode == VaultMode.ONLINE && vaultFolders != null) {
+                verifyMasterPasswordAgainstDrive(masterPassword)
+            } else {
+                false
+            }
+        } finally {
+            Arrays.fill(mpChars, '\u0000')
+        }
+    }
+
+    // ---- #14 Camera 2FA QR Code Scanner (ZXing) -----------------------------
+
+    fun openQrScanDialog() {
+        onUserActivity()
+        _uiState.update {
+            it.copy(
+                qrScanState = QrScanDialogState(
+                    isOpen = true,
+                    isScanning = false,
+                    result = null,
+                ),
+            )
+        }
+    }
+
+    fun closeQrScanDialog() {
+        _uiState.update { it.copy(qrScanState = QrScanDialogState()) }
+    }
+
+    fun setQrScanInProgress(scanning: Boolean) {
+        _uiState.update { cur ->
+            cur.copy(qrScanState = cur.qrScanState.copy(isScanning = scanning))
+        }
+    }
+
+    fun onQrScanResult(result: TotpQrResult) {
+        onUserActivity()
+        _uiState.update { cur ->
+            cur.copy(
+                qrScanState = cur.qrScanState.copy(
+                    isOpen = true,
+                    isScanning = false,
+                    result = result,
+                ),
+            )
+        }
+    }
+
+    fun insertScannedTotpIntoCurrentNote(valid: TotpQrResult.Valid) {
+        onUserActivity()
+        val state = _uiState.value
+        val open = state.openNote
+        if (open == null || open.viewMode != NoteViewMode.RICH_TEXT || !state.canEditInCurrentMode) {
+            _uiState.update {
+                it.copy(toastMessage = "Open an editable rich-text note or create a new Login note.")
+            }
+            return
+        }
+        val totpLine = QrTotpScanner.formatTotpLineForNote(valid.uri)
+        val newBlock = NoteBlock.ParagraphBlock(
+            id = newBlockId(),
+            segments = listOf(StyledSegment(text = totpLine)),
+        )
+        val updatedBlocks = open.blocks + newBlock
+        val wasEditing = open.editMode
+        _uiState.update { it.copy(qrScanState = QrScanDialogState()) }
+
+        if (wasEditing) {
+            updateBlocks(updatedBlocks)
+            _uiState.update { it.copy(toastMessage = "Inserted 2FA code into \"${open.name}\".") }
+        } else {
+            viewModelScope.launch {
+                _uiState.update { cur ->
+                    val currentOpen = cur.openNote ?: return@update cur
+                    cur.copy(
+                        openNote = currentOpen.copy(
+                            editMode = true,
+                            blocks = updatedBlocks,
+                            isDirty = true,
+                        ),
+                    )
+                }
+                val saved = saveCurrentNoteInternal()
+                if (saved) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            openNote = cur.openNote?.copy(editMode = false),
+                            toastMessage = "Added 2FA code to \"${open.name}\".",
+                        )
+                    }
+                    refreshWaveATelemetry(allowDriveFetch = false)
+                }
+            }
+        }
+    }
+
+    fun createLoginNoteFromScannedTotp(valid: TotpQrResult.Valid) {
+        onUserActivity()
+        val state = _uiState.value
+        val isOfflineCreate = state.mode == VaultMode.OFFLINE
+        if (isOfflineCreate && !state.canEditOffline) {
+            _uiState.update { it.copy(toastMessage = "Creating notes offline requires a trusted device.") }
+            return
+        }
+        val fp = filePasswordChars ?: return
+        val folders = vaultFolders
+        if (!isOfflineCreate && folders == null) return
+
+        val suggested = QrTotpScanner.buildSuggestedLoginNoteTitle(valid)
+        val uniqueTitle = deduplicateNoteTitle(suggested, state.entries.map { it.name })
+        val htmlBody = QrTotpScanner.buildNewLoginNoteHtmlWithTotp(valid)
+
+        _uiState.update { it.copy(qrScanState = QrScanDialogState()) }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Creating 2FA login note...") }
+            try {
+                val meta = NoteExport.newNoteMeta(sensitive = false)
+                val outerCipher = withContext(Dispatchers.Default) {
+                    crypto.encryptData(htmlBody, fp)
+                }
+                val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                val entry: DriveFileEntry
+                var pendingOutboxCountNow = _uiState.value.pendingOutboxCount
+                if (isOfflineCreate) {
+                    val tempId = "offline-${UUID.randomUUID()}"
+                    val now = clock()
+                    val baseEntry = DriveFileEntry(
+                        id = tempId,
+                        name = uniqueTitle,
+                        appProperties = meta,
+                        modifiedTime = Instant.ofEpochMilli(now).toString(),
+                        size = cipherBytes,
+                        cached = true,
+                        pendingOfflineSync = true,
+                    )
+                    entry = localVault.cacheUpsertedNote(
+                        filePassword = fp,
+                        entry = baseEntry,
+                        cipher = outerCipher,
+                        settingsJson = _uiState.value.settings,
+                        accountKey = activeAccountKey,
+                    ) ?: baseEntry
+                    localVault.enqueueOfflineOutboxOp(
+                        op = OfflineOutboxOp(
+                            opId = UUID.randomUUID().toString(),
+                            accountKey = activeAccountKey,
+                            opType = OfflineOutboxOp.OP_CREATE,
+                            noteId = tempId,
+                            noteName = uniqueTitle,
+                            cipher = outerCipher,
+                            createdAt = now,
+                            updatedAt = now,
+                        ),
+                        filePassword = fp,
+                        accountKey = activeAccountKey,
+                    )
+                    pendingOutboxCountNow = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }
+                        .getOrDefault(pendingOutboxCountNow + 1)
+                } else {
+                    val created = driveApi.createTextFile(
+                        name = uniqueTitle,
+                        content = outerCipher,
+                        parentId = folders!!.entries,
+                        appProperties = meta,
+                    )
+                    val baseEntry = created.copy(
+                        name = uniqueTitle,
+                        appProperties = meta,
+                        size = cipherBytes,
+                        cached = true,
+                    )
+                    entry = writeThroughUpsert(baseEntry, outerCipher)
+                }
+
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        entries = cur.entries + entry,
+                        pendingOutboxCount = pendingOutboxCountNow,
+                        toastMessage = "Created \"$uniqueTitle\" with 2FA code.",
+                    )
+                }
+                applyLoadedNoteToState(
+                    entry = entry,
+                    decryptedContent = htmlBody,
+                    isSensitive = false,
+                    notePassword = null,
+                    approxBytes = cipherBytes,
+                    openInEditMode = false,
+                )
+                refreshWaveATelemetry(allowDriveFetch = false)
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not create login note from QR code."),
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- #16 Pinned Note Home-Screen Shortcuts ------------------------------
+
+    /**
+     * Handle a pinned Home-Screen shortcut (`ACTION_OPEN_PINNED_NOTE` + `EXTRA_NOTE_ID`).
+     * Security invariant: NEVER bypasses vault unlock! If locked, queues [noteId] strictly in RAM
+     * and opens the note only after the user unlocks via their configured Unlock Method.
+     */
+    fun handlePinnedNoteShortcut(noteId: String) {
+        val cleanId = noteId.trim()
+        if (cleanId.isEmpty()) return
+        if (isVaultUnlocked()) {
+            if (_uiState.value.guestLockNoteId == null) {
+                openPinnedShortcutTarget(cleanId)
+            }
+        } else {
+            queuedShortcutNoteId = cleanId
+        }
+    }
+
+    private fun openPinnedShortcutTarget(noteId: String) {
+        val target = _uiState.value.entries.firstOrNull { it.id == noteId }
+        if (target != null) {
+            _uiState.update { it.copy(screen = VaultScreen.MAIN) }
+            selectNote(target)
+        } else {
+            _uiState.update {
+                it.copy(toastMessage = "Pinned note was not found in the active vault.")
+            }
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         stopPeriodicBackgroundSync()
@@ -15333,6 +16114,7 @@ class VaultViewModel(
         clearPendingUnlockContexts()
         activeLoginMapper = null
         queuedShortcutAction = null
+        queuedShortcutNoteId = null
         queuedIncomingShare?.wipeSensitiveBytes()
         queuedIncomingShare = null
         autofillBridge.clearSession(clearPendingSave = false)

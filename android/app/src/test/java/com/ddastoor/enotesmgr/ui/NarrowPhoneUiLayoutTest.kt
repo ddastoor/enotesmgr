@@ -63,18 +63,26 @@ import com.ddastoor.enotesmgr.core.login.BatchLoginScanReport
 import com.ddastoor.enotesmgr.core.login.InteractiveLoginMapper
 import com.ddastoor.enotesmgr.core.login.LoginConfidence
 import com.ddastoor.enotesmgr.core.login.LoginParser
+import com.ddastoor.enotesmgr.core.media.MultiPagePdfScanner
+import com.ddastoor.enotesmgr.core.media.ScannedPdfPage
 import com.ddastoor.enotesmgr.core.media.StorageCategory
 import com.ddastoor.enotesmgr.core.media.StorageNoteBreakdown
 import com.ddastoor.enotesmgr.core.media.VaultStorageReport
 import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
 import com.ddastoor.enotesmgr.core.richtext.NoteBlock
 import com.ddastoor.enotesmgr.core.richtext.StyledSegment
+import com.ddastoor.enotesmgr.core.shortcuts.PinnedNoteShortcutManager
+import com.ddastoor.enotesmgr.core.shortcuts.PinnedShortcutIconStyle
 import com.ddastoor.enotesmgr.core.smart.ChecklistProgress
 import com.ddastoor.enotesmgr.core.smart.DashboardNoteCard
 import com.ddastoor.enotesmgr.core.smart.HomeDashboardModel
 import com.ddastoor.enotesmgr.core.smart.PasswordCandidateInfo
 import com.ddastoor.enotesmgr.core.templates.NoteTemplates
 import com.ddastoor.enotesmgr.core.totp.AuthenticatorEntry
+import com.ddastoor.enotesmgr.core.totp.QrTotpScanner
+import com.ddastoor.enotesmgr.core.totp.TotpQrResult
+import com.ddastoor.enotesmgr.core.update.GitHubReleaseInfo
+import com.ddastoor.enotesmgr.data.local.LocalVaultDatabase
 import com.ddastoor.enotesmgr.data.local.VaultSyncProgress
 import com.ddastoor.enotesmgr.data.model.DriveFileEntry
 import com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs
@@ -91,6 +99,7 @@ import com.ddastoor.enotesmgr.ui.main.ChecklistProgressBar
 import com.ddastoor.enotesmgr.ui.main.ClipboardPayload
 import com.ddastoor.enotesmgr.ui.main.ConnectionStatusPill
 import com.ddastoor.enotesmgr.ui.main.FullscreenImageZoomDialog
+import com.ddastoor.enotesmgr.ui.main.GuestLockOverlay
 import com.ddastoor.enotesmgr.ui.main.HomeDashboardView
 import com.ddastoor.enotesmgr.ui.main.NoteInfoActionsModal
 import com.ddastoor.enotesmgr.ui.main.NoteSensitivityDialog
@@ -108,6 +117,7 @@ import com.ddastoor.enotesmgr.ui.settings.ScreenshotProtectionSettingsSection
 import com.ddastoor.enotesmgr.ui.settings.StatusBadge
 import com.ddastoor.enotesmgr.ui.settings.StatusHeaderRow
 import com.ddastoor.enotesmgr.ui.settings.UnlockMethodSettingsSection
+import com.ddastoor.enotesmgr.ui.settings.WaveCPowerSettingsSection
 import com.ddastoor.enotesmgr.ui.theme.ENotesMgrTheme
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
@@ -121,9 +131,12 @@ import com.ddastoor.enotesmgr.ui.tools.EncryptedBackupRestoreDialog
 import com.ddastoor.enotesmgr.ui.tools.EscapeHatchDialog
 import com.ddastoor.enotesmgr.ui.tools.IncomingShareTargetDialog
 import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
+import com.ddastoor.enotesmgr.ui.tools.MultiPageScanDialog
 import com.ddastoor.enotesmgr.ui.tools.OfflineConflictResolverDialog
 import com.ddastoor.enotesmgr.ui.tools.OverrideKeyManagementDialog
 import com.ddastoor.enotesmgr.ui.tools.PasswordGeneratorDialog
+import com.ddastoor.enotesmgr.ui.tools.PinHomeShortcutDialog
+import com.ddastoor.enotesmgr.ui.tools.QrScanDialog
 import com.ddastoor.enotesmgr.ui.tools.StorageAnalyzerDialog
 import com.ddastoor.enotesmgr.ui.viewer.IdCardViewerDialog
 import com.ddastoor.enotesmgr.viewmodel.AuthenticatorHubDialogState
@@ -137,9 +150,11 @@ import com.ddastoor.enotesmgr.viewmodel.EmergencyBinderDialogState
 import com.ddastoor.enotesmgr.viewmodel.IncomingSharePromptState
 import com.ddastoor.enotesmgr.viewmodel.InteractiveLoginConverterState
 import com.ddastoor.enotesmgr.viewmodel.LockoutUiState
+import com.ddastoor.enotesmgr.viewmodel.MultiPageScanDialogState
 import com.ddastoor.enotesmgr.viewmodel.NoteViewMode
 import com.ddastoor.enotesmgr.viewmodel.OfflineConflictItem
 import com.ddastoor.enotesmgr.viewmodel.OpenNoteState
+import com.ddastoor.enotesmgr.viewmodel.QrScanDialogState
 import com.ddastoor.enotesmgr.viewmodel.RamSearchResult
 import com.ddastoor.enotesmgr.viewmodel.RamSearchState
 import com.ddastoor.enotesmgr.viewmodel.RecoveryCodesFlowState
@@ -2263,6 +2278,276 @@ class NarrowPhoneUiLayoutTest {
         assertTextNodeUnclipped("Clear")
         assertTextNodeUnclipped("Cancel")
         assertTextNodeUnclipped("Encrypt & Share")
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 6 Wave C Narrow Phone (360dp @ 1.3x Font Scale) Layout & Runtime Verification
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun guestLockOverlay_andExitDialog_fitNarrowPhoneAt130PercentFontScale() {
+        val note = OpenNoteState(
+            id = "n-guest",
+            name = "Boarding Pass & Hotel Details",
+            viewMode = NoteViewMode.RICH_TEXT,
+            blocks = listOf(
+                NoteBlock.ParagraphBlock(
+                    id = "g1",
+                    segments = listOf(StyledSegment("Flight: AI 101 • Seat 14A")),
+                ),
+            ),
+        )
+        var exitRequested = false
+
+        setNarrowPhoneContent {
+            var showPrompt by remember { mutableStateOf(false) }
+            GuestLockOverlay(
+                openNote = note,
+                showExitPrompt = showPrompt,
+                exitError = "Incorrect Master Password.",
+                biometricAvailableAndEnrolled = true,
+                onRequestExit = {
+                    exitRequested = true
+                    showPrompt = true
+                },
+                onDismissExitPrompt = { showPrompt = false },
+                onVerifyMasterPassword = {},
+                onUseBiometrics = {},
+            ) {
+                Box(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+                    androidx.compose.material3.Text("Flight: AI 101 • Seat 14A")
+                }
+            }
+        }
+
+        assertTextNodeUnclipped("Hand-Over Guest Lock")
+        assertTextNodeUnclipped("Exit Lock", requireSingleLine = true)
+        assertTextNodeUnclipped("Flight: AI 101 • Seat 14A")
+
+        composeRule.onNodeWithTag("btn_exit_guest_lock", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTrue(exitRequested)
+        assertTextNodeUnclipped("Exit Hand-Over Guest Lock")
+        assertTextNodeUnclipped("Verify with Biometrics")
+        assertTextNodeUnclipped("Stay Locked")
+        assertTextNodeUnclipped("Unlock Vault")
+    }
+
+    @Test
+    fun multiPageScanDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val state = MultiPageScanDialogState(
+            isOpen = true,
+            pages = listOf(
+                ScannedPdfPage(
+                    id = "pg-1",
+                    jpegDataUrl = TEST_TINY_PNG_DATA_URL,
+                    width = 1200,
+                    height = 1600,
+                    sizeBytes = 84_000,
+                ),
+                ScannedPdfPage(
+                    id = "pg-2",
+                    jpegDataUrl = TEST_TINY_PNG_DATA_URL,
+                    width = 1200,
+                    height = 1600,
+                    sizeBytes = 91_000,
+                ),
+            ),
+        )
+
+        setNarrowPhoneContent {
+            MultiPageScanDialog(
+                state = state,
+                defaultFileName = "Scan-2027-01-02.pdf",
+                onAddFromCamera = {},
+                onAddFromGallery = {},
+                onMovePageUp = {},
+                onMovePageDown = {},
+                onRemovePage = {},
+                onUploadPdf = { _, _, _ -> },
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Multi-Page PDF Scan")
+        assertTextNodeUnclipped("Add Camera Page")
+        assertTextNodeUnclipped("Add from Gallery")
+        assertTextNodeUnclipped("Page 1")
+        assertTextNodeUnclipped("Cancel")
+        assertTextNodeUnclipped("Upload PDF")
+    }
+
+    @Test
+    fun qrScanDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val valid = QrTotpScanner.extractValidatedTotpUri(
+            "otpauth://totp/GitHub:alice@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub&digits=6&period=30",
+        ) as TotpQrResult.Valid
+        val state = QrScanDialogState(
+            isOpen = true,
+            isScanning = false,
+            result = valid,
+        )
+
+        setNarrowPhoneContent {
+            QrScanDialog(
+                state = state,
+                canInsertIntoCurrentNote = true,
+                currentNoteName = "GitHub Login",
+                canCreateNewNote = true,
+                initialNowMs = 59_000L,
+                onCaptureWithCamera = {},
+                onPickFromGallery = {},
+                onInsertIntoCurrentNote = {},
+                onCreateNewLoginNote = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Scan 2FA QR Code")
+        assertTextNodeUnclipped("Camera Photo")
+        assertTextNodeUnclipped("Gallery Screenshot")
+        assertTextNodeUnclipped("287 082", requireSingleLine = true)
+        assertTextNodeUnclipped("1s", requireSingleLine = true)
+        assertTextNodeUnclipped("Create New Login Note")
+        assertTextNodeUnclipped("Close")
+    }
+
+    @Test
+    fun pinHomeShortcutDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        var pinned: Pair<String, PinnedShortcutIconStyle>? = null
+
+        setNarrowPhoneContent {
+            PinHomeShortcutDialog(
+                noteName = "Emergency Travel Info",
+                onConfirmPin = { lbl, style -> pinned = lbl to style },
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Pin to Home Screen")
+        assertTextNodeUnclipped("Quick Note", requireSingleLine = true)
+        assertTextNodeUnclipped("Document", requireSingleLine = true)
+        assertTextNodeUnclipped("Shield", requireSingleLine = true)
+        assertTextNodeUnclipped("Cancel")
+        assertTextNodeUnclipped("Pin Shortcut")
+
+        composeRule.onNodeWithTag("btn_confirm_pin_shortcut", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals("Emergency Travel Info" to PinnedShortcutIconStyle.DOCUMENT, pinned)
+    }
+
+    @Test
+    fun waveCPowerSettingsSection_fitsNarrowPhoneAt130PercentFontScale() {
+        val prefs = LocalSecurityPrefs(
+            expiryNotificationsEnabled = true,
+            dailyUpdateCheckEnabled = true,
+            lastUpdateCheckAtMs = 1_760_000_000_000L,
+            latestKnownReleaseVersion = "1.0.16",
+        )
+        val release = GitHubReleaseInfo(
+            tagName = "android-latest",
+            releaseName = "eNotesMgr Android v1.0.16",
+            versionName = "1.0.16",
+            apkDownloadUrl = "https://github.com/ddastoor/enotesmgr/releases/download/android-latest/eNotesMgr-release.apk",
+            sha256AssetUrl = "https://github.com/ddastoor/enotesmgr/releases/download/android-latest/eNotesMgr-release.apk.sha256",
+        )
+
+        setNarrowPhoneContent {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+            ) {
+                WaveCPowerSettingsSection(
+                    currentVersion = "1.0.15",
+                    localPrefs = prefs,
+                    availableUpdate = release,
+                    updateCheckInProgress = false,
+                    isDownloadingUpdate = false,
+                    updateStatusMessage = "Update available: v1.0.16",
+                    isBusy = false,
+                    onToggleExpiryNotifications = {},
+                    onCheckForUpdates = {},
+                    onDownloadAndInstall = {},
+                    onToggleDailyUpdateCheck = {},
+                )
+            }
+        }
+
+        assertTextNodeUnclipped("Expiry Reminder Notifications")
+        assertTextNodeUnclipped("Zero-Secret Expiry Notifications")
+        assertTextNodeUnclipped("App Updates")
+        assertTextNodeUnclipped("v1.0.16 Available", requireSingleLine = true)
+        assertTextNodeUnclipped("Check for Updates")
+        assertTextNodeUnclipped("Download & Install")
+        assertTextNodeUnclipped("Quiet Daily Update Check")
+    }
+
+    @Test
+    fun waveCAndroidRuntime_pdfAssemblyShortcutIntentAndRoomMigration2To3() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+
+        // 1. MultiPagePdfScanner assembles a real Android PdfDocument with %PDF- magic header
+        val pdfResult = MultiPagePdfScanner.buildPdfFromPages(
+            listOf(
+                ScannedPdfPage(
+                    id = "p1",
+                    jpegDataUrl = TEST_TINY_PNG_DATA_URL,
+                    width = 100,
+                    height = 100,
+                    sizeBytes = 68,
+                ),
+            ),
+        )
+        assertTrue("Expected PdfDocument build success: ${pdfResult.exceptionOrNull()}", pdfResult.isSuccess)
+        val pdfBytes = pdfResult.getOrThrow()
+        assertTrue(pdfBytes.size > 20)
+        assertEquals("%PDF-", String(pdfBytes, 0, 5, Charsets.US_ASCII))
+
+        // 2. Pinned Note Shortcut intent carries ONLY ACTION_OPEN_PINNED_NOTE + EXTRA_NOTE_ID
+        val intent = PinnedNoteShortcutManager.buildPinnedNoteIntent(app, "drive-note-77")
+        assertEquals(PinnedNoteShortcutManager.ACTION_OPEN_PINNED_NOTE, intent.action)
+        assertEquals("drive-note-77", PinnedNoteShortcutManager.parsePinnedNoteIdFromIntent(intent))
+        assertEquals(setOf(PinnedNoteShortcutManager.EXTRA_NOTE_ID), intent.extras?.keySet())
+
+        // 3. Room MIGRATION_2_3 creates zero-secret expiry_notification_schedule table cleanly
+        val sqliteDb = android.database.sqlite.SQLiteDatabase.create(null)
+        try {
+            val wrapper = object : androidx.sqlite.db.SupportSQLiteDatabase by androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory()
+                .create(
+                    androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(app)
+                        .name(null)
+                        .callback(
+                            object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(2) {
+                                override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                                    db.execSQL("CREATE TABLE `local_prefs` (`id` TEXT NOT NULL, `requireMasterWithBiometrics` INTEGER NOT NULL, `blockOnRootTamper` INTEGER NOT NULL, `prefValue` TEXT, PRIMARY KEY(`id`))")
+                                }
+                                override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                            },
+                        )
+                        .build(),
+                )
+                .writableDatabase {}
+            LocalVaultDatabase.MIGRATION_2_3.migrate(wrapper)
+            wrapper.execSQL("INSERT INTO `expiry_notification_schedule` (`dueDateEpochDay`, `itemCount`) VALUES (20800, 3)")
+            val cols = mutableListOf<String>()
+            wrapper.query("PRAGMA table_info(`expiry_notification_schedule`)").use { cursor ->
+                val nameIdx = cursor.getColumnIndex("name")
+                while (cursor.moveToNext()) {
+                    cols.add(cursor.getString(nameIdx))
+                }
+            }
+            assertEquals(listOf("dueDateEpochDay", "itemCount"), cols)
+            wrapper.query("SELECT `dueDateEpochDay`, `itemCount` FROM `expiry_notification_schedule`").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(20_800L, cursor.getLong(0))
+                assertEquals(3, cursor.getInt(1))
+            }
+            wrapper.close()
+        } finally {
+            sqliteDb.close()
+        }
     }
 
     private companion object {

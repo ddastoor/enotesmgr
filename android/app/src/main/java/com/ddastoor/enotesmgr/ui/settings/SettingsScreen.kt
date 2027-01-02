@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhonelinkErase
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.QrCode2
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -97,6 +99,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -110,8 +113,11 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.ddastoor.enotesmgr.BuildConfig
 import com.ddastoor.enotesmgr.core.crypto.PasswordRules
 import com.ddastoor.enotesmgr.core.lockout.LockoutManager
+import com.ddastoor.enotesmgr.core.update.AppUpdateChecker
+import com.ddastoor.enotesmgr.core.update.GitHubReleaseInfo
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
 import com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs
 import com.ddastoor.enotesmgr.data.model.SettingsJson
@@ -253,6 +259,7 @@ fun SettingsScreen(
     onPickBackupFile: () -> Unit = {},
     onPickCsvFile: () -> Unit = {},
     onPickEscapeHatchOverrideKeyFile: () -> Unit = {},
+    onRequestNotificationPermission: (onGranted: () -> Unit) -> Unit = { it() },
 ) {
     val context = LocalContext.current
     val extended = LocalENotesExtendedColors.current
@@ -844,6 +851,29 @@ fun SettingsScreen(
                     localDraft.autofillSavePromptEnabled = checked
                     viewModel.setAutofillSavePromptEnabled(checked)
                 },
+            )
+
+            // ---- 5a2. Zero-Secret Expiry Notifications (#3) & Signed App Updates (#1)
+            WaveCPowerSettingsSection(
+                currentVersion = BuildConfig.VERSION_NAME,
+                localPrefs = uiState.localSecurityPrefs,
+                availableUpdate = uiState.availableUpdate,
+                updateCheckInProgress = uiState.updateCheckInProgress,
+                isDownloadingUpdate = uiState.isDownloadingUpdate,
+                updateStatusMessage = uiState.updateStatusMessage,
+                isBusy = isBusy,
+                onToggleExpiryNotifications = { enable ->
+                    if (enable) {
+                        onRequestNotificationPermission {
+                            viewModel.setExpiryNotificationsEnabled(true)
+                        }
+                    } else {
+                        viewModel.setExpiryNotificationsEnabled(false)
+                    }
+                },
+                onCheckForUpdates = { viewModel.checkForAppUpdate() },
+                onDownloadAndInstall = { viewModel.downloadAndInstallUpdate() },
+                onToggleDailyUpdateCheck = { enabled -> viewModel.setDailyUpdateCheckEnabled(enabled) },
             )
 
             // ---- 5b. Backup, CSV Import & Login Migration -------------------
@@ -2983,4 +3013,146 @@ private fun formatCountdownMmSs(seconds: Int): String {
     val mins = safe / 60
     val secs = safe % 60
     return String.format(Locale.US, "%d:%02d", mins, secs)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun WaveCPowerSettingsSection(
+    currentVersion: String,
+    localPrefs: LocalSecurityPrefs,
+    availableUpdate: GitHubReleaseInfo?,
+    updateCheckInProgress: Boolean,
+    isDownloadingUpdate: Boolean,
+    updateStatusMessage: String?,
+    isBusy: Boolean,
+    onToggleExpiryNotifications: (Boolean) -> Unit,
+    onCheckForUpdates: () -> Unit,
+    onDownloadAndInstall: () -> Unit,
+    onToggleDailyUpdateCheck: (Boolean) -> Unit,
+) {
+    val extended = LocalENotesExtendedColors.current
+    val persistedNewerVersion = localPrefs.latestKnownReleaseVersion?.takeIf { candidate ->
+        AppUpdateChecker.compareSemver(currentVersion, candidate) < 0
+    }
+    val hasNewerUpdate = availableUpdate != null || persistedNewerVersion != null
+    val displayNewVersion = availableUpdate?.versionName ?: persistedNewerVersion
+
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        // Zero-Secret Expiry Radar Notifications (#3)
+        SettingsSectionCard(
+            title = "Expiry Reminder Notifications",
+            icon = Icons.Rounded.NotificationsActive,
+        ) {
+            SettingsSwitchRow(
+                title = "Zero-Secret Expiry Notifications",
+                subtitle = "Opt-in daily reminders at 30, 14, 7, 1, and 0 days before tracked expiries. Stores ONLY (date, count) locally — zero note titles, labels, or IDs.",
+                checked = localPrefs.expiryNotificationsEnabled,
+                enabled = !isBusy,
+                onCheckedChange = onToggleExpiryNotifications,
+            )
+            Text(
+                text = if (localPrefs.expiryNotificationsEnabled) {
+                    "Active: Daily background reminders enabled (generic zero-secret alerts only)."
+                } else {
+                    "Off by default. Turning off clears the local schedule immediately."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        // In-App Signed APK Updater (#1)
+        SettingsSectionCard(
+            title = "App Updates",
+            icon = Icons.Rounded.SystemUpdate,
+        ) {
+            StatusHeaderRow(
+                title = "Installed: v$currentVersion",
+                badge = {
+                    StatusBadge(
+                        text = if (hasNewerUpdate && displayNewVersion != null) {
+                            "v$displayNewVersion Available"
+                        } else {
+                            "Signed APK"
+                        },
+                        containerColor = if (hasNewerUpdate) {
+                            extended.success.copy(alpha = 0.16f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (hasNewerUpdate) {
+                            extended.success
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                },
+            )
+
+            Text(
+                text = "Checks official GitHub Releases (android-latest) and verifies BOTH the SHA-256 digest and eNotesMgr release signing certificate before installing.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (!updateStatusMessage.isNullOrBlank()) {
+                Text(
+                    text = updateStatusMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            } else if (localPrefs.lastUpdateCheckAtMs > 0L) {
+                Text(
+                    text = "Last checked: ${formatSettingsTimestamp(localPrefs.lastUpdateCheckAtMs)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (updateCheckInProgress || isDownloadingUpdate) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onCheckForUpdates,
+                    enabled = !isBusy && !updateCheckInProgress && !isDownloadingUpdate,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("btn_check_updates"),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Check for Updates")
+                }
+
+                if (hasNewerUpdate) {
+                    Button(
+                        onClick = onDownloadAndInstall,
+                        enabled = !isBusy && !updateCheckInProgress && !isDownloadingUpdate,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("btn_download_install_update"),
+                    ) {
+                        Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Download & Install")
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            SettingsSwitchRow(
+                title = "Quiet Daily Update Check",
+                subtitle = "Silently checks once per day on Wi-Fi/network for newer signed releases (never downloads automatically).",
+                checked = localPrefs.dailyUpdateCheckEnabled,
+                enabled = !isBusy,
+                onCheckedChange = onToggleDailyUpdateCheck,
+            )
+        }
+    }
 }

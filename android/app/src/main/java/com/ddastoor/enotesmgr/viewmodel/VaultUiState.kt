@@ -22,6 +22,7 @@ import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.lockout.LockoutDisplayCopy
 import com.ddastoor.enotesmgr.core.login.BatchLoginScanReport
 import com.ddastoor.enotesmgr.core.login.InteractiveMapperState
+import com.ddastoor.enotesmgr.core.media.ScannedPdfPage
 import com.ddastoor.enotesmgr.core.media.VaultStorageReport
 import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
 import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
@@ -46,6 +47,9 @@ import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
 import com.ddastoor.enotesmgr.core.smart.WifiBlock
 import com.ddastoor.enotesmgr.core.totp.AuthenticatorEntry
 import com.ddastoor.enotesmgr.core.totp.QrMatrix
+import com.ddastoor.enotesmgr.core.totp.TotpQrResult
+import com.ddastoor.enotesmgr.core.update.GitHubReleaseInfo
+import java.io.File
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
 import com.ddastoor.enotesmgr.data.local.VaultSyncProgress
 import com.ddastoor.enotesmgr.data.model.CachedVaultStats
@@ -556,6 +560,27 @@ data class EmergencyBinderDialogState(
     val error: String? = null,
 )
 
+// ---- Phase 6 Wave C Native Android Power Tools UI State Models --------------
+
+/**
+ * Volatile RAM-only staging state for Multi-Page Camera Scan -> Single Encrypted PDF (#2).
+ */
+data class MultiPageScanDialogState(
+    val isOpen: Boolean = false,
+    val pages: List<ScannedPdfPage> = emptyList(),
+    val isBuilding: Boolean = false,
+    val error: String? = null,
+)
+
+/**
+ * Volatile RAM-only state for offline ZXing 2FA QR Code Scanner (#14).
+ */
+data class QrScanDialogState(
+    val isOpen: Boolean = false,
+    val isScanning: Boolean = false,
+    val result: TotpQrResult? = null,
+)
+
 /**
  * Immutable UI state for the entire eNotesMgr application.
  * Security invariant: NEVER holds `file_password`, Master Passwords, note passwords,
@@ -647,6 +672,18 @@ data class VaultUiState(
     val storageAnalyzerState: StorageAnalyzerDialogState = StorageAnalyzerDialogState(),
     val emergencyBinderState: EmergencyBinderDialogState = EmergencyBinderDialogState(),
 
+    // Phase 6 Wave C — Native Android Power Tools (strictly volatile RAM-only)
+    val updateCheckInProgress: Boolean = false,
+    val availableUpdate: GitHubReleaseInfo? = null,
+    val updateStatusMessage: String? = null,
+    val isDownloadingUpdate: Boolean = false,
+    val pendingInstallApkEvent: File? = null,
+    val multiPageScanState: MultiPageScanDialogState = MultiPageScanDialogState(),
+    val qrScanState: QrScanDialogState = QrScanDialogState(),
+    val guestLockNoteId: String? = null,
+    val showGuestLockExitPrompt: Boolean = false,
+    val guestLockExitError: String? = null,
+
     // Sync & hygiene telemetry
     val isSyncing: Boolean = false,
     val syncProgress: VaultSyncProgress? = null,
@@ -697,6 +734,9 @@ data class VaultUiState(
 
     val isScreenCaptured: Boolean
         get() = screenProtection.isScreenCaptured
+
+    val isGuestLockActive: Boolean
+        get() = guestLockNoteId != null && openNote?.id == guestLockNoteId
 
     val pinnedIds: Set<String>
         get() = settings.pinned_ids.orEmpty().toSet()

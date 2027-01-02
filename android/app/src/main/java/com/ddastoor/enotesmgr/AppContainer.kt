@@ -121,6 +121,24 @@ class AppContainer(context: Context) {
         onRelockSensitiveNoteCallback = onRelockSensitiveNote
     }
 
+    /**
+     * Immediately locks the active vault session (zeroizing RAM secrets via the registered
+     * [VaultViewModel] callback) and clears clipboard & temporary screenshots.
+     * Used by [com.ddastoor.enotesmgr.tiles.LockVaultQuickTileService] without exposing vault state.
+     */
+    fun lockVaultNow(): Boolean {
+        val cb = onLockVaultCallback
+        return if (cb != null) {
+            cb.invoke()
+            true
+        } else {
+            autofillSessionBridge.clearSession(clearPendingSave = false)
+            clipboardManager.clearOnLock()
+            screenProtectionMonitor.revokeTemporaryScreenshots()
+            false
+        }
+    }
+
     companion object {
         private const val VAULT_BLOBS_DIR_NAME: String = "vault_blobs"
     }

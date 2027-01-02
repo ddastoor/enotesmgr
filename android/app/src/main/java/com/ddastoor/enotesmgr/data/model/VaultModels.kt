@@ -1157,6 +1157,11 @@ data class LocalSecurityPrefs(
     } else {
         VaultUnlockMode.MASTER_PASSWORD_ONLY
     },
+    val expiryNotificationsEnabled: Boolean = false,
+    val dailyUpdateCheckEnabled: Boolean = false,
+    val lastUpdateCheckAtMs: Long = 0L,
+    val latestKnownReleaseTag: String? = null,
+    val latestKnownReleaseVersion: String? = null,
 ) {
     fun withUnlockMode(mode: VaultUnlockMode): LocalSecurityPrefs = copy(
         unlockMode = mode,

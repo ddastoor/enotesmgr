@@ -10,4 +10,6 @@
     <string name="shortcut_new_note_long">Create New Note</string>
     <string name="shortcut_lock_vault_short">Lock Vault</string>
     <string name="shortcut_lock_vault_long">Lock eNotesMgr Vault</string>
+    <string name="tile_scratchpad_label">Scratchpad</string>
+    <string name="tile_lock_vault_label">Lock eNotesMgr</string>
 </resources>

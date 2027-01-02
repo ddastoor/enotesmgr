@@ -27,12 +27,14 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
@@ -77,6 +79,9 @@ fun HomeDashboardView(
     onOpenSearch: () -> Unit,
     onCreateNote: () -> Unit,
     modifier: Modifier = Modifier,
+    availableUpdateVersion: String? = null,
+    onOpenUpdateDownload: (() -> Unit)? = null,
+    onOpenMultiPageScan: (() -> Unit)? = null,
 ) {
     val extended = LocalENotesExtendedColors.current
 
@@ -88,6 +93,48 @@ fun HomeDashboardView(
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        // Subtle Update Available Banner (#1)
+        if (!availableUpdateVersion.isNullOrBlank() && onOpenUpdateDownload != null) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("home_update_banner"),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "eNotesMgr v$availableUpdateVersion available",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    FilledTonalButton(
+                        onClick = onOpenUpdateDownload,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("Update", maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+
         // Header & Vault Summary Banner
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -174,6 +221,17 @@ fun HomeDashboardView(
                         Icon(Icons.AutoMirrored.Rounded.StickyNote2, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
                         Text(if (model.scratchpadEntry != null) "Scratchpad" else "Quick Pad")
+                    }
+                    if (canEdit && !isOffline && onOpenMultiPageScan != null) {
+                        OutlinedButton(
+                            onClick = onOpenMultiPageScan,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Icon(Icons.Rounded.DocumentScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Scan PDF")
+                        }
                     }
                     if (model.totalNotes > 0) {
                         OutlinedButton(

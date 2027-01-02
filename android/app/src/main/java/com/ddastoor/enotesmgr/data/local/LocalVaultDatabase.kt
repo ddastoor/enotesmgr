@@ -12,6 +12,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
@@ -128,6 +129,17 @@ data class EditDraftEntity(
     val noteId: String,
     val updatedAt: Long,
     val wrappedCipher: String,
+)
+
+/**
+ * Zero-secret local schedule for opt-in daily Expiry Radar notifications (#3).
+ * Security invariant: stores ONLY `(dueDateEpochDay, itemCount)` — STRICTLY ZERO note titles,
+ * labels, IDs, or decrypted metadata!
+ */
+@Entity(tableName = "expiry_notification_schedule")
+data class ExpiryScheduleEntity(
+    @PrimaryKey val dueDateEpochDay: Long,
+    val itemCount: Int,
 )
 
 @Dao
@@ -250,6 +262,26 @@ interface EditDraftDao {
     suspend fun clear()
 }
 
+@Dao
+interface ExpiryScheduleDao {
+    @Query("SELECT * FROM expiry_notification_schedule ORDER BY dueDateEpochDay ASC")
+    suspend fun getAll(): List<ExpiryScheduleEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entries: List<ExpiryScheduleEntity>)
+
+    @Query("DELETE FROM expiry_notification_schedule")
+    suspend fun clear()
+
+    @Transaction
+    suspend fun replaceAll(entries: List<ExpiryScheduleEntity>) {
+        clear()
+        if (entries.isNotEmpty()) {
+            upsertAll(entries)
+        }
+    }
+}
+
 @Database(
     entities = [
         DeviceMetaEntity::class,
@@ -258,8 +290,9 @@ interface EditDraftDao {
         OfflineOutboxEntity::class,
         LockoutStateEntity::class,
         EditDraftEntity::class,
+        ExpiryScheduleEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class LocalVaultDatabase : RoomDatabase() {
@@ -269,6 +302,7 @@ abstract class LocalVaultDatabase : RoomDatabase() {
     abstract fun offlineOutboxDao(): OfflineOutboxDao
     abstract fun lockoutStateDao(): LockoutStateDao
     abstract fun editDraftDao(): EditDraftDao
+    abstract fun expiryScheduleDao(): ExpiryScheduleDao
 
     companion object {
         const val DB_NAME: String = "enotesmgr_local_vault.db"
@@ -346,6 +380,24 @@ abstract class LocalVaultDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Lossless Room v2 -> v3 migration adding the zero-secret `expiry_notification_schedule`
+         * table storing ONLY `(dueDateEpochDay, itemCount)` for opt-in WorkManager reminders (#3).
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `expiry_notification_schedule` (
+                        `dueDateEpochDay` INTEGER NOT NULL,
+                        `itemCount` INTEGER NOT NULL,
+                        PRIMARY KEY(`dueDateEpochDay`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         @Volatile
         private var instance: LocalVaultDatabase? = null
 
@@ -356,7 +408,7 @@ abstract class LocalVaultDatabase : RoomDatabase() {
                     LocalVaultDatabase::class.java,
                     DB_NAME,
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }
