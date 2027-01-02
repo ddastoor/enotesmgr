@@ -289,6 +289,7 @@ import com.ddastoor.enotesmgr.ui.tools.ExpiryRadarDialog
 import com.ddastoor.enotesmgr.ui.tools.IncomingShareTargetDialog
 import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
 import com.ddastoor.enotesmgr.ui.tools.MultiPageScanDialog
+import com.ddastoor.enotesmgr.ui.tools.OcrResultDialog
 import com.ddastoor.enotesmgr.ui.tools.OfflineConflictResolverDialog
 import com.ddastoor.enotesmgr.ui.tools.PasswordGeneratorDialog
 import com.ddastoor.enotesmgr.ui.tools.PinHomeShortcutDialog
@@ -518,7 +519,8 @@ fun MainScreen(
         uiState.scratchpadState.isOpen || uiState.revisionsState != null ||
         uiState.authenticatorHubState.isOpen || uiState.storageAnalyzerState.isOpen ||
         uiState.emergencyBinderState.isOpen || uiState.multiPageScanState.isOpen ||
-        uiState.qrScanState.isOpen
+        uiState.qrScanState.isOpen || uiState.ocrDialogState.isOpen ||
+        uiState.passkeysState.isOpen
 
     // #13 Single-Note Hand-Over / Guest Lock Overlay — strictly isolates a single note with zero
     // drawer, toolbar, settings, or secret-reveal access until Biometrics or Master Password verified.
@@ -1149,6 +1151,22 @@ fun MainScreen(
                                         onOpenEmbeddedPdf = { pdf -> modals.activePdfSheet = pdf.label to pdf.dataUri },
                                         onOpenIdCardViewer = { modals.showIdCardViewer = true },
                                         onZoomImage = { dataUrl -> modals.fullscreenZoomDataUrl = dataUrl },
+                                        onExtractOcr = { dataUrl ->
+                                            viewModel.runOcrOnImageDataUrl(
+                                                dataUrl = dataUrl,
+                                                sourceTitle = openNote.name,
+                                                appendDirectlyToCurrentNote = false,
+                                            )
+                                        },
+                                        onExtractAndAppendOcr = if (uiState.canEditInCurrentMode) {
+                                            { dataUrl ->
+                                                viewModel.runOcrOnImageDataUrl(
+                                                    dataUrl = dataUrl,
+                                                    sourceTitle = openNote.name,
+                                                    appendDirectlyToCurrentNote = true,
+                                                )
+                                            }
+                                        } else null,
                                     )
                                 }
 
@@ -1197,6 +1215,20 @@ fun MainScreen(
                                         onOpenIdCardViewer = { modals.showIdCardViewer = true },
                                         onReadClipboard = { readSanitizedClipboardPayload(context) },
                                         onZoomImage = { dataUrl -> modals.fullscreenZoomDataUrl = dataUrl },
+                                        onExtractOcr = { dataUrl ->
+                                            viewModel.runOcrOnImageDataUrl(
+                                                dataUrl = dataUrl,
+                                                sourceTitle = openNote.name,
+                                                appendDirectlyToCurrentNote = false,
+                                            )
+                                        },
+                                        onExtractAndAppendOcr = { dataUrl ->
+                                            viewModel.runOcrOnImageDataUrl(
+                                                dataUrl = dataUrl,
+                                                sourceTitle = openNote.name,
+                                                appendDirectlyToCurrentNote = true,
+                                            )
+                                        },
                                     )
                                 }
 
@@ -1211,6 +1243,7 @@ fun MainScreen(
                                         onConnectSync = onConnectSync,
                                         onOpenFullscreenPdf = { title, dataUri -> modals.activePdfSheet = title to dataUri },
                                         onZoomImage = { dataUrl -> modals.fullscreenZoomDataUrl = dataUrl },
+                                        onExtractOcr = { viewModel.runOcrOnOpenUploadedImage() },
                                     )
                                 }
                             }
@@ -2058,6 +2091,21 @@ private fun MainScreenModals(
         )
     }
 
+    if (uiState.ocrDialogState.isOpen) {
+        OcrResultDialog(
+            state = uiState.ocrDialogState,
+            onCopyText = { text -> viewModel.copyOcrTextToClipboard(text) },
+            onCreateNoteFromText = { text ->
+                viewModel.createNoteFromOcrText(
+                    extractedText = text,
+                    sourceTitle = uiState.ocrDialogState.sourceTitle,
+                )
+            },
+            onAppendToCurrentNote = { text -> viewModel.appendOcrTextToCurrentNote(text) },
+            onDismiss = { viewModel.closeOcrDialog() },
+        )
+    }
+
     val activeSensitivityAction = modals.activeSensitivityDialog
     if (activeSensitivityAction != null && openNote != null) {
         val isScratchpadNote = remember(openNote.id, uiState.settings.scratchpadNoteId, uiState.entries) {
@@ -2605,6 +2653,7 @@ private fun MainScreenModals(
     }
 
     modals.fullscreenZoomDataUrl?.let { dataUrl ->
+        val canAppendFromZoom = openNote != null && isRichText && uiState.canEditInCurrentMode
         FullscreenImageZoomDialog(
             dataUrl = dataUrl,
             isSensitiveNote = openNote?.isSensitive == true,
@@ -2615,6 +2664,24 @@ private fun MainScreenModals(
                     baseName = openNote?.name?.ifBlank { "image" } ?: "image",
                 )
             },
+            onExtractOcr = {
+                modals.fullscreenZoomDataUrl = null
+                viewModel.runOcrOnImageDataUrl(
+                    dataUrl = dataUrl,
+                    sourceTitle = openNote?.name.orEmpty(),
+                    appendDirectlyToCurrentNote = false,
+                )
+            },
+            onExtractAndAppendOcr = if (canAppendFromZoom) {
+                {
+                    modals.fullscreenZoomDataUrl = null
+                    viewModel.runOcrOnImageDataUrl(
+                        dataUrl = dataUrl,
+                        sourceTitle = openNote?.name.orEmpty(),
+                        appendDirectlyToCurrentNote = true,
+                    )
+                }
+            } else null,
             onDismiss = { modals.fullscreenZoomDataUrl = null },
         )
     }
@@ -4229,6 +4296,8 @@ private fun NativeRichTextReadOnlyView(
     onOpenEmbeddedPdf: (EmbeddedPdfItem) -> Unit,
     onOpenIdCardViewer: () -> Unit,
     onZoomImage: (String) -> Unit,
+    onExtractOcr: ((String) -> Unit)? = null,
+    onExtractAndAppendOcr: ((String) -> Unit)? = null,
 ) {
     val listState = rememberLazyListState()
 
@@ -4363,6 +4432,8 @@ private fun NativeRichTextReadOnlyView(
                     onClickInlineTag = onClickInlineTag,
                     onOpenExternalUri = onOpenExternalUri,
                     onZoomImage = onZoomImage,
+                    onExtractOcr = onExtractOcr,
+                    onExtractAndAppendOcr = onExtractAndAppendOcr,
                 )
             }
 
@@ -4441,6 +4512,8 @@ private fun ReadOnlyBlockItem(
     onClickInlineTag: (String) -> Unit,
     onOpenExternalUri: (String) -> Unit,
     onZoomImage: (String) -> Unit,
+    onExtractOcr: ((String) -> Unit)? = null,
+    onExtractAndAppendOcr: ((String) -> Unit)? = null,
 ) {
     val extended = LocalENotesExtendedColors.current
     val monoBg = MaterialTheme.colorScheme.surfaceVariant
@@ -4591,6 +4664,8 @@ private fun ReadOnlyBlockItem(
                 showDelete = false,
                 onDelete = {},
                 onTapZoom = { onZoomImage(block.dataUrl) },
+                onExtractOcr = onExtractOcr?.let { cb -> { cb(block.dataUrl) } },
+                onExtractAndAppendOcr = onExtractAndAppendOcr?.let { cb -> { cb(block.dataUrl) } },
             )
         }
 
@@ -5486,6 +5561,8 @@ internal fun RichTextEditorPane(
     onReadClipboard: () -> ClipboardPayload = { ClipboardPayload.Empty },
     onDecodeClipboardImageUri: (suspend (Uri) -> CapturedImageResult?)? = null,
     onZoomImage: (String) -> Unit = {},
+    onExtractOcr: ((String) -> Unit)? = null,
+    onExtractAndAppendOcr: ((String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -6381,6 +6458,8 @@ internal fun RichTextEditorPane(
                                                 emitSegments(nextSegments, nextFocusIdx)
                                             },
                                             onTapZoom = { onZoomImage(segment.dataUrl) },
+                                            onExtractOcr = onExtractOcr?.let { cb -> { cb(segment.dataUrl) } },
+                                            onExtractAndAppendOcr = onExtractAndAppendOcr?.let { cb -> { cb(segment.dataUrl) } },
                                         )
                                     }
                                 }
@@ -6555,6 +6634,7 @@ private fun UploadedMediaViewer(
     onConnectSync: () -> Unit,
     onOpenFullscreenPdf: (title: String, dataUri: String) -> Unit,
     onZoomImage: (String) -> Unit,
+    onExtractOcr: (() -> Unit)? = null,
 ) {
     val extended = LocalENotesExtendedColors.current
 
@@ -6611,6 +6691,29 @@ private fun UploadedMediaViewer(
                             )
                         },
                         label = { Text("Fullscreen") },
+                    )
+                }
+                val canRunUploadedImageOcr = onExtractOcr != null &&
+                    !openNote.mediaDataUrl.isNullOrBlank() &&
+                    (
+                        openNote.viewMode == NoteViewMode.IMAGE ||
+                            openNote.mediaMimeType?.startsWith("image/", ignoreCase = true) == true ||
+                            openNote.name.lowercase().let { n ->
+                                n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".webp")
+                            }
+                        )
+                if (canRunUploadedImageOcr) {
+                    AssistChip(
+                        onClick = { onExtractOcr?.invoke() },
+                        modifier = Modifier.testTag("btn_uploaded_image_ocr"),
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.DocumentScanner,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text("Extract Text (OCR)") },
                     )
                 }
                 if (openNote.viewMode != NoteViewMode.OFFLINE_NOT_CACHED) {
@@ -6806,6 +6909,7 @@ private fun UploadedMediaViewer(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InlineImageCard(
     dataUrl: String,
@@ -6813,6 +6917,8 @@ private fun InlineImageCard(
     showDelete: Boolean,
     onDelete: () -> Unit,
     onTapZoom: () -> Unit,
+    onExtractOcr: (() -> Unit)? = null,
+    onExtractAndAppendOcr: (() -> Unit)? = null,
 ) {
     var bitmap by remember(dataUrl) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(dataUrl) {
@@ -6825,81 +6931,121 @@ private fun InlineImageCard(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap!!,
-                    contentDescription = alt.ifBlank { "Embedded image" },
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 120.dp, max = 360.dp)
-                        .clickable(onClick = onTapZoom)
-                        .padding(8.dp),
-                )
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.72f),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(14.dp),
-                ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(modifier = Modifier.fillMaxWidth()) {
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap!!,
+                        contentDescription = alt.ifBlank { "Embedded image" },
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 120.dp, max = 360.dp)
+                            .clickable(onClick = onTapZoom)
+                            .padding(8.dp),
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.72f),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(14.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ZoomIn,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.inverseOnSurface,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Tap to zoom",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.inverseOnSurface,
+                            )
+                        }
+                    }
+                } else {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.ZoomIn,
+                            imageVector = Icons.Rounded.Image,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.inverseOnSurface,
-                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Tap to zoom",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.inverseOnSurface,
+                            text = "Image preview unavailable",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Image,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Image preview unavailable",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+
+                if (showDelete) {
+                    Surface(
+                        onClick = onDelete,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp)
+                            .size(32.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Remove embedded image",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
                 }
             }
 
-            if (showDelete) {
-                Surface(
-                    onClick = onDelete,
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            if (onExtractOcr != null || onExtractAndAppendOcr != null) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                FlowRow(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                        .size(32.dp),
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Remove embedded image",
-                            modifier = Modifier.size(18.dp),
+                    if (onExtractOcr != null) {
+                        AssistChip(
+                            onClick = onExtractOcr,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.DocumentScanner,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            },
+                            label = { Text("Extract Text (OCR)") },
+                        )
+                    }
+                    if (onExtractAndAppendOcr != null) {
+                        AssistChip(
+                            onClick = onExtractAndAppendOcr,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.PostAdd,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            },
+                            label = { Text("Extract & Append to Note") },
                         )
                     }
                 }
@@ -7039,12 +7185,15 @@ private fun PinchToZoomImageCanvas(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun FullscreenImageZoomDialog(
     dataUrl: String,
     isSensitiveNote: Boolean = false,
     isPrivacyCurtainActive: Boolean = false,
     onSaveImage: (() -> Unit)? = null,
+    onExtractOcr: (() -> Unit)? = null,
+    onExtractAndAppendOcr: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     var showControls by remember { mutableStateOf(true) }
@@ -7104,6 +7253,46 @@ internal fun FullscreenImageZoomDialog(
                         }
                         FilledTonalIconButton(onClick = onDismiss) {
                             Icon(Icons.Rounded.Close, contentDescription = "Close fullscreen viewer")
+                        }
+                    }
+
+                    if (!isPrivacyCurtainActive && (onExtractOcr != null || onExtractAndAppendOcr != null)) {
+                        FlowRow(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (onExtractOcr != null) {
+                                FilledTonalButton(
+                                    onClick = onExtractOcr,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DocumentScanner,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Extract Text (OCR)", maxLines = 1, softWrap = false)
+                                }
+                            }
+                            if (onExtractAndAppendOcr != null) {
+                                FilledTonalButton(
+                                    onClick = onExtractAndAppendOcr,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PostAdd,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Extract & Append to Note", maxLines = 1, softWrap = false)
+                                }
+                            }
                         }
                     }
                 }

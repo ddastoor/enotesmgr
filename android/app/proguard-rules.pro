@@ -85,6 +85,18 @@
 -keep class com.google.zxing.** { *; }
 -dontwarn com.google.zxing.**
 
+# Phase 6 Wave D: Android 14+ Passkeys CredentialProviderService & Unbundled ML Kit OCR
+-keep class * extends androidx.credentials.provider.CredentialProviderService { *; }
+-keep class com.ddastoor.enotesmgr.passkeys.ENotesMgrCredentialProviderService { *; }
+-keep class com.ddastoor.enotesmgr.passkeys.PasskeyAuthActivity { *; }
+-keep class com.ddastoor.enotesmgr.core.passkeys.** { *; }
+-keep class androidx.credentials.** { *; }
+-dontwarn androidx.credentials.**
+-keep class com.google.mlkit.vision.text.** { *; }
+-keep class com.google.mlkit.vision.common.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.internal.mlkit_**
+
 # Strip verbose/debug/info logs in release builds
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);

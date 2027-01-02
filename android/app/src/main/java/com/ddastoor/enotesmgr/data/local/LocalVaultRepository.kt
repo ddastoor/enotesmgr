@@ -124,6 +124,11 @@ interface VaultMetadataStore {
     suspend fun getExpirySchedule(): List<ExpiryScheduleEntity> = emptyList()
     suspend fun replaceExpirySchedule(entries: List<ExpiryScheduleEntity>) {}
     suspend fun clearExpirySchedule() {}
+
+    suspend fun getPasskeysCache(accountKey: String): PasskeysCacheEntity? = null
+    suspend fun savePasskeysCache(entity: PasskeysCacheEntity) {}
+    suspend fun deletePasskeysCache(accountKey: String) {}
+    suspend fun clearAllPasskeysCache() {}
 }
 
 class RoomVaultMetadataStore(
@@ -136,6 +141,7 @@ class RoomVaultMetadataStore(
     private val lockoutDao = database.lockoutStateDao()
     private val editDraftDao = database.editDraftDao()
     private val expiryScheduleDao = database.expiryScheduleDao()
+    private val passkeysCacheDao = database.passkeysCacheDao()
 
     override suspend fun getDeviceMeta(): DeviceMetaEntity? = deviceMetaDao.getPrimary()
 
@@ -196,6 +202,7 @@ class RoomVaultMetadataStore(
             manifestDao.deleteById(accountKey)
             outboxDao.deleteByAccount(accountKey)
             editDraftDao.deleteByAccount(accountKey)
+            passkeysCacheDao.deletePasskeysCache(accountKey)
             localPrefsDao.deleteById("${LocalVaultRepository.PREF_DURESS_CIPHER_PREFIX}$accountKey")
             if (!preserveOverrideAuth) {
                 localPrefsDao.deleteById("${LocalVaultRepository.PREF_OVERRIDE_AUTH_PREFIX}$accountKey")
@@ -214,6 +221,7 @@ class RoomVaultMetadataStore(
             outboxDao.clear()
             editDraftDao.clear()
             expiryScheduleDao.clear()
+            passkeysCacheDao.clearAllPasskeysCache()
             val prefs = localPrefsDao.getAll()
             for (pref in prefs) {
                 if (
@@ -280,6 +288,17 @@ class RoomVaultMetadataStore(
         expiryScheduleDao.replaceAll(entries)
 
     override suspend fun clearExpirySchedule() = expiryScheduleDao.clear()
+
+    override suspend fun getPasskeysCache(accountKey: String): PasskeysCacheEntity? =
+        passkeysCacheDao.getPasskeysCache(accountKey)
+
+    override suspend fun savePasskeysCache(entity: PasskeysCacheEntity) =
+        passkeysCacheDao.upsertPasskeysCache(entity)
+
+    override suspend fun deletePasskeysCache(accountKey: String) =
+        passkeysCacheDao.deletePasskeysCache(accountKey)
+
+    override suspend fun clearAllPasskeysCache() = passkeysCacheDao.clearAllPasskeysCache()
 }
 
 class InMemoryVaultMetadataStore : VaultMetadataStore {
@@ -291,6 +310,7 @@ class InMemoryVaultMetadataStore : VaultMetadataStore {
     private val lockoutStates = LinkedHashMap<String, LockoutStateEntity>()
     private val editDrafts = LinkedHashMap<String, EditDraftEntity>()
     private val expirySchedule = LinkedHashMap<Long, ExpiryScheduleEntity>()
+    private val passkeysCaches = LinkedHashMap<String, PasskeysCacheEntity>()
 
     override suspend fun getDeviceMeta(): DeviceMetaEntity? =
         lock.withLock { deviceMetas[PRIMARY_ROW_ID] }
@@ -375,6 +395,7 @@ class InMemoryVaultMetadataStore : VaultMetadataStore {
             manifests.remove(accountKey)
             outboxOps.entries.removeIf { it.value.accountKey == accountKey }
             editDrafts.entries.removeIf { it.value.accountKey == accountKey }
+            passkeysCaches.remove(accountKey)
             prefs.remove("${LocalVaultRepository.PREF_DURESS_CIPHER_PREFIX}$accountKey")
             if (!preserveOverrideAuth) {
                 prefs.remove("${LocalVaultRepository.PREF_OVERRIDE_AUTH_PREFIX}$accountKey")
@@ -392,6 +413,7 @@ class InMemoryVaultMetadataStore : VaultMetadataStore {
             outboxOps.clear()
             editDrafts.clear()
             expirySchedule.clear()
+            passkeysCaches.clear()
             prefs.entries.removeIf { (id, _) ->
                 id == LocalVaultRepository.PREF_BROWSER_DEVICE_ID ||
                     id == LocalVaultRepository.PREF_ACTIVE_ACCOUNT_KEY ||
@@ -483,6 +505,21 @@ class InMemoryVaultMetadataStore : VaultMetadataStore {
 
     override suspend fun clearExpirySchedule() {
         lock.withLock { expirySchedule.clear() }
+    }
+
+    override suspend fun getPasskeysCache(accountKey: String): PasskeysCacheEntity? =
+        lock.withLock { passkeysCaches[accountKey] }
+
+    override suspend fun savePasskeysCache(entity: PasskeysCacheEntity) {
+        lock.withLock { passkeysCaches[entity.accountKey] = entity }
+    }
+
+    override suspend fun deletePasskeysCache(accountKey: String) {
+        lock.withLock { passkeysCaches.remove(accountKey) }
+    }
+
+    override suspend fun clearAllPasskeysCache() {
+        lock.withLock { passkeysCaches.clear() }
     }
 }
 
@@ -2611,6 +2648,34 @@ class LocalVaultRepository(
 
     suspend fun clearExpiryNotificationSchedule() {
         store.clearExpirySchedule()
+    }
+
+    // ---- Double-Encrypted Passkeys Cache (`passkeys_cache`) -----------------
+
+    suspend fun getCachedPasskeysCipher(accountKey: String = PRIMARY_ACCOUNT_KEY): String? {
+        val raw = store.getPasskeysCache(normalizeAccountKey(accountKey)) ?: return null
+        return runCatching { blobProtector.unwrap(raw.wrappedPasskeysCipher) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun saveCachedPasskeysCipher(
+        cipher: String,
+        accountKey: String = PRIMARY_ACCOUNT_KEY,
+    ) {
+        val acctKey = normalizeAccountKey(accountKey)
+        val wrapped = blobProtector.wrap(cipher)
+        store.savePasskeysCache(
+            PasskeysCacheEntity(
+                accountKey = acctKey,
+                wrappedPasskeysCipher = wrapped,
+                updatedAt = clock(),
+            ),
+        )
+    }
+
+    suspend fun deleteCachedPasskeysCipher(accountKey: String = PRIMARY_ACCOUNT_KEY) {
+        store.deletePasskeysCache(normalizeAccountKey(accountKey))
     }
 
     suspend fun isAutofillSavePromptEnabled(): Boolean {

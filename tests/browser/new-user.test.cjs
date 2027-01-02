@@ -175,6 +175,7 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
             "#set-security-section",
             "#set-offline-section",
             "#set-webauthn-section",
+            "#set-passkeys-section",
             "#set-totp-section",
             "#set-account-security-section",
             "#set-hygiene-section",

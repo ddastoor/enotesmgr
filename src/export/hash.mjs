@@ -16,6 +16,7 @@ export const INPUTS = [
     "../../www/js/lib/noteExport.js",
     "../../www/js/lib/sensitiveNote.js",
     "../../www/js/lib/meta.js",
+    "../../www/js/lib/passkeys.js",
     "export-cli.js",
 ].map((p) => resolve(here, p));
 

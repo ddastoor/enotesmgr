@@ -59,6 +59,7 @@ const NODE_SUITES = [
     { name: "device-console", desc: "PC-Only Trusted Devices Admin Console & per-device revocation engine: unspoofable admin_device_ids access policy, single-device vs epoch revocation, anti-resurrection, 90-day pruning, 30-device cap & 0-byte settings parity", args: [path.join(TESTS, "device-console.test.mjs")] },
     { name: "phase6-waveA", desc: "Phase 6 Wave A pure libs: 2FA Authenticator Hub, Smart Filter Pills, Home Dashboard, Reusable Checklists, Vault Storage Analyzer & Media Compressor, Multi-Note Emergency Family Binder (real crypto.wasm VM round-trip)", args: [path.join(TESTS, "phase6-waveA.test.mjs")] },
     { name: "phase6-waveB", desc: "Phase 6 Wave B pure libs & Extension v2.1.0: emailAlias, phishingGuard (+ extension parity), localFolderBackup (non-secret IDB), extensionBridge RPCs (context/pwgen/save-or-update + security guards), mocked MV3 SW contextMenus & Ctrl+Shift+L", args: [path.join(TESTS, "phase6-waveB.test.mjs")] },
+    { name: "phase6-waveD", desc: "Phase 6 Wave D Track D1: passkeys.js schema/security/immutability, SW v28 precache, and Export CLI (-m on -x, -m rotate, -m export/-m import) Config/passkeys.json parity", args: [path.join(TESTS, "phase6-waveD.test.mjs")] },
 ];
 const BROWSER_SUITES = [
     { name: "app-core", desc: "setup, unlock, notes, recovery, timeout, CSP, popup" },
@@ -94,6 +95,7 @@ const BROWSER_SUITES = [
     { name: "device-console-browser", file: "device-console.test.cjs", desc: "PC-Only Trusted Devices Admin Console & Per-Device Revocation E2E: PC admin setup, multi-device registration & rename, 1-click single-device revoke + Lost-Phone Checklist, mobile & Desktop-site spoofing defense, Recovery Code / Override Key / .key Escape Hatch, global Revoke All preserving PC passkey, offline read-only guard & Forget Device cleanup" },
     { name: "phase6-waveA-browser", file: "phase6-waveA.test.cjs", desc: "Phase 6 Wave A UI (Desktop + Mobile 390x844): Home Dashboard + Shoulder-Surfing masking, Smart Filter Pills + search composition, Live 2FA Authenticator Hub (normal + unlocked sensitive, locked sensitive excluded), Reusable Checklists progress & Reset All, Vault Storage Analyzer & One-Tap Media Compression, Multi-Note Emergency Family Binder offline Chromium decrypt" },
     { name: "phase6-waveB-browser", file: "phase6-waveB.test.cjs", desc: "Phase 6 Wave B PC Web + Chrome Companion Extension v2.1.0 E2E: Save/Update Login prompt, Inline Password Generator, Context Menu + Ctrl+Shift+L, Phishing/Lookalike Guard, Email +alias Generator & Tracker, Side-by-Side Split View, PC Drag-and-Drop Embed & Batch Upload, Local Encrypted Folder Backup Reminder" },
+    { name: "phase6-waveD-browser", file: "phase6-waveD.test.cjs", desc: "Phase 6 Wave D Web Passkeys Manager E2E (Desktop + Mobile 390x844): fresh zero-byte parity, encrypted Config/passkeys.json listing, live search & privateKeyPkcs8 exclusion, DOM/storage/IDB/RAM-search zero-secret audit, confirmed delete Drive persistence, offline read-only guard, zero overflow & CSP audit" },
     { name: "real-world-stress", desc: "Real-world stress, fault-injection, Wave 1-5 negative paths & narrow-mobile (360x700) UI sweep in real Chromium IDB" },
 ];
 
@@ -135,7 +137,7 @@ const EXPECTED_SECONDS = {
     "cli-rotate [resume]": 43, "cli-rotate [settings-and-rest]": 27,
     "lifecycle [uploads-media-sensitive]": 112, "lifecycle [rich-sensitive]": 106, "lifecycle [uploads-media]": 85, "lifecycle [mixed]": 80,
     "lifecycle [uploads-files-sensitive]": 79, "lifecycle [rich]": 73, "lifecycle [uploads-files]": 65,
-    "real-world-stress": 120, "phase6-waveA-browser": 95, "phase6-waveB-browser": 95, "phase5-wave8-browser": 100, "phase4-wave7-browser": 100, "phase4-wave6-browser": 100, "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "phase2-security": 95, "phase2-productivity": 95, "phase3-wave3-browser": 95, "phase3-wave1-browser": 85, "phase3-wave2-browser": 85, "phase3-wave5-lockout-browser": 80, "device-console-browser": 80, "rotate [uploads-files]": 79,
+    "real-world-stress": 120, "phase6-waveA-browser": 95, "phase6-waveB-browser": 95, "phase6-waveD-browser": 70, "phase5-wave8-browser": 100, "phase4-wave7-browser": 100, "phase4-wave6-browser": 100, "rotate [uploads-media]": 98, "rotate [rich]": 95, "offline-trusted": 95, "phase2-security": 95, "phase2-productivity": 95, "phase3-wave3-browser": 95, "phase3-wave1-browser": 85, "phase3-wave2-browser": 85, "phase3-wave5-lockout-browser": 80, "device-console-browser": 80, "rotate [uploads-files]": 79,
     "cli-options [mixed:offline]": 79, "readonly-edit": 70, "cli-transfer [import-errors]": 69, "totp-browser": 65,
     "cli-options [sensitive:offline]": 64, "cli-options [mixed:sensitive]": 58, "sensitive-notes": 57,
     "cli-matrix": 55, "phase3-wave4-browser": 55, "cli-options [sensitive:sensitive]": 54, "transfer": 51, "cli-transfer [import]": 50,
@@ -151,7 +153,7 @@ const EXPECTED_SECONDS = {
     "cli-regression [none:sensitive]": 19, "cli-regression [sensitive:sensitive]": 19,
     "cli-regression [sensitive:off]": 18, "settings [fail-cancel]": 18, "cli-options [none:online]": 17,
     "settings [loading]": 17, "cli-roundtrip": 15, "phase4-wave7": 15, "cli-options [mixed:offline-notes]": 14, "runner": 12, "totp": 12,
-    "phase3-wave2": 12, "phase3-wave3": 12, "phase3-wave5-lockout": 12, "phase4-wave6": 12, "phase5-wave8": 10, "phase6-waveA": 10, "phase6-waveB": 10, "device-console": 6,
+    "phase3-wave2": 12, "phase3-wave3": 12, "phase3-wave5-lockout": 12, "phase4-wave6": 12, "phase5-wave8": 10, "phase6-waveA": 10, "phase6-waveB": 10, "phase6-waveD": 10, "device-console": 6,
     "fonts": 10, "cli-options [mixed:mirror]": 9, "cli-options [clash:sensitive]": 9, "password-rules": 9,
     "cli-options [sensitive:offline-notes]": 8, "cli-options [none:offline-notes]": 7,
     "cli-options [sensitive:mirror]": 7, "phase2-utils": 6, "phase3-wave1": 6, "phase3-wave4": 6, "cli-options [clash:offline-notes]": 5, "google-signin": 5,

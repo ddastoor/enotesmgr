@@ -3,6 +3,7 @@ package com.ddastoor.enotesmgr.ui.settings
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.view.autofill.AutofillManager
 import androidx.compose.foundation.BorderStroke
@@ -140,6 +141,7 @@ import com.ddastoor.enotesmgr.ui.tools.EncryptedBackupRestoreDialog
 import com.ddastoor.enotesmgr.ui.tools.EscapeHatchDialog
 import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
 import com.ddastoor.enotesmgr.ui.tools.OverrideKeyManagementDialog
+import com.ddastoor.enotesmgr.ui.tools.PasskeysManagerDialog
 import com.ddastoor.enotesmgr.ui.tools.PrintEmergencySheetDialog
 import com.ddastoor.enotesmgr.ui.tools.SelectiveOfflinePickerDialog
 import com.ddastoor.enotesmgr.ui.tools.StorageAnalyzerDialog
@@ -853,6 +855,12 @@ fun SettingsScreen(
                 },
             )
 
+            // ---- 5a1. Android 14+ Passkeys & Encrypted Passkeys Manager (#15)
+            AndroidPasskeysSettingsCard(
+                isBusy = isBusy,
+                onManagePasskeys = { viewModel.openPasskeysManager() },
+            )
+
             // ---- 5a2. Zero-Secret Expiry Notifications (#3) & Signed App Updates (#1)
             WaveCPowerSettingsSection(
                 currentVersion = BuildConfig.VERSION_NAME,
@@ -1504,6 +1512,15 @@ private fun SettingsScreenModals(
             onCustomizeCandidate = { id -> viewModel.openBatchCandidateInInteractiveMapper(id) },
             onConvertSelected = { viewModel.executeBatchLoginConversion() },
             onDismiss = { viewModel.closeBatchLoginConverter() },
+        )
+    }
+
+    if (uiState.passkeysState.isOpen) {
+        PasskeysManagerDialog(
+            state = uiState.passkeysState,
+            onRefresh = { viewModel.refreshPasskeysManager() },
+            onDeletePasskey = { credId -> viewModel.deletePasskeyFromManager(credId) },
+            onDismiss = { viewModel.closePasskeysManager() },
         )
     }
 
@@ -2756,6 +2773,96 @@ private fun AndroidAutofillSettingsCard(
             enabled = !isBusy,
             onCheckedChange = onToggleSavePrompt,
         )
+    }
+}
+
+@Composable
+internal fun AndroidPasskeysSettingsCard(
+    isBusy: Boolean,
+    onManagePasskeys: () -> Unit,
+) {
+    val context = LocalContext.current
+    var launchFallbackError by remember { mutableStateOf<String?>(null) }
+
+    SettingsSectionCard(
+        title = "Passkeys",
+        icon = Icons.Rounded.Key,
+    ) {
+        Text(
+            text = "Store and sign in with zero-knowledge ES256 passkeys encrypted in Config/passkeys.json " +
+                "and synced offline via Android Keystore-wrapped storage. Private keys never leave encrypted storage unmasked.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        FilledTonalButton(
+            onClick = onManagePasskeys,
+            enabled = !isBusy,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("btn_manage_passkeys"),
+            shape = RoundedCornerShape(14.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Key,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Manage Passkeys")
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            OutlinedButton(
+                onClick = {
+                    launchFallbackError = null
+                    val providerAction = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                        Settings.ACTION_CREDENTIAL_PROVIDER
+                    } else {
+                        "android.settings.CREDENTIAL_PROVIDER"
+                    }
+                    val providerIntent = Intent(providerAction).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                    }
+                    try {
+                        context.startActivity(providerIntent)
+                    } catch (_: ActivityNotFoundException) {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                        }.onFailure {
+                            launchFallbackError = "Open Android Settings > Passwords, passkeys & autofill to enable eNotesMgr."
+                        }
+                    } catch (_: Exception) {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                        }.onFailure {
+                            launchFallbackError = "Could not open Android Passkey settings on this device."
+                        }
+                    }
+                },
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("btn_android_passkey_settings"),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Android Passkey Settings")
+            }
+        }
+
+        launchFallbackError?.let { err ->
+            Text(
+                text = err,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
     }
 }
 

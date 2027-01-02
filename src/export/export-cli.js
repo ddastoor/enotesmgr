@@ -39,8 +39,15 @@ import { cryptoReady, decryptData, encryptVerified } from "../../www/js/crypto/c
 // is shared with the in-app Download button so the two produce identical output.
 import { buildNoteExport, sanitizeName } from "../../www/js/lib/noteExport.js";
 import { isSensitiveContent, findSensitivePayload, sensitiveBaseName } from "../../www/js/lib/sensitiveNote.js";
-// The metadata the app writes on its own files (settings.json): -m rotate writes it the same way.
+// The metadata the app writes on its own files (settings.json, passkeys.json): -m rotate & -m import write it the same way.
 import { createAppMeta, updateAppMeta } from "../../www/js/lib/meta.js";
+import {
+    PASSKEYS_FILE_NAME,
+    createEmptyPasskeysStore,
+    parsePasskeysJson,
+    serializePasskeysJson,
+    mergePasskeyStores,
+} from "../../www/js/lib/passkeys.js";
 import {
     mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, existsSync, openSync, readSync, closeSync,
 } from "node:fs";
@@ -214,6 +221,8 @@ MODES
       Saves ALL notes of an account, for moving them to another account: one
       file per note, exactly as the app stores it (name, content, type, dates,
       sensitive or not), in a new folder 'eNotes Manager Transfer_<date>'.
+      If the account has synced passkeys (Config/passkeys.json), they are also
+      saved in that folder, locked with that account's master password.
       The files are locked with that account's master password. Only reads
       Google Drive.
       Asks for: the export token and the master password.
@@ -225,6 +234,8 @@ MODES
         adds nothing twice.
       - A note whose name is taken gets " (1)", " (2)"... before its extension.
       - Existing notes are never changed or deleted.
+      - Any exported synced passkeys are merged by credentialId (existing
+        passkeys are kept; duplicates are skipped).
       - Only the folder's own transfer files are read (not sub-folders).
       Asks for: the transfer folder, the master password of the OLD account
       (that locked the files), the export token and the master password of
@@ -233,8 +244,8 @@ MODES
   -m rotate
       Gives your account a NEW file password - the key all your notes are
       encrypted with - and new recovery codes. Every note (name, content,
-      details) and your settings (theme, session timeout) stay exactly as
-      they are. Everything is kept in one new folder
+      details), your settings (theme, session timeout), and any synced passkeys
+      stay exactly as they are. Everything is kept in one new folder
       'eNotes Manager Rotation_<date>':
         1. it backs up your data, still encrypted (like -m on -x);
         2. it saves every note and your settings, locked with your master
@@ -986,6 +997,10 @@ async function unlockFilePassword(configCipher) {
 const TRANSFER_HEADER = "eNotesMgr transfer v1";
 const TRANSFER_FORMAT = "eNotesMgr transfer";
 const TRANSFER_EXT = ".enotes";
+const PASSKEYS_DRIVE_NAME = PASSKEYS_FILE_NAME;
+const PASSKEYS_HEADER = "eNotesMgr passkeys v1";
+const PASSKEYS_FORMAT = "eNotesMgr passkeys";
+const PASSKEYS_FILE = "passkeys.enotesmgr-passkeys";
 
 function isTransferFile(p) {
     try {
@@ -1004,6 +1019,53 @@ function readTransferFile(p, masterPassword) {
     return rec;
 }
 
+function isPasskeysFile(p) {
+    try {
+        const head = Buffer.alloc(PASSKEYS_HEADER.length + 1);
+        const fd = openSync(p, "r");
+        try { readSync(fd, head, 0, head.length, 0); } finally { closeSync(fd); }
+        return head.toString("utf8") === PASSKEYS_HEADER + "\n";
+    } catch { return false; }
+}
+function writePasskeysFile(p, passkeysObj, master) {
+    const validated = parsePasskeysJson(serializePasskeysJson(passkeysObj));
+    const rec = { format: PASSKEYS_FORMAT, version: 1, passkeys: validated };
+    writeFileSync(p, `${PASSKEYS_HEADER}\n${encryptVerified(JSON.stringify(rec), master)}\n`, { mode: FILE_MODE });
+}
+function readPasskeysFile(p, master) {
+    const text = readFileSync(p, "utf8");
+    if (!text.startsWith(PASSKEYS_HEADER + "\n")) throw new Error("not a passkeys file");
+    const rec = JSON.parse(decryptData(text.slice(PASSKEYS_HEADER.length + 1).trim(), master));
+    if (rec.format !== PASSKEYS_FORMAT || rec.version !== 1 || !rec.passkeys || typeof rec.passkeys !== "object") {
+        throw new Error("not a version-1 passkeys file");
+    }
+    return parsePasskeysJson(serializePasskeysJson(rec.passkeys));
+}
+
+// Optional Config/passkeys.json (encrypted with filePassword): returns
+// { passkeys } when present and readable, { passkeys: null, why } when absent,
+// or { passkeys: null, corrupt: true, why } when present but unreadable/invalid.
+async function readAccountPasskeys(configFolderId, filePassword, token, filesHint = null) {
+    if (!configFolderId) return { passkeys: null, why: "no Config folder" };
+    const found = Array.isArray(filesHint)
+        ? filesHint.filter((f) => f.parent === configFolderId && f.name === PASSKEYS_DRIVE_NAME)
+        : await findChildren(PASSKEYS_DRIVE_NAME, configFolderId, token, false);
+    if (!found.length) return { passkeys: null, why: "this account has no synced passkeys" };
+    const ordered = [...found].sort((a, b) => {
+        const am = (a.appProperties && (a.appProperties.DateTimeModified || a.appProperties.DateTimeCreated)) || "";
+        const bm = (b.appProperties && (b.appProperties.DateTimeModified || b.appProperties.DateTimeCreated)) || "";
+        return bm.localeCompare(am);
+    });
+    for (const f of ordered) {
+        try {
+            const plain = decryptData(await downloadText(f.id, token), filePassword);
+            const parsed = parsePasskeysJson(plain);
+            return { passkeys: parsed };
+        } catch { /* try next copy if any */ }
+    }
+    return { passkeys: null, corrupt: true, why: "Config/passkeys.json could not be read with this file password" };
+}
+
 // Find the account's data like every online mode (same duplicate / glitch rules).
 async function accountData(token) {
     const user = ((await (await driveGet(`${DRIVE}/about?fields=user`, token)).json()).user) || {};
@@ -1018,7 +1080,7 @@ async function accountData(token) {
     if (!entriesFolder || !configFiles.length) {
         throw new Error(`${account}'s eNotesMgr data is incomplete (no Entries folder or config.json): unlock the app once with this account (a recovery code restores config.json).`);
     }
-    return { account, entriesFolder, configFiles, existing: await listChildren(entriesFolder.id, token) };
+    return { account, configFolder, entriesFolder, configFiles, existing: await listChildren(entriesFolder.id, token) };
 }
 
 // The transfer folder is made in the folder the command is run in, named with the date and time like the other
@@ -1065,10 +1127,11 @@ async function runExportForTransfer() {
     if (existsSync(transferDirName())) throw transferDirTaken(transferDirName());
     const token = (await promptHidden("Paste the export token of the account to export (in the app, logged in with that account: menu > 'Copy Export Token') (hidden): ")).trim();
     if (!token) throw new Error("Export needs an export token.");
-    const { account, configFiles, existing } = await accountData(token);
+    const { account, configFolder, configFiles, existing } = await accountData(token);
     console.log(`Exporting the eNotesMgr notes of ${account} (${existing.length} note(s)).`);
     const master = await promptHidden(`Master password of ${account} (hidden): `);
     const filePassword = await pickFilePassword(configFiles, existing, token, { master });
+    const passkeysResult = await readAccountPasskeys(configFolder.id, filePassword, token);
 
     // A NEW folder, never an existing one (mkdirSync without 'recursive' fails if it exists).
     const dir = transferDirName();
@@ -1076,13 +1139,25 @@ async function runExportForTransfer() {
     const where = join(process.cwd(), dir);
     console.log("Transfer folder: " + where);
     const { done, sensitive, failed } = await exportNotes(dir, existing, token, filePassword, master);
-    console.log(`\nExported ${done} of ${existing.length} note(s)` + (sensitive ? ` (${sensitive} sensitive)` : "") + ` into '${where}'.` +
+    let passkeysExportedCount = null;
+    let passkeysFailed = false;
+    if (passkeysResult.passkeys) {
+        writePasskeysFile(join(dir, PASSKEYS_FILE), passkeysResult.passkeys, master);
+        passkeysExportedCount = passkeysResult.passkeys.passkeys.length;
+    } else if (passkeysResult.corrupt) {
+        passkeysFailed = true;
+        console.warn(`  SKIPPED Config/${PASSKEYS_DRIVE_NAME}: ${passkeysResult.why}`);
+    }
+    console.log(`\nExported ${done} of ${existing.length} note(s)` + (sensitive ? ` (${sensitive} sensitive)` : "") +
+        (passkeysExportedCount !== null ? ` and ${passkeysExportedCount} synced passkey(s)` : "") +
+        ` into '${where}'.` +
         (failed.length ? ` Not exported: ${failed.length}.` : "") +
+        (passkeysFailed ? " Synced passkeys could not be exported." : "") +
         `\nThe files are locked with the master password of ${account}.` +
         "\nTo add them to another account: set that account up in the app, log in with it, menu > 'Copy Export Token', then:" +
         "\n  node enotesmgr-export-cli.js -m import" +
         "\n(it asks for this transfer folder).");
-    if (failed.length) process.exitCode = 1;
+    if (failed.length || passkeysFailed) process.exitCode = 1;
 }
 
 // "bank" taken -> "bank (1)"; "photo.png" taken -> "photo (1).png".
@@ -1121,43 +1196,101 @@ async function runImportFromTransfer() {
     const dir = await resolvePath(null, "Transfer folder to import (made by '-m export'): ", isDir, "Folder not found");
     // Only the folder's own transfer files (top level); everything else is ignored.
     const files = [], ignored = [];
+    let passkeysPath = null;
     for (const f of readdirSync(dir).sort()) {
         const p = join(dir, f);
         const st = statSync(p);
         if (st.isDirectory()) ignored.push(`${f}/ (a sub-folder)`);
-        else if (!st.isFile() || !isTransferFile(p)) ignored.push(`${f} (not a transfer file)`);
+        else if (!st.isFile()) ignored.push(`${f} (not a transfer file)`);
+        else if (!passkeysPath && isPasskeysFile(p)) passkeysPath = p;
+        else if (!isTransferFile(p)) ignored.push(`${f} (not a transfer file)`);
         else files.push(f);
     }
     ignored.forEach((x) => console.log("  ignoring " + x));
-    if (!files.length) throw new Error(`No transfer files (made by '-m export') in '${dir}'.`);
-    console.log(`Found ${files.length} exported note(s).`);
+    if (!files.length && !passkeysPath) throw new Error(`No transfer files (made by '-m export') in '${dir}'.`);
+    console.log(`Found ${files.length} exported note(s)` + (passkeysPath ? " and synced passkeys." : "."));
 
     const oldMaster = await promptHidden("Master password of the OLD account - the one these notes were exported from (hidden): ");
     const recs = [], unreadable = [];
     for (const f of files) {
         try { recs.push({ file: f, ...readTransferFile(join(dir, f), oldMaster) }); } catch { unreadable.push(f); }
     }
-    if (!recs.length) {
+    let importedPasskeys = null;
+    if (passkeysPath) {
+        try { importedPasskeys = readPasskeysFile(passkeysPath, oldMaster); } catch { unreadable.push(basename(passkeysPath)); }
+    }
+    if (!recs.length && !importedPasskeys) {
         throw new Error("None of the transfer files opens with that password. Use the master password the OLD account had when they were exported.");
     }
     if (unreadable.length) console.log(`  ${unreadable.length} file(s) don't open with that password (exported with another password, or damaged) and are skipped: ${unreadable.join(", ")}`);
 
     const token = (await promptHidden("Paste the export token of the NEW account (in the app, logged in with it: menu > 'Copy Export Token') (hidden): ")).trim();
     if (!token) throw new Error("Import needs an export token.");
-    const { account, entriesFolder, configFiles, existing } = await accountData(token);
+    const { account, configFolder, entriesFolder, configFiles, existing } = await accountData(token);
     console.log(`Importing into the eNotesMgr notes of ${account} (${existing.length} note(s) there now).`);
     const newMaster = await promptHidden(`Master password of ${account} - the NEW account (hidden): `);
     const filePassword = await pickFilePassword(configFiles, existing, token, { master: newMaster });
 
-    const r = await addTransferNotes({ recs, token, account, entriesFolder, existing, filePassword, ask: true });
-    if (r.nothing) {
+    let passkeyPlan = null;
+    if (importedPasskeys) {
+        const targetPk = await readAccountPasskeys(configFolder.id, filePassword, token);
+        if (targetPk.corrupt) {
+            throw new Error(`Existing Config/${PASSKEYS_DRIVE_NAME} in ${account} could not be read; passkeys were not overwritten.`);
+        }
+        passkeyPlan = mergePasskeyStores(targetPk.passkeys || createEmptyPasskeysStore(), importedPasskeys);
+        console.log(`${passkeyPlan.added} synced passkey(s) to add` + (passkeyPlan.skipped ? `, ${passkeyPlan.skipped} already there (skipped)` : "") + ".");
+    }
+
+    let r = { toAdd: [], already: 0, done: 0, failed: [], nothing: true, declined: false };
+    let confirmed = false;
+    if (recs.length) {
+        r = await addTransferNotes({ recs, token, account, entriesFolder, existing, filePassword, ask: true });
+        if (r.declined) return;
+        confirmed = !r.nothing;
+    }
+
+    let passkeysAdded = 0;
+    let passkeysFailed = false;
+    if (passkeyPlan && passkeyPlan.added > 0) {
+        if (!confirmed) {
+            const answer = (await promptVisible(`Add these ${passkeyPlan.added} synced passkey(s) to ${account}? (y/N): `)).toLowerCase();
+            if (answer !== "y" && answer !== "yes") {
+                console.log("Nothing imported.");
+                return;
+            }
+        }
+        try {
+            const cipher = encryptVerified(serializePasskeysJson(passkeyPlan.store), filePassword);
+            const existingPkFiles = await findChildren(PASSKEYS_DRIVE_NAME, configFolder.id, token, false);
+            if (existingPkFiles.length) {
+                for (const f of existingPkFiles) await driveUpdate(f.id, cipher, updateAppMeta("passkeys"), token);
+            } else {
+                await driveCreate(PASSKEYS_DRIVE_NAME, cipher, configFolder.id, createAppMeta("passkeys"), token);
+            }
+            passkeysAdded = passkeyPlan.added;
+        } catch (err) {
+            passkeysFailed = true;
+            console.warn(`  FAILED Config/${PASSKEYS_DRIVE_NAME}: ${err.message}`);
+        }
+    }
+
+    if (r.nothing && !passkeysAdded && !passkeysFailed) {
+        if (!recs.length && passkeyPlan) console.log("Nothing to import: all synced passkeys are already there.");
         if (unreadable.length) process.exitCode = 1;
         return;
     }
-    if (r.declined) return;
-    console.log(`\nImported ${r.done} of ${r.toAdd.length} note(s) into ${account}.` + (r.already ? ` ${r.already} were already there.` : "") +
-        (r.failed.length ? ` Not imported: ${r.failed.join(", ")} - run the import again to add them.` : "") + "\nReload the app to see them.");
-    if (r.failed.length || unreadable.length) process.exitCode = 1;
+    if (recs.length && !r.nothing) {
+        console.log(`\nImported ${r.done} of ${r.toAdd.length} note(s) into ${account}.` + (r.already ? ` ${r.already} were already there.` : "") +
+            (r.failed.length ? ` Not imported: ${r.failed.join(", ")} - run the import again to add them.` : "") +
+            (passkeysAdded ? `\nImported ${passkeysAdded} synced passkey(s) into ${account}` + (passkeyPlan.skipped ? ` (${passkeyPlan.skipped} already there).` : ".") : "") +
+            (passkeysFailed ? `\nSynced passkeys could not be saved - run the import again to add them.` : "") +
+            "\nReload the app to see them.");
+    } else if (passkeysAdded) {
+        console.log(`\nImported ${passkeysAdded} synced passkey(s) into ${account}` + (passkeyPlan.skipped ? ` (${passkeyPlan.skipped} already there).` : ".") + "\nReload the app to see them.");
+    } else if (passkeysFailed) {
+        console.log("\nSynced passkeys could not be saved - run the import again to add them.");
+    }
+    if (r.failed.length || unreadable.length || passkeysFailed) process.exitCode = 1;
 }
 
 // Add transfer notes (recs: the notes read from transfer files) to an account's Entries folder, each exactly
@@ -1382,7 +1515,7 @@ async function pickOptionalSubfolder(name, managerId, token) {
 
 // An account as a rotation sees it. { account, setUp: false } if it has no eNotesMgr data; otherwise its data
 // (found like every online mode) plus what the wipe would delete: the tree in use and any other, EMPTY,
-// 'eNotes Manager' trees. Config/ may hold config.json, settings.json, and optional override.json / lockout.json;
+// 'eNotes Manager' trees. Config/ may hold config.json, settings.json, and optional passkeys.json / override.json / lockout.json;
 // none of those are unexpected. Anything else that holds files - another tree with files in it, a 2nd Entries
 // folder with notes... - is listed in `unexpected`: then the rotation deletes nothing (it would not be in
 // the transfer).
@@ -1568,7 +1701,7 @@ const sameRec = (a, b) =>
 const sameOverride = (a, b) => Boolean(a && b) && a.content === b.content && sameProps(a.appProperties, b.appProperties) && !a.appProperties === !b.appProperties;
 
 // Read everything back from the rotation folder with the master password and compare it with what was saved.
-function checkSaved(dir, master, recs, settings, trashRecs = [], overrideData = null) {
+function checkSaved(dir, master, recs, settings, trashRecs = [], overrideData = null, passkeysStore = null) {
     const tdir = join(dir, "transfer");
     const onDisk = readdirSync(tdir).sort();
     if (onDisk.length !== recs.length) throw new Error(`the transfer folder holds ${onDisk.length} file(s), not ${recs.length}`);
@@ -1592,6 +1725,9 @@ function checkSaved(dir, master, recs, settings, trashRecs = [], overrideData = 
     }
     if (overrideData && !sameOverride(readOverrideFile(join(dir, OVERRIDE_FILE), master), overrideData)) {
         throw new Error("the override file does not hold override.json exactly");
+    }
+    if (passkeysStore && serializePasskeysJson(readPasskeysFile(join(dir, PASSKEYS_FILE), master)) !== serializePasskeysJson(passkeysStore)) {
+        throw new Error("the passkeys file does not hold passkeys.json exactly");
     }
 }
 
@@ -1631,13 +1767,19 @@ function loadRotationFolder(dir, state, master) {
             throw new Error(`'${join(dir, OVERRIDE_FILE)}' does not open with that password.`);
         }
     }
+    let passkeysStore = null;
+    if (state.passkeys) {
+        try { passkeysStore = readPasskeysFile(join(dir, PASSKEYS_FILE), master); } catch {
+            throw new Error(`'${join(dir, PASSKEYS_FILE)}' does not open with that password.`);
+        }
+    }
     // The old file password(s): from the backup's config.json copies.
     const oldKeys = new Set();
     const cdir = join(dir, "backup", "Config");
     for (const f of isDir(cdir) ? readdirSync(cdir).filter((x) => x.startsWith("config")) : []) {
         try { const fp = JSON.parse(decryptData(readFileSync(join(cdir, f), "utf8"), master)).file_password; if (fp) oldKeys.add(fp); } catch { /* another password's copy */ }
     }
-    return { recs, trashRecs, settings, overrideData, oldKeys };
+    return { recs, trashRecs, settings, overrideData, passkeysStore, oldKeys };
 }
 
 function stopAfterWipe(dir, why) {
@@ -1665,8 +1807,8 @@ async function confirmWipe(account) {
 }
 
 // After the wipe: the user sets the account up again in the app; put the notes, trashed notes, settings,
-// and optional Config/override.json back (stale Config/lockout.json is never carried over).
-async function finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs = [], overrideData = null) {
+// optional Config/override.json, and optional Config/passkeys.json back (stale Config/lockout.json is never carried over).
+async function finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs = [], overrideData = null, passkeysStore = null) {
     console.log(`\nNow, in the app (in your browser):` +
         `\n  1. Log out (or reload the page) and log in again with the same Google account, ${state.account}.` +
         "\n  2. It asks you to set eNotesMgr up: choose your master password (the same one or a new one)." +
@@ -1699,7 +1841,7 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         if (acc.unexpected.length) throw new Error(`it also holds data that is not in the saved copy (${acc.unexpected.join("; ")}), so it is not deleted.`);
         if (!(await confirmWipe(state.account))) return stopAfterWipe(dir, "not deleted");
         await wipeAccount(acc, token, dir, state);
-        return finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs, overrideData);
+        return finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs, overrideData, passkeysStore);
     }
     const newMaster = await promptHidden(`Master password you chose when setting ${state.account} up again (hidden): `);
     const filePassword = await pickFilePassword(acc.configFiles, acc.existing.length ? acc.existing : acc.trashed, token, { master: newMaster });
@@ -1780,9 +1922,23 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         }
         console.log("  override.json put back (verbatim)");
     }
+    if (passkeysStore) {
+        const cipher = encryptVerified(serializePasskeysJson(passkeysStore), filePassword);
+        const found = await findChildren(PASSKEYS_DRIVE_NAME, acc.configFolder.id, token, false);
+        try {
+            if (found.length) {
+                for (const f of found) await driveUpdate(f.id, cipher, updateAppMeta("passkeys"), token);
+            } else {
+                await driveCreate(PASSKEYS_DRIVE_NAME, cipher, acc.configFolder.id, createAppMeta("passkeys"), token);
+            }
+        } catch (err) {
+            return stopAfterWipe(dir, `passkeys.json could not be saved: ${err.message}`);
+        }
+        console.log(`  passkeys.json put back (${passkeysStore.passkeys.length} passkey(s), under the new file password)`);
+    }
 
     // Check it all in Drive: every note (and any trashed notes) there exactly, opening with the new file password;
-    // the settings and optional override.json too.
+    // the settings, optional override.json, and optional passkeys.json too.
     console.log("Checking every note in Google Drive...");
     const now = await listChildren(acc.entriesFolder.id, token);
     const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1830,6 +1986,17 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         }
         if (backOverride !== overrideData.content) return stopAfterWipe(dir, "override.json is not back verbatim");
     }
+    if (passkeysStore) {
+        const expectedPasskeysJson = serializePasskeysJson(passkeysStore);
+        let matchedPasskeys = false;
+        for (const f of await findAllConfirmed(PASSKEYS_DRIVE_NAME, acc.configFolder.id, token, false)) {
+            try {
+                const parsed = parsePasskeysJson(decryptData(await downloadText(f.id, token), filePassword));
+                if (serializePasskeysJson(parsed) === expectedPasskeysJson) { matchedPasskeys = true; break; }
+            } catch { /* next */ }
+        }
+        if (!matchedPasskeys) return stopAfterWipe(dir, "passkeys.json is not back exactly");
+    }
     state.phase = "done";
     writeRotationState(dir, state);
     console.log(`\nRotation finished for ${state.account}:` +
@@ -1838,6 +2005,7 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
         (trashRecs.length ? `\n  - all ${trashRecs.length} trashed note(s) are back in Trash under the new file password` : "") +
         (rotatedSettings ? `\n  - your settings are back (note metadata remapped, device_epoch=${rotatedSettings.device_epoch})` : "\n  - settings: the app's defaults (none were carried over)") +
         (overrideData ? "\n  - your Override Key config (Config/override.json) is back verbatim" : "") +
+        (passkeysStore ? `\n  - your synced passkeys (Config/passkeys.json, ${passkeysStore.passkeys.length} passkey(s)) are back under the new file password` : "") +
         "\n  - your recovery codes are the NEW ones the app gave you; the old codes no longer work" +
         `\nThe backup and the saved notes are in '${join(process.cwd(), dir)}', locked with the master password of before the rotation:` +
         "\ndelete that folder when you are happy with the result.\nReload the app to see your notes.");
@@ -1846,10 +2014,11 @@ async function finishRotation(dir, state, master, oldKeys, recs, settings, trash
 async function resumeRotation({ dir, state }) {
     console.log(`Continuing the rotation of ${state.account} in '${dir}' (it stopped after deleting the account's data).`);
     const master = await promptHidden("Master password the notes were saved with (the one the account had when the rotation started) (hidden): ");
-    const { recs, trashRecs, settings, overrideData, oldKeys } = loadRotationFolder(dir, state, master);
+    const { recs, trashRecs, settings, overrideData, passkeysStore, oldKeys } = loadRotationFolder(dir, state, master);
     console.log(`  ${recs.length} note(s)` + (trashRecs.length ? `, ${trashRecs.length} trashed note(s)` : "") +
-        (settings ? " and your settings" : "") + (overrideData ? " (+ override.json)" : "") + " are ready to be put back.");
-    return finishSafely(dir, state, master, oldKeys, recs, settings, trashRecs, overrideData);
+        (settings ? " and your settings" : "") + (overrideData ? " (+ override.json)" : "") +
+        (passkeysStore ? ` (+ ${passkeysStore.passkeys.length} passkey(s))` : "") + " are ready to be put back.");
+    return finishSafely(dir, state, master, oldKeys, recs, settings, trashRecs, overrideData, passkeysStore);
 }
 
 async function runRotate() {
@@ -1883,6 +2052,11 @@ async function runRotate() {
     }
     const { settings, why } = await readAccountSettings(acc, oldFilePassword, token);
     const overrideData = await readAccountOverride(acc, token);
+    const passkeysResult = await readAccountPasskeys(acc.configFolder.id, oldFilePassword, token, acc.files);
+    if (passkeysResult.corrupt) {
+        throw new Error(`${passkeysResult.why}, so nothing was deleted.`);
+    }
+    const passkeysStore = passkeysResult.passkeys;
     const hasLockout = acc.files.some((f) => f.parent === acc.configFolder.id && f.name === LOCKOUT_DRIVE_NAME);
 
     const dir = rotationDirName();
@@ -1899,6 +2073,7 @@ async function runRotate() {
         settings: !!settings,
         ...(targetDeviceEpoch !== null ? { targetDeviceEpoch } : {}),
         ...(overrideData ? { override: true } : {}),
+        ...(passkeysStore ? { passkeys: true } : {}),
     };
     writeRotationState(dir, state);
     console.log("Rotation folder: " + join(process.cwd(), dir));
@@ -1928,16 +2103,20 @@ async function runRotate() {
             writeOverrideFile(join(dir, OVERRIDE_FILE), overrideData, master);
             console.log("   Config/override.json saved for verbatim restore.");
         }
+        if (passkeysStore) {
+            writePasskeysFile(join(dir, PASSKEYS_FILE), passkeysStore, master);
+            console.log(`   Config/${PASSKEYS_DRIVE_NAME} saved (${passkeysStore.passkeys.length} passkey(s)).`);
+        }
         console.log(`   ${ex.done} note(s)` + (ex.sensitive ? ` (${ex.sensitive} sensitive)` : "") + ` saved into '${join(dir, "transfer")}'.`);
         if (acc.trashed.length) {
             console.log(`   ${exTrash.done} trashed note(s)` + (exTrash.sensitive ? ` (${exTrash.sensitive} sensitive)` : "") + ` saved into '${join(dir, "trash")}'.`);
         }
 
         console.log("3. Checking: reading everything back...");
-        checkSaved(dir, master, ex.recs, settings, exTrash.recs, overrideData);
+        checkSaved(dir, master, ex.recs, settings, exTrash.recs, overrideData, passkeysStore);
         recs = ex.recs.map((x) => x.rec);
         trashRecs = exTrash.recs.map((x) => x.rec);
-        console.log("   Every note" + (settings ? " and the settings" : "") + " opens again, exactly as saved.");
+        console.log("   Every note" + (settings ? " and the settings" : "") + (passkeysStore ? " and passkeys" : "") + " opens again, exactly as saved.");
     } catch (err) {
         state.phase = "stopped";
         writeRotationState(dir, state);
@@ -1962,13 +2141,13 @@ async function runRotate() {
         throw new Error(`could not delete the data (${err.message}). Your notes are safe: in Google Drive and in '${join(process.cwd(), dir)}'. ` +
             "Run -m rotate again here to try again.");
     }
-    return finishSafely(dir, state, master, new Set([oldFilePassword]), recs, settings, trashRecs, overrideData);
+    return finishSafely(dir, state, master, new Set([oldFilePassword]), recs, settings, trashRecs, overrideData, passkeysStore);
 }
 
 // After the wipe nothing may end without saying how to finish: any error ends with the way to continue.
-async function finishSafely(dir, state, master, oldKeys, recs, settings, trashRecs = [], overrideData = null) {
+async function finishSafely(dir, state, master, oldKeys, recs, settings, trashRecs = [], overrideData = null, passkeysStore = null) {
     try {
-        return await finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs, overrideData);
+        return await finishRotation(dir, state, master, oldKeys, recs, settings, trashRecs, overrideData, passkeysStore);
     } catch (err) {
         console.error("\nRotation stopped: " + (err && err.message ? err.message : err));
         return stopAfterWipe(dir);

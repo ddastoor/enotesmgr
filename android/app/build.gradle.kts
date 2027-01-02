@@ -154,9 +154,11 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.8.9")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.autofill:autofill:1.1.0")
+    implementation("androidx.credentials:credentials:1.5.0")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("com.google.zxing:core:3.5.3")
     implementation("com.google.android.gms:play-services-auth:21.3.0")
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
 
     implementation("com.goterl:lazysodium-android:5.2.0") {
         exclude(group = "net.java.dev.jna", module = "jna")

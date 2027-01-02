@@ -29,7 +29,8 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.ENotesMgr"
-        android:usesCleartextTraffic="false">
+        android:usesCleartextTraffic="false"
+        tools:ignore="CredentialDependency">
 
         <activity
             android:name=".MainActivity"
@@ -67,6 +68,28 @@
             android:exported="false"
             android:theme="@style/Theme.ENotesMgr.Translucent"
             android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".passkeys.PasskeyAuthActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.ENotesMgr"
+            android:windowSoftInputMode="adjustResize" />
+
+        <service
+            android:name=".passkeys.ENotesMgrCredentialProviderService"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.credentials.CredentialProviderService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.credentials.provider"
+                android:resource="@xml/passkeys_provider" />
+        </service>
 
         <service
             android:name=".autofill.ENotesMgrAutofillService"

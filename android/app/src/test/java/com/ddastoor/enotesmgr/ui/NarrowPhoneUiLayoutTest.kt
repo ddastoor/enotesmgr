@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToIndexAction
@@ -37,6 +38,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
@@ -68,6 +70,7 @@ import com.ddastoor.enotesmgr.core.media.ScannedPdfPage
 import com.ddastoor.enotesmgr.core.media.StorageCategory
 import com.ddastoor.enotesmgr.core.media.StorageNoteBreakdown
 import com.ddastoor.enotesmgr.core.media.VaultStorageReport
+import com.ddastoor.enotesmgr.core.passkeys.WebAuthnCryptoEngine
 import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
 import com.ddastoor.enotesmgr.core.richtext.NoteBlock
 import com.ddastoor.enotesmgr.core.richtext.StyledSegment
@@ -132,8 +135,10 @@ import com.ddastoor.enotesmgr.ui.tools.EscapeHatchDialog
 import com.ddastoor.enotesmgr.ui.tools.IncomingShareTargetDialog
 import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
 import com.ddastoor.enotesmgr.ui.tools.MultiPageScanDialog
+import com.ddastoor.enotesmgr.ui.tools.OcrResultDialog
 import com.ddastoor.enotesmgr.ui.tools.OfflineConflictResolverDialog
 import com.ddastoor.enotesmgr.ui.tools.OverrideKeyManagementDialog
+import com.ddastoor.enotesmgr.ui.tools.PasskeysManagerDialog
 import com.ddastoor.enotesmgr.ui.tools.PasswordGeneratorDialog
 import com.ddastoor.enotesmgr.ui.tools.PinHomeShortcutDialog
 import com.ddastoor.enotesmgr.ui.tools.QrScanDialog
@@ -152,8 +157,10 @@ import com.ddastoor.enotesmgr.viewmodel.InteractiveLoginConverterState
 import com.ddastoor.enotesmgr.viewmodel.LockoutUiState
 import com.ddastoor.enotesmgr.viewmodel.MultiPageScanDialogState
 import com.ddastoor.enotesmgr.viewmodel.NoteViewMode
+import com.ddastoor.enotesmgr.viewmodel.OcrDialogState
 import com.ddastoor.enotesmgr.viewmodel.OfflineConflictItem
 import com.ddastoor.enotesmgr.viewmodel.OpenNoteState
+import com.ddastoor.enotesmgr.viewmodel.PasskeysDialogState
 import com.ddastoor.enotesmgr.viewmodel.QrScanDialogState
 import com.ddastoor.enotesmgr.viewmodel.RamSearchResult
 import com.ddastoor.enotesmgr.viewmodel.RamSearchState
@@ -2548,6 +2555,134 @@ class NarrowPhoneUiLayoutTest {
         } finally {
             sqliteDb.close()
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave D — On-Device Offline OCR (#5) & Android 14+ Passkeys Manager (#15)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun ocrResultDialog_fitsNarrowPhoneAt130PercentFontScaleAndActionsClickable() {
+        var copiedText: String? = null
+        var createdText: String? = null
+        var appendedText: String? = null
+        var dismissed = false
+
+        val state = OcrDialogState(
+            isOpen = true,
+            isRunning = false,
+            sourceTitle = "Scanned Receipt 2027-01-02.jpg",
+            sourceImageDataUrl = TEST_TINY_PNG_DATA_URL,
+            canAppendToCurrentNote = true,
+            extractedText = "ACME Pharmacy\nRx #884920\nTotal Paid: \$24.50",
+            blockCount = 3,
+        )
+
+        setNarrowPhoneContent {
+            OcrResultDialog(
+                state = state,
+                onCopyText = { copiedText = it },
+                onCreateNoteFromText = { createdText = it },
+                onAppendToCurrentNote = { appendedText = it },
+                onDismiss = { dismissed = true },
+            )
+        }
+
+        assertTextNodeUnclipped("Extract Text (OCR)")
+        assertTextNodeUnclipped("3 block(s)", substring = true)
+        assertTextNodeUnclipped("Copy to Secure Clipboard (30s)")
+        assertTextNodeUnclipped("Create Note from Text")
+        assertTextNodeUnclipped("Append to Note")
+        assertTextNodeUnclipped("Close")
+
+        composeRule.onNodeWithTag("btn_ocr_copy", useUnmergedTree = true).performScrollTo().performClick()
+        composeRule.onNodeWithTag("btn_ocr_create_note", useUnmergedTree = true).performScrollTo().performClick()
+        composeRule.onNodeWithTag("btn_ocr_append_note", useUnmergedTree = true).performScrollTo().performClick()
+        composeRule.onNodeWithTag("btn_ocr_close", useUnmergedTree = true).performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(state.extractedText, copiedText)
+        assertEquals(state.extractedText, createdText)
+        assertEquals(state.extractedText, appendedText)
+        assertTrue(dismissed)
+    }
+
+    @Test
+    fun passkeysManagerDialog_fitsNarrowPhoneAt130PercentFontScaleAndZeroSecretSemantics() {
+        val created = WebAuthnCryptoEngine.createPasskey(
+            rpId = "example.com",
+            rpName = "Example Portal",
+            userIdBase64Url = WebAuthnCryptoEngine.base64UrlEncode("alice-uid".toByteArray()),
+            userName = "alice@example.com",
+            userDisplayName = "Alice Example",
+            challengeBase64Url = WebAuthnCryptoEngine.base64UrlEncode("chal-ui".toByteArray()),
+            origin = "https://example.com",
+            nowIso = "2027-01-02T12:00:00Z",
+        )
+        val summary = created.record.toSafeSummary()
+        var deletedCredentialId: String? = null
+        var refreshed = false
+
+        setNarrowPhoneContent {
+            PasskeysManagerDialog(
+                state = PasskeysDialogState(
+                    isOpen = true,
+                    isLoading = false,
+                    items = listOf(summary),
+                ),
+                onRefresh = { refreshed = true },
+                onDeletePasskey = { deletedCredentialId = it },
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Passkeys")
+        assertTextNodeUnclipped("Example Portal")
+        assertTextNodeUnclipped("alice@example.com")
+        assertTextNodeUnclipped("Delete")
+        assertTextNodeUnclipped("Close")
+
+        // ZERO-SECRET SEMANTICS ASSERTION: privateKeyPkcs8 must NEVER appear anywhere in Compose tree!
+        val fullPrivateKey = created.record.privateKeyPkcs8
+        val privateKeySlice = fullPrivateKey.substring(12, 28)
+        val rootNode = composeRule.onNodeWithTag("passkeys_manager_dialog", useUnmergedTree = true).fetchSemanticsNode()
+        val collectedSemanticsText = buildString {
+            fun walk(node: androidx.compose.ui.semantics.SemanticsNode) {
+                node.config.getOrNull(SemanticsProperties.Text)?.forEach { append(it.text).append('\n') }
+                node.config.getOrNull(SemanticsProperties.EditableText)?.let { append(it.text).append('\n') }
+                node.config.getOrNull(SemanticsProperties.ContentDescription)?.forEach { append(it).append('\n') }
+                node.config.getOrNull(SemanticsProperties.StateDescription)?.let { append(it).append('\n') }
+                node.children.forEach { walk(it) }
+            }
+            walk(rootNode)
+        }
+        assertFalse("privateKeyPkcs8 MUST NEVER appear in Compose semantics!", collectedSemanticsText.contains(fullPrivateKey))
+        assertFalse("privateKeyPkcs8 slice MUST NEVER appear in Compose semantics!", collectedSemanticsText.contains(privateKeySlice))
+
+        // Refresh button clickable
+        composeRule.onNodeWithTag("btn_passkeys_refresh", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTrue(refreshed)
+
+        // Search filters out non-matching queries & clearing restores the passkey
+        val searchField = composeRule.onNodeWithTag("input_passkeys_search", useUnmergedTree = true)
+        searchField.performTextInput("nomatch-xyz")
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("No passkeys match", substring = true)
+
+        searchField.performTextClearance()
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Example Portal")
+
+        // Delete flow works cleanly with confirmation dialog
+        composeRule.onNodeWithTag("btn_delete_passkey_${summary.credentialId}", useUnmergedTree = true)
+            .performScrollTo()
+            .performClick()
+        composeRule.waitForIdle()
+        assertTextNodeUnclipped("Delete passkey?")
+        composeRule.onNodeWithTag("btn_confirm_delete_passkey", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertEquals(summary.credentialId, deletedCredentialId)
     }
 
     private companion object {

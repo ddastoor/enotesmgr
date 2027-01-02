@@ -3,6 +3,10 @@ package com.ddastoor.enotesmgr
 import android.content.Context
 import com.ddastoor.enotesmgr.autofill.AutofillSessionBridge
 import com.ddastoor.enotesmgr.core.crypto.SodiumCryptoEngine
+import com.ddastoor.enotesmgr.core.ocr.MlKitOnDeviceOcrEngine
+import com.ddastoor.enotesmgr.core.ocr.OcrEngine
+import com.ddastoor.enotesmgr.core.passkeys.PasskeyRepository
+import com.ddastoor.enotesmgr.core.passkeys.PasskeySessionBridge
 import com.ddastoor.enotesmgr.data.auth.GoogleDriveAuthManager
 import com.ddastoor.enotesmgr.data.drive.DriveApiClient
 import com.ddastoor.enotesmgr.data.local.LocalVaultDatabase
@@ -66,6 +70,31 @@ class AppContainer(context: Context) {
     val screenProtectionMonitor: ScreenProtectionMonitor = ScreenProtectionMonitor(appContext)
 
     val autofillSessionBridge: AutofillSessionBridge = AutofillSessionBridge()
+
+    @Volatile
+    private var _passkeySessionBridge: PasskeySessionBridge? = null
+    val passkeySessionBridge: PasskeySessionBridge
+        get() = _passkeySessionBridge ?: synchronized(this) {
+            _passkeySessionBridge ?: PasskeySessionBridge().also { _passkeySessionBridge = it }
+        }
+
+    @Volatile
+    private var _passkeyRepository: PasskeyRepository? = null
+    val passkeyRepository: PasskeyRepository
+        get() = _passkeyRepository ?: synchronized(this) {
+            _passkeyRepository ?: PasskeyRepository(
+                driveApi = driveApiClient,
+                localVault = localVaultRepository,
+                crypto = cryptoEngine,
+            ).also { _passkeyRepository = it }
+        }
+
+    @Volatile
+    private var _ocrEngine: OcrEngine? = null
+    val ocrEngine: OcrEngine
+        get() = _ocrEngine ?: synchronized(this) {
+            _ocrEngine ?: MlKitOnDeviceOcrEngine(appContext).also { _ocrEngine = it }
+        }
 
     @Volatile
     private var onLockVaultCallback: (() -> Unit)? = null
@@ -133,6 +162,7 @@ class AppContainer(context: Context) {
             true
         } else {
             autofillSessionBridge.clearSession(clearPendingSave = false)
+            passkeySessionBridge.clearSession()
             clipboardManager.clearOnLock()
             screenProtectionMonitor.revokeTemporaryScreenshots()
             false

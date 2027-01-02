@@ -24,6 +24,7 @@ import com.ddastoor.enotesmgr.core.login.BatchLoginScanReport
 import com.ddastoor.enotesmgr.core.login.InteractiveMapperState
 import com.ddastoor.enotesmgr.core.media.ScannedPdfPage
 import com.ddastoor.enotesmgr.core.media.VaultStorageReport
+import com.ddastoor.enotesmgr.core.passkeys.SafePasskeySummary
 import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
 import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
 import com.ddastoor.enotesmgr.core.richtext.FindMatch
@@ -581,6 +582,34 @@ data class QrScanDialogState(
     val result: TotpQrResult? = null,
 )
 
+// ---- Phase 6 Wave D Native OCR & Android 14+ Passkeys UI State Models -------
+
+/**
+ * Volatile RAM-only dialog state for On-Device Offline OCR (#5).
+ */
+data class OcrDialogState(
+    val isOpen: Boolean = false,
+    val isRunning: Boolean = false,
+    val sourceTitle: String = "",
+    val sourceImageDataUrl: String? = null,
+    val canAppendToCurrentNote: Boolean = false,
+    val extractedText: String = "",
+    val blockCount: Int = 0,
+    val statusMessage: String? = null,
+    val isError: Boolean = false,
+)
+
+/**
+ * Zero-secret Passkeys Manager dialog state (#15).
+ * Security invariant: holds strictly [SafePasskeySummary] items — NEVER `privateKeyPkcs8`.
+ */
+data class PasskeysDialogState(
+    val isOpen: Boolean = false,
+    val isLoading: Boolean = false,
+    val items: List<SafePasskeySummary> = emptyList(),
+    val error: String? = null,
+)
+
 /**
  * Immutable UI state for the entire eNotesMgr application.
  * Security invariant: NEVER holds `file_password`, Master Passwords, note passwords,
@@ -683,6 +712,10 @@ data class VaultUiState(
     val guestLockNoteId: String? = null,
     val showGuestLockExitPrompt: Boolean = false,
     val guestLockExitError: String? = null,
+
+    // Phase 6 Wave D — On-Device Offline OCR (#5) & Android 14+ Passkeys (#15) (strictly RAM-only)
+    val ocrDialogState: OcrDialogState = OcrDialogState(),
+    val passkeysState: PasskeysDialogState = PasskeysDialogState(),
 
     // Sync & hygiene telemetry
     val isSyncing: Boolean = false,

@@ -160,6 +160,15 @@ import {
 import { createAutoSyncController } from "../lib/autoSync.js";
 import { resolveNoteSortOrder, DEFAULT_NOTE_SORT_ORDER } from "../lib/noteTools.js";
 import {
+    PASSKEYS_FILE_NAME,
+    createEmptyPasskeysStore,
+    parsePasskeysJson,
+    serializePasskeysJson,
+    toSafePasskeySummary,
+    filterPasskeys,
+    deletePasskeyById,
+} from "../lib/passkeys.js";
+import {
     flushOfflineOutboxBeforeSync,
     createInteractiveLoginMapperController,
     openStorageAnalyzerModal,
@@ -481,6 +490,14 @@ export function render(container) {
                     <p id="webauthn-unlock-hint" class="settings-hint" hidden></p>
                 </div>
 
+                <div id="set-passkeys-section" class="settings-section">
+                    <h2 class="settings-section-title">Synced Passkeys</h2>
+                    <p class="settings-hint">View and delete synced Android 14+ passkeys stored end-to-end encrypted in <code>Config/passkeys.json</code>. Private keys are never displayed or cached locally.</p>
+                    <div class="settings-btn-row">
+                        <button id="btn-settings-passkeys" type="button" class="btn btn-tonal">&#x1F511; Manage Passkeys</button>
+                    </div>
+                </div>
+
                 <div id="set-account-security-section" class="settings-section">
                     <h2 class="settings-section-title">Account &amp; Lost-Phone Security</h2>
                     <p class="settings-hint">Change your master password at any time, print an emergency paper recovery sheet, or configure brute-force lockout protection.</p>
@@ -654,6 +671,7 @@ export function render(container) {
         unlockOptBiometrics: container.querySelector("#unlock-opt-biometrics"),
         unlockOptBoth: container.querySelector("#unlock-opt-both"),
         webauthnUnlockHint: container.querySelector("#webauthn-unlock-hint"),
+        passkeysBtn: container.querySelector("#btn-settings-passkeys"),
         switchVaultBtn: container.querySelector("#btn-switch-vault"),
         changeMasterPwdBtn: container.querySelector("#btn-change-master-pwd"),
         paperRecoverySheetBtn: container.querySelector("#btn-paper-recovery-sheet"),
@@ -1848,6 +1866,12 @@ export function render(container) {
     if (refs.viewEmailAliasesBtn) {
         refs.viewEmailAliasesBtn.addEventListener("click", () => {
             void openEmailAliasesModal();
+        });
+    }
+
+    if (refs.passkeysBtn) {
+        refs.passkeysBtn.addEventListener("click", () => {
+            void openPasskeysModal();
         });
     }
 
@@ -6377,6 +6401,388 @@ async function openEmailAliasesModal() {
         body,
         buttons: [{ label: "Close", value: true, variant: "btn-filled", primary: true, isCancel: true }],
     });
+}
+
+function formatPasskeyTimestamp(iso, emptyLabel = "—") {
+    if (typeof iso !== "string" || !iso.trim()) return emptyLabel;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return iso;
+    try {
+        return new Date(ms).toLocaleString(undefined, {
+            year: "numeric",
+            month: "short",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+        });
+    } catch (_) {
+        return iso;
+    }
+}
+
+async function openPasskeysModal() {
+    if (document.getElementById("passkeys-modal")) return;
+
+    const body = document.createElement("div");
+    body.id = "passkeys-modal";
+    body.className = "passkeys-modal";
+
+    const offlineBanner = document.createElement("div");
+    offlineBanner.id = "passkeys-offline-banner";
+    offlineBanner.className = "auth-notice is-warning passkeys-offline-banner";
+    offlineBanner.setAttribute("role", "status");
+    offlineBanner.textContent = "Connect to Google Drive to view or delete synced passkeys.";
+    offlineBanner.hidden = true;
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "passkeys-toolbar";
+
+    const searchInput = document.createElement("input");
+    searchInput.id = "passkeys-search";
+    searchInput.type = "search";
+    searchInput.className = "text-input passkeys-search";
+    searchInput.placeholder = "Search by site, app, or username...";
+    searchInput.autocomplete = "off";
+    searchInput.autocapitalize = "off";
+    searchInput.spellcheck = false;
+    searchInput.setAttribute("aria-label", "Search synced passkeys");
+
+    const toolbarMeta = document.createElement("div");
+    toolbarMeta.className = "passkeys-toolbar-meta";
+
+    const countBadge = document.createElement("span");
+    countBadge.id = "passkeys-count";
+    countBadge.className = "passkeys-count-badge";
+    countBadge.setAttribute("aria-live", "polite");
+    countBadge.textContent = "0 passkeys";
+
+    const refreshBtn = document.createElement("button");
+    refreshBtn.id = "btn-passkeys-refresh";
+    refreshBtn.type = "button";
+    refreshBtn.className = "btn btn-tonal btn-sm";
+    refreshBtn.textContent = "Refresh";
+
+    toolbarMeta.append(countBadge, refreshBtn);
+    toolbar.append(searchInput, toolbarMeta);
+
+    const statusEl = document.createElement("div");
+    statusEl.id = "passkeys-status";
+    statusEl.className = "passkeys-status";
+    statusEl.setAttribute("role", "status");
+    statusEl.setAttribute("aria-live", "polite");
+    statusEl.hidden = true;
+
+    const errorEl = document.createElement("div");
+    errorEl.id = "passkeys-error";
+    errorEl.className = "inline-error passkeys-error";
+    errorEl.setAttribute("role", "alert");
+    errorEl.hidden = true;
+
+    const listEl = document.createElement("div");
+    listEl.id = "passkeys-list";
+    listEl.className = "passkeys-list";
+    listEl.setAttribute("role", "list");
+    listEl.setAttribute("aria-label", "Synced passkeys");
+
+    body.append(offlineBanner, toolbar, statusEl, errorEl, listEl);
+
+    // Raw passkey store stays strictly in this local closure while the modal is open
+    // and is nulled out on close. Only safe summaries ever reach the DOM or search.
+    let currentStore = null;
+    let safeSummaries = [];
+    let pendingDeleteId = null;
+    let busy = false;
+    let disposed = false;
+
+    const isOfflineMode = () =>
+        state.mode === "offline" ||
+        !state.accessToken ||
+        !state.folders ||
+        !state.folders.config ||
+        (typeof navigator !== "undefined" && navigator.onLine === false);
+
+    const renderList = () => {
+        if (disposed) return;
+        listEl.textContent = "";
+
+        const offline = isOfflineMode();
+        if (offline) {
+            offlineBanner.hidden = false;
+            searchInput.disabled = true;
+            refreshBtn.disabled = true;
+            countBadge.textContent = "Offline";
+            const empty = document.createElement("div");
+            empty.className = "passkeys-empty muted small";
+            empty.textContent = "Synced passkeys live encrypted in Google Drive (Config/passkeys.json) and are never cached offline.";
+            listEl.appendChild(empty);
+            return;
+        }
+
+        offlineBanner.hidden = true;
+        searchInput.disabled = busy;
+        refreshBtn.disabled = busy;
+
+        const query = searchInput.value.trim();
+        const total = safeSummaries.length;
+        const visible = filterPasskeys(safeSummaries, query);
+
+        countBadge.textContent = query
+            ? `${visible.length} of ${total} passkey${total === 1 ? "" : "s"}`
+            : `${total} passkey${total === 1 ? "" : "s"}`;
+
+        if (total === 0) {
+            const empty = document.createElement("div");
+            empty.className = "passkeys-empty muted small";
+            empty.textContent =
+                "No synced passkeys yet. Passkeys created with eNotesMgr on Android 14+ sync here automatically (encrypted in Config/passkeys.json).";
+            listEl.appendChild(empty);
+            return;
+        }
+
+        if (visible.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "passkeys-empty muted small";
+            empty.textContent = "No passkeys match your search.";
+            listEl.appendChild(empty);
+            return;
+        }
+
+        for (const summary of visible) {
+            const card = document.createElement("div");
+            card.className = "passkey-card";
+            card.setAttribute("role", "listitem");
+
+            const main = document.createElement("div");
+            main.className = "passkey-card-main";
+
+            const header = document.createElement("div");
+            header.className = "passkey-card-header";
+
+            const rpTitle = document.createElement("div");
+            rpTitle.className = "passkey-rp-name";
+            rpTitle.textContent = summary.rpName || summary.rpId;
+
+            const rpIdEl = document.createElement("div");
+            rpIdEl.className = "passkey-rp-id";
+            rpIdEl.textContent = summary.rpId;
+
+            header.append(rpTitle, rpIdEl);
+
+            const userEl = document.createElement("div");
+            userEl.className = "passkey-user";
+            if (summary.userName && summary.userDisplayName && summary.userDisplayName !== summary.userName) {
+                userEl.textContent = `${summary.userDisplayName} (${summary.userName})`;
+            } else {
+                userEl.textContent = summary.userName || summary.userDisplayName || "Unnamed account";
+            }
+
+            const metaEl = document.createElement("div");
+            metaEl.className = "passkey-meta muted small";
+
+            const createdSpan = document.createElement("span");
+            createdSpan.className = "passkey-meta-item";
+            createdSpan.textContent = `Created: ${formatPasskeyTimestamp(summary.createdAt, "—")}`;
+
+            const lastUsedSpan = document.createElement("span");
+            lastUsedSpan.className = "passkey-meta-item";
+            lastUsedSpan.textContent = `Last used: ${formatPasskeyTimestamp(summary.lastUsedAt, "Never")}`;
+
+            const countSpan = document.createElement("span");
+            countSpan.className = "passkey-meta-item";
+            countSpan.textContent = `Sign count: ${summary.signCount}`;
+
+            metaEl.append(createdSpan, lastUsedSpan, countSpan);
+
+            if (summary.transports.length > 0) {
+                const transportsSpan = document.createElement("span");
+                transportsSpan.className = "passkey-meta-item";
+                transportsSpan.textContent = `Transports: ${summary.transports.join(", ")}`;
+                metaEl.appendChild(transportsSpan);
+            }
+
+            main.append(header, userEl, metaEl);
+
+            const actions = document.createElement("div");
+            actions.className = "passkey-card-actions";
+
+            if (pendingDeleteId === summary.credentialId) {
+                const confirmLabel = document.createElement("span");
+                confirmLabel.className = "passkey-confirm-label muted small";
+                confirmLabel.textContent = "Delete permanently?";
+
+                const confirmBtn = document.createElement("button");
+                confirmBtn.type = "button";
+                confirmBtn.className = "btn btn-danger btn-sm passkey-confirm-delete-btn";
+                confirmBtn.dataset.confirmDeletePasskey = summary.credentialId;
+                confirmBtn.textContent = "Confirm Delete";
+                confirmBtn.disabled = busy;
+                confirmBtn.addEventListener("click", () => {
+                    void handleConfirmDelete(summary.credentialId);
+                });
+
+                const cancelBtn = document.createElement("button");
+                cancelBtn.type = "button";
+                cancelBtn.className = "btn btn-tonal btn-sm passkey-cancel-delete-btn";
+                cancelBtn.textContent = "Cancel";
+                cancelBtn.disabled = busy;
+                cancelBtn.addEventListener("click", () => {
+                    pendingDeleteId = null;
+                    renderList();
+                });
+
+                actions.append(confirmLabel, confirmBtn, cancelBtn);
+            } else {
+                const deleteBtn = document.createElement("button");
+                deleteBtn.type = "button";
+                deleteBtn.className = "btn btn-danger btn-sm passkey-delete-btn";
+                deleteBtn.dataset.deletePasskey = summary.credentialId;
+                deleteBtn.textContent = "Delete";
+                deleteBtn.disabled = busy || offline;
+                deleteBtn.addEventListener("click", () => {
+                    pendingDeleteId = summary.credentialId;
+                    renderList();
+                });
+                actions.appendChild(deleteBtn);
+            }
+
+            card.append(main, actions);
+            listEl.appendChild(card);
+        }
+    };
+
+    const loadPasskeysFromDrive = async () => {
+        if (disposed) return;
+        errorEl.hidden = true;
+        errorEl.textContent = "";
+        statusEl.hidden = true;
+        statusEl.textContent = "";
+
+        if (isOfflineMode()) {
+            currentStore = null;
+            safeSummaries = [];
+            pendingDeleteId = null;
+            renderList();
+            return;
+        }
+
+        const fp = filePassword();
+        if (!fp) {
+            errorEl.textContent = "Vault key is unavailable. Please unlock again.";
+            errorEl.hidden = false;
+            return;
+        }
+
+        busy = true;
+        pendingDeleteId = null;
+        searchInput.disabled = true;
+        refreshBtn.disabled = true;
+        listEl.textContent = "";
+        const loadingEl = document.createElement("div");
+        loadingEl.className = "passkeys-empty muted small";
+        loadingEl.textContent = "Loading synced passkeys...";
+        listEl.appendChild(loadingEl);
+
+        try {
+            const file = await findChild(state.folders.config, PASSKEYS_FILE_NAME);
+            if (disposed) return;
+            if (!file) {
+                currentStore = createEmptyPasskeysStore();
+                safeSummaries = [];
+            } else {
+                const cipher = await downloadText(file.id);
+                if (disposed) return;
+                const plain = decryptData(cipher, fp);
+                const parsed = parsePasskeysJson(plain);
+                currentStore = parsed;
+                safeSummaries = parsed.passkeys.map(toSafePasskeySummary).filter(Boolean);
+            }
+        } catch (err) {
+            if (disposed) return;
+            console.error("Failed to load synced passkeys", err && (err.status || err.name || "error"));
+            currentStore = null;
+            safeSummaries = [];
+            errorEl.textContent = "Could not load synced passkeys from Google Drive. Please try refreshing.";
+            errorEl.hidden = false;
+        } finally {
+            if (!disposed) {
+                busy = false;
+                renderList();
+            }
+        }
+    };
+
+    const handleConfirmDelete = async (credentialId) => {
+        if (busy || disposed) return;
+        if (isOfflineMode()) {
+            pendingDeleteId = null;
+            renderList();
+            return;
+        }
+        const fp = filePassword();
+        if (!fp || !currentStore) return;
+
+        errorEl.hidden = true;
+        errorEl.textContent = "";
+        statusEl.hidden = true;
+        statusEl.textContent = "";
+        busy = true;
+        renderList();
+
+        try {
+            const { store: nextStore, removed } = deletePasskeyById(currentStore, credentialId);
+            if (!removed) {
+                pendingDeleteId = null;
+                return;
+            }
+            const cipher = encryptVerified(serializePasskeysJson(nextStore), fp);
+            await writeConfigAuxJson(
+                state.folders.config,
+                PASSKEYS_FILE_NAME,
+                cipher,
+                appMetaProps("passkeys")
+            );
+            if (disposed) return;
+            currentStore = nextStore;
+            safeSummaries = nextStore.passkeys.map(toSafePasskeySummary).filter(Boolean);
+            pendingDeleteId = null;
+            statusEl.textContent = "Passkey deleted and synced to Google Drive.";
+            statusEl.hidden = false;
+        } catch (err) {
+            if (disposed) return;
+            console.error("Failed to delete passkey", err && (err.status || err.name || "error"));
+            errorEl.textContent = "Could not delete passkey right now. Please try again.";
+            errorEl.hidden = false;
+        } finally {
+            if (!disposed) {
+                busy = false;
+                renderList();
+            }
+        }
+    };
+
+    searchInput.addEventListener("input", () => {
+        pendingDeleteId = null;
+        renderList();
+    });
+    refreshBtn.addEventListener("click", () => {
+        void loadPasskeysFromDrive();
+    });
+
+    const modalPromise = buildModal({
+        title: "Synced Passkeys",
+        body,
+        buttons: [{ label: "Close", value: true, variant: "btn-filled", primary: true, isCancel: true }],
+    });
+
+    void loadPasskeysFromDrive();
+
+    try {
+        await modalPromise;
+    } finally {
+        disposed = true;
+        currentStore = null;
+        safeSummaries = [];
+    }
 }
 
 // --- Phase 3 Wave 8: Batch "Scan & Convert Login Notes" Wizard ---------------

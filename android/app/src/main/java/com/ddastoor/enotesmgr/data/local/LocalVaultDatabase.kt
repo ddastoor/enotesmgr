@@ -142,6 +142,19 @@ data class ExpiryScheduleEntity(
     val itemCount: Int,
 )
 
+/**
+ * Double-encrypted offline passkeys cache row stored in Room per account slot (#15).
+ * Security invariant: `wrappedPasskeysCipher` holds ONLY a `BlobProtector`-wrapped Libsodium
+ * `encryptVerified` ciphertext of `Config/passkeys.json` — strictly ZERO plaintext `privateKeyPkcs8`,
+ * `rpId`, `userName`, or credential IDs ever touch SQLite. Wiped on `forgetDevice`.
+ */
+@Entity(tableName = "passkeys_cache")
+data class PasskeysCacheEntity(
+    @PrimaryKey val accountKey: String = PRIMARY_ROW_ID,
+    val wrappedPasskeysCipher: String,
+    val updatedAt: Long,
+)
+
 @Dao
 interface DeviceMetaDao {
     @Query("SELECT * FROM device_meta WHERE id = 'primary' LIMIT 1")
@@ -282,6 +295,21 @@ interface ExpiryScheduleDao {
     }
 }
 
+@Dao
+interface PasskeysCacheDao {
+    @Query("SELECT * FROM passkeys_cache WHERE accountKey = :accountKey LIMIT 1")
+    suspend fun getPasskeysCache(accountKey: String): PasskeysCacheEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPasskeysCache(entity: PasskeysCacheEntity)
+
+    @Query("DELETE FROM passkeys_cache WHERE accountKey = :accountKey")
+    suspend fun deletePasskeysCache(accountKey: String)
+
+    @Query("DELETE FROM passkeys_cache")
+    suspend fun clearAllPasskeysCache()
+}
+
 @Database(
     entities = [
         DeviceMetaEntity::class,
@@ -291,8 +319,9 @@ interface ExpiryScheduleDao {
         LockoutStateEntity::class,
         EditDraftEntity::class,
         ExpiryScheduleEntity::class,
+        PasskeysCacheEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class LocalVaultDatabase : RoomDatabase() {
@@ -303,6 +332,7 @@ abstract class LocalVaultDatabase : RoomDatabase() {
     abstract fun lockoutStateDao(): LockoutStateDao
     abstract fun editDraftDao(): EditDraftDao
     abstract fun expiryScheduleDao(): ExpiryScheduleDao
+    abstract fun passkeysCacheDao(): PasskeysCacheDao
 
     companion object {
         const val DB_NAME: String = "enotesmgr_local_vault.db"
@@ -398,6 +428,25 @@ abstract class LocalVaultDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Lossless Room v3 -> v4 migration adding the double-encrypted `passkeys_cache` table
+         * for Android 14+ Passkeys offline fallback (#15). Leaves all existing tables untouched.
+         */
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `passkeys_cache` (
+                        `accountKey` TEXT NOT NULL,
+                        `wrappedPasskeysCipher` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`accountKey`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         @Volatile
         private var instance: LocalVaultDatabase? = null
 
@@ -408,7 +457,7 @@ abstract class LocalVaultDatabase : RoomDatabase() {
                     LocalVaultDatabase::class.java,
                     DB_NAME,
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { instance = it }
             }

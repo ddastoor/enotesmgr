@@ -8078,3 +8078,160 @@ dialog.login-convert-dialog .modal-actions {
     font-size: 13.5px;
     word-break: break-all;
 }
+
+/* Phase 6 Wave D: Synced Passkeys Manager Modal */
+.modal-card:has(#passkeys-modal) {
+    max-width: 560px;
+    width: 100%;
+    box-sizing: border-box;
+}
+.passkeys-modal {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    max-width: 100%;
+}
+.passkeys-offline-banner {
+    margin: 0;
+}
+.passkeys-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+.passkeys-search {
+    flex: 1 1 200px;
+    min-width: 0;
+    width: 100%;
+}
+.passkeys-toolbar-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+}
+.passkeys-count-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+.passkeys-status {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--accent);
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+}
+.passkeys-error {
+    margin: 0;
+}
+.passkeys-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 54vh;
+    overflow-y: auto;
+    min-width: 0;
+}
+.passkeys-empty {
+    padding: 14px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border);
+    background: var(--surface-2);
+    line-height: 1.45;
+}
+.passkey-card {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    min-width: 0;
+    max-width: 100%;
+}
+.passkey-card-main {
+    flex: 1 1 220px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.passkey-card-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+}
+.passkey-rp-name {
+    font-weight: 800;
+    font-size: 14.5px;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+.passkey-rp-id {
+    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+.passkey-user {
+    font-size: 13.5px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+.passkey-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    font-size: 12px;
+    line-height: 1.35;
+}
+.passkey-meta-item {
+    overflow-wrap: anywhere;
+}
+.passkey-card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+.passkey-confirm-label {
+    font-weight: 700;
+}
+@media (max-width: 480px) {
+    .modal-backdrop:has(#passkeys-modal) {
+        padding: 12px;
+    }
+    .modal-card:has(#passkeys-modal) {
+        padding: 18px 16px 16px;
+    }
+    .passkeys-toolbar-meta {
+        width: 100%;
+        justify-content: space-between;
+    }
+    .passkey-card-actions {
+        width: 100%;
+        justify-content: flex-end;
+    }
+}

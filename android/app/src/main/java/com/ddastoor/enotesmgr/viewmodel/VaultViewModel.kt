@@ -57,6 +57,10 @@ import com.ddastoor.enotesmgr.core.media.MultiPagePdfScanner
 import com.ddastoor.enotesmgr.core.media.ScannedPdfPage
 import com.ddastoor.enotesmgr.core.media.VaultStorageAnalyzer
 import com.ddastoor.enotesmgr.core.media.VoiceMemoResult
+import com.ddastoor.enotesmgr.core.ocr.OcrEngine
+import com.ddastoor.enotesmgr.core.ocr.OcrResult
+import com.ddastoor.enotesmgr.core.ocr.formatAppendedOcrBlock
+import com.ddastoor.enotesmgr.core.passkeys.PasskeyRepository
 import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
 import com.ddastoor.enotesmgr.core.pdf.InRamPdfHelper
 import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
@@ -195,7 +199,11 @@ class VaultViewModel(
     private val integrityChecker = container.integrityChecker
     private val screenProtection = container.screenProtectionMonitor
     private val autofillBridge = container.autofillSessionBridge
+    private val passkeySessionBridge = container.passkeySessionBridge
     private val sessionSecurity = container.sessionSecurity
+
+    internal var ocrEngine: OcrEngine = container.ocrEngine
+    internal var passkeyRepository: PasskeyRepository = container.passkeyRepository
 
     internal var graduatedIntegrityEvaluator: (hardBlockRootAndUsb: Boolean) -> GraduatedThreatAssessment =
         { hardBlock -> integrityChecker.assessGraduated(appContext, hardBlock) }
@@ -301,6 +309,8 @@ class VaultViewModel(
     private var authenticatorHubJob: Job? = null
     private var storageAnalyzerJob: Job? = null
     private var emergencyBinderJob: Job? = null
+    private var ocrJob: Job? = null
+    private var passkeysJob: Job? = null
     private var emergencyBinderHtmlCache: Map<String, String> = emptyMap()
     private var storageAnalyzerHtmlCache: Map<String, String> = emptyMap()
     private var silentReconnectRetryJob: Job? = null
@@ -3933,6 +3943,7 @@ class VaultViewModel(
                 runCatching { localVault.isDeviceRevoked(driveSettings, activeAccountKey).revoked }.getOrDefault(false)
             if (revokedRemotely) {
                 autofillBridge.clearAll()
+                passkeySessionBridge.clearSession()
                 runCatching { localVault.forgetDevice(accountKey = activeAccountKey, preserveOverrideAuth = false) }
                 cachedBiometricIvB64 = null
                 _uiState.update {
@@ -4350,6 +4361,7 @@ class VaultViewModel(
         prevOpen: OpenNoteState,
     ) {
         val fp = filePasswordChars ?: return
+        if (_uiState.value.busyMessage != null || _uiState.value.openNote?.id != prevOpen.id) return
         val notePwd = currentNotePasswordChars
         if (prevOpen.isSensitive && prevOpen.cached && notePwd != null) {
             val reloaded = runCatching {
@@ -4359,6 +4371,7 @@ class VaultViewModel(
                 if (!SensitiveNote.isSensitiveContent(stored)) return@runCatching false
                 val payload = SensitiveNote.unwrapSensitive(stored)
                 val plain = withContext(Dispatchers.Default) { crypto.decryptData(payload, notePwd) }
+                if (_uiState.value.openNote?.id != prevOpen.id) return@runCatching true
                 applyLoadedNoteToState(
                     entry = entry,
                     decryptedContent = plain,
@@ -4372,8 +4385,24 @@ class VaultViewModel(
             if (reloaded) return
         }
 
-        if (!prevOpen.isSensitive) {
-            loadNoteInternal(entry)
+        if (!prevOpen.isSensitive && _uiState.value.busyMessage == null && _uiState.value.openNote?.id == prevOpen.id) {
+            runCatching {
+                val cipher = driveApi.downloadText(entry.id)
+                val cipherBytes = cipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                val stored = withContext(Dispatchers.Default) { crypto.decryptData(cipher, fp) }
+                if (SensitiveNote.isSensitiveContent(stored)) return@runCatching
+                if (_uiState.value.openNote?.id != prevOpen.id || _uiState.value.openNote?.editMode == true) {
+                    return@runCatching
+                }
+                applyLoadedNoteToState(
+                    entry = entry,
+                    decryptedContent = stored,
+                    isSensitive = false,
+                    notePassword = null,
+                    approxBytes = cipherBytes,
+                    openInEditMode = false,
+                )
+            }
         }
     }
 
@@ -7566,6 +7595,10 @@ class VaultViewModel(
         storageAnalyzerJob = null
         emergencyBinderJob?.cancel()
         emergencyBinderJob = null
+        ocrJob?.cancel()
+        ocrJob = null
+        passkeysJob?.cancel()
+        passkeysJob = null
         emergencyBinderHtmlCache = emptyMap()
         storageAnalyzerHtmlCache = emptyMap()
         silentReconnectRetryJob?.cancel()
@@ -7596,9 +7629,10 @@ class VaultViewModel(
         wipeCharArray(pendingBackupFilePassword)
         pendingBackupFilePassword = null
 
-        // Immediately invalidate volatile Emergency Escape Hatch & Autofill RAM sessions on lock/logout.
+        // Immediately invalidate volatile Emergency Escape Hatch, Autofill & Passkey RAM sessions on lock/logout.
         escapeHatchSession.invalidate()
         autofillBridge.clearSession(clearPendingSave = forceLogin)
+        passkeySessionBridge.clearSession()
         if (forceLogin) {
             queuedIncomingShare?.wipeSensitiveBytes()
             queuedIncomingShare = null
@@ -7752,6 +7786,7 @@ class VaultViewModel(
                 openNote = null,
                 revisionsState = null,
                 characterGrid = null,
+                ocrDialogState = OcrDialogState(),
                 remoteEditConflictNotice = null,
                 smartFilterCategoriesByNoteId = it.smartFilterCategoriesByNoteId - open.id,
                 authenticatorHubState = it.authenticatorHubState.copy(
@@ -10744,6 +10779,7 @@ class VaultViewModel(
             activeLockoutScopeOverride = null
             // Scrub ALL in-RAM keys, plaintext, autofill bridge, and Escape Hatch session before switching vaults.
             autofillBridge.clearAll()
+            passkeySessionBridge.clearSession()
             logout(forceLogin = false, notice = "Switched to ${targetMeta.accountEmail}. Unlock to open vault.")
         }
     }
@@ -10752,6 +10788,7 @@ class VaultViewModel(
         onUserActivity()
         // Scrub ALL in-RAM keys, plaintext, autofill bridge, and Escape Hatch session and open Google Account Picker.
         autofillBridge.clearAll()
+        passkeySessionBridge.clearSession()
         logout(
             forceLogin = true,
             notice = "Choose or add a Google account to open or trust another vault.",
@@ -11881,6 +11918,7 @@ class VaultViewModel(
 
         // Panic / Duress matched: silently shred ALL local device state while leaving Google Drive untouched!
         autofillBridge.clearAll()
+        passkeySessionBridge.clearSession()
         val result = LockoutManager.executeDuressSilentWipe(
             wipeLocalVault = {
                 localVault.forgetAllDevices(clearLockout = true)
@@ -14525,6 +14563,35 @@ class VaultViewModel(
             handle.allCompleted.await()
             refreshWaveATelemetry(allowDriveFetch = false)
         }
+
+        // Hydrate strictly non-secret passkey summaries from local Room cache (zero Drive network requests,
+        // zero privateKeyPkcs8 ever stored in bridge).
+        val passkeyFpCopy = filePasswordChars?.copyOf()
+        val configIdNow = vaultFolders?.config
+        passkeySessionBridge.updateConfigFolderId(configIdNow)
+        if (passkeyFpCopy != null) {
+            viewModelScope.launch {
+                try {
+                    val store = runCatching {
+                        passkeyRepository.loadPasskeys(
+                            accountKey = accountNow,
+                            filePassword = passkeyFpCopy,
+                            driveToken = null,
+                            configFolderId = null,
+                        )
+                    }.getOrNull()
+                    if (store != null && filePasswordChars != null && activeAccountKey == accountNow) {
+                        passkeySessionBridge.updateSummaries(
+                            accountKey = accountNow,
+                            summaries = store.passkeys.map { it.toSafeSummary() },
+                            configFolderId = vaultFolders?.config ?: configIdNow,
+                        )
+                    }
+                } finally {
+                    Arrays.fill(passkeyFpCopy, '\u0000')
+                }
+            }
+        }
     }
 
     private fun upsertNoteInAutofillBridge(
@@ -16084,6 +16151,524 @@ class VaultViewModel(
         }
     }
 
+    // =========================================================================
+    // Phase 6 Wave D — On-Device Offline OCR (#5) & Android 14+ Passkeys (#15)
+    // =========================================================================
+
+    fun runOcrOnOpenUploadedImage() {
+        onUserActivity()
+        val open = _uiState.value.openNote ?: return
+        val dataUrl = open.mediaDataUrl?.takeIf { it.isNotBlank() } ?: return
+        val isImage = open.viewMode == NoteViewMode.IMAGE ||
+            open.mediaMimeType?.startsWith("image/", ignoreCase = true) == true ||
+            isImageFileName(open.name)
+        if (!isImage) return
+        runOcrOnImageDataUrl(
+            dataUrl = dataUrl,
+            sourceTitle = open.name,
+            appendDirectlyToCurrentNote = false,
+        )
+    }
+
+    fun runOcrOnImageDataUrl(
+        dataUrl: String,
+        sourceTitle: String = _uiState.value.openNote?.name.orEmpty(),
+        appendDirectlyToCurrentNote: Boolean = false,
+    ) {
+        onUserActivity()
+        if (_uiState.value.guestLockNoteId != null) return
+        val state = _uiState.value
+        val open = state.openNote
+        val canAppend = open != null &&
+            open.viewMode == NoteViewMode.RICH_TEXT &&
+            state.canEditInCurrentMode
+
+        ocrJob?.cancel()
+        if (!appendDirectlyToCurrentNote) {
+            _uiState.update {
+                it.copy(
+                    ocrDialogState = OcrDialogState(
+                        isOpen = true,
+                        isRunning = true,
+                        sourceTitle = sourceTitle,
+                        sourceImageDataUrl = dataUrl,
+                        canAppendToCurrentNote = canAppend,
+                    ),
+                )
+            }
+        } else {
+            _uiState.update { it.copy(busyMessage = "Extracting text on-device...") }
+        }
+
+        ocrJob = viewModelScope.launch {
+            val parsedMedia = withContext(Dispatchers.Default) {
+                MediaCaptureHelper.parseAndValidateImageDataUri(dataUrl)
+                    ?: NoteExport.dataUrlToBytes(dataUrl)?.let { (mime, bytes) ->
+                        com.ddastoor.enotesmgr.core.media.ParsedMediaDataUri(mime, bytes)
+                    }
+            }
+            if (parsedMedia == null) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        ocrDialogState = OcrDialogState(
+                            isOpen = true,
+                            isRunning = false,
+                            sourceTitle = sourceTitle,
+                            sourceImageDataUrl = dataUrl,
+                            canAppendToCurrentNote = canAppend,
+                            statusMessage = "Could not decode image bytes for OCR.",
+                            isError = true,
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            val result = try {
+                ocrEngine.recognizeText(parsedMedia.bytes)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                OcrResult.Failure(t.message?.takeIf { it.isNotBlank() } ?: "Text extraction failed.")
+            } finally {
+                parsedMedia.wipe()
+            }
+
+            if (appendDirectlyToCurrentNote) {
+                _uiState.update { it.copy(busyMessage = null) }
+            }
+
+            when (result) {
+                is OcrResult.Success -> {
+                    if (appendDirectlyToCurrentNote && canAppend) {
+                        appendOcrTextToCurrentNote(
+                            extractedText = result.text,
+                            targetImageDataUrl = dataUrl,
+                        )
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                ocrDialogState = OcrDialogState(
+                                    isOpen = true,
+                                    isRunning = false,
+                                    sourceTitle = sourceTitle,
+                                    sourceImageDataUrl = dataUrl,
+                                    canAppendToCurrentNote = canAppend,
+                                    extractedText = result.text,
+                                    blockCount = result.blockCount,
+                                    statusMessage = null,
+                                    isError = false,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                OcrResult.Empty -> {
+                    _uiState.update {
+                        it.copy(
+                            ocrDialogState = OcrDialogState(
+                                isOpen = true,
+                                isRunning = false,
+                                sourceTitle = sourceTitle,
+                                sourceImageDataUrl = dataUrl,
+                                canAppendToCurrentNote = canAppend,
+                                statusMessage = "No readable text was detected in this image.",
+                                isError = false,
+                            ),
+                        )
+                    }
+                }
+
+                is OcrResult.Unavailable -> {
+                    _uiState.update {
+                        it.copy(
+                            ocrDialogState = OcrDialogState(
+                                isOpen = true,
+                                isRunning = false,
+                                sourceTitle = sourceTitle,
+                                sourceImageDataUrl = dataUrl,
+                                canAppendToCurrentNote = canAppend,
+                                statusMessage = result.reason,
+                                isError = true,
+                            ),
+                        )
+                    }
+                }
+
+                is OcrResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            ocrDialogState = OcrDialogState(
+                                isOpen = true,
+                                isRunning = false,
+                                sourceTitle = sourceTitle,
+                                sourceImageDataUrl = dataUrl,
+                                canAppendToCurrentNote = canAppend,
+                                statusMessage = result.reason,
+                                isError = true,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun closeOcrDialog() {
+        ocrJob?.cancel()
+        ocrJob = null
+        _uiState.update { it.copy(ocrDialogState = OcrDialogState()) }
+    }
+
+    fun copyOcrTextToClipboard(text: String) {
+        onUserActivity()
+        if (text.isBlank()) return
+        copySecret(text = text, label = "Extracted OCR text", seconds = 30)
+    }
+
+    fun createNoteFromOcrText(
+        extractedText: String,
+        sourceTitle: String = _uiState.value.ocrDialogState.sourceTitle,
+    ) {
+        onUserActivity()
+        val cleaned = extractedText.trim()
+        if (cleaned.isEmpty()) return
+        val state = _uiState.value
+        val isOfflineCreate = state.mode == VaultMode.OFFLINE
+        if (isOfflineCreate && !state.canEditOffline) {
+            _uiState.update { it.copy(toastMessage = "Creating notes offline requires a trusted device.") }
+            return
+        }
+        val fp = filePasswordChars ?: return
+        val folders = vaultFolders
+        if (!isOfflineCreate && folders == null) return
+
+        val baseName = stripExtension(sourceTitle.trim()).ifEmpty { "Extracted Text" }
+        val suggested = "$baseName (OCR)"
+        val uniqueTitle = deduplicateNoteTitle(suggested, state.entries.map { it.name })
+        val blocks = cleaned.split('\n').map { line ->
+            NoteBlock.ParagraphBlock(
+                id = newBlockId(),
+                segments = if (line.isEmpty()) emptyList() else listOf(StyledSegment(text = line)),
+            )
+        }
+        val htmlBody = HtmlCodec.serializeBlocksToHtml(blocks)
+
+        _uiState.update { it.copy(ocrDialogState = OcrDialogState()) }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Creating note from OCR text...") }
+            try {
+                val meta = NoteExport.newNoteMeta(sensitive = false)
+                val outerCipher = withContext(Dispatchers.Default) {
+                    crypto.encryptData(htmlBody, fp)
+                }
+                val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                val entry: DriveFileEntry
+                var pendingOutboxCountNow = _uiState.value.pendingOutboxCount
+                if (isOfflineCreate) {
+                    val tempId = "offline-${UUID.randomUUID()}"
+                    val now = clock()
+                    val baseEntry = DriveFileEntry(
+                        id = tempId,
+                        name = uniqueTitle,
+                        appProperties = meta,
+                        modifiedTime = Instant.ofEpochMilli(now).toString(),
+                        size = cipherBytes,
+                        cached = true,
+                        pendingOfflineSync = true,
+                    )
+                    entry = localVault.cacheUpsertedNote(
+                        filePassword = fp,
+                        entry = baseEntry,
+                        cipher = outerCipher,
+                        settingsJson = _uiState.value.settings,
+                        accountKey = activeAccountKey,
+                    ) ?: baseEntry
+                    localVault.enqueueOfflineOutboxOp(
+                        op = OfflineOutboxOp(
+                            opId = UUID.randomUUID().toString(),
+                            accountKey = activeAccountKey,
+                            opType = OfflineOutboxOp.OP_CREATE,
+                            noteId = tempId,
+                            noteName = uniqueTitle,
+                            cipher = outerCipher,
+                            createdAt = now,
+                            updatedAt = now,
+                        ),
+                        filePassword = fp,
+                        accountKey = activeAccountKey,
+                    )
+                    pendingOutboxCountNow = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }
+                        .getOrDefault(pendingOutboxCountNow + 1)
+                } else {
+                    val created = driveApi.createTextFile(
+                        name = uniqueTitle,
+                        content = outerCipher,
+                        parentId = folders!!.entries,
+                        appProperties = meta,
+                    )
+                    val baseEntry = created.copy(
+                        name = uniqueTitle,
+                        appProperties = meta,
+                        size = cipherBytes,
+                        cached = true,
+                    )
+                    entry = writeThroughUpsert(baseEntry, outerCipher)
+                }
+
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        entries = cur.entries + entry,
+                        pendingOutboxCount = pendingOutboxCountNow,
+                        toastMessage = "Created \"$uniqueTitle\" from extracted text.",
+                    )
+                }
+                applyLoadedNoteToState(
+                    entry = entry,
+                    decryptedContent = htmlBody,
+                    isSensitive = false,
+                    notePassword = null,
+                    approxBytes = cipherBytes,
+                    openInEditMode = false,
+                )
+                refreshWaveATelemetry(allowDriveFetch = false)
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Error", "Could not create note from OCR text."),
+                    )
+                }
+            }
+        }
+    }
+
+    fun appendOcrTextToCurrentNote(
+        extractedText: String,
+        targetImageDataUrl: String? = _uiState.value.ocrDialogState.sourceImageDataUrl,
+    ) {
+        onUserActivity()
+        val formatted = formatAppendedOcrBlock(extractedText)
+        if (formatted.isEmpty()) return
+        val state = _uiState.value
+        val open = state.openNote
+        if (open == null || open.viewMode != NoteViewMode.RICH_TEXT || !state.canEditInCurrentMode) {
+            _uiState.update {
+                it.copy(toastMessage = "Open an editable rich-text note to append extracted text.")
+            }
+            return
+        }
+
+        val ocrBlocks = formatted.split('\n').map { line ->
+            NoteBlock.ParagraphBlock(
+                id = newBlockId(),
+                segments = if (line.isEmpty()) emptyList() else listOf(StyledSegment(text = line)),
+            )
+        }
+        val normalizedTarget = targetImageDataUrl?.trim().orEmpty()
+        val imageIndex = if (normalizedTarget.isNotEmpty()) {
+            open.blocks.indexOfFirst { block ->
+                block is NoteBlock.ImageEmbedBlock && block.dataUrl.trim() == normalizedTarget
+            }
+        } else {
+            -1
+        }
+        val updatedBlocks = if (imageIndex >= 0) {
+            buildList(open.blocks.size + ocrBlocks.size) {
+                addAll(open.blocks.subList(0, imageIndex + 1))
+                addAll(ocrBlocks)
+                if (imageIndex + 1 < open.blocks.size) {
+                    addAll(open.blocks.subList(imageIndex + 1, open.blocks.size))
+                }
+            }
+        } else {
+            open.blocks + ocrBlocks
+        }
+
+        val wasEditing = open.editMode
+        _uiState.update { it.copy(ocrDialogState = OcrDialogState()) }
+
+        if (wasEditing) {
+            updateBlocks(updatedBlocks)
+            _uiState.update { it.copy(toastMessage = "Appended extracted text into \"${open.name}\".") }
+        } else {
+            viewModelScope.launch {
+                _uiState.update { cur ->
+                    val currentOpen = cur.openNote ?: return@update cur
+                    cur.copy(
+                        openNote = currentOpen.copy(
+                            editMode = true,
+                            blocks = updatedBlocks,
+                            isDirty = true,
+                        ),
+                    )
+                }
+                val saved = saveCurrentNoteInternal()
+                if (saved) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            openNote = cur.openNote?.copy(editMode = false),
+                            toastMessage = "Extracted & appended OCR text to \"${open.name}\".",
+                        )
+                    }
+                    refreshWaveATelemetry(allowDriveFetch = false)
+                }
+            }
+        }
+    }
+
+    // ---- #15 Passkeys Manager UI Actions (ZERO private keys in UI state) ----
+
+    fun openPasskeysManager() {
+        onUserActivity()
+        loadPasskeysIntoManager(openDialog = true)
+    }
+
+    fun refreshPasskeysManager() {
+        onUserActivity()
+        loadPasskeysIntoManager(openDialog = true)
+    }
+
+    fun closePasskeysManager() {
+        passkeysJob?.cancel()
+        passkeysJob = null
+        _uiState.update { it.copy(passkeysState = PasskeysDialogState()) }
+    }
+
+    fun deletePasskeyFromManager(credentialId: String) {
+        onUserActivity()
+        val cleanId = credentialId.trim()
+        if (cleanId.isEmpty()) return
+        val fpCopy = filePasswordChars?.copyOf() ?: return
+        val acct = activeAccountKey
+        val online = _uiState.value.mode == VaultMode.ONLINE
+        val token = if (online) driveApi.accessToken else null
+        val configId = if (online) vaultFolders?.config else null
+
+        passkeysJob?.cancel()
+        _uiState.update {
+            it.copy(
+                passkeysState = it.passkeysState.copy(isLoading = true, error = null),
+            )
+        }
+        passkeysJob = viewModelScope.launch {
+            try {
+                val updated = passkeyRepository.deletePasskey(
+                    accountKey = acct,
+                    filePassword = fpCopy,
+                    credentialId = cleanId,
+                    driveToken = token,
+                    configFolderId = configId,
+                )
+                val safeList = updated.passkeys.map { it.toSafeSummary() }
+                passkeySessionBridge.updateSummaries(acct, safeList, vaultFolders?.config)
+                _uiState.update {
+                    it.copy(
+                        passkeysState = PasskeysDialogState(
+                            isOpen = true,
+                            isLoading = false,
+                            items = safeList,
+                            error = null,
+                        ),
+                        toastMessage = "Passkey deleted.",
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        passkeysState = it.passkeysState.copy(
+                            isLoading = false,
+                            error = t.message?.takeIf { m -> m.isNotBlank() } ?: "Could not delete passkey.",
+                        ),
+                    )
+                }
+            } finally {
+                Arrays.fill(fpCopy, '\u0000')
+            }
+        }
+    }
+
+    private fun loadPasskeysIntoManager(openDialog: Boolean) {
+        val fpCopy = filePasswordChars?.copyOf() ?: run {
+            if (openDialog) {
+                _uiState.update {
+                    it.copy(
+                        passkeysState = PasskeysDialogState(
+                            isOpen = true,
+                            isLoading = false,
+                            error = "Unlock your vault first to view passkeys.",
+                        ),
+                    )
+                }
+            }
+            return
+        }
+        val acct = activeAccountKey
+        val online = _uiState.value.mode == VaultMode.ONLINE
+        val token = if (online) driveApi.accessToken else null
+        val configId = if (online) vaultFolders?.config else null
+
+        passkeysJob?.cancel()
+        if (openDialog) {
+            _uiState.update {
+                it.copy(
+                    passkeysState = it.passkeysState.copy(
+                        isOpen = true,
+                        isLoading = true,
+                        error = null,
+                    ),
+                )
+            }
+        }
+
+        passkeysJob = viewModelScope.launch {
+            try {
+                val store = passkeyRepository.loadPasskeys(
+                    accountKey = acct,
+                    filePassword = fpCopy,
+                    driveToken = token,
+                    configFolderId = configId,
+                )
+                val safeList = store.passkeys.map { it.toSafeSummary() }
+                passkeySessionBridge.updateSummaries(acct, safeList, vaultFolders?.config)
+                if (openDialog) {
+                    _uiState.update {
+                        it.copy(
+                            passkeysState = PasskeysDialogState(
+                                isOpen = true,
+                                isLoading = false,
+                                items = safeList,
+                                error = null,
+                            ),
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (openDialog) {
+                    _uiState.update {
+                        it.copy(
+                            passkeysState = it.passkeysState.copy(
+                                isOpen = true,
+                                isLoading = false,
+                                error = t.message?.takeIf { m -> m.isNotBlank() } ?: "Could not load passkeys.",
+                            ),
+                        )
+                    }
+                }
+            } finally {
+                Arrays.fill(fpCopy, '\u0000')
+            }
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         stopPeriodicBackgroundSync()
@@ -16099,6 +16684,8 @@ class VaultViewModel(
         authenticatorHubJob?.cancel()
         storageAnalyzerJob?.cancel()
         emergencyBinderJob?.cancel()
+        ocrJob?.cancel()
+        passkeysJob?.cancel()
         emergencyBinderHtmlCache = emptyMap()
         storageAnalyzerHtmlCache = emptyMap()
         silentReconnectRetryJob?.cancel()
@@ -16118,6 +16705,7 @@ class VaultViewModel(
         queuedIncomingShare?.wipeSensitiveBytes()
         queuedIncomingShare = null
         autofillBridge.clearSession(clearPendingSave = false)
+        passkeySessionBridge.clearSession()
         wipeCharArray(pendingBackupFilePassword)
         pendingBackupFilePassword = null
         escapeHatchSession.invalidate()
@@ -16173,6 +16761,16 @@ class VaultViewModel(
         }
 
         private fun stripExtension(name: String): String = EXTENSION_RE.replace(name, "")
+
+        private fun isImageFileName(name: String): Boolean {
+            val lower = name.trim().lowercase()
+            return lower.endsWith(".png") ||
+                lower.endsWith(".jpg") ||
+                lower.endsWith(".jpeg") ||
+                lower.endsWith(".webp") ||
+                lower.endsWith(".gif") ||
+                lower.endsWith(".bmp")
+        }
 
         private fun sameEmail(a: String?, b: String?): Boolean {
             val normA = a?.trim()?.lowercase().orEmpty()

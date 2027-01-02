@@ -31,6 +31,7 @@ const val CONFIG_FILE_NAME: String = "config.json"
 const val SETTINGS_FILE_NAME: String = "settings.json"
 const val LOCKOUT_FILE_NAME: String = "lockout.json"
 const val OVERRIDE_FILE_NAME: String = "override.json"
+const val PASSKEYS_FILE_NAME: String = "passkeys.json"
 const val ONE_RECOVERY_LEFT_MARKER: String = "one-or-no-recovery-files-left-dont-ask-marker-file"
 
 const val MANAGER_FOLDER_NAME: String = "eNotes Manager"
