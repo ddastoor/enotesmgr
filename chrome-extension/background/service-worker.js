@@ -1,4 +1,4 @@
-// Stateless MV3 Service Worker for eNotesMgr Companion (v2.0.0).
+// Stateless MV3 Service Worker for eNotesMgr Companion (v2.1.0).
 // Never stores mutable state in module-scope variables; reads chrome.storage and live tabs on every event.
 // Uses strict async/await (zero .then chains), zero timers, and zero credential persistence or logging.
 
@@ -18,6 +18,56 @@ import {
   resolveVaultBaseUrl,
   toOriginPattern,
 } from "../lib/domain.js";
+import { assessDomainPhishingRisk } from "../lib/phishing-guard.js";
+
+const CONTEXT_MENU_ACTION_BY_ID = Object.freeze({
+  "enotesmgr-fill-user": "fill-user",
+  "enotesmgr-fill-pass": "fill-pass",
+  "enotesmgr-copy-totp": "copy-totp",
+  "enotesmgr-gen-pass": "gen-pass",
+  "enotesmgr-insert-alias": "insert-alias",
+});
+
+/**
+ * Registers the right-click eNotesMgr context menu hierarchy idempotently.
+ */
+async function registerContextMenus() {
+  if (!chrome.contextMenus || typeof chrome.contextMenus.create !== "function") {
+    return;
+  }
+  if (typeof chrome.contextMenus.removeAll === "function") {
+    try {
+      await new Promise((resolve) => {
+        try {
+          chrome.contextMenus.removeAll(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    } catch {
+      // Non-fatal reset guard.
+    }
+  }
+
+  const menuDefs = [
+    { id: "enotesmgr-root", title: "eNotesMgr", contexts: ["editable", "page"] },
+    { id: "enotesmgr-fill-user", parentId: "enotesmgr-root", title: "Fill Username", contexts: ["editable", "page"] },
+    { id: "enotesmgr-fill-pass", parentId: "enotesmgr-root", title: "Fill Password", contexts: ["editable", "page"] },
+    { id: "enotesmgr-copy-totp", parentId: "enotesmgr-root", title: "Copy 2FA Code", contexts: ["editable", "page"] },
+    { id: "enotesmgr-gen-pass", parentId: "enotesmgr-root", title: "Generate Strong Password", contexts: ["editable"] },
+    { id: "enotesmgr-insert-alias", parentId: "enotesmgr-root", title: "Insert +Alias Email", contexts: ["editable"] },
+  ];
+
+  for (const def of menuDefs) {
+    try {
+      chrome.contextMenus.create(def, () => {
+        void chrome.runtime?.lastError;
+      });
+    } catch {
+      // Ignore duplicate menu IDs during rapid SW restarts.
+    }
+  }
+}
 
 /**
  * Queries the active tab in the most recently focused normal browser window.
@@ -431,6 +481,281 @@ async function handleFetchCredential(payload, sender) {
 }
 
 /**
+ * Queries non-secret extension context (unlocked state, aliasBaseEmail, savedDomainIndex)
+ * from an open eNotesMgr vault tab and evaluates lookalike/phishing risk for the target host.
+ *
+ * @param {{ hostname?: string }} payload
+ * @param {chrome.runtime.MessageSender} sender
+ */
+async function handleGetExtensionContext(payload, sender) {
+  const baseUrl = await getConfiguredVaultBaseUrl();
+  let hostname = typeof payload?.hostname === "string" ? payload.hostname.trim().toLowerCase() : "";
+
+  if (sender?.tab) {
+    if (typeof sender.frameId === "number" && sender.frameId !== 0) {
+      return {
+        ok: false,
+        unlocked: false,
+        reason: "subframe_rejected",
+        aliasBaseEmail: "",
+        savedDomainIndex: [],
+        phishingRisk: assessDomainPhishingRisk("", []),
+      };
+    }
+    const senderHost = extractRawHostname(sender.tab.url);
+    if (!senderHost) {
+      return {
+        ok: false,
+        unlocked: false,
+        reason: "unsupported_page",
+        aliasBaseEmail: "",
+        savedDomainIndex: [],
+        phishingRisk: assessDomainPhishingRisk("", []),
+      };
+    }
+    hostname = senderHost;
+    if (isVaultTabUrl(sender.tab.url, baseUrl)) {
+      return {
+        ok: true,
+        unlocked: true,
+        isVaultPage: true,
+        aliasBaseEmail: "",
+        savedDomainIndex: [],
+        phishingRisk: { level: "safe", code: "safe", reason: "", matchedNoteName: "" },
+      };
+    }
+  } else if (!hostname) {
+    const activeTab = await getActiveBrowserTab();
+    hostname = extractRawHostname(activeTab?.url) || "";
+  }
+
+  const vaultTabs = await findCandidateVaultTabs(baseUrl);
+  if (vaultTabs.length === 0) {
+    return {
+      ok: false,
+      unlocked: false,
+      reason: "vault_closed",
+      aliasBaseEmail: "",
+      savedDomainIndex: [],
+      phishingRisk: assessDomainPhishingRisk(hostname, []),
+    };
+  }
+
+  let fallbackLocked = null;
+  for (const vaultTab of vaultTabs) {
+    const response = await sendVaultBridgeMessage(vaultTab, {
+      type: "BRIDGE_GET_EXTENSION_CONTEXT",
+    });
+
+    if (response?.reason === "no_bridge") {
+      continue;
+    }
+
+    if (response?.ok && response?.unlocked && !response?.bridgeDisabled) {
+      const savedDomainIndex = Array.isArray(response.savedDomainIndex)
+        ? response.savedDomainIndex
+        : [];
+      return {
+        ok: true,
+        unlocked: true,
+        bridgeDisabled: false,
+        aliasBaseEmail: typeof response.aliasBaseEmail === "string" ? response.aliasBaseEmail : "",
+        savedDomainIndex,
+        phishingRisk: assessDomainPhishingRisk(hostname, savedDomainIndex),
+        vaultTabId: vaultTab.id,
+      };
+    }
+
+    if (!fallbackLocked) {
+      fallbackLocked = {
+        ok: false,
+        unlocked: Boolean(response?.unlocked),
+        bridgeDisabled: Boolean(response?.bridgeDisabled),
+        reason: response?.bridgeDisabled ? "bridge_disabled" : response?.reason || "vault_locked",
+        aliasBaseEmail: "",
+        savedDomainIndex: [],
+        phishingRisk: assessDomainPhishingRisk(hostname, []),
+      };
+    }
+  }
+
+  return (
+    fallbackLocked || {
+      ok: false,
+      unlocked: false,
+      reason: "vault_closed",
+      aliasBaseEmail: "",
+      savedDomainIndex: [],
+      phishingRisk: assessDomainPhishingRisk(hostname, []),
+    }
+  );
+}
+
+/**
+ * Relays strong password generation to the unlocked eNotesMgr tab (zero extension storage).
+ *
+ * @param {object} payload
+ * @param {chrome.runtime.MessageSender} sender
+ */
+async function handleGeneratePassword(payload, sender) {
+  if (sender?.tab && typeof sender.frameId === "number" && sender.frameId !== 0) {
+    return { ok: false, reason: "subframe_rejected", password: "" };
+  }
+
+  const baseUrl = await getConfiguredVaultBaseUrl();
+  const vaultTabs = await findCandidateVaultTabs(baseUrl);
+  if (vaultTabs.length === 0) {
+    return { ok: false, reason: "vault_closed", password: "" };
+  }
+
+  let lastReason = "vault_locked";
+  for (const vaultTab of vaultTabs) {
+    const response = await sendVaultBridgeMessage(vaultTab, {
+      type: "BRIDGE_GENERATE_PASSWORD",
+      length: payload?.length,
+      upper: payload?.upper,
+      lower: payload?.lower,
+      digits: payload?.digits,
+      symbols: payload?.symbols,
+      excludeAmbiguous: payload?.excludeAmbiguous,
+    });
+
+    if (response?.reason === "no_bridge") {
+      continue;
+    }
+
+    if (response?.ok && typeof response.password === "string" && response.password) {
+      return {
+        ok: true,
+        password: response.password,
+        entropyBits: Number(response.entropyBits) || 0,
+      };
+    }
+
+    lastReason = response?.reason || "generate_failed";
+  }
+
+  return { ok: false, reason: lastReason, password: "" };
+}
+
+/**
+ * Relays Save New Login / Update Password to an open, unlocked eNotesMgr tab.
+ * Enforces strict top-frame + sender hostname matching and never stores secrets in the extension.
+ *
+ * @param {object} payload
+ * @param {chrome.runtime.MessageSender} sender
+ */
+async function handleSaveOrUpdateLogin(payload, sender) {
+  let hostname = typeof payload?.hostname === "string" ? payload.hostname.trim().toLowerCase() : "";
+  let url = typeof payload?.url === "string" ? payload.url.trim() : "";
+
+  if (sender?.tab) {
+    if (typeof sender.frameId === "number" && sender.frameId !== 0) {
+      return { ok: false, reason: "subframe_rejected" };
+    }
+    const senderHost = extractRawHostname(sender.tab.url);
+    if (!senderHost) {
+      return { ok: false, reason: "unsupported_page" };
+    }
+    if (hostname && hostname.replace(/\.+$/, "") !== senderHost) {
+      return { ok: false, reason: "hostname_mismatch" };
+    }
+    hostname = senderHost;
+    if (!url && typeof sender.tab.url === "string") {
+      url = sender.tab.url;
+    }
+  }
+
+  if (!hostname) {
+    return { ok: false, reason: "invalid_hostname" };
+  }
+
+  const baseUrl = await getConfiguredVaultBaseUrl();
+  const vaultTabs = await findCandidateVaultTabs(baseUrl);
+  if (vaultTabs.length === 0) {
+    return { ok: false, reason: "vault_closed" };
+  }
+
+  const orderedTabs = [...vaultTabs];
+  if (typeof payload?.vaultTabId === "number") {
+    const idx = orderedTabs.findIndex((t) => t.id === payload.vaultTabId);
+    if (idx > 0) {
+      const [preferred] = orderedTabs.splice(idx, 1);
+      orderedTabs.unshift(preferred);
+    }
+  }
+
+  let lastReason = "vault_locked";
+  for (const vaultTab of orderedTabs) {
+    const response = await sendVaultBridgeMessage(vaultTab, {
+      type: "BRIDGE_SAVE_OR_UPDATE_LOGIN",
+      hostname,
+      url,
+      username: typeof payload?.username === "string" ? payload.username : "",
+      password: typeof payload?.password === "string" ? payload.password : "",
+      title: typeof payload?.title === "string" ? payload.title : "",
+      mode: payload?.mode === "update" ? "update" : "save",
+      targetNoteId: typeof payload?.targetNoteId === "string" ? payload.targetNoteId : "",
+    });
+
+    if (response?.reason === "no_bridge") {
+      continue;
+    }
+
+    if (response?.ok) {
+      return {
+        ok: true,
+        mode: response.mode === "update" ? "update" : "save",
+        noteId: typeof response.noteId === "string" ? response.noteId : "",
+        noteName: typeof response.noteName === "string" ? response.noteName : "",
+      };
+    }
+
+    lastReason = response?.reason || "save_failed";
+  }
+
+  return { ok: false, reason: lastReason };
+}
+
+/**
+ * Dispatches a context menu or keyboard shortcut action to the active web tab's content script.
+ * Lazily injects inline-suggest.js if the tab predated extension reload and permission exists.
+ *
+ * @param {chrome.tabs.Tab | null} tab
+ * @param {object} actionMessage
+ */
+async function dispatchTabActionMessage(tab, actionMessage) {
+  if (!tab || tab.id == null) return;
+  const originPattern = toOriginPattern(tab.url);
+  if (!originPattern) return;
+
+  const baseUrl = await getConfiguredVaultBaseUrl();
+  if (isVaultTabUrl(tab.url, baseUrl)) return;
+
+  try {
+    await chrome.tabs.sendMessage(tab.id, actionMessage);
+    return;
+  } catch {
+    // Content script may not be attached yet (e.g., tab opened before install).
+  }
+
+  try {
+    const canInject =
+      isMandatoryHostPermissionUrl(tab.url) ||
+      (await chrome.permissions.contains({ origins: [originPattern] }));
+    if (!canInject) return;
+
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: false },
+      files: ["content/inline-suggest.js"],
+    });
+    await chrome.tabs.sendMessage(tab.id, actionMessage);
+  } catch {
+    // Ignore tabs that disallow script injection.
+  }
+}
+
+/**
  * Injects the isolated-world autofill content script into the target tab and
  * delivers transient credentials without logging or persisting them.
  *
@@ -718,12 +1043,46 @@ chrome.runtime.onInstalled.addListener(async () => {
     if (Object.keys(updates).length > 0) {
       await chrome.storage.local.set(updates);
     }
+    await registerContextMenus();
   } catch {
     // Non-fatal initialization guard.
   }
 });
 
+if (chrome.runtime?.onStartup?.addListener) {
+  chrome.runtime.onStartup.addListener(async () => {
+    try {
+      await registerContextMenus();
+    } catch {
+      // Non-fatal startup guard.
+    }
+  });
+}
+
+if (chrome.contextMenus?.onClicked?.addListener) {
+  chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+    const action = CONTEXT_MENU_ACTION_BY_ID[info?.menuItemId];
+    if (!action) return;
+    if (typeof info?.frameId === "number" && info.frameId !== 0) return;
+    const targetTab = tab && tab.id != null ? tab : await getActiveBrowserTab();
+    await dispatchTabActionMessage(targetTab, {
+      type: "CONTEXT_MENU_ACTION",
+      action,
+    });
+  });
+}
+
 chrome.commands.onCommand.addListener(async (command) => {
+  if (command === "trigger-autofill") {
+    try {
+      const targetTab = await getActiveBrowserTab();
+      await dispatchTabActionMessage(targetTab, { type: "TRIGGER_AUTOFILL_SHORTCUT" });
+    } catch {
+      // Non-fatal shortcut error guard.
+    }
+    return;
+  }
+
   if (command !== "open-side-panel") {
     return;
   }
@@ -816,6 +1175,49 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse(result);
       } catch (err) {
         sendResponse({ ok: false, reason: err?.message || "fetch_failed" });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === "GET_EXTENSION_CONTEXT") {
+    (async () => {
+      try {
+        const result = await handleGetExtensionContext(message, sender);
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          unlocked: false,
+          reason: err?.message || "context_failed",
+          aliasBaseEmail: "",
+          savedDomainIndex: [],
+          phishingRisk: { level: "safe", code: "safe", reason: "", matchedNoteName: "" },
+        });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === "GENERATE_PASSWORD") {
+    (async () => {
+      try {
+        const result = await handleGeneratePassword(message, sender);
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({ ok: false, reason: err?.message || "generate_failed", password: "" });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === "SAVE_OR_UPDATE_LOGIN") {
+    (async () => {
+      try {
+        const result = await handleSaveOrUpdateLogin(message, sender);
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({ ok: false, reason: err?.message || "save_failed" });
       }
     })();
     return true;

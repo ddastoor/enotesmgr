@@ -5,7 +5,7 @@
 // zero Cache Storage persistence and single-read purge.
 // Never intercepts cross-origin requests (Google Drive, GIS).
 
-const CACHE_NAME = "enotesmgr-shell-v26";
+const CACHE_NAME = "enotesmgr-shell-v27";
 
 const SHARE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const SHARE_MAX_ITEMS = 10;
@@ -263,6 +263,9 @@ const PRECACHE_URLS = [
     "./js/lib/homeDashboard.js",
     "./js/lib/storageAnalyzer.js",
     "./js/lib/emergencyBinder.js",
+    "./js/lib/emailAlias.js",
+    "./js/lib/phishingGuard.js",
+    "./js/lib/localFolderBackup.js",
     "./js/vendor/pdfjs/pdf.min.mjs",
     "./js/vendor/pdfjs/pdf.worker.min.mjs",
     "./js/vendor/pdfjs/wasm/openjpeg.wasm",

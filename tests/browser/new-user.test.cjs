@@ -340,7 +340,7 @@ const freePort = () => new Promise((resolve) => { const s = net.createServer(); 
     const removed = (a, b) => a.filter((x) => !b.some((y) => JSON.stringify(y) === JSON.stringify(x)));
     const expectedAddedButtons = [
         "btn-home-dashboard", "btn-sync-offline", "btn-lock", "tb-new-sensitive", "tb-upload-sensitive",
-        "btn-edit-toggle", "btn-note-find", "btn-note-toc", "btn-copy-lines", "btn-id-front-back", "btn-note-info",
+        "btn-edit-toggle", "btn-note-find", "btn-note-toc", "btn-copy-lines", "btn-id-front-back", "btn-split-view", "btn-note-info",
         "btn-fmt-mono", "insertUnorderedList", "btn-ins-checklist",
         "btn-ins-date", "btn-ins-template", "btn-mask-secret", "btn-pw-gen",
         "btn-scan-photo", "btn-record-voice", "btn-split-selection", "btn-rotate-password",

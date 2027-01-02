@@ -1,7 +1,7 @@
 // Real-Chromium E2E & adversarial security tests for the PC-Only Trusted Devices Admin Console
 // and Per-Device Revocation Kill-Switch:
 //   1. Zero-byte fresh settings.json parity (untrusted setup creates no trusted_devices/admin_device_ids)
-//      + Service Worker enotesmgr-shell-v26 precaching Wave A & core lib modules
+//      + Service Worker enotesmgr-shell-v27 precaching Wave A, Wave B & core lib modules
 //   2. PC Admin setup, automatic per-device registration, Master Password guard & Rename
 //   3. Multi-device registration (Admin PC + Mobile Phone + Work Laptop) with real separate IDB vaults
 //   4. 1-Click Single-Device Revoke (Lost Phone ONLY) without bumping device_epoch:
@@ -232,7 +232,7 @@ async function installWebAuthnMock(page) {
     await installWebAuthnMock(pcPage);
     await pcPage.reload();
 
-    // Verify SW registers & caches Wave A + core lib modules in enotesmgr-shell-v26
+    // Verify SW registers & caches Wave A + Wave B + core lib modules in enotesmgr-shell-v27
     const swInfo = await pcPage.evaluate(async () => {
         if (!("serviceWorker" in navigator)) return { ok: false };
         const reg = await Promise.race([
@@ -240,7 +240,7 @@ async function installWebAuthnMock(page) {
             new Promise((_, rej) => setTimeout(() => rej(new Error("sw timeout")), 15000)),
         ]);
         const cacheNames = await caches.keys();
-        const v26 = cacheNames.find((n) => n === "enotesmgr-shell-v26");
+        const v27 = cacheNames.find((n) => n === "enotesmgr-shell-v27");
         let hasDeviceConsole = false;
         let hasAndroidDownload = false;
         let hasCsvImport = false;
@@ -252,8 +252,11 @@ async function installWebAuthnMock(page) {
         let hasHomeDashboard = false;
         let hasStorageAnalyzer = false;
         let hasEmergencyBinder = false;
-        if (v26) {
-            const cache = await caches.open(v26);
+        let hasEmailAlias = false;
+        let hasPhishingGuard = false;
+        let hasLocalFolderBackup = false;
+        if (v27) {
+            const cache = await caches.open(v27);
             const keys = await cache.keys();
             hasDeviceConsole = keys.some((r) => r.url.endsWith("/js/lib/deviceConsole.js"));
             hasAndroidDownload = keys.some((r) => r.url.endsWith("/js/lib/androidDownload.js"));
@@ -266,6 +269,9 @@ async function installWebAuthnMock(page) {
             hasHomeDashboard = keys.some((r) => r.url.endsWith("/js/lib/homeDashboard.js"));
             hasStorageAnalyzer = keys.some((r) => r.url.endsWith("/js/lib/storageAnalyzer.js"));
             hasEmergencyBinder = keys.some((r) => r.url.endsWith("/js/lib/emergencyBinder.js"));
+            hasEmailAlias = keys.some((r) => r.url.endsWith("/js/lib/emailAlias.js"));
+            hasPhishingGuard = keys.some((r) => r.url.endsWith("/js/lib/phishingGuard.js"));
+            hasLocalFolderBackup = keys.some((r) => r.url.endsWith("/js/lib/localFolderBackup.js"));
         }
         return {
             active: Boolean(reg && reg.active),
@@ -281,6 +287,9 @@ async function installWebAuthnMock(page) {
             hasHomeDashboard,
             hasStorageAnalyzer,
             hasEmergencyBinder,
+            hasEmailAlias,
+            hasPhishingGuard,
+            hasLocalFolderBackup,
         };
     });
     ok(
@@ -295,8 +304,11 @@ async function installWebAuthnMock(page) {
             swInfo.hasNoteFilters &&
             swInfo.hasHomeDashboard &&
             swInfo.hasStorageAnalyzer &&
-            swInfo.hasEmergencyBinder,
-        `Service Worker active with enotesmgr-shell-v26 precaching core & Wave A libs (caches: ${(swInfo.cacheNames || []).join(", ")})`
+            swInfo.hasEmergencyBinder &&
+            swInfo.hasEmailAlias &&
+            swInfo.hasPhishingGuard &&
+            swInfo.hasLocalFolderBackup,
+        `Service Worker active with enotesmgr-shell-v27 precaching core, Wave A & Wave B libs (caches: ${(swInfo.cacheNames || []).join(", ")})`
     );
 
     await login(pcPage);

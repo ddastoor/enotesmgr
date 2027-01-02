@@ -120,6 +120,19 @@ import {
     buildBackupFilename,
 } from "../lib/vaultBackup.js";
 import {
+    normalizeAliasBaseEmail,
+    collectEmailAliasesFromNotes,
+} from "../lib/emailAlias.js";
+import {
+    DEFAULT_LOCAL_BACKUP_INTERVAL_DAYS,
+    isFileSystemAccessSupported,
+    loadLocalBackupConfig,
+    saveLocalBackupConfig,
+    clearLocalBackupConfig,
+    pickLocalBackupDirectory,
+    writeEncryptedBackupToFolder,
+} from "../lib/localFolderBackup.js";
+import {
     parsePasswordManagerCsv,
     formatEntryAsNoteHtml,
     formatCombinedEntriesAsNoteHtml,
@@ -523,6 +536,27 @@ export function render(container) {
                     </div>
                     <input id="backup-restore-input" type="file" accept=".json,.enotesmgr-backup.json" hidden />
                     <input id="csv-import-input" type="file" accept=".csv,text/csv" hidden />
+
+                    <div id="set-local-backup-box" class="settings-subbox local-backup-box">
+                        <div class="field-label">Local Encrypted Folder Backup (PC)</div>
+                        <p class="settings-hint">Save encrypted <code>.enotesmgr-backup.json</code> snapshots directly to a local folder or USB drive with periodic reminders. Only the folder reference and schedule are stored locally (zero vault secrets).</p>
+                        <div id="local-backup-status" class="settings-status-row" role="status" aria-live="polite"></div>
+                        <div class="setting-row settings-subrow">
+                            <label class="field-label" for="set-local-backup-interval">Backup Reminder Interval</label>
+                            <select id="set-local-backup-interval" class="text-input">
+                                <option value="7">Every 7 days</option>
+                                <option value="14">Every 14 days</option>
+                                <option value="30">Every 30 days (default)</option>
+                                <option value="90">Every 90 days</option>
+                                <option value="0">Reminders off</option>
+                            </select>
+                        </div>
+                        <div class="settings-btn-row">
+                            <button id="btn-pick-backup-folder" type="button" class="btn btn-tonal">Choose Backup Folder</button>
+                            <button id="btn-run-local-backup-now" type="button" class="btn btn-primary btn-sm" disabled>Backup Now to Folder</button>
+                            <button id="btn-clear-backup-folder" type="button" class="btn btn-danger btn-sm" hidden>Forget Folder</button>
+                        </div>
+                    </div>
                 </div>
 
                 <div id="set-companion-section" class="settings-section"></div>
@@ -638,6 +672,14 @@ export function render(container) {
         csvImportBtn: container.querySelector("#btn-csv-import"),
         csvImportInput: container.querySelector("#csv-import-input"),
         emergencyBinderBtn: container.querySelector("#btn-settings-emergency-binder"),
+        localBackupBox: container.querySelector("#set-local-backup-box"),
+        localBackupStatus: container.querySelector("#local-backup-status"),
+        localBackupIntervalSelect: container.querySelector("#set-local-backup-interval"),
+        pickBackupFolderBtn: container.querySelector("#btn-pick-backup-folder"),
+        runLocalBackupNowBtn: container.querySelector("#btn-run-local-backup-now"),
+        clearBackupFolderBtn: container.querySelector("#btn-clear-backup-folder"),
+        emailAliasBaseInput: container.querySelector("#set-email-alias-base"),
+        viewEmailAliasesBtn: container.querySelector("#btn-view-email-aliases"),
         extBridgeStatus: container.querySelector("#set-ext-bridge-status"),
         extBridgeEnabledCheckbox: container.querySelector("#set-ext-bridge-enabled"),
         hygieneRecovery: container.querySelector("#hygiene-recovery"),
@@ -1680,6 +1722,135 @@ export function render(container) {
         refs.emergencyBinderBtn.addEventListener("click", () => openEmergencyBinderModal());
     }
 
+    const refreshLocalBackupUi = async () => {
+        if (!refs.localBackupStatus || !refs.localBackupStatus.isConnected) return;
+        const supported = isFileSystemAccessSupported(window);
+        if (!supported) {
+            refs.localBackupStatus.textContent =
+                "Local folder auto-backup requires a desktop browser with File System Access API (Chrome / Edge). Use manual Download above on this browser.";
+            if (refs.pickBackupFolderBtn) refs.pickBackupFolderBtn.disabled = true;
+            if (refs.localBackupIntervalSelect) refs.localBackupIntervalSelect.disabled = true;
+            if (refs.runLocalBackupNowBtn) refs.runLocalBackupNowBtn.disabled = true;
+            if (refs.clearBackupFolderBtn) refs.clearBackupFolderBtn.hidden = true;
+            return;
+        }
+        const cfg = await loadLocalBackupConfig();
+        if (generation !== loadGeneration || !refs.localBackupStatus.isConnected) return;
+        if (refs.localBackupIntervalSelect) {
+            refs.localBackupIntervalSelect.disabled = false;
+            refs.localBackupIntervalSelect.value = String(cfg.intervalDays);
+        }
+        if (refs.pickBackupFolderBtn) refs.pickBackupFolderBtn.disabled = false;
+        const hasFolder = Boolean(cfg.handle);
+        if (hasFolder) {
+            const stamp = cfg.lastBackupAt ? formatSyncTime(cfg.lastBackupAt) : "Never backed up yet";
+            refs.localBackupStatus.textContent = `Folder: ${cfg.folderName || "Selected Folder"} · Last backup: ${stamp}`;
+            if (refs.runLocalBackupNowBtn) refs.runLocalBackupNowBtn.disabled = state.mode === "offline";
+            if (refs.clearBackupFolderBtn) refs.clearBackupFolderBtn.hidden = false;
+        } else {
+            refs.localBackupStatus.textContent = "No local backup folder selected.";
+            if (refs.runLocalBackupNowBtn) refs.runLocalBackupNowBtn.disabled = true;
+            if (refs.clearBackupFolderBtn) refs.clearBackupFolderBtn.hidden = true;
+        }
+    };
+    void refreshLocalBackupUi();
+
+    if (refs.pickBackupFolderBtn) {
+        refs.pickBackupFolderBtn.addEventListener("click", async () => {
+            try {
+                suspendSessionTimer();
+                let picked;
+                try {
+                    picked = await pickLocalBackupDirectory(window);
+                } finally {
+                    resumeSessionTimer();
+                }
+                const prev = await loadLocalBackupConfig();
+                const intervalDays = refs.localBackupIntervalSelect
+                    ? parseInt(refs.localBackupIntervalSelect.value, 10)
+                    : prev.intervalDays;
+                await saveLocalBackupConfig({
+                    handle: picked.handle,
+                    folderName: picked.folderName,
+                    intervalDays: Number.isInteger(intervalDays) ? intervalDays : DEFAULT_LOCAL_BACKUP_INTERVAL_DAYS,
+                    lastBackupAt: prev.lastBackupAt,
+                });
+                await refreshLocalBackupUi();
+                await flashStatus(`Backup folder set: ${picked.folderName}`, 1400);
+            } catch (err) {
+                if (err && err.name === "AbortError") return;
+                await showAlert(
+                    (err && err.message) || "Could not select a local backup folder.",
+                    "Local Folder Backup"
+                );
+            }
+        });
+    }
+
+    if (refs.localBackupIntervalSelect) {
+        refs.localBackupIntervalSelect.addEventListener("change", async () => {
+            const intervalDays = parseInt(refs.localBackupIntervalSelect.value, 10);
+            const prev = await loadLocalBackupConfig();
+            await saveLocalBackupConfig({
+                ...prev,
+                intervalDays: Number.isInteger(intervalDays) ? intervalDays : DEFAULT_LOCAL_BACKUP_INTERVAL_DAYS,
+            });
+            await refreshLocalBackupUi();
+        });
+    }
+
+    if (refs.runLocalBackupNowBtn) {
+        refs.runLocalBackupNowBtn.addEventListener("click", async () => {
+            if (state.mode === "offline") return;
+            refs.runLocalBackupNowBtn.disabled = true;
+            try {
+                const cfg = await loadLocalBackupConfig();
+                if (!cfg.handle) {
+                    await showAlert("Choose a local backup folder first.", "Local Folder Backup");
+                    return;
+                }
+                const bundle = await withStatus("Writing encrypted backup to folder...", async () => {
+                    const built = await buildEncryptedVaultBackupBundle();
+                    await writeEncryptedBackupToFolder(cfg.handle, built.filename, built.payload);
+                    return built;
+                });
+                await saveLocalBackupConfig({
+                    ...cfg,
+                    lastBackupAt: Date.now(),
+                });
+                await refreshLocalBackupUi();
+                await flashStatus(
+                    `Saved ${bundle.filename} (${bundle.entryCount} notes) to ${cfg.folderName || "folder"}`,
+                    1800
+                );
+            } catch (err) {
+                console.error("Local folder backup failed", err);
+                await showAlert(
+                    (err && err.message) || "Could not write the encrypted backup to the selected folder.",
+                    "Local Folder Backup Failed"
+                );
+            } finally {
+                if (refs.runLocalBackupNowBtn && refs.runLocalBackupNowBtn.isConnected) {
+                    await refreshLocalBackupUi();
+                }
+            }
+        });
+    }
+
+    if (refs.clearBackupFolderBtn) {
+        refs.clearBackupFolderBtn.addEventListener("click", async () => {
+            await clearLocalBackupConfig();
+            await refreshLocalBackupUi();
+            await flashStatus("Local backup folder forgotten", 1200);
+        });
+    }
+
+    if (refs.viewEmailAliasesBtn) {
+        refs.viewEmailAliasesBtn.addEventListener("click", () => {
+            void openEmailAliasesModal();
+        });
+    }
+
     bridgeDetectedHandler = () => {
         if (refs.extBridgeStatus && refs.extBridgeStatus.isConnected) {
             refs.extBridgeStatus.textContent = "Connected";
@@ -1852,6 +2023,11 @@ function populateFieldsFromSettings(refs, settingsObj, selectiveState) {
     if (refs.extBridgeEnabledCheckbox) {
         refs.extBridgeEnabledCheckbox.checked = cur.extension_bridge_disabled !== true;
     }
+    if (refs.emailAliasBaseInput) {
+        refs.emailAliasBaseInput.value =
+            typeof cur.email_alias_base === "string" ? cur.email_alias_base : "";
+        refs.emailAliasBaseInput.placeholder = state.userEmail || "you@gmail.com";
+    }
 }
 
 function getOnlineSettingControls(refs) {
@@ -1888,6 +2064,7 @@ function getOnlineSettingControls(refs) {
         refs.backupExportBtn,
         refs.backupRestoreBtn,
         refs.csvImportBtn,
+        refs.emailAliasBaseInput,
         refs.extBridgeEnabledCheckbox,
         refs.auditHibpBtn,
         refs.batchConvertLoginsBtn,
@@ -2155,6 +2332,19 @@ async function onSave(refs, wave5State, selectiveState) {
         delete nextSettings.extension_bridge_disabled;
     } else {
         nextSettings.extension_bridge_disabled = true;
+    }
+
+    // Wave B (#20): Optional Email +alias base override — omit when blank/default for 0-byte fresh-vault parity.
+    const rawAliasBase = refs.emailAliasBaseInput ? refs.emailAliasBaseInput.value.trim() : "";
+    if (!rawAliasBase) {
+        delete nextSettings.email_alias_base;
+    } else {
+        const normalizedAliasBase = normalizeAliasBaseEmail(rawAliasBase);
+        if (!normalizedAliasBase) {
+            refs.err.textContent = "Custom +alias base email must be a valid email address (e.g. you@gmail.com).";
+            return;
+        }
+        nextSettings.email_alias_base = normalizedAliasBase;
     }
 
     if (
@@ -4174,55 +4364,60 @@ async function syncLocalVaultIfTrusted(refreshOfflineUi) {
     }
 }
 
+export async function buildEncryptedVaultBackupBundle() {
+    const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
+    if (!cf) throw new Error("Missing config.json in Google Drive");
+    const configCipher = await downloadText(cf.id);
+
+    const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+    const settingsCipher = sf ? await downloadText(sf.id) : null;
+
+    const entryFiles = await listChildrenForSync(state.folders.entries);
+    const backupEntries = [];
+    for (const f of entryFiles) {
+        if (f.mimeType === "application/vnd.google-apps.folder") continue;
+        const cipher = await downloadText(f.id);
+        const item = { name: f.name, cipher };
+        if (f.appProperties) item.appProperties = f.appProperties;
+        if (f.modifiedTime) item.modifiedTime = f.modifiedTime;
+        backupEntries.push(item);
+    }
+
+    const trashFolderId = state.trashFolderId || (await findTrashFolder(state.folders.manager));
+    if (trashFolderId) state.trashFolderId = trashFolderId;
+    const trashFiles = trashFolderId ? await listTrash(trashFolderId) : [];
+    const backupTrash = [];
+    for (const f of trashFiles) {
+        const cipher = await downloadText(f.id);
+        const item = { name: f.name, cipher };
+        if (f.appProperties) item.appProperties = f.appProperties;
+        if (f.modifiedTime) item.modifiedTime = f.modifiedTime;
+        backupTrash.push(item);
+    }
+
+    const jsonStr = buildEncryptedBackupPayload({
+        accountEmailHint: state.userEmail || "",
+        configCipher,
+        settingsCipher,
+        entries: backupEntries,
+        trash: backupTrash,
+    });
+    return {
+        payload: jsonStr,
+        filename: buildBackupFilename(),
+        entryCount: backupEntries.length,
+        trashCount: backupTrash.length,
+    };
+}
+
 async function onBackupExport(refs) {
     if (state.mode === "offline") return;
     refs.backupExportBtn.disabled = true;
     try {
-        const { payload, filename, entryCount, trashCount } = await withStatus("Creating encrypted backup...", async () => {
-            const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
-            if (!cf) throw new Error("Missing config.json in Google Drive");
-            const configCipher = await downloadText(cf.id);
-
-            const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
-            const settingsCipher = sf ? await downloadText(sf.id) : null;
-
-            const entryFiles = await listChildrenForSync(state.folders.entries);
-            const backupEntries = [];
-            for (const f of entryFiles) {
-                if (f.mimeType === "application/vnd.google-apps.folder") continue;
-                const cipher = await downloadText(f.id);
-                const item = { name: f.name, cipher };
-                if (f.appProperties) item.appProperties = f.appProperties;
-                if (f.modifiedTime) item.modifiedTime = f.modifiedTime;
-                backupEntries.push(item);
-            }
-
-            const trashFolderId = state.trashFolderId || (await findTrashFolder(state.folders.manager));
-            if (trashFolderId) state.trashFolderId = trashFolderId;
-            const trashFiles = trashFolderId ? await listTrash(trashFolderId) : [];
-            const backupTrash = [];
-            for (const f of trashFiles) {
-                const cipher = await downloadText(f.id);
-                const item = { name: f.name, cipher };
-                if (f.appProperties) item.appProperties = f.appProperties;
-                if (f.modifiedTime) item.modifiedTime = f.modifiedTime;
-                backupTrash.push(item);
-            }
-
-            const jsonStr = buildEncryptedBackupPayload({
-                accountEmailHint: state.userEmail || "",
-                configCipher,
-                settingsCipher,
-                entries: backupEntries,
-                trash: backupTrash,
-            });
-            return {
-                payload: jsonStr,
-                filename: buildBackupFilename(),
-                entryCount: backupEntries.length,
-                trashCount: backupTrash.length,
-            };
-        });
+        const { payload, filename, entryCount, trashCount } = await withStatus(
+            "Creating encrypted backup...",
+            () => buildEncryptedVaultBackupBundle()
+        );
 
         triggerFileDownload(filename, payload, "application/json");
         await flashStatus(`Encrypted backup downloaded (${entryCount} notes, ${trashCount} trashed)`);
@@ -5961,6 +6156,54 @@ function buildCompanionSection(section) {
     bridgeToggleLabel.append(bridgeToggleCb, bridgeToggleText);
     extBox.append(extHeader, extIntro, downloadRow, stepsList, bridgeToggleLabel);
 
+    // Wave B (#20): Email +Alias Generator Base Email & Used Alias Tracker
+    const aliasBox = document.createElement("div");
+    aliasBox.id = "set-email-alias-box";
+    aliasBox.className = "settings-subbox email-alias-box";
+
+    const aliasTitle = document.createElement("h3");
+    aliasTitle.className = "ext-companion-title";
+    aliasTitle.textContent = "Email +Alias Generator & Tracker";
+
+    const aliasHint = document.createElement("p");
+    aliasHint.className = "settings-hint";
+    aliasHint.textContent =
+        "Generates site-tagged emails (e.g. you+site@gmail.com) in the Companion Extension and Login Converter. Leave blank to use your signed-in Google account email.";
+
+    const aliasRow = document.createElement("div");
+    aliasRow.className = "setting-row";
+
+    const aliasLabel = document.createElement("label");
+    aliasLabel.className = "field-label";
+    aliasLabel.setAttribute("for", "set-email-alias-base");
+    aliasLabel.textContent = "Custom Base Email (optional)";
+
+    const aliasInput = document.createElement("input");
+    aliasInput.id = "set-email-alias-base";
+    aliasInput.type = "email";
+    aliasInput.className = "text-input";
+    aliasInput.autocomplete = "off";
+    aliasInput.spellcheck = false;
+    aliasInput.placeholder = state.userEmail || "you@gmail.com";
+    aliasInput.value =
+        typeof state.settingsJson?.email_alias_base === "string"
+            ? state.settingsJson.email_alias_base
+            : "";
+
+    aliasRow.append(aliasLabel, aliasInput);
+
+    const aliasBtnRow = document.createElement("div");
+    aliasBtnRow.className = "settings-btn-row";
+
+    const viewAliasesBtn = document.createElement("button");
+    viewAliasesBtn.id = "btn-view-email-aliases";
+    viewAliasesBtn.type = "button";
+    viewAliasesBtn.className = "btn btn-tonal";
+    viewAliasesBtn.textContent = "View Used Email Aliases";
+
+    aliasBtnRow.appendChild(viewAliasesBtn);
+    aliasBox.append(aliasTitle, aliasHint, aliasRow, aliasBtnRow);
+
     let currentCode = "";
     const refreshCode = () => {
         currentCode = buildBookmarkletCode(urlInput.value);
@@ -5992,10 +6235,148 @@ function buildCompanionSection(section) {
     });
 
     if (androidBox) {
-        section.append(heading, androidBox, intro, urlRow, actionsRow, codePreview, extBox);
+        section.append(heading, androidBox, intro, urlRow, actionsRow, codePreview, extBox, aliasBox);
     } else {
-        section.append(heading, intro, urlRow, actionsRow, codePreview, extBox);
+        section.append(heading, intro, urlRow, actionsRow, codePreview, extBox, aliasBox);
     }
+}
+
+async function openEmailAliasesModal() {
+    const fp = filePassword();
+    if (!fp) return;
+
+    const aliases = await withStatus("Scanning email +aliases...", async () => {
+        const trashedObj =
+            state.settingsJson &&
+            state.settingsJson.trashed_notes &&
+            typeof state.settingsJson.trashed_notes === "object"
+                ? state.settingsJson.trashed_notes
+                : null;
+
+        let entryList = Array.isArray(state.entries) && state.entries.length > 0
+            ? state.entries.slice()
+            : [];
+
+        if (entryList.length === 0) {
+            if (state.mode === "offline" && isLocalVaultSupported()) {
+                const manifest = await readDecryptedManifest(fp, state.activeAccountKey).catch(() => null);
+                if (manifest && Array.isArray(manifest.entries)) {
+                    entryList = manifest.entries.map((f) => ({
+                        id: f.id,
+                        name: f.name,
+                        meta: f.appProperties || null,
+                        cached: f.cached !== false,
+                        localKey: f.localKey || null,
+                    }));
+                }
+            } else if (state.mode === "online" && state.folders && state.folders.entries) {
+                const driveFiles = await listChildren(state.folders.entries).catch(() => []);
+                entryList = driveFiles.map((f) => ({
+                    id: f.id,
+                    name: f.name,
+                    meta: f.appProperties || null,
+                }));
+                state.entries = entryList.slice();
+            }
+        }
+
+        const activeEntries = entryList.filter(
+            (e) => e && e.id && !(trashedObj && Object.prototype.hasOwnProperty.call(trashedObj, e.id))
+        );
+
+        // Warm normal rich-text notes in RAM (strictly skipping locked Sensitive Notes & binary files).
+        for (const entry of activeEntries) {
+            const meta = entry.meta || entry.appProperties || null;
+            if (meta && meta.Sensitive === "yes") continue;
+            if (meta && meta.FileType && meta.FileType !== "richtext") continue;
+            if (state.ramNoteTexts && state.ramNoteTexts.has(entry.id)) continue;
+
+            try {
+                let cipher = null;
+                if (entry.localKey && isLocalVaultSupported()) {
+                    cipher = await readCachedEntryCipher(entry.localKey, state.activeAccountKey).catch(() => null);
+                }
+                if (!cipher && state.mode === "online") {
+                    cipher = await downloadText(entry.id).catch(() => null);
+                }
+                if (typeof cipher === "string") {
+                    const plain = decryptData(cipher, fp);
+                    if (!isSensitiveContent(plain) && !plain.trimStart().startsWith("data:")) {
+                        if (state.ramNoteTexts) state.ramNoteTexts.set(entry.id, plain);
+                    }
+                }
+            } catch (_) {
+                // Skip unreadable individual notes cleanly.
+            }
+        }
+
+        return collectEmailAliasesFromNotes({
+            entries: activeEntries,
+            ramNoteTexts: state.ramNoteTexts,
+            baseEmail: "",
+        });
+    });
+
+    const body = document.createElement("div");
+    body.id = "email-aliases-modal";
+    body.className = "email-aliases-modal";
+
+    const intro = document.createElement("p");
+    intro.className = "muted small";
+    intro.textContent =
+        aliases.length === 0
+            ? "No +alias email addresses found in your normal notes yet. Locked Sensitive Notes are never scanned."
+            : `Found ${aliases.length} +alias email address${aliases.length === 1 ? "" : "es"} across your normal notes (locked Sensitive Notes excluded):`;
+    body.appendChild(intro);
+
+    if (aliases.length > 0) {
+        const list = document.createElement("div");
+        list.className = "email-aliases-list";
+        list.setAttribute("role", "list");
+
+        for (const item of aliases) {
+            const row = document.createElement("div");
+            row.className = "email-alias-row";
+            row.setAttribute("role", "listitem");
+
+            const info = document.createElement("div");
+            info.className = "email-alias-info";
+
+            const addrEl = document.createElement("div");
+            addrEl.className = "email-alias-addr";
+            addrEl.textContent = item.alias;
+
+            const metaEl = document.createElement("div");
+            metaEl.className = "muted small";
+            metaEl.textContent = `Tag: +${item.tag} · Note: ${item.noteName || "Untitled"}`;
+
+            info.append(addrEl, metaEl);
+
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "btn btn-tonal btn-sm";
+            copyBtn.textContent = "Copy";
+            copyBtn.addEventListener("click", async () => {
+                const okCopy = await copyPlainTextToClipboard(item.alias);
+                if (okCopy && copyBtn.isConnected) {
+                    copyBtn.textContent = "Copied";
+                    setTimeout(() => {
+                        if (copyBtn.isConnected) copyBtn.textContent = "Copy";
+                    }, 1400);
+                }
+            });
+
+            row.append(info, copyBtn);
+            list.appendChild(row);
+        }
+        body.appendChild(list);
+    }
+
+    await buildModal({
+        title: "Used Email +Aliases",
+        body,
+        buttons: [{ label: "Close", value: true, variant: "btn-filled", primary: true, isCancel: true }],
+    });
 }
 
 // --- Phase 3 Wave 8: Batch "Scan & Convert Login Notes" Wizard ---------------

@@ -181,7 +181,25 @@ import {
     buildLoginConversionPlan,
     createInteractiveLoginMapper,
     extractAllLoginsFromHtml,
+    extractHostname,
+    matchDomainToLogin,
 } from "../lib/loginParser.js";
+import {
+    normalizeAliasBaseEmail,
+    deriveAliasTagFromSite,
+    generateEmailPlusAlias,
+} from "../lib/emailAlias.js";
+import {
+    isFileSystemAccessSupported,
+    isLocalBackupReminderDue,
+    loadLocalBackupConfig,
+    saveLocalBackupConfig,
+    writeEncryptedBackupToFolder,
+} from "../lib/localFolderBackup.js";
+import {
+    buildEncryptedBackupPayload,
+    buildBackupFilename,
+} from "../lib/vaultBackup.js";
 import {
     collectAuthenticatorEntries,
     filterAuthenticatorEntries,
@@ -280,6 +298,19 @@ let sidebarSmartFilter = "all";
 let smartFilterWarmInFlight = false;
 let activeAuthHubCleanup = null;
 let sidebarCollapsed = false;
+
+// Phase 6 Wave B session state (cleared on teardown / lock / logout)
+let splitPaneOpen = false;
+let splitPaneNoteId = null;
+let splitPaneLoadGen = 0;
+let dragEnterDepth = 0;
+let activeBatchUploadClose = null;
+let localBackupReminderDismissed = false;
+let dndDragEnterHandler = null;
+let dndDragOverHandler = null;
+let dndDragLeaveHandler = null;
+let dndDropHandler = null;
+let splitResizeHandler = null;
 let currentSortOrder = DEFAULT_NOTE_SORT_ORDER;
 let sidebarBulkMode = false;
 const sidebarSelectedIds = new Set();
@@ -443,6 +474,13 @@ export function render(container) {
                 <button id="btn-connect-sync" class="btn btn-filled btn-connect-sync" type="button">Connect &amp; Sync Google</button>
             </div>
             <div id="sync-status-pill" class="sync-status-pill" role="status" aria-live="polite" hidden></div>
+            <div id="local-backup-reminder-pill" class="local-backup-reminder-pill" role="status" aria-live="polite" hidden>
+                <span id="local-backup-reminder-text" class="local-backup-reminder-text"></span>
+                <div class="local-backup-reminder-actions">
+                    <button id="btn-local-backup-pill-now" type="button" class="btn btn-filled btn-xs">Backup Now</button>
+                    <button id="btn-local-backup-pill-dismiss" type="button" class="btn btn-tonal btn-xs">Dismiss</button>
+                </div>
+            </div>
 
             <section class="toolbar glass">
                 <select id="file-select" class="file-select" title="Select a note"></select>
@@ -499,6 +537,7 @@ export function render(container) {
                             <button id="btn-note-toc" class="icon-btn-sm btn-icon" type="button" title="Jump to section" aria-label="Jump to section" aria-haspopup="menu" aria-expanded="false" hidden>📑</button>
                             <button id="btn-copy-lines" class="btn btn-tonal btn-sm" type="button" aria-pressed="false" title="Quick-copy lines &amp; values with 30s auto-clear" hidden>📋 Copy Lines</button>
                             <button id="btn-id-front-back" type="button" class="icon-btn-sm btn-icon" title="Front / Back ID Viewer" aria-label="Front / Back ID Viewer" hidden>🪪</button>
+                            <button id="btn-split-view" class="icon-btn-sm" type="button" title="Side-by-side split view" aria-label="Side-by-side split view" aria-pressed="false" hidden>◫</button>
                             <button id="btn-note-info" class="icon-btn-sm" type="button" title="Note info, pin, tags &amp; versions" aria-label="Note info" hidden>ⓘ</button>
                             <div class="editor-format-controls editor-format-bar" id="editor-format-controls" hidden>
                                 <button data-cmd="undo" class="fmt-btn fmt-btn-compact" title="Undo" type="button">↶</button>
@@ -549,7 +588,21 @@ export function render(container) {
                         <div id="quick-copy-view" class="quick-copy-view" hidden></div>
                     </div>
                     <div id="media-viewer" class="media-viewer" hidden></div>
+                    <aside id="split-pane" class="split-pane-panel" aria-label="Side-by-side reference note" hidden>
+                        <div class="split-pane-header">
+                            <select id="split-pane-select" class="text-input split-pane-select" aria-label="Select reference note"></select>
+                            <button id="btn-split-pane-close" type="button" class="icon-btn-sm" title="Close split view" aria-label="Close split view">✕</button>
+                        </div>
+                        <div id="split-pane-body" class="split-pane-body" tabindex="0"></div>
+                    </aside>
                 </section>
+            </div>
+            <div id="dropzone-overlay" class="dropzone-overlay" hidden aria-hidden="true">
+                <div class="dropzone-card">
+                    <div class="dropzone-icon">📂</div>
+                    <div id="dropzone-title" class="dropzone-title">Drop files to upload to eNotesMgr</div>
+                    <div id="dropzone-sub" class="dropzone-sub">Files are encrypted locally before upload</div>
+                </div>
             </div>
         </div>
 
@@ -657,6 +710,19 @@ export function render(container) {
     tocPopoverEl.addEventListener("keydown", onTocPopoverKeydown);
     container.querySelector("#btn-copy-lines").addEventListener("click", toggleQuickCopyMode);
     container.querySelector("#btn-id-front-back").addEventListener("click", onOpenFrontBackIdViewer);
+    container.querySelector("#btn-split-view").addEventListener("click", onToggleSplitView);
+    container.querySelector("#btn-split-pane-close").addEventListener("click", () => closeSplitPane());
+    container.querySelector("#split-pane-select").addEventListener("change", (e) => {
+        void loadSplitPaneNote(e.target.value);
+    });
+    container.querySelector("#btn-local-backup-pill-now").addEventListener("click", () => {
+        void onRunLocalBackupFromPill();
+    });
+    container.querySelector("#btn-local-backup-pill-dismiss").addEventListener("click", () => {
+        localBackupReminderDismissed = true;
+        const pill = document.getElementById("local-backup-reminder-pill");
+        if (pill) pill.hidden = true;
+    });
     container.querySelector("#btn-note-info").addEventListener("click", () => openNoteInfoModal());
     container.querySelector("#btn-draft-restore").addEventListener("click", onRestoreDraft);
     container.querySelector("#btn-draft-discard").addEventListener("click", onDiscardDraft);
@@ -942,6 +1008,15 @@ export function render(container) {
         document.addEventListener("keydown", keydownHandler);
     }
 
+    attachWorkspaceDragAndDrop(container);
+    splitResizeHandler = () => {
+        if (!isDesktopSplitSupported() && splitPaneOpen) {
+            closeSplitPane();
+        }
+        updateSplitViewButtonVisibility();
+    };
+    window.addEventListener("resize", splitResizeHandler, { passive: true });
+
     entriesLoaded = false;
     intentEventHandler = () => {
         if (entriesLoaded) processPendingIntent();
@@ -956,6 +1031,7 @@ export function render(container) {
         if (myRenderGen !== mainRenderGen || !document.getElementById("file-select")) return;
         entriesLoaded = true;
         processPendingIntent();
+        void refreshLocalBackupReminderPill(myRenderGen);
         if (
             state.mode === "offline" &&
             filePassword() &&
@@ -1100,6 +1176,14 @@ export function teardown() {
     closeRotatePasswordModal();
     closeSaveTemplateModal();
     closeLoginConvertModal();
+    closeSplitPane();
+    closeBatchUploadModal();
+    detachWorkspaceDragAndDrop();
+    if (splitResizeHandler) {
+        window.removeEventListener("resize", splitResizeHandler);
+        splitResizeHandler = null;
+    }
+    localBackupReminderDismissed = false;
     if (activeAuthHubCleanup) {
         try { activeAuthHubCleanup(); } catch (_) {}
         activeAuthHubCleanup = null;
@@ -5576,6 +5660,7 @@ function updateButtons() {
     if (findBtn) findBtn.hidden = !showRichTools;
     if (copyLinesBtn) copyLinesBtn.hidden = !showRichTools || editMode;
     if (infoBtn) infoBtn.hidden = !showRichTools;
+    updateSplitViewButtonVisibility();
     if (tocBtn) {
         const showToc = showRichTools && !quickCopyOpen && currentHeadings.length >= 2;
         tocBtn.hidden = !showToc;
@@ -5809,6 +5894,7 @@ function relockSensitiveNote() {
     closeRotatePasswordModal();
     closeSaveTemplateModal();
     closeLoginConvertModal();
+    closeSplitPane();
     if (activeAuthHubCleanup) {
         try { activeAuthHubCleanup(); } catch (_) {}
         activeAuthHubCleanup = null;
@@ -7690,6 +7776,14 @@ async function persistSettingsJson(nextSettings, { silent = false } = {}) {
         cleaned.scratchpad_note_id = cleaned.scratchpad_note_id.trim();
     } else {
         delete cleaned.scratchpad_note_id;
+    }
+
+    if (typeof cleaned.email_alias_base === "string" && cleaned.email_alias_base.trim()) {
+        const normAlias = normalizeAliasBaseEmail(cleaned.email_alias_base);
+        if (normAlias) cleaned.email_alias_base = normAlias;
+        else delete cleaned.email_alias_base;
+    } else {
+        delete cleaned.email_alias_base;
     }
 
     const normTemplates = normalizeCustomTemplates(cleaned.custom_templates);
@@ -9755,7 +9849,48 @@ export function createInteractiveLoginMapperController({
         const websiteField = makeField("Website", "lc-website", "website", entry?.website || "", "https://example.com", {
             autofocus: Boolean(initialAutofocus && idx === 0),
         });
-        const usernameField = makeField("Username / Email", "lc-username", "username", entry?.username || "", "Username or email");
+
+        const usernameWrap = document.createElement("div");
+        usernameWrap.className = "lc-field";
+        const usernameLabel = document.createElement("label");
+        usernameLabel.textContent = "Username / Email";
+        const usernameRow = document.createElement("div");
+        usernameRow.className = "lc-username-wrap";
+        const usernameInput = document.createElement("input");
+        usernameInput.type = "text";
+        usernameInput.className = "text-input lc-username";
+        usernameInput.autocomplete = "off";
+        usernameInput.spellcheck = false;
+        usernameInput.placeholder = "Username or email";
+        usernameInput.value = typeof entry?.username === "string" ? entry.username : "";
+        wireManualInput(usernameInput, "username");
+
+        const aliasBtn = document.createElement("button");
+        aliasBtn.type = "button";
+        if (idx === 0) aliasBtn.id = "btn-insert-email-alias";
+        aliasBtn.className = "btn btn-tonal btn-xs btn-insert-email-alias";
+        aliasBtn.textContent = "+alias";
+        aliasBtn.title = "Generate site +alias email from your base email";
+        aliasBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const baseEmail =
+                (typeof state.settingsJson?.email_alias_base === "string" && state.settingsJson.email_alias_base.trim()) ||
+                (typeof state.userEmail === "string" && state.userEmail.trim()) ||
+                "";
+            const siteSource = websiteField.input.value.trim() || (current && current.name) || "";
+            const gen = generateEmailPlusAlias(baseEmail, siteSource);
+            if (!gen.ok) {
+                void flashStatus(gen.error || "Enter a website first to generate a +alias", 1800);
+                return;
+            }
+            usernameInput.value = gen.alias;
+            usernameInput.dispatchEvent(new Event("input", { bubbles: true }));
+            usernameInput.focus();
+        });
+
+        usernameRow.append(usernameInput, aliasBtn);
+        usernameWrap.append(usernameLabel, usernameRow);
+        const usernameField = { wrap: usernameWrap, input: usernameInput };
 
         const pwWrap = document.createElement("div");
         pwWrap.className = "lc-field";
@@ -11820,6 +11955,7 @@ function applyShoulderSurfingUi({ skipRebuild = false } = {}) {
     if (!skipRebuild) {
         rebuildSelect(current ? current.name : shownSelection);
         if (quickCopyOpen) openQuickCopyMode();
+        if (splitPaneOpen) renderSplitPaneChromeForPrivacy();
         if (!current) renderHomeDashboard();
     }
 }
@@ -14935,6 +15071,7 @@ function showHomeDashboard() {
     closeRotatePasswordModal();
     closeSaveTemplateModal();
     closeLoginConvertModal();
+    closeSplitPane();
     closeInNoteFind();
     closeQuickCopyMode();
     hideTocPopover();
@@ -16255,5 +16392,1029 @@ export async function openEmergencyBinderModal() {
     } finally {
         passInput.value = "";
         confirmInput.value = "";
+    }
+}
+
+// ============================================================================
+// Phase 6 Wave B:
+//   #6  Companion Bridge Save New Login / Update Password
+//   #8  Side-by-Side Split View (PC >= 1024px)
+//   #19 PC Drag-and-Drop Multi-File Upload & Drop-Into-Editor
+//   #9  Local Encrypted Folder Backup Reminder Pill
+// ============================================================================
+
+function escapeWaveBHtml(str) {
+    return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+function buildSavedLoginNoteHtml({ url, username, password }) {
+    const safeUrl = escapeWaveBHtml(url || "");
+    const safeUser = escapeWaveBHtml(username || "");
+    const safePass = escapeWaveBHtml(password || "");
+    return [
+        "<h3>Login / Account</h3>",
+        `<div><strong>Website:</strong> ${safeUrl}</div>`,
+        `<div><strong>Username:</strong> ${safeUser}</div>`,
+        `<div><strong>Password:</strong> <span class="secret-mask">${safePass}</span></div>`,
+        "<div><strong>Notes:</strong> </div>",
+    ].join("\n");
+}
+
+function dedupeNoteTitle(baseName, existingNamesLower) {
+    const clean = stripExtension(String(baseName || "").trim()).slice(0, 120) || "Saved Login";
+    if (!existingNamesLower.has(clean.toLowerCase())) return clean;
+    let i = 2;
+    while (existingNamesLower.has(`${clean} (${i})`.toLowerCase())) i++;
+    return `${clean} (${i})`;
+}
+
+/**
+ * Handles `ENOTESMGR_SAVE_OR_UPDATE_LOGIN` from the Chrome Companion Extension bridge (#6).
+ * Strictly operates only when online & unlocked; never touches locked Sensitive Notes.
+ */
+export async function saveOrUpdateLoginFromBridge(payload) {
+    const fp = filePassword();
+    if (!fp || state.mode !== "online" || !state.folders || !state.folders.entries) {
+        return { ok: false, error: state.mode === "offline" ? "offline_readonly" : "vault_locked" };
+    }
+
+    const cleanHost = extractHostname(payload?.hostname || "");
+    if (!cleanHost) return { ok: false, error: "invalid_hostname" };
+
+    const password = typeof payload?.password === "string" ? payload.password : "";
+    if (!password) return { ok: false, error: "invalid_password" };
+
+    const username = typeof payload?.username === "string" ? payload.username.trim() : "";
+    const mode = payload?.mode === "update" ? "update" : "save";
+    const targetNoteId = typeof payload?.targetNoteId === "string" ? payload.targetNoteId.trim() : "";
+    const cleanUrl =
+        typeof payload?.url === "string" && /^https?:\/\//i.test(payload.url.trim())
+            ? payload.url.trim().slice(0, 300)
+            : `https://${cleanHost}`;
+
+    let workingList = entries.length > 0 ? entries : (Array.isArray(state.entries) ? state.entries : []);
+    if (workingList.length === 0) {
+        try {
+            const files = await listChildren(state.folders.entries);
+            workingList = files.map((f) => ({ id: f.id, name: f.name, meta: f.appProperties || null }));
+            if (document.getElementById("file-select")) {
+                entries = workingList.slice();
+            }
+            state.entries = workingList.slice();
+        } catch (_) {
+            return { ok: false, error: "drive_list_failed" };
+        }
+    }
+
+    const trashedObj =
+        state.settingsJson &&
+        state.settingsJson.trashed_notes &&
+        typeof state.settingsJson.trashed_notes === "object"
+            ? state.settingsJson.trashed_notes
+            : null;
+    const activeList = workingList.filter(
+        (e) => e && e.id && !(trashedObj && Object.prototype.hasOwnProperty.call(trashedObj, e.id))
+    );
+
+    if (mode === "update") {
+        let targetEntry = targetNoteId ? activeList.find((e) => e.id === targetNoteId) || null : null;
+
+        // Load content helper for normal notes only
+        const loadNormalHtml = async (entry) => {
+            const meta = entry.meta || entry.appProperties || null;
+            if (isMarkedSensitive(meta) || isMediaType(meta)) return null;
+            let html = state.ramNoteTexts && state.ramNoteTexts.has(entry.id)
+                ? state.ramNoteTexts.get(entry.id)
+                : null;
+            if (typeof html !== "string") {
+                const cipher = await downloadText(entry.id);
+                const plain = decryptData(cipher, fp);
+                if (isSensitiveContent(plain)) return null;
+                html = meta && meta.FileType ? plain : stripLegacyMetaHeader(plain);
+            }
+            if (isSensitiveContent(html) || html.trimStart().startsWith("data:")) return null;
+            return html;
+        };
+
+        let existingHtml = null;
+        if (targetEntry) {
+            existingHtml = await loadNormalHtml(targetEntry);
+            if (existingHtml === null) {
+                return { ok: false, error: "sensitive_note_locked" };
+            }
+        } else {
+            // Find matching normal note by domain
+            for (const candidate of activeList) {
+                const html = await loadNormalHtml(candidate).catch(() => null);
+                if (typeof html !== "string") continue;
+                const parsed = extractAllLoginsFromHtml(html, candidate.name || "");
+                const hit = parsed.logins.find(
+                    (l) =>
+                        (l.domain && matchDomainToLogin(cleanHost, l.domain)) ||
+                        (l.website && matchDomainToLogin(cleanHost, l.website))
+                );
+                if (hit) {
+                    targetEntry = candidate;
+                    existingHtml = html;
+                    break;
+                }
+            }
+        }
+
+        if (!targetEntry || typeof existingHtml !== "string") {
+            return { ok: false, error: "note_not_found" };
+        }
+
+        // Determine matching occurrence index if multi-login note
+        let targetOccurrence = null;
+        const parsedLogins = extractAllLoginsFromHtml(existingHtml, targetEntry.name || "");
+        if (parsedLogins.logins.length > 1) {
+            const byDomainAndUser = parsedLogins.logins.findIndex(
+                (l) =>
+                    ((l.domain && matchDomainToLogin(cleanHost, l.domain)) ||
+                        (l.website && matchDomainToLogin(cleanHost, l.website))) &&
+                    (!username || (l.username || "").trim().toLowerCase() === username.toLowerCase())
+            );
+            if (byDomainAndUser >= 0) targetOccurrence = byDomainAndUser;
+        }
+
+        const rotated = rotatePasswordInHtml(existingHtml, password, {
+            ...(targetOccurrence !== null ? { targetOccurrence } : {}),
+        });
+        const updatedHtml = rotated.updated
+            ? rotated.html
+            : `${existingHtml}\n<div><strong>Password:</strong> <span class="secret-mask">${escapeWaveBHtml(password)}</span></div>`;
+
+        const stamp = nowStamp();
+        const prevMeta = targetEntry.meta || targetEntry.appProperties || {};
+        const nextMeta = {
+            DateTimeCreated: prevMeta.DateTimeCreated || stamp,
+            DateTimeModified: stamp,
+            CreationMethod: prevMeta.CreationMethod || "new",
+            FileType: "richtext",
+        };
+
+        const cipher = encryptData(updatedHtml, fp);
+        await updateTextFile(targetEntry.id, cipher, nextMeta);
+        await writeThroughUpsert(targetEntry.id, targetEntry.name, nextMeta, cipher);
+
+        targetEntry.meta = nextMeta;
+        notePlainTextCache.set(targetEntry.id, htmlToPlainText(updatedHtml));
+        if (state.ramNoteTexts) state.ramNoteTexts.set(targetEntry.id, updatedHtml);
+
+        if (current && current.id === targetEntry.id && !isMediaType(current.meta)) {
+            current.meta = nextMeta;
+            if (!editMode) {
+                const editor = document.getElementById("editor");
+                if (editor) {
+                    editor.innerHTML = updatedHtml;
+                    decorateEmbeds(editor);
+                }
+                savedContentHtml = updatedHtml;
+                await snapshotContentHash();
+            }
+        }
+        if (document.getElementById("file-select")) {
+            sortEntries();
+            rebuildSelect(current ? current.name : shownSelection);
+        }
+        return {
+            ok: true,
+            mode: "update",
+            noteId: targetEntry.id,
+            noteName: targetEntry.name,
+        };
+    }
+
+    // mode === "save": create new structured Login note
+    const usedNamesLower = new Set(activeList.map((e) => (e.name || "").toLowerCase()));
+    const tag = deriveAliasTagFromSite(cleanHost);
+    const defaultLabel = tag
+        ? `${tag.charAt(0).toUpperCase()}${tag.slice(1)} Login`
+        : `${cleanHost} Login`;
+    const rawTitle = typeof payload?.title === "string" && payload.title.trim()
+        ? payload.title.trim().replace(/[<>:"/\\|?*]+/g, " ").replace(/\s+/g, " ").slice(0, 64)
+        : defaultLabel;
+    const noteName = dedupeNoteTitle(rawTitle || defaultLabel, usedNamesLower);
+    const html = buildSavedLoginNoteHtml({ url: cleanUrl, username, password });
+
+    const stamp = nowStamp();
+    const meta = {
+        DateTimeCreated: stamp,
+        DateTimeModified: stamp,
+        CreationMethod: "new",
+        FileType: "richtext",
+    };
+
+    const cipher = encryptData(html, fp);
+    const created = await createTextFile(noteName, cipher, state.folders.entries, meta);
+    await writeThroughUpsert(created.id, noteName, meta, cipher);
+
+    const newEntry = { id: created.id, name: noteName, meta };
+    if (document.getElementById("file-select")) {
+        entries.push(newEntry);
+        state.entries = entries.slice();
+    } else if (Array.isArray(state.entries)) {
+        state.entries.push(newEntry);
+    } else {
+        state.entries = [newEntry];
+    }
+    notePlainTextCache.set(created.id, htmlToPlainText(html));
+    if (state.ramNoteTexts) state.ramNoteTexts.set(created.id, html);
+
+    if (document.getElementById("file-select")) {
+        sortEntries();
+        rebuildSelect(current ? current.name : shownSelection);
+        if (!current) renderHomeDashboard();
+        if (splitPaneOpen) populateSplitPaneSelect();
+    }
+
+    return {
+        ok: true,
+        mode: "save",
+        noteId: created.id,
+        noteName,
+    };
+}
+
+// --- #8 Side-by-Side Split View (PC >= 1024px) -------------------------------
+function isDesktopSplitSupported() {
+    return typeof window !== "undefined" && window.innerWidth >= 1024 && !isMobile();
+}
+
+function updateSplitViewButtonVisibility() {
+    const btn = document.getElementById("btn-split-view");
+    if (!btn) return;
+    const canShow = Boolean(
+        isDesktopSplitSupported() &&
+        current &&
+        !isMediaType(current.meta) &&
+        !(state.mode === "offline" && current.cached === false)
+    );
+    btn.hidden = !canShow;
+    btn.setAttribute("aria-pressed", String(Boolean(splitPaneOpen && canShow)));
+    btn.classList.toggle("is-active", Boolean(splitPaneOpen && canShow));
+    if (!canShow && splitPaneOpen && !current) {
+        closeSplitPane();
+    }
+}
+
+function getSplitPaneEligibleEntries() {
+    const out = [];
+    for (const e of entries) {
+        if (!e || !e.id) continue;
+        const meta = e.meta || e.appProperties || null;
+        if (isMediaType(meta)) continue;
+        if (state.mode === "offline" && e.cached === false) continue;
+        // Strictly exclude locked Sensitive Notes; allow ONLY normal notes + currently unlocked Sensitive Note.
+        if (isMarkedSensitive(meta)) {
+            if (current && current.id === e.id && current.sensitive && current.notePassword) {
+                out.push(e);
+            }
+            continue;
+        }
+        out.push(e);
+    }
+    return out;
+}
+
+function populateSplitPaneSelect() {
+    const sel = document.getElementById("split-pane-select");
+    if (!sel) return;
+    const eligible = getSplitPaneEligibleEntries();
+    const masked = Boolean(state.shoulderSurfing);
+    sel.textContent = "";
+
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = eligible.length ? "Select a reference note..." : "No eligible notes";
+    sel.appendChild(placeholder);
+
+    let hasSelected = false;
+    for (const e of eligible) {
+        const opt = document.createElement("option");
+        opt.value = e.id;
+        opt.textContent = masked ? "\u2022\u2022\u2022\u2022\u2022\u2022" : e.name;
+        if (splitPaneNoteId && e.id === splitPaneNoteId) hasSelected = true;
+        sel.appendChild(opt);
+    }
+    sel.value = hasSelected ? splitPaneNoteId : "";
+}
+
+function renderSplitPaneChromeForPrivacy() {
+    populateSplitPaneSelect();
+    const body = document.getElementById("split-pane-body");
+    if (!body) return;
+    if (state.shoulderSurfing) {
+        body.querySelectorAll(".secret-mask").forEach((el) => el.classList.remove("is-revealed"));
+    }
+}
+
+async function loadSplitPaneNote(noteId) {
+    const gen = ++splitPaneLoadGen;
+    const body = document.getElementById("split-pane-body");
+    if (!body) return;
+
+    if (!noteId) {
+        splitPaneNoteId = null;
+        body.textContent = "";
+        const empty = document.createElement("div");
+        empty.className = "split-pane-empty";
+        empty.textContent = "Choose a note above to view side-by-side.";
+        body.appendChild(empty);
+        return;
+    }
+
+    const entry = getSplitPaneEligibleEntries().find((e) => e.id === noteId);
+    if (!entry) {
+        splitPaneNoteId = null;
+        body.textContent = "";
+        const denied = document.createElement("div");
+        denied.className = "split-pane-empty";
+        denied.textContent = "Locked sensitive notes cannot be shown in Split View.";
+        body.appendChild(denied);
+        return;
+    }
+
+    splitPaneNoteId = entry.id;
+    const sel = document.getElementById("split-pane-select");
+    if (sel && sel.value !== entry.id) sel.value = entry.id;
+
+    body.textContent = "Loading...";
+
+    try {
+        let html = "";
+        if (current && current.id === entry.id && !isMediaType(current.meta)) {
+            html = readEditorContent();
+        } else if (state.ramNoteTexts && state.ramNoteTexts.has(entry.id)) {
+            html = state.ramNoteTexts.get(entry.id);
+        } else {
+            const fp = filePassword();
+            if (!fp) return;
+            let cipher = null;
+            if (state.mode === "offline" && entry.localKey && isLocalVaultSupported()) {
+                cipher = await readCachedEntryCipher(entry.localKey, state.activeAccountKey);
+            } else if (state.mode === "online") {
+                cipher = await downloadText(entry.id);
+            }
+            if (gen !== splitPaneLoadGen || !splitPaneOpen) return;
+            if (typeof cipher !== "string") throw new Error("Unable to load note");
+            const stored = decryptData(cipher, fp);
+            if (isSensitiveContent(stored)) {
+                body.textContent = "";
+                const denied = document.createElement("div");
+                denied.className = "split-pane-empty";
+                denied.textContent = "Locked sensitive notes cannot be shown in Split View.";
+                body.appendChild(denied);
+                return;
+            }
+            const meta = entry.meta || entry.appProperties || null;
+            html = meta && meta.FileType ? stored : stripLegacyMetaHeader(stored);
+            if (state.ramNoteTexts) state.ramNoteTexts.set(entry.id, html);
+        }
+
+        if (gen !== splitPaneLoadGen || !splitPaneOpen) return;
+        if (isSensitiveContent(html) || html.trimStart().startsWith("data:")) {
+            body.textContent = "";
+            return;
+        }
+
+        const cleanHtml = sanitizeHtml(html);
+        body.innerHTML = cleanHtml;
+        body.querySelectorAll(".secret-mask").forEach((span) => {
+            span.tabIndex = 0;
+            span.addEventListener("click", () => {
+                if (state.shoulderSurfing) return;
+                span.classList.toggle("is-revealed");
+            });
+        });
+        body.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+            cb.disabled = true;
+        });
+        if (state.shoulderSurfing) {
+            body.querySelectorAll(".secret-mask").forEach((el) => el.classList.remove("is-revealed"));
+        }
+    } catch (_) {
+        if (gen !== splitPaneLoadGen) return;
+        body.textContent = "";
+        const errEl = document.createElement("div");
+        errEl.className = "split-pane-empty";
+        errEl.textContent = "Could not load this reference note.";
+        body.appendChild(errEl);
+    }
+}
+
+function onToggleSplitView() {
+    if (!isDesktopSplitSupported() || !current) return;
+    if (splitPaneOpen) {
+        closeSplitPane();
+        return;
+    }
+    splitPaneOpen = true;
+    const pane = document.getElementById("split-pane");
+    const noteArea = document.querySelector(".note-area");
+    if (pane) pane.hidden = false;
+    if (noteArea) noteArea.classList.add("is-split-open");
+    populateSplitPaneSelect();
+    updateSplitViewButtonVisibility();
+
+    const eligible = getSplitPaneEligibleEntries();
+    const defaultTarget =
+        eligible.find((e) => !current || e.id !== current.id) || eligible[0] || null;
+    void loadSplitPaneNote(defaultTarget ? defaultTarget.id : "");
+}
+
+function closeSplitPane() {
+    splitPaneLoadGen++;
+    splitPaneOpen = false;
+    splitPaneNoteId = null;
+    const pane = document.getElementById("split-pane");
+    const body = document.getElementById("split-pane-body");
+    const sel = document.getElementById("split-pane-select");
+    const noteArea = document.querySelector(".note-area");
+    const btn = document.getElementById("btn-split-view");
+    if (body) body.textContent = "";
+    if (sel) sel.textContent = "";
+    if (pane) pane.hidden = true;
+    if (noteArea) noteArea.classList.remove("is-split-open");
+    if (btn) {
+        btn.setAttribute("aria-pressed", "false");
+        btn.classList.remove("is-active");
+    }
+}
+
+// --- #19 PC Drag-and-Drop Multi-File Upload & Drop-Into-Editor ---------------
+function hasDraggedFiles(dataTransfer) {
+    if (!dataTransfer) return false;
+    if (dataTransfer.types && typeof dataTransfer.types.includes === "function") {
+        if (dataTransfer.types.includes("Files")) return true;
+    }
+    if (dataTransfer.types && typeof dataTransfer.types.contains === "function") {
+        if (dataTransfer.types.contains("Files")) return true;
+    }
+    return Boolean(dataTransfer.files && dataTransfer.files.length > 0);
+}
+
+function isDroppedImageFile(file) {
+    if (!file) return false;
+    if (typeof file.type === "string" && file.type.toLowerCase().startsWith("image/")) {
+        return !file.type.toLowerCase().includes("svg");
+    }
+    const name = typeof file.name === "string" ? file.name.toLowerCase() : "";
+    return /\.(?:png|jpe?g|gif|webp|bmp)$/.test(name);
+}
+
+function dedupeUploadedFileName(rawName, usedNamesLower) {
+    const base = String(rawName || "uploaded-file").trim().slice(0, 180) || "uploaded-file";
+    if (!usedNamesLower.has(base.toLowerCase())) {
+        usedNamesLower.add(base.toLowerCase());
+        return base;
+    }
+    const dotIdx = base.lastIndexOf(".");
+    const hasExt = dotIdx > 0 && dotIdx < base.length - 1;
+    const stem = hasExt ? base.slice(0, dotIdx) : base;
+    const ext = hasExt ? base.slice(dotIdx) : "";
+    let i = 2;
+    let candidate = `${stem} (${i})${ext}`;
+    while (usedNamesLower.has(candidate.toLowerCase())) {
+        i++;
+        candidate = `${stem} (${i})${ext}`;
+    }
+    usedNamesLower.add(candidate.toLowerCase());
+    return candidate;
+}
+
+function setDropzoneVisible(visible, { isEmbedMode = false } = {}) {
+    const overlay = document.getElementById("dropzone-overlay");
+    if (!overlay) return;
+    if (!visible) {
+        overlay.hidden = true;
+        overlay.setAttribute("aria-hidden", "true");
+        return;
+    }
+    const titleEl = document.getElementById("dropzone-title");
+    const subEl = document.getElementById("dropzone-sub");
+    if (titleEl) {
+        titleEl.textContent = isEmbedMode
+            ? "Drop image(s) to embed into this note"
+            : "Drop files to upload to eNotesMgr";
+    }
+    if (subEl) {
+        subEl.textContent = isEmbedMode
+            ? (state.settingsJson?.strip_gallery_exif === true
+                ? "Images will be EXIF-stripped & embedded inline"
+                : "Images will be embedded inline at your cursor")
+            : "Choose Normal or Sensitive encrypted upload on drop";
+    }
+    overlay.hidden = false;
+    overlay.setAttribute("aria-hidden", "false");
+}
+
+function closeBatchUploadModal() {
+    if (activeBatchUploadClose) {
+        try { activeBatchUploadClose(); } catch (_) {}
+        activeBatchUploadClose = null;
+    }
+}
+
+function openBatchUploadModal(files) {
+    closeBatchUploadModal();
+    if (!Array.isArray(files) || files.length === 0) return;
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "batch-upload-modal";
+    dialog.className = "native-modal";
+
+    const card = document.createElement("div");
+    card.className = "native-modal-card";
+
+    const title = document.createElement("h2");
+    title.className = "modal-title";
+    title.textContent =
+        files.length === 1
+            ? "Upload Dropped File"
+            : `Upload ${files.length} Dropped Files`;
+    card.appendChild(title);
+
+    const listEl = document.createElement("div");
+    listEl.className = "batch-upload-file-list";
+    for (const f of files) {
+        const row = document.createElement("div");
+        row.className = "batch-upload-file-row";
+        const nameEl = document.createElement("span");
+        nameEl.className = "batch-upload-file-name";
+        nameEl.textContent = f.name || "Untitled file";
+        const sizeEl = document.createElement("span");
+        sizeEl.className = "batch-upload-file-size";
+        sizeEl.textContent = formatBytes(f.size || 0);
+        row.append(nameEl, sizeEl);
+        listEl.appendChild(row);
+    }
+    card.appendChild(listEl);
+
+    const modeGroup = document.createElement("div");
+    modeGroup.className = "batch-upload-mode-group";
+
+    const normalLabel = document.createElement("label");
+    normalLabel.className = "checkbox-row";
+    const normalRadio = document.createElement("input");
+    normalRadio.id = "batch-upload-mode-normal";
+    normalRadio.type = "radio";
+    normalRadio.name = "batch-upload-mode";
+    normalRadio.value = "normal";
+    normalRadio.checked = true;
+    const normalSpan = document.createElement("span");
+    normalSpan.textContent = "Upload as Normal Notes (encrypted with vault key)";
+    normalLabel.append(normalRadio, normalSpan);
+
+    const sensLabel = document.createElement("label");
+    sensLabel.className = "checkbox-row";
+    const sensRadio = document.createElement("input");
+    sensRadio.id = "batch-upload-mode-sensitive";
+    sensRadio.type = "radio";
+    sensRadio.name = "batch-upload-mode";
+    sensRadio.value = "sensitive";
+    const sensSpan = document.createElement("span");
+    sensSpan.textContent = "Upload as Sensitive Notes (extra shared note password)";
+    sensLabel.append(sensRadio, sensSpan);
+
+    modeGroup.append(normalLabel, sensLabel);
+    card.appendChild(modeGroup);
+
+    const pwWrap = document.createElement("div");
+    pwWrap.id = "batch-upload-pw-wrap";
+    pwWrap.className = "batch-upload-pw-wrap";
+    pwWrap.hidden = true;
+
+    const pwInput = document.createElement("input");
+    pwInput.id = "batch-upload-pw";
+    pwInput.type = "password";
+    pwInput.className = "text-input";
+    pwInput.placeholder = "Shared note password (min 8 characters)";
+    pwInput.autocomplete = "new-password";
+
+    const pwConfirm = document.createElement("input");
+    pwConfirm.id = "batch-upload-pw-confirm";
+    pwConfirm.type = "password";
+    pwConfirm.className = "text-input";
+    pwConfirm.placeholder = "Confirm note password";
+    pwConfirm.autocomplete = "new-password";
+
+    pwWrap.append(pwInput, pwConfirm);
+    card.appendChild(pwWrap);
+
+    const progressEl = document.createElement("div");
+    progressEl.id = "batch-upload-progress";
+    progressEl.className = "batch-upload-progress";
+    progressEl.setAttribute("role", "status");
+    progressEl.setAttribute("aria-live", "polite");
+    progressEl.hidden = true;
+    card.appendChild(progressEl);
+
+    const errEl = document.createElement("p");
+    errEl.id = "batch-upload-error";
+    errEl.className = "error-msg inline-error";
+    errEl.setAttribute("role", "alert");
+    errEl.hidden = true;
+    card.appendChild(errEl);
+
+    const actions = document.createElement("div");
+    actions.className = "modal-actions";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.id = "btn-batch-upload-cancel";
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-tonal";
+    cancelBtn.textContent = "Cancel";
+
+    const confirmBtn = document.createElement("button");
+    confirmBtn.id = "btn-batch-upload-confirm";
+    confirmBtn.type = "button";
+    confirmBtn.className = "btn btn-filled btn-primary";
+    confirmBtn.textContent =
+        files.length === 1 ? "Upload File" : `Upload ${files.length} Files`;
+
+    actions.append(cancelBtn, confirmBtn);
+    card.appendChild(actions);
+    dialog.appendChild(card);
+
+    let uploading = false;
+    let closed = false;
+
+    const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        pwInput.value = "";
+        pwConfirm.value = "";
+        if (activeBatchUploadClose === cleanup) activeBatchUploadClose = null;
+        try {
+            if (dialog.open && typeof dialog.close === "function") dialog.close();
+        } catch (_) {}
+        dialog.remove();
+    };
+    activeBatchUploadClose = cleanup;
+
+    const syncMode = () => {
+        pwWrap.hidden = !sensRadio.checked;
+        errEl.hidden = true;
+        errEl.textContent = "";
+    };
+    normalRadio.addEventListener("change", syncMode);
+    sensRadio.addEventListener("change", syncMode);
+
+    cancelBtn.addEventListener("click", () => {
+        if (!uploading) cleanup();
+    });
+    dialog.addEventListener("cancel", (ev) => {
+        ev.preventDefault();
+        if (!uploading) cleanup();
+    });
+
+    confirmBtn.addEventListener("click", async () => {
+        if (uploading || closed) return;
+        errEl.hidden = true;
+        errEl.textContent = "";
+
+        const asSensitive = sensRadio.checked;
+        const notePassword = asSensitive ? pwInput.value : "";
+        if (asSensitive) {
+            const ruleErr = validateNotePasswordRule(notePassword);
+            if (ruleErr) {
+                errEl.textContent = ruleErr;
+                errEl.hidden = false;
+                pwInput.focus();
+                return;
+            }
+            if (notePassword !== pwConfirm.value) {
+                errEl.textContent = "The two passwords don't match.";
+                errEl.hidden = false;
+                pwConfirm.focus();
+                return;
+            }
+        }
+
+        if (state.mode !== "online" || !filePassword() || !state.folders?.entries) {
+            errEl.textContent = "Connect & Sync Google to upload files.";
+            errEl.hidden = false;
+            return;
+        }
+
+        uploading = true;
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        normalRadio.disabled = true;
+        sensRadio.disabled = true;
+        pwInput.disabled = true;
+        pwConfirm.disabled = true;
+
+        const usedNamesLower = new Set(entries.map((e) => (e.name || "").toLowerCase()));
+        let uploadedCount = 0;
+        let lastCreated = null;
+
+        try {
+            for (let i = 0; i < files.length; i++) {
+                const file = files[i];
+                progressEl.hidden = false;
+                progressEl.textContent = `Encrypting & uploading ${i + 1} of ${files.length}: ${file.name}...`;
+
+                const fileType = await detectFileType(file);
+                const finalName = dedupeUploadedFileName(file.name, usedNamesLower);
+                const dataUrl = await readFileAsDataURL(file);
+                const stamp = nowStamp();
+                const meta = {
+                    DateTimeCreated: stamp,
+                    DateTimeModified: stamp,
+                    CreationMethod: "upload",
+                    FileType: fileType,
+                    ...(asSensitive ? { Sensitive: "yes" } : {}),
+                };
+                const innerPayload = asSensitive
+                    ? sealContent(dataUrl, { sensitive: true, notePassword })
+                    : dataUrl;
+                const cipher = encryptData(innerPayload, filePassword());
+                const created = await createTextFile(finalName, cipher, state.folders.entries, meta);
+                await writeThroughUpsert(created.id, finalName, meta, cipher);
+
+                const newEntry = { id: created.id, name: finalName, meta };
+                entries.push(newEntry);
+                lastCreated = { entry: newEntry, dataUrl, notePassword: asSensitive ? notePassword : null };
+                uploadedCount++;
+            }
+
+            state.entries = entries.slice();
+            sortEntries();
+            if (lastCreated && (!current || !(await hasUnsavedChanges()))) {
+                current = {
+                    id: lastCreated.entry.id,
+                    name: lastCreated.entry.name,
+                    meta: lastCreated.entry.meta,
+                    sensitive: asSensitive,
+                    notePassword: lastCreated.notePassword,
+                    cached: true,
+                    localKey: null,
+                };
+                state.currentNoteId = current.id;
+                rebuildSelect(current.name);
+                displayNote(current.meta, lastCreated.dataUrl);
+                recordRecentNote(current.id);
+                savedContentHash = null;
+                savedContentHtml = null;
+                dirty = false;
+                disarmUnsavedGuards();
+                setEditMode(false);
+                updateButtons();
+            } else {
+                rebuildSelect(current ? current.name : shownSelection);
+                if (!current) renderHomeDashboard();
+            }
+
+            cleanup();
+            await flashStatus(
+                `Uploaded ${uploadedCount} ${asSensitive ? "sensitive " : ""}file${uploadedCount === 1 ? "" : "s"}`,
+                1600
+            );
+        } catch (err) {
+            console.error("Batch drop upload failed", err);
+            uploading = false;
+            confirmBtn.disabled = false;
+            cancelBtn.disabled = false;
+            normalRadio.disabled = false;
+            sensRadio.disabled = false;
+            pwInput.disabled = false;
+            pwConfirm.disabled = false;
+            errEl.textContent = "Could not complete upload. Please retry.";
+            errEl.hidden = false;
+        }
+    });
+
+    document.body.appendChild(dialog);
+    if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+    } else {
+        dialog.setAttribute("open", "");
+    }
+}
+
+function detachWorkspaceDragAndDrop() {
+    const mainPage = document.querySelector(".main-page");
+    if (mainPage) {
+        if (dndDragEnterHandler) mainPage.removeEventListener("dragenter", dndDragEnterHandler);
+        if (dndDragOverHandler) mainPage.removeEventListener("dragover", dndDragOverHandler);
+        if (dndDragLeaveHandler) mainPage.removeEventListener("dragleave", dndDragLeaveHandler);
+        if (dndDropHandler) mainPage.removeEventListener("drop", dndDropHandler);
+    }
+    dndDragEnterHandler = null;
+    dndDragOverHandler = null;
+    dndDragLeaveHandler = null;
+    dndDropHandler = null;
+    dragEnterDepth = 0;
+    setDropzoneVisible(false);
+}
+
+function attachWorkspaceDragAndDrop(container) {
+    detachWorkspaceDragAndDrop();
+    const mainPage = container && container.querySelector(".main-page");
+    if (!mainPage) return;
+
+    const isEditorTarget = (target) => {
+        const editorWrap = document.getElementById("editor-wrap");
+        return Boolean(
+            current &&
+            editMode &&
+            !isMediaType(current.meta) &&
+            editorWrap &&
+            !editorWrap.hidden &&
+            target &&
+            (target === editorWrap || editorWrap.contains(target))
+        );
+    };
+
+    dndDragEnterHandler = (e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return;
+        e.preventDefault();
+        dragEnterDepth++;
+        setDropzoneVisible(true, { isEmbedMode: isEditorTarget(e.target) });
+    };
+
+    dndDragOverHandler = (e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        setDropzoneVisible(true, { isEmbedMode: isEditorTarget(e.target) });
+    };
+
+    dndDragLeaveHandler = (e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return;
+        dragEnterDepth = Math.max(0, dragEnterDepth - 1);
+        if (dragEnterDepth === 0) {
+            setDropzoneVisible(false);
+        }
+    };
+
+    dndDropHandler = async (e) => {
+        if (!hasDraggedFiles(e.dataTransfer)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dragEnterDepth = 0;
+        setDropzoneVisible(false);
+
+        const files = Array.from(e.dataTransfer.files || []).filter(Boolean);
+        if (files.length === 0) return;
+
+        // Drop image(s) onto an open rich-text editor in Edit Mode -> embed inline!
+        if (isEditorTarget(e.target) && files.every(isDroppedImageFile)) {
+            const editor = document.getElementById("editor");
+            if (editor) editor.focus();
+            let embedded = 0;
+            for (const file of files) {
+                if (!editMode) break;
+                if (state.settingsJson && state.settingsJson.strip_gallery_exif === true) {
+                    try {
+                        const result = await withStatus("Stripping EXIF & optimizing...", () =>
+                            stripAndCompressImage(file)
+                        );
+                        if (!editMode) break;
+                        insertImageEmbed(result.dataUrl);
+                        embedded++;
+                        continue;
+                    } catch (err) {
+                        console.error("Dropped image EXIF strip failed; embedding original", err);
+                    }
+                }
+                const dataUrl = await readFileAsDataURL(file);
+                if (!editMode) break;
+                insertImageEmbed(dataUrl);
+                embedded++;
+            }
+            if (embedded > 0) {
+                await flashStatus(`Embedded ${embedded} image${embedded === 1 ? "" : "s"}`, 1400);
+            }
+            return;
+        }
+
+        // Otherwise -> batch encrypted upload modal (online only)
+        if (state.mode !== "online") {
+            await showAlert("Connect & Sync Google to upload dropped files.", "Offline");
+            return;
+        }
+        openBatchUploadModal(files);
+    };
+
+    mainPage.addEventListener("dragenter", dndDragEnterHandler);
+    mainPage.addEventListener("dragover", dndDragOverHandler);
+    mainPage.addEventListener("dragleave", dndDragLeaveHandler);
+    mainPage.addEventListener("drop", dndDropHandler);
+}
+
+// --- #9 Local Encrypted Folder Backup Reminder Pill (PC) ---------------------
+async function refreshLocalBackupReminderPill(myRenderGen) {
+    const pill = document.getElementById("local-backup-reminder-pill");
+    const textEl = document.getElementById("local-backup-reminder-text");
+    if (!pill || !textEl) return;
+
+    if (
+        localBackupReminderDismissed ||
+        isMobile() ||
+        state.mode !== "online" ||
+        !isFileSystemAccessSupported(window)
+    ) {
+        pill.hidden = true;
+        return;
+    }
+
+    try {
+        const cfg = await loadLocalBackupConfig();
+        if (myRenderGen !== mainRenderGen || !pill.isConnected) return;
+        const due =
+            Boolean(cfg && cfg.handle) &&
+            isLocalBackupReminderDue({
+                intervalDays: cfg.intervalDays,
+                lastBackupAt: cfg.lastBackupAt,
+            });
+        if (!due) {
+            pill.hidden = true;
+            return;
+        }
+        const folderLabel = cfg.folderName || "your local folder";
+        textEl.textContent = cfg.lastBackupAt
+            ? `Encrypted local backup to "${folderLabel}" is overdue.`
+            : `Ready to save your first encrypted backup to "${folderLabel}".`;
+        pill.hidden = false;
+    } catch (_) {
+        pill.hidden = true;
+    }
+}
+
+async function onRunLocalBackupFromPill() {
+    if (state.mode !== "online" || !filePassword() || !state.folders?.config) return;
+    const pill = document.getElementById("local-backup-reminder-pill");
+    const btn = document.getElementById("btn-local-backup-pill-now");
+    if (btn) btn.disabled = true;
+    try {
+        const cfg = await loadLocalBackupConfig();
+        if (!cfg || !cfg.handle) {
+            if (pill) pill.hidden = true;
+            return;
+        }
+
+        const { filename, entryCount } = await withStatus("Writing encrypted backup...", async () => {
+            const cf = await findChild(state.folders.config, CONFIG_FILE_NAME);
+            if (!cf) throw new Error("Missing config.json in Google Drive");
+            const configCipher = await downloadText(cf.id);
+
+            const sf = await findChild(state.folders.config, SETTINGS_FILE_NAME);
+            const settingsCipher = sf ? await downloadText(sf.id) : null;
+
+            const entryFiles = await listChildrenForSync(state.folders.entries);
+            const backupEntries = [];
+            for (const f of entryFiles) {
+                if (f.mimeType === "application/vnd.google-apps.folder") continue;
+                const cipher = await downloadText(f.id);
+                const item = { name: f.name, cipher };
+                if (f.appProperties) item.appProperties = f.appProperties;
+                if (f.modifiedTime) item.modifiedTime = f.modifiedTime;
+                backupEntries.push(item);
+            }
+
+            const trashFolderId = state.trashFolderId || (await findTrashFolder(state.folders.manager));
+            if (trashFolderId) state.trashFolderId = trashFolderId;
+            const trashFiles = trashFolderId ? await listTrash(trashFolderId) : [];
+            const backupTrash = [];
+            for (const f of trashFiles) {
+                const cipher = await downloadText(f.id);
+                const item = { name: f.name, cipher };
+                if (f.appProperties) item.appProperties = f.appProperties;
+                if (f.modifiedTime) item.modifiedTime = f.modifiedTime;
+                backupTrash.push(item);
+            }
+
+            const payload = buildEncryptedBackupPayload({
+                accountEmailHint: state.userEmail || "",
+                configCipher,
+                settingsCipher,
+                entries: backupEntries,
+                trash: backupTrash,
+            });
+            const fname = buildBackupFilename();
+            await writeEncryptedBackupToFolder(cfg.handle, fname, payload);
+            return { filename: fname, entryCount: backupEntries.length };
+        });
+
+        await saveLocalBackupConfig({ ...cfg, lastBackupAt: Date.now() });
+        if (pill) pill.hidden = true;
+        await flashStatus(`Saved ${filename} (${entryCount} notes)`, 1800);
+    } catch (err) {
+        console.error("Local backup from reminder pill failed", err);
+        await showAlert(
+            (err && err.message) || "Could not write encrypted backup to the selected folder.",
+            "Local Folder Backup"
+        );
+    } finally {
+        if (btn && btn.isConnected) btn.disabled = false;
     }
 }

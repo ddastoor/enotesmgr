@@ -49,8 +49,40 @@
     /(user[\s_-]*name|user[\s_-]*id|userid|username|login[\s_-]*id|customer[\s_-]*id|cust[\s_-]*id|client[\s_-]*id|account[\s_-]*id|member[\s_-]*id|sign[\s_-]*in|log[\s_-]*in|identifier|email[\s_-]*address|e-mail)/i;
   const NEGATIVE_FIELD_HINT_RE =
     /(search|query|filter|newsletter|subscribe|coupon|promo|voucher|captcha|otp|totp|one-time|verification|comment|reply|message|subject|postal|zip|street|city|country|card[\s_-]*number|cvv|cvc|ssn)/i;
+  const NEW_PASSWORD_HINT_RE =
+    /(new[\s_-]*pass|confirm[\s_-]*pass|repeat[\s_-]*pass|retype[\s_-]*pass|create[\s_-]*pass|signup|sign[\s_-]*up|register|change[\s_-]*pass|reset[\s_-]*pass)/i;
+  const CURRENT_PASSWORD_HINT_RE =
+    /(current[\s_-]*pass|old[\s_-]*pass|existing[\s_-]*pass)/i;
+  const EMAIL_FIELD_HINT_RE = /(e-?mail|mail[\s_-]*address)/i;
   const CLIP_ZERO_RE = /rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)/i;
   const CLIP_INSET_HIDDEN_RE = /inset\(\s*(?:50%|100%)\b/i;
+
+  const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+    "co.in", "org.in", "net.in", "gov.in", "ac.in", "edu.in", "nic.in",
+    "bank.in", "fin.in", "com.in", "co.uk", "org.uk", "gov.uk", "ac.uk",
+    "com.au", "net.au", "org.au", "gov.au", "co.nz", "govt.nz",
+    "co.jp", "ne.jp", "or.jp", "go.jp", "com.sg", "com.hk", "com.tw",
+    "com.cn", "co.kr", "com.bd", "com.pk", "com.lk", "com.np", "com.my",
+    "com.ph", "co.id", "co.th", "com.vn", "com.sa", "co.ae", "com.eg",
+    "com.ng", "co.ke", "co.za", "co.il", "com.br", "b.br", "fin.br",
+    "com.mx", "gob.mx", "com.ar", "com.co", "com.pe", "com.pl", "com.tr",
+    "com.ua", "com.es", "com.pt", "com.gr", "com.ru",
+  ]);
+  const GENERIC_BRAND_TOKENS = new Set([
+    "bank", "login", "portal", "mail", "account", "accounts", "web", "app", "www",
+    "online", "secure", "auth", "signin", "signup", "netbanking", "site",
+    "home", "info", "store", "shop", "cloud", "pay", "card", "personal", "work",
+    "note", "notes", "password", "passwords", "vault", "email", "india", "user",
+    "admin", "office", "access", "client", "service", "services", "support",
+    "help", "update", "verify", "confirm", "wallet", "my", "main", "primary",
+    "test", "demo", "local", "localhost", "server", "panel", "dashboard",
+  ]);
+  const AUTH_BAIT_TOKENS = new Set([
+    "login", "signin", "sign", "secure", "security", "verify", "verification",
+    "update", "account", "auth", "portal", "support", "online", "netbanking",
+    "banking", "bank", "pay", "wallet", "reset", "confirm", "help", "service",
+    "web", "app", "access", "billing", "id", "sso", "alert", "check", "recover",
+  ]);
 
   let configuredVaultBaseUrl = DEFAULT_VAULT_BASE_URL;
   let isDormant = false;
@@ -62,11 +94,13 @@
   let shadowRoot = null;
   let badgeBtn = null;
   let dropdownEl = null;
+  let saveBannerEl = null;
   let toastEl = null;
   let toastTimer = null;
 
   let detectedLoginFields = new Map();
   let activeInput = null;
+  let lastContextInput = null;
   let dropdownOpen = false;
   let selectableItems = [];
   let activeOptionIndex = -1;
@@ -75,6 +109,11 @@
   let fillInProgress = false;
   let totpClearTimer = null;
   let pendingTotpClearCode = "";
+  let cachedAliasBaseEmail = "";
+  let cachedPhishingRisk = { level: "safe", code: "safe", reason: "", matchedNoteName: "" };
+  let lastAutofilledFingerprint = null;
+  let pendingSavePrompt = null;
+  let lastSubmitCaptureTs = 0;
 
   function normalizeVaultBaseUrl(rawUrl) {
     if (typeof rawUrl !== "string" || !rawUrl.trim()) {
@@ -110,6 +149,278 @@
       host = host.slice(4);
     }
     return host;
+  }
+
+  function extractRawHostLocal(input) {
+    if (typeof input !== "string") return "";
+    const trimmed = input.trim();
+    if (!trimmed || /\s/.test(trimmed)) return "";
+    let authority = trimmed;
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(trimmed);
+    if (schemeMatch) {
+      const scheme = schemeMatch[1].toLowerCase();
+      if (scheme !== "http" && scheme !== "https") return "";
+      authority = trimmed.slice(schemeMatch[0].length);
+    }
+    const pathIdx = authority.search(/[/?#]/);
+    if (pathIdx >= 0) authority = authority.slice(0, pathIdx);
+    const atIdx = authority.lastIndexOf("@");
+    if (atIdx >= 0) authority = authority.slice(atIdx + 1);
+    const portMatch = /^(.+):(\d{1,5})$/.exec(authority);
+    if (portMatch) authority = portMatch[1];
+    return authority.toLowerCase().replace(/\.+$/, "");
+  }
+
+  function getRegistrableDomainLocal(rawHost) {
+    if (!rawHost || rawHost === "localhost" || rawHost === "127.0.0.1") return "";
+    const parts = rawHost.split(".").filter(Boolean);
+    if (parts.length < 2) return "";
+    const tld = parts[parts.length - 1];
+    if (!/^[a-z]{2,63}$/.test(tld)) return "";
+    const lastTwo = `${parts[parts.length - 2]}.${tld}`;
+    if (MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo)) {
+      if (parts.length < 3) return "";
+      return `${parts[parts.length - 3]}.${lastTwo}`;
+    }
+    return lastTwo;
+  }
+
+  function confusableSkeletonLocal(label) {
+    return label
+      .toLowerCase()
+      .replace(/rn/g, "m")
+      .replace(/vv/g, "w")
+      .replace(/cl/g, "d")
+      .replace(/0/g, "o")
+      .replace(/[1i]/g, "l")
+      .replace(/5/g, "s")
+      .replace(/3/g, "e");
+  }
+
+  function damerauDistanceLocal(a, b) {
+    const lenA = a.length;
+    const lenB = b.length;
+    if (Math.abs(lenA - lenB) > 2) return 3;
+    if (a === b) return 0;
+    const dp = Array.from({ length: lenA + 1 }, () => new Array(lenB + 1).fill(0));
+    for (let i = 0; i <= lenA; i++) dp[i][0] = i;
+    for (let j = 0; j <= lenB; j++) dp[0][j] = j;
+    for (let i = 1; i <= lenA; i++) {
+      for (let j = 1; j <= lenB; j++) {
+        const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+        let best = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+          best = Math.min(best, dp[i - 2][j - 2] + 1);
+        }
+        dp[i][j] = best;
+      }
+    }
+    return dp[lenA][lenB];
+  }
+
+  function assessPhishingRiskLocal(hostname, savedEntries) {
+    const safe = { level: "safe", code: "safe", reason: "", matchedNoteName: "" };
+    const rawHost = extractRawHostLocal(hostname);
+    if (!rawHost || rawHost === "localhost" || rawHost === "127.0.0.1") return safe;
+    const labels = rawHost.split(".").filter(Boolean);
+    if (labels.some((lbl) => lbl.startsWith("xn--")) || /[^\x00-\x7f]/.test(rawHost)) {
+      return {
+        level: "danger",
+        code: "punycode_homograph",
+        reason: `Punycode / internationalized domain "${rawHost}" detected — verify this is not a lookalike site.`,
+        matchedNoteName: "",
+      };
+    }
+    const pageReg = getRegistrableDomainLocal(rawHost);
+    if (!pageReg || !Array.isArray(savedEntries) || savedEntries.length === 0) return safe;
+
+    const saved = [];
+    for (const entry of savedEntries) {
+      if (!entry || typeof entry !== "object") continue;
+      const noteName = typeof entry.noteName === "string" ? entry.noteName.trim() : "";
+      const domains = Array.isArray(entry.domains) ? entry.domains : [];
+      for (const dom of domains) {
+        const h = extractRawHostLocal(dom);
+        const reg = getRegistrableDomainLocal(h);
+        if (!reg) continue;
+        saved.push({ noteName, fullHost: h, regDomain: reg, primaryLabel: reg.split(".")[0] || "" });
+      }
+    }
+    if (saved.length === 0) return safe;
+
+    for (const rec of saved) {
+      if (rec.regDomain === pageReg) {
+        return { level: "safe", code: "exact_match", reason: "", matchedNoteName: rec.noteName };
+      }
+    }
+
+    const pagePrimary = pageReg.split(".")[0] || "";
+    const subPrefix =
+      rawHost.length > pageReg.length ? rawHost.slice(0, rawHost.length - pageReg.length - 1) : "";
+    const subParts = subPrefix ? subPrefix.split(/[.-]+/).filter(Boolean) : [];
+    const primaryHyphenParts = pagePrimary.split("-").filter(Boolean);
+    const pageHostTokens = new Set(rawHost.split(/[.-]+/).filter(Boolean));
+
+    for (const rec of saved) {
+      if (
+        subPrefix === rec.regDomain ||
+        subPrefix.endsWith(`.${rec.regDomain}`) ||
+        subPrefix.startsWith(`${rec.regDomain}.`) ||
+        subPrefix.includes(`.${rec.regDomain}.`) ||
+        (rec.fullHost && rec.fullHost !== rec.regDomain && subPrefix.includes(rec.fullHost))
+      ) {
+        return {
+          level: "danger",
+          code: "subdomain_spoof",
+          reason: `"${rawHost}" embeds your saved domain "${rec.regDomain}" as a subdomain of "${pageReg}".`,
+          matchedNoteName: rec.noteName,
+        };
+      }
+    }
+
+    for (const rec of saved) {
+      const sp = rec.primaryLabel;
+      if (!sp || sp.length < 4 || GENERIC_BRAND_TOKENS.has(sp)) continue;
+      if (pagePrimary !== sp && confusableSkeletonLocal(pagePrimary) === confusableSkeletonLocal(sp)) {
+        return {
+          level: "danger",
+          code: "confusable_lookalike",
+          reason: `"${pageReg}" uses lookalike characters resembling your saved domain "${rec.regDomain}".`,
+          matchedNoteName: rec.noteName,
+        };
+      }
+      const minLen = pageReg.slice(pagePrimary.length) === rec.regDomain.slice(sp.length) ? 4 : 5;
+      if (sp.length >= minLen && pagePrimary.length >= minLen && pagePrimary !== sp && damerauDistanceLocal(pagePrimary, sp) === 1) {
+        return {
+          level: "danger",
+          code: "typosquat_lookalike",
+          reason: `"${pageReg}" is 1 character away from your saved domain "${rec.regDomain}".`,
+          matchedNoteName: rec.noteName,
+        };
+      }
+      if (primaryHyphenParts.length > 1 && primaryHyphenParts.includes(sp)) {
+        return {
+          level: "danger",
+          code: "lookalike_impersonation",
+          reason: `"${pageReg}" mimics your saved domain "${rec.regDomain}" with extra keywords.`,
+          matchedNoteName: rec.noteName,
+        };
+      }
+      if (subParts.includes(sp) && subParts.some((tok) => tok !== sp && AUTH_BAIT_TOKENS.has(tok))) {
+        return {
+          level: "danger",
+          code: "subdomain_spoof",
+          reason: `"${rawHost}" uses "${sp}" in a subdomain of unrelated domain "${pageReg}".`,
+          matchedNoteName: rec.noteName,
+        };
+      }
+    }
+
+    for (const rec of saved) {
+      const sp = rec.primaryLabel;
+      if (sp && sp.length >= 4 && !GENERIC_BRAND_TOKENS.has(sp)) {
+        if (pagePrimary === sp || subParts.includes(sp)) {
+          return {
+            level: "caution",
+            code: "brand_domain_mismatch",
+            reason: `"${rawHost}" references "${sp}" on "${pageReg}", which differs from your saved "${rec.regDomain}".`,
+            matchedNoteName: rec.noteName,
+          };
+        }
+      }
+      if (rec.noteName) {
+        const tokens = rec.noteName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, " ")
+          .trim()
+          .split(/\s+/)
+          .filter((t) => t.length >= 4 && !GENERIC_BRAND_TOKENS.has(t));
+        for (const tok of tokens) {
+          if (pageHostTokens.has(tok)) {
+            return {
+              level: "caution",
+              code: "brand_domain_mismatch",
+              reason: `"${rawHost}" mentions "${tok}" from "${rec.noteName}", which is saved under "${rec.regDomain}".`,
+              matchedNoteName: rec.noteName,
+            };
+          }
+        }
+      }
+    }
+    return safe;
+  }
+
+  function buildPlusAliasLocal(baseEmail, hostname) {
+    if (typeof baseEmail !== "string" || !baseEmail.trim()) return "";
+    const lower = baseEmail.trim().toLowerCase();
+    const atIdx = lower.indexOf("@");
+    if (atIdx <= 0) return "";
+    const rawLocal = lower.slice(0, atIdx);
+    const domain = lower.slice(atIdx + 1);
+    const plusIdx = rawLocal.indexOf("+");
+    const local = plusIdx >= 0 ? rawLocal.slice(0, plusIdx) : rawLocal;
+    if (!local || !domain || !domain.includes(".")) return "";
+
+    const rawHost = extractRawHostLocal(hostname);
+    const reg = getRegistrableDomainLocal(rawHost);
+    let rawTag = reg ? reg.split(".")[0] : (rawHost.split(".")[0] || "");
+    rawTag = rawTag.toLowerCase().replace(/[^a-z0-9]+/g, "").slice(0, 32);
+    if (!rawTag) return "";
+    return `${local}+${rawTag}@${domain}`;
+  }
+
+  function isNewPasswordField(el) {
+    if (!el || (el.getAttribute("type") || el.type || "").toLowerCase() !== "password") {
+      return false;
+    }
+    const auto = (el.getAttribute("autocomplete") || "").toLowerCase();
+    if (auto.includes("new-password")) return true;
+    const meta = getFieldMeta(el);
+    if (NEW_PASSWORD_HINT_RE.test(meta)) return true;
+    const scope = el.form || document;
+    const visiblePws = collectInputs(scope).filter(
+      (inp) => isVisibleEditableInput(inp) && (inp.getAttribute("type") || inp.type || "").toLowerCase() === "password"
+    );
+    if (visiblePws.length >= 2) {
+      if (auto.includes("current-password") || CURRENT_PASSWORD_HINT_RE.test(meta)) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function findNewAndConfirmPasswordInputs(targetInput) {
+    const scope = targetInput?.form || document;
+    const visiblePws = collectInputs(scope).filter(
+      (inp) => isVisibleEditableInput(inp) && (inp.getAttribute("type") || inp.type || "").toLowerCase() === "password"
+    );
+    if (visiblePws.length === 0) {
+      return targetInput && isVisibleEditableInput(targetInput) ? [targetInput] : [];
+    }
+    if (visiblePws.length === 1) {
+      return [visiblePws[0]];
+    }
+    // Exclude explicit current/old password input if 3+ fields exist (Current + New + Confirm)
+    const filtered = visiblePws.filter((inp) => {
+      if (inp === targetInput) return true;
+      const auto = (inp.getAttribute("autocomplete") || "").toLowerCase();
+      const meta = getFieldMeta(inp);
+      return !auto.includes("current-password") && !CURRENT_PASSWORD_HINT_RE.test(meta);
+    });
+    return filtered.length > 0 ? filtered.slice(0, 2) : [targetInput];
+  }
+
+  function isEmailInputField(el) {
+    if (!el || !isVisibleEditableInput(el)) return false;
+    const inputType = (el.getAttribute("type") || el.type || "text").toLowerCase();
+    if (!USERNAME_INPUT_TYPES.has(inputType)) return false;
+    const meta = getFieldMeta(el);
+    if (NEGATIVE_FIELD_HINT_RE.test(meta)) return false;
+    if (inputType === "email") return true;
+    const auto = (el.getAttribute("autocomplete") || "").toLowerCase();
+    if (auto.includes("email")) return true;
+    return EMAIL_FIELD_HINT_RE.test(meta);
   }
 
   function isSelfVaultPage() {
@@ -450,6 +761,126 @@
         outline: 2px solid #a78bfa;
         outline-offset: 1px;
       }
+      .enm-badge.is-danger {
+        background: linear-gradient(135deg, #dc2626, #991b1b);
+        border-color: rgba(254, 202, 202, 0.7);
+      }
+      .enm-badge.is-caution {
+        background: linear-gradient(135deg, #d97706, #b45309);
+        border-color: rgba(253, 230, 138, 0.7);
+      }
+      .enm-phishing-banner {
+        padding: 8px 9px;
+        border-radius: 8px;
+        font-size: 12px;
+        line-height: 1.35;
+        font-weight: 600;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .enm-phishing-banner.is-danger {
+        background: #fee2e2;
+        color: #991b1b;
+        border: 1px solid #fca5a5;
+      }
+      .enm-phishing-banner.is-caution {
+        background: #fef3c7;
+        color: #92400e;
+        border: 1px solid #fcd34d;
+      }
+      .enm-phishing-title {
+        font-size: 11.5px;
+        font-weight: 800;
+        letter-spacing: 0.02em;
+      }
+      .enm-action-btn {
+        width: 100%;
+        text-align: left;
+        border: 1px solid #d8cff0;
+        border-radius: 8px;
+        background: #f5f3ff;
+        color: #4c1d95;
+        padding: 8px 10px;
+        font-size: 12.5px;
+        font-weight: 700;
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .enm-action-btn:hover {
+        background: #ede9fe;
+        border-color: #a78bfa;
+      }
+      .enm-action-sub {
+        font-size: 11px;
+        font-weight: 500;
+        color: #6b667a;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .enm-save-banner {
+        position: fixed;
+        top: 16px;
+        right: 16px;
+        width: 320px;
+        max-width: calc(100vw - 24px);
+        display: none;
+        flex-direction: column;
+        gap: 8px;
+        padding: 12px 14px;
+        border-radius: 12px;
+        background: #ffffff;
+        color: #1c1b1f;
+        border: 1px solid #c4b5fd;
+        box-shadow: 0 12px 32px rgba(24, 20, 48, 0.28);
+        pointer-events: auto;
+        font-size: 13px;
+        line-height: 1.35;
+      }
+      .enm-save-banner.visible {
+        display: flex;
+      }
+      .enm-save-title {
+        font-weight: 800;
+        color: #4c1d95;
+        font-size: 13px;
+      }
+      .enm-save-detail {
+        font-size: 12px;
+        color: #5f5b6b;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .enm-save-actions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+      .enm-save-confirm {
+        border: none;
+        border-radius: 8px;
+        padding: 7px 12px;
+        background: linear-gradient(135deg, #4f46e5, #7c3aed);
+        color: #ffffff;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .enm-save-dismiss {
+        border: 1px solid #d9d4e6;
+        border-radius: 8px;
+        padding: 7px 10px;
+        background: transparent;
+        color: #5f5b6b;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
       .enm-dropdown {
         position: fixed;
         display: none;
@@ -686,6 +1117,40 @@
         .enm-link:hover {
           background: #2b2638;
         }
+        .enm-phishing-banner.is-danger {
+          background: #7f1d1d;
+          color: #fecaca;
+          border-color: #b91c1c;
+        }
+        .enm-phishing-banner.is-caution {
+          background: #78350f;
+          color: #fde68a;
+          border-color: #b45309;
+        }
+        .enm-action-btn {
+          background: #2b2342;
+          color: #e9d5ff;
+          border-color: #5b21b6;
+        }
+        .enm-action-btn:hover {
+          background: #3b2d5c;
+        }
+        .enm-action-sub {
+          color: #b9b2cc;
+        }
+        .enm-save-banner {
+          background: #1e1b26;
+          color: #ece8f3;
+          border-color: #5b21b6;
+        }
+        .enm-save-title {
+          color: #c4b5fd;
+        }
+        .enm-save-detail,
+        .enm-save-dismiss {
+          color: #a9a2bd;
+          border-color: #3a3450;
+        }
       }
     `;
 
@@ -722,12 +1187,199 @@
     toastEl.setAttribute("role", "status");
     toastEl.setAttribute("aria-live", "polite");
 
+    saveBannerEl = document.createElement("div");
+    saveBannerEl.className = "enm-save-banner";
+    saveBannerEl.setAttribute("role", "dialog");
+    saveBannerEl.setAttribute("aria-label", "Save login to eNotesMgr");
+
     shadowRoot.appendChild(style);
     shadowRoot.appendChild(badgeBtn);
     shadowRoot.appendChild(dropdownEl);
+    shadowRoot.appendChild(saveBannerEl);
     shadowRoot.appendChild(toastEl);
     mount.appendChild(hostEl);
     return true;
+  }
+
+  function dismissSaveBanner() {
+    if (pendingSavePrompt && typeof pendingSavePrompt === "object") {
+      pendingSavePrompt.username = "";
+      pendingSavePrompt.password = "";
+    }
+    pendingSavePrompt = null;
+    if (saveBannerEl) {
+      saveBannerEl.classList.remove("visible");
+      clearChildren(saveBannerEl);
+    }
+  }
+
+  function applyBadgeRiskStyle(risk) {
+    if (!badgeBtn) return;
+    badgeBtn.classList.remove("is-danger", "is-caution");
+    if (risk?.level === "danger") {
+      badgeBtn.classList.add("is-danger");
+      badgeBtn.textContent = "\u26A0";
+      badgeBtn.title = `eNotesMgr Phishing Guard: ${risk.reason || "Suspicious domain"}`;
+    } else if (risk?.level === "caution") {
+      badgeBtn.classList.add("is-caution");
+      badgeBtn.textContent = "\u26A0";
+      badgeBtn.title = `eNotesMgr Domain Warning: ${risk.reason || "Verify domain"}`;
+    } else {
+      badgeBtn.textContent = "\uD83D\uDD12";
+      badgeBtn.title = "eNotesMgr Companion: choose a saved login";
+    }
+  }
+
+  function buildPhishingBannerNode(risk) {
+    if (!risk || (risk.level !== "danger" && risk.level !== "caution")) {
+      return null;
+    }
+    const box = document.createElement("div");
+    box.className =
+      risk.level === "danger"
+        ? "enm-phishing-banner is-danger"
+        : "enm-phishing-banner is-caution";
+    box.setAttribute("role", "alert");
+    box.dataset.riskLevel = risk.level;
+    box.dataset.riskCode = risk.code || "";
+
+    const title = document.createElement("div");
+    title.className = "enm-phishing-title";
+    title.textContent =
+      risk.level === "danger"
+        ? "\u26D4 Possible Lookalike / Phishing Domain"
+        : "\u26A0 Verify Domain Before Filling";
+
+    const desc = document.createElement("div");
+    desc.textContent = risk.reason || "This domain does not match your saved site.";
+
+    box.appendChild(title);
+    box.appendChild(desc);
+    return box;
+  }
+
+  async function runInlineGeneratePassword(targetField) {
+    const field = targetField && isVisibleEditableInput(targetField) ? targetField : activeInput;
+    if (!field || !isVisibleEditableInput(field)) {
+      showToast("Focus a password field first (eNotesMgr)", "warn");
+      return;
+    }
+    let res = null;
+    try {
+      res = await chrome.runtime.sendMessage({ type: "GENERATE_PASSWORD", length: 20 });
+      if (!res || !res.ok || !res.password) {
+        showToast("Unlock eNotesMgr to generate a strong password", "warn");
+        return;
+      }
+      const generated = res.password;
+      const targets = findNewAndConfirmPasswordInputs(field);
+      await new Promise((resolve) => {
+        requestAnimationFrame(() => {
+          for (const inp of targets) {
+            if (isVisibleEditableInput(inp)) {
+              setNativeInputValue(inp, generated);
+            }
+          }
+          resolve();
+        });
+      });
+      closeDropdown();
+      showToast(
+        targets.length > 1
+          ? "Generated strong password in new & confirm fields (eNotesMgr)"
+          : "Generated strong password via eNotesMgr",
+        "success"
+      );
+    } catch {
+      showToast("Could not generate password (eNotesMgr)", "warn");
+    } finally {
+      if (res && typeof res === "object") {
+        res.password = "";
+      }
+    }
+  }
+
+  async function runInlineInsertAlias(targetField) {
+    const field = targetField && isVisibleEditableInput(targetField) ? targetField : activeInput;
+    if (!field || !isVisibleEditableInput(field)) {
+      showToast("Focus an email field first (eNotesMgr)", "warn");
+      return;
+    }
+    let baseEmail = cachedAliasBaseEmail;
+    if (!baseEmail) {
+      try {
+        const ctx = await chrome.runtime.sendMessage({
+          type: "GET_EXTENSION_CONTEXT",
+          hostname: window.location.hostname,
+        });
+        if (ctx?.ok && ctx.unlocked && typeof ctx.aliasBaseEmail === "string") {
+          baseEmail = ctx.aliasBaseEmail;
+          cachedAliasBaseEmail = baseEmail;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const alias = buildPlusAliasLocal(baseEmail, window.location.hostname);
+    if (!alias) {
+      showToast("Unlock eNotesMgr (or set base email in Settings) for +alias", "warn");
+      return;
+    }
+    await new Promise((resolve) => {
+      requestAnimationFrame(() => {
+        setNativeInputValue(field, alias);
+        resolve();
+      });
+    });
+    closeDropdown();
+    showToast(`Inserted ${alias} via eNotesMgr`, "success");
+  }
+
+  function appendQuickHelperButtons(containerEl) {
+    if (!containerEl || !activeInput) return;
+
+    if (isNewPasswordField(activeInput)) {
+      const genBtn = document.createElement("button");
+      genBtn.type = "button";
+      genBtn.className = "enm-action-btn";
+      genBtn.dataset.action = "gen-pass";
+      const mainLine = document.createElement("span");
+      mainLine.textContent = "\uD83D\uDD11 Generate Strong Password";
+      const subLine = document.createElement("span");
+      subLine.className = "enm-action-sub";
+      subLine.textContent = "Fills new & confirm password fields";
+      genBtn.appendChild(mainLine);
+      genBtn.appendChild(subLine);
+      genBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void runInlineGeneratePassword(activeInput);
+      });
+      containerEl.appendChild(genBtn);
+    }
+
+    if (isEmailInputField(activeInput) && cachedAliasBaseEmail) {
+      const previewAlias = buildPlusAliasLocal(cachedAliasBaseEmail, window.location.hostname);
+      if (previewAlias) {
+        const aliasBtn = document.createElement("button");
+        aliasBtn.type = "button";
+        aliasBtn.className = "enm-action-btn";
+        aliasBtn.dataset.action = "insert-alias";
+        const mainLine = document.createElement("span");
+        mainLine.textContent = "\uD83D\uDCE7 Insert +alias Email";
+        const subLine = document.createElement("span");
+        subLine.className = "enm-action-sub";
+        subLine.textContent = previewAlias;
+        aliasBtn.appendChild(mainLine);
+        aliasBtn.appendChild(subLine);
+        aliasBtn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void runInlineInsertAlias(activeInput);
+        });
+        containerEl.appendChild(aliasBtn);
+      }
+    }
   }
 
   function clearChildren(node) {
@@ -838,7 +1490,12 @@
 
   function teardownUI() {
     activeInput = null;
+    lastContextInput = null;
     currentVaultTabId = null;
+    cachedAliasBaseEmail = "";
+    cachedPhishingRisk = { level: "safe", code: "safe", reason: "", matchedNoteName: "" };
+    lastAutofilledFingerprint = null;
+    dismissSaveBanner();
     detectedLoginFields.clear();
     hideBadgeAndDropdown();
     if (hostEl && hostEl.isConnected) {
@@ -848,6 +1505,7 @@
     shadowRoot = null;
     badgeBtn = null;
     dropdownEl = null;
+    saveBannerEl = null;
     toastEl = null;
   }
 
@@ -1015,6 +1673,10 @@
     activeOptionIndex = -1;
 
     dropdownEl.appendChild(buildHeader());
+    if (cachedPhishingRisk?.level === "danger") {
+      const phishingNode = buildPhishingBannerNode(cachedPhishingRisk);
+      if (phishingNode) dropdownEl.appendChild(phishingNode);
+    }
 
     const status = document.createElement("div");
     status.className = "enm-status";
@@ -1053,6 +1715,9 @@
     activeOptionIndex = -1;
 
     dropdownEl.appendChild(buildHeader());
+    const phishingNode = buildPhishingBannerNode(cachedPhishingRisk);
+    if (phishingNode) dropdownEl.appendChild(phishingNode);
+    appendQuickHelperButtons(dropdownEl);
 
     const status = document.createElement("div");
     status.className = "enm-status";
@@ -1144,6 +1809,9 @@
     }
 
     dropdownEl.appendChild(buildHeader());
+    const phishingNode = buildPhishingBannerNode(cachedPhishingRisk);
+    if (phishingNode) dropdownEl.appendChild(phishingNode);
+    appendQuickHelperButtons(dropdownEl);
 
     for (const item of domainMatches) {
       const idx = selectableItems.length;
@@ -1169,6 +1837,35 @@
     schedulePositionUpdate();
   }
 
+  async function fetchContextBestEffort() {
+    let risk = assessPhishingRiskLocal(window.location.hostname, []);
+    try {
+      const ctxRes = await chrome.runtime.sendMessage({
+        type: "GET_EXTENSION_CONTEXT",
+        hostname: window.location.hostname,
+      });
+      if (ctxRes && ctxRes.ok && ctxRes.unlocked && !ctxRes.bridgeDisabled) {
+        cachedAliasBaseEmail =
+          typeof ctxRes.aliasBaseEmail === "string" ? ctxRes.aliasBaseEmail : "";
+        if (ctxRes.phishingRisk && typeof ctxRes.phishingRisk.level === "string") {
+          risk = ctxRes.phishingRisk;
+        } else if (Array.isArray(ctxRes.savedDomainIndex)) {
+          risk = assessPhishingRiskLocal(window.location.hostname, ctxRes.savedDomainIndex);
+        }
+      } else {
+        cachedAliasBaseEmail = "";
+        if (ctxRes?.phishingRisk && typeof ctxRes.phishingRisk.level === "string") {
+          risk = ctxRes.phishingRisk;
+        }
+      }
+    } catch {
+      cachedAliasBaseEmail = "";
+    }
+    cachedPhishingRisk = risk;
+    applyBadgeRiskStyle(risk);
+    return risk;
+  }
+
   async function openDropdownAndQuery() {
     if (isDormant || !activeInput || !ensureShadowUI()) return;
     dropdownOpen = true;
@@ -1176,11 +1873,14 @@
     renderLoadingState();
 
     try {
-      const res = await chrome.runtime.sendMessage({
-        type: "QUERY_DOMAIN_MATCHES",
-        hostname: window.location.hostname,
-        topOrigin: window.location.origin,
-      });
+      const [res] = await Promise.all([
+        chrome.runtime.sendMessage({
+          type: "QUERY_DOMAIN_MATCHES",
+          hostname: window.location.hostname,
+          topOrigin: window.location.origin,
+        }),
+        fetchContextBestEffort(),
+      ]);
 
       if (seq !== querySeq || !dropdownOpen || isDormant) {
         return;
@@ -1188,6 +1888,7 @@
 
       if (!res || !res.unlocked || res.bridgeDisabled) {
         currentVaultTabId = null;
+        cachedAliasBaseEmail = "";
         renderLockedState(res?.bridgeDisabled ? "bridge_disabled" : res?.reason || "vault_locked");
         return;
       }
@@ -1279,6 +1980,14 @@
           resolve();
         });
       });
+
+      if (filledPassword || filledUsername) {
+        lastAutofilledFingerprint = {
+          host: window.location.hostname.toLowerCase(),
+          username,
+          password,
+        };
+      }
 
       const totpCopied = totpCode ? await copyTotpWithAutoClear(totpCode) : false;
 
@@ -1465,13 +2174,443 @@
     }
   }
 
+  function showSaveOrUpdateBanner({ mode, targetNoteId, targetNoteTitle, username, password, vaultTabId }) {
+    if (isDormant || !ensureShadowUI() || !saveBannerEl) return;
+    dismissSaveBanner();
+
+    pendingSavePrompt = {
+      mode: mode === "update" ? "update" : "save",
+      targetNoteId: targetNoteId || "",
+      targetNoteTitle: targetNoteTitle || "",
+      username: username || "",
+      password: password || "",
+      vaultTabId: typeof vaultTabId === "number" ? vaultTabId : null,
+      hostname: window.location.hostname,
+      url: window.location.href,
+      title: document.title || "",
+    };
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "enm-save-title";
+    titleEl.textContent =
+      pendingSavePrompt.mode === "update" && pendingSavePrompt.targetNoteTitle
+        ? `Update Password in "${pendingSavePrompt.targetNoteTitle}"?`
+        : "Save Login to eNotesMgr?";
+
+    const detailEl = document.createElement("div");
+    detailEl.className = "enm-save-detail";
+    detailEl.textContent = pendingSavePrompt.username
+      ? `${window.location.hostname} \u00B7 ${pendingSavePrompt.username}`
+      : window.location.hostname;
+
+    const actions = document.createElement("div");
+    actions.className = "enm-save-actions";
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "enm-save-dismiss";
+    dismissBtn.textContent = "Not now";
+    dismissBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dismissSaveBanner();
+    });
+
+    const confirmBtn = document.createElement("button");
+    confirmBtn.type = "button";
+    confirmBtn.className = "enm-save-confirm";
+    confirmBtn.textContent =
+      pendingSavePrompt.mode === "update" ? "Update Password" : "Save Login";
+    confirmBtn.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const snap = pendingSavePrompt ? { ...pendingSavePrompt } : null;
+      if (!snap || !snap.password) {
+        dismissSaveBanner();
+        return;
+      }
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "Saving\u2026";
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: "SAVE_OR_UPDATE_LOGIN",
+          hostname: snap.hostname,
+          url: snap.url,
+          username: snap.username,
+          password: snap.password,
+          title: snap.title,
+          mode: snap.mode,
+          targetNoteId: snap.targetNoteId,
+          vaultTabId: snap.vaultTabId,
+        });
+        dismissSaveBanner();
+        if (res && res.ok) {
+          const nameSuffix = res.noteName ? ` "${res.noteName}"` : "";
+          showToast(
+            res.mode === "update"
+              ? `Updated password in${nameSuffix} (eNotesMgr)`
+              : `Saved login${nameSuffix} to eNotesMgr`,
+            "success"
+          );
+        } else {
+          showToast(
+            res?.reason === "vault_locked" || res?.reason === "vault_closed"
+              ? "Unlock eNotesMgr to save this login"
+              : "Could not save login to eNotesMgr",
+            "warn"
+          );
+        }
+      } catch {
+        dismissSaveBanner();
+        showToast("Could not save login to eNotesMgr", "warn");
+      } finally {
+        snap.username = "";
+        snap.password = "";
+      }
+    });
+
+    actions.appendChild(dismissBtn);
+    actions.appendChild(confirmBtn);
+    saveBannerEl.appendChild(titleEl);
+    saveBannerEl.appendChild(detailEl);
+    saveBannerEl.appendChild(actions);
+    saveBannerEl.classList.add("visible");
+  }
+
+  function extractFormSubmittedCredentials(formEl) {
+    const scope = formEl || document;
+    const visibleInputs = collectInputs(scope).filter(isVisibleEditableInput);
+    const pwInputs = visibleInputs.filter(
+      (inp) => (inp.getAttribute("type") || inp.type || "").toLowerCase() === "password"
+    );
+    if (pwInputs.length === 0) return null;
+
+    // Pick the active new password if changing password (prefer non-current non-empty password)
+    let chosenPw = null;
+    for (let i = pwInputs.length - 1; i >= 0; i--) {
+      const inp = pwInputs[i];
+      if (!inp.value) continue;
+      const auto = (inp.getAttribute("autocomplete") || "").toLowerCase();
+      const meta = getFieldMeta(inp);
+      if (pwInputs.length >= 2 && (auto.includes("current-password") || CURRENT_PASSWORD_HINT_RE.test(meta))) {
+        continue;
+      }
+      chosenPw = inp;
+      break;
+    }
+    if (!chosenPw) {
+      chosenPw = pwInputs.find((inp) => Boolean(inp.value)) || null;
+    }
+    if (!chosenPw || !chosenPw.value) return null;
+
+    let username = "";
+    const pair = detectedLoginFields.get(chosenPw);
+    if (pair?.usernameField && isVisibleEditableInput(pair.usernameField) && pair.usernameField.value) {
+      username = pair.usernameField.value.trim();
+    } else {
+      const uCandidate = visibleInputs.find(
+        (inp) => inp !== chosenPw && scoreUsernameCandidate(inp) > 0 && inp.value.trim()
+      );
+      if (uCandidate) username = uCandidate.value.trim();
+    }
+
+    return { username, password: chosenPw.value };
+  }
+
+  async function maybeOfferSaveOrUpdatePrompt(formEl) {
+    if (isDormant || isSelfVaultPage()) return;
+    const now = Date.now();
+    if (now - lastSubmitCaptureTs < 400) return;
+    const creds = extractFormSubmittedCredentials(formEl);
+    if (!creds || !creds.password) return;
+    lastSubmitCaptureTs = now;
+
+    // Skip prompting when submitting an unchanged credential that was just autofilled.
+    if (
+      lastAutofilledFingerprint &&
+      lastAutofilledFingerprint.host === window.location.hostname.toLowerCase() &&
+      lastAutofilledFingerprint.password === creds.password &&
+      (!creds.username || lastAutofilledFingerprint.username === creds.username)
+    ) {
+      return;
+    }
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "QUERY_DOMAIN_MATCHES",
+        hostname: window.location.hostname,
+        topOrigin: window.location.origin,
+      });
+      // Strictly active ONLY when eNotesMgr tab is open & unlocked!
+      if (!res || !res.unlocked || res.bridgeDisabled) {
+        return;
+      }
+      const matches = Array.isArray(res.matches) ? res.matches : [];
+      const domainMatches = matches.filter((m) => m.matchType === "domain");
+
+      let existingMatch = null;
+      if (creds.username) {
+        existingMatch =
+          domainMatches.find(
+            (m) => (m.username || "").trim().toLowerCase() === creds.username.toLowerCase()
+          ) || null;
+      } else if (domainMatches.length === 1) {
+        existingMatch = domainMatches[0];
+      }
+
+      if (existingMatch) {
+        showSaveOrUpdateBanner({
+          mode: "update",
+          targetNoteId: existingMatch.noteId || "",
+          targetNoteTitle: existingMatch.noteTitle || window.location.hostname,
+          username: creds.username || existingMatch.username || "",
+          password: creds.password,
+          vaultTabId: res.vaultTabId,
+        });
+      } else {
+        showSaveOrUpdateBanner({
+          mode: "save",
+          targetNoteId: "",
+          targetNoteTitle: "",
+          username: creds.username,
+          password: creds.password,
+          vaultTabId: res.vaultTabId,
+        });
+      }
+    } catch {
+      // Never block or disturb host form submission on bridge errors.
+    }
+  }
+
+  function resolveActionTargetInput() {
+    scanLoginFields();
+    if (lastContextInput && isVisibleEditableInput(lastContextInput)) {
+      return lastContextInput;
+    }
+    if (activeInput && isVisibleEditableInput(activeInput)) {
+      return activeInput;
+    }
+    const ae = document.activeElement;
+    if (ae && ae.tagName === "INPUT" && isVisibleEditableInput(ae)) {
+      return ae;
+    }
+    const firstKey = detectedLoginFields.keys().next().value;
+    if (firstKey && isVisibleEditableInput(firstKey)) {
+      return firstKey;
+    }
+    return null;
+  }
+
+  async function handleContextMenuAction(action) {
+    if (isDormant || isSelfVaultPage()) return;
+    if (!ensureShadowUI()) return;
+
+    const target = resolveActionTargetInput();
+
+    if (action === "gen-pass") {
+      await runInlineGeneratePassword(target);
+      return;
+    }
+
+    if (action === "insert-alias") {
+      await runInlineInsertAlias(target);
+      return;
+    }
+
+    try {
+      const [res] = await Promise.all([
+        chrome.runtime.sendMessage({
+          type: "QUERY_DOMAIN_MATCHES",
+          hostname: window.location.hostname,
+          topOrigin: window.location.origin,
+        }),
+        fetchContextBestEffort(),
+      ]);
+
+      if (!res || !res.unlocked || res.bridgeDisabled) {
+        showToast("Unlock eNotesMgr to autofill", "warn");
+        return;
+      }
+
+      const matches = Array.isArray(res.matches) ? res.matches : [];
+      const domainMatches = matches.filter((m) => m.matchType === "domain");
+      if (domainMatches.length === 0) {
+        showToast(`No exact-domain login for ${window.location.hostname}`, "warn");
+        return;
+      }
+
+      if (domainMatches.length > 1 && action !== "copy-totp") {
+        if (target) {
+          activeInput = target;
+          currentVaultTabId = typeof res.vaultTabId === "number" ? res.vaultTabId : null;
+          dropdownOpen = true;
+          renderMatchesState(matches);
+          showToast("Choose a saved account from eNotesMgr", "success");
+          return;
+        }
+      }
+
+      const chosen =
+        action === "copy-totp"
+          ? domainMatches.find((m) => m.hasTotp) || domainMatches[0]
+          : domainMatches[0];
+
+      const cred = await chrome.runtime.sendMessage({
+        type: "FETCH_CREDENTIAL",
+        matchId: chosen.matchId,
+        hostname: window.location.hostname,
+        allowTitleMatch: false,
+        vaultTabId: typeof res.vaultTabId === "number" ? res.vaultTabId : currentVaultTabId,
+      });
+
+      if (!cred || !cred.ok) {
+        showToast("Could not retrieve login from eNotesMgr", "warn");
+        return;
+      }
+
+      try {
+        if (action === "copy-totp") {
+          if (!cred.totpCode) {
+            showToast("No 2FA code found for this login (eNotesMgr)", "warn");
+            return;
+          }
+          const copied = await copyTotpWithAutoClear(cred.totpCode);
+          showToast(
+            copied ? "Copied 2FA code via eNotesMgr (clears in 30s)" : "Clipboard unavailable (eNotesMgr)",
+            copied ? "success" : "warn"
+          );
+          return;
+        }
+
+        const pair = target ? detectedLoginFields.get(target) : null;
+        if (action === "fill-user") {
+          const uField =
+            (pair?.usernameField && isVisibleEditableInput(pair.usernameField) && pair.usernameField) ||
+            (target && (target.getAttribute("type") || target.type || "").toLowerCase() !== "password" ? target : null);
+          if (!uField || !cred.username) {
+            showToast("No visible username field to fill (eNotesMgr)", "warn");
+            return;
+          }
+          await new Promise((resolve) => {
+            requestAnimationFrame(() => {
+              setNativeInputValue(uField, cred.username);
+              resolve();
+            });
+          });
+          showToast("Filled username via eNotesMgr", "success");
+          return;
+        }
+
+        if (action === "fill-pass") {
+          const pField =
+            (pair?.passwordField && isVisibleEditableInput(pair.passwordField) && pair.passwordField) ||
+            (target && (target.getAttribute("type") || target.type || "").toLowerCase() === "password" ? target : null);
+          if (!pField || !cred.password) {
+            showToast("No visible password field to fill (eNotesMgr)", "warn");
+            return;
+          }
+          await new Promise((resolve) => {
+            requestAnimationFrame(() => {
+              setNativeInputValue(pField, cred.password);
+              resolve();
+            });
+          });
+          lastAutofilledFingerprint = {
+            host: window.location.hostname.toLowerCase(),
+            username: cred.username || "",
+            password: cred.password || "",
+          };
+          showToast("Filled password via eNotesMgr", "success");
+        }
+      } finally {
+        cred.username = "";
+        cred.password = "";
+        cred.totpCode = "";
+      }
+    } catch {
+      showToast("Autofill interrupted (eNotesMgr)", "warn");
+    }
+  }
+
+  async function handleTriggerAutofillShortcut() {
+    if (isDormant || isSelfVaultPage()) return;
+    if (!ensureShadowUI()) return;
+
+    const target = resolveActionTargetInput();
+    if (!target) {
+      showToast("No visible login field on this page (eNotesMgr)", "warn");
+      return;
+    }
+
+    activeInput = target;
+    schedulePositionUpdate();
+
+    try {
+      const [res, risk] = await Promise.all([
+        chrome.runtime.sendMessage({
+          type: "QUERY_DOMAIN_MATCHES",
+          hostname: window.location.hostname,
+          topOrigin: window.location.origin,
+        }),
+        fetchContextBestEffort(),
+      ]);
+
+      if (!res || !res.unlocked || res.bridgeDisabled) {
+        dropdownOpen = true;
+        renderLockedState(res?.bridgeDisabled ? "bridge_disabled" : res?.reason || "vault_locked");
+        showToast("Unlock eNotesMgr to autofill", "warn");
+        return;
+      }
+
+      currentVaultTabId = typeof res.vaultTabId === "number" ? res.vaultTabId : null;
+      const matches = Array.isArray(res.matches) ? res.matches : [];
+      const domainMatches = matches.filter((m) => m.matchType === "domain");
+
+      if (domainMatches.length === 1 && (!risk || risk.level === "safe")) {
+        await executeClickToFill(domainMatches[0]);
+      } else {
+        dropdownOpen = true;
+        renderMatchesState(matches);
+      }
+    } catch {
+      showToast("Could not connect to eNotesMgr", "warn");
+    }
+  }
+
   document.addEventListener("focusin", handleFocusIn, true);
   document.addEventListener("mousedown", handlePointerDownOutside, true);
+  document.addEventListener("contextmenu", (event) => {
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    const target = path[0] || event.target;
+    if (target && target.tagName === "INPUT" && isVisibleEditableInput(target)) {
+      lastContextInput = target;
+    }
+  }, true);
+  document.addEventListener("submit", (event) => {
+    const formEl = event.target && event.target.tagName === "FORM" ? event.target : null;
+    void maybeOfferSaveOrUpdatePrompt(formEl);
+  }, true);
+  document.addEventListener("click", (event) => {
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    if (hostEl && path.includes(hostEl)) return;
+    const rawTarget = path[0] || event.target;
+    const btn = rawTarget && typeof rawTarget.closest === "function"
+      ? rawTarget.closest('button, input[type="submit"]')
+      : null;
+    if (!btn) return;
+    const btnType = (btn.getAttribute("type") || btn.type || "").toLowerCase();
+    const formEl = btn.form || (typeof btn.closest === "function" ? btn.closest("form") : null);
+    if (formEl && (btnType === "submit" || btnType === "" || /log\s*in|sign\s*in|sign\s*up|register|save|update|continue/i.test(btn.textContent || btn.value || ""))) {
+      void maybeOfferSaveOrUpdatePrompt(formEl);
+    }
+  }, true);
   window.addEventListener("keydown", handleKeyDown, true);
   window.addEventListener("scroll", schedulePositionUpdate, true);
   window.addEventListener("resize", schedulePositionUpdate, { passive: true });
   window.addEventListener("pagehide", () => {
     cancelTotpAutoClear();
+    lastAutofilledFingerprint = null;
+    dismissSaveBanner();
     closeDropdown();
   });
 
@@ -1487,6 +2626,11 @@
       if (message.type === "VAULT_LOCKED") {
         querySeq++;
         currentVaultTabId = null;
+        cachedAliasBaseEmail = "";
+        cachedPhishingRisk = { level: "safe", code: "safe", reason: "", matchedNoteName: "" };
+        lastAutofilledFingerprint = null;
+        applyBadgeRiskStyle(cachedPhishingRisk);
+        dismissSaveBanner();
         cancelTotpAutoClear();
         closeDropdown();
         return false;
@@ -1494,6 +2638,16 @@
 
       if (message.type === "MUTE_STATE_CHANGED") {
         refreshConfigAndState();
+        return false;
+      }
+
+      if (message.type === "CONTEXT_MENU_ACTION") {
+        void handleContextMenuAction(message.action);
+        return false;
+      }
+
+      if (message.type === "TRIGGER_AUTOFILL_SHORTCUT") {
+        void handleTriggerAutofillShortcut();
         return false;
       }
 

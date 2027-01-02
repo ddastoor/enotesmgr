@@ -748,14 +748,16 @@ console.log("7. Static Hygiene Audit (branding, SW v26 precache)");
     );
 
     const swSrc = fs.readFileSync(path.join(root, "www/sw.js"), "utf8");
+    const swVerMatch = /CACHE_NAME\s*=\s*"enotesmgr-shell-v(\d+)"/.exec(swSrc);
+    const swVer = swVerMatch ? Number(swVerMatch[1]) : 0;
     ok(
-        swSrc.includes('CACHE_NAME = "enotesmgr-shell-v26"') &&
+        swVer >= 26 &&
             swSrc.includes('"./js/lib/authenticatorHub.js"') &&
             swSrc.includes('"./js/lib/noteFilters.js"') &&
             swSrc.includes('"./js/lib/homeDashboard.js"') &&
             swSrc.includes('"./js/lib/storageAnalyzer.js"') &&
             swSrc.includes('"./js/lib/emergencyBinder.js"'),
-        "www/sw.js bumped to enotesmgr-shell-v26 and precaches all 5 new Wave A modules"
+        `www/sw.js at enotesmgr-shell-v${swVer} (>= v26) and precaches all 5 new Wave A modules`
     );
 }
 

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "eNotesMgr Companion",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Zero-OAuth companion for eNotesMgr: inline login suggestions, 1-click fill, and live 2FA copy from your unlocked vault.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -28,7 +28,8 @@
     "tabs",
     "scripting",
     "sidePanel",
-    "storage"
+    "storage",
+    "contextMenus"
   ],
   "host_permissions": [
     "https://*/*",
@@ -70,6 +71,13 @@
         "default": "Alt+Shift+E"
       },
       "description": "Open eNotesMgr Companion Side Panel"
+    },
+    "trigger-autofill": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+L",
+        "mac": "Command+Shift+L"
+      },
+      "description": "Quick-fill matching login from eNotesMgr"
     }
   }
 }

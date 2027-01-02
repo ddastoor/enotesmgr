@@ -941,6 +941,16 @@ function startExtensionBridge() {
             Boolean(filePassword() && (state.mode === "online" || state.mode === "offline")),
         isBridgeDisabled: () => state.settingsJson?.extension_bridge_disabled === true,
         getVaultNotes: collectVaultNotesForBridge,
+        getAliasBaseEmail: () =>
+            (typeof state.settingsJson?.email_alias_base === "string" && state.settingsJson.email_alias_base.trim())
+                ? state.settingsJson.email_alias_base.trim()
+                : (typeof state.userEmail === "string" ? state.userEmail.trim() : ""),
+        onSaveOrUpdateLogin: async (payload) => {
+            if (typeof main.saveOrUpdateLoginFromBridge !== "function") {
+                return { ok: false, error: "not_supported" };
+            }
+            return main.saveOrUpdateLoginFromBridge(payload);
+        },
         computeLiveTotp: async (totpSpec) => {
             if (!totpSpec || typeof totpSpec.secret !== "string" || !totpSpec.secret) return "";
             return computeTotp(totpSpec.secret, {

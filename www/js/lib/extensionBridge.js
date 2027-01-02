@@ -11,6 +11,8 @@ import {
 } from "./loginParser.js";
 import { isSensitiveContent } from "./sensitiveNote.js";
 import { computeTotp, constantTimeEqual } from "./totp.js";
+import { generateRandomPassword } from "./pwgen.js";
+import { normalizeAliasBaseEmail } from "./emailAlias.js";
 
 export const BRIDGE_CHANNEL = "enotesmgr-companion-v2";
 
@@ -21,6 +23,12 @@ export const BRIDGE_TYPES = Object.freeze({
     QUERY_MATCHES_RESULT: "ENOTESMGR_QUERY_MATCHES_RESULT",
     FETCH_CREDENTIAL: "ENOTESMGR_FETCH_CREDENTIAL",
     FETCH_CREDENTIAL_RESULT: "ENOTESMGR_FETCH_CREDENTIAL_RESULT",
+    GET_EXTENSION_CONTEXT: "ENOTESMGR_GET_EXTENSION_CONTEXT",
+    GET_EXTENSION_CONTEXT_RESULT: "ENOTESMGR_GET_EXTENSION_CONTEXT_RESULT",
+    GENERATE_PASSWORD: "ENOTESMGR_GENERATE_PASSWORD",
+    GENERATE_PASSWORD_RESULT: "ENOTESMGR_GENERATE_PASSWORD_RESULT",
+    SAVE_OR_UPDATE_LOGIN: "ENOTESMGR_SAVE_OR_UPDATE_LOGIN",
+    SAVE_OR_UPDATE_LOGIN_RESULT: "ENOTESMGR_SAVE_OR_UPDATE_LOGIN_RESULT",
     VAULT_LOCKED: "ENOTESMGR_VAULT_LOCKED",
 });
 
@@ -28,6 +36,9 @@ const OUTGOING_TYPES = new Set([
     BRIDGE_TYPES.ACK,
     BRIDGE_TYPES.QUERY_MATCHES_RESULT,
     BRIDGE_TYPES.FETCH_CREDENTIAL_RESULT,
+    BRIDGE_TYPES.GET_EXTENSION_CONTEXT_RESULT,
+    BRIDGE_TYPES.GENERATE_PASSWORD_RESULT,
+    BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
     BRIDGE_TYPES.VAULT_LOCKED,
 ]);
 
@@ -517,6 +528,375 @@ async function handleFetchCredential(win, callbacks, data, requestId) {
     });
 }
 
+async function handleGetExtensionContext(win, callbacks, data, requestId) {
+    if (!isValidSessionNonce(data.nonce)) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.GET_EXTENSION_CONTEXT_RESULT,
+            requestId,
+            ok: false,
+            unlocked: false,
+            error: "invalid_nonce",
+            aliasBaseEmail: "",
+            savedDomainIndex: [],
+        });
+        return;
+    }
+
+    if (safeCallBool(callbacks.isBridgeDisabled, false)) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.GET_EXTENSION_CONTEXT_RESULT,
+            requestId,
+            ok: false,
+            unlocked: false,
+            bridgeDisabled: true,
+            error: "bridge_disabled",
+            aliasBaseEmail: "",
+            savedDomainIndex: [],
+        });
+        return;
+    }
+
+    if (!safeCallBool(callbacks.isUnlocked, false)) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.GET_EXTENSION_CONTEXT_RESULT,
+            requestId,
+            ok: false,
+            unlocked: false,
+            error: "vault_locked",
+            aliasBaseEmail: "",
+            savedDomainIndex: [],
+        });
+        return;
+    }
+
+    const nonceAtStart = sessionNonce;
+    let items = [];
+    if (typeof callbacks.getVaultNotes === "function") {
+        try {
+            const fetched = await callbacks.getVaultNotes();
+            if (Array.isArray(fetched)) items = fetched;
+        } catch {
+            items = [];
+        }
+    }
+
+    if (
+        win !== activeWindow ||
+        !isValidSessionNonce(nonceAtStart) ||
+        safeCallBool(callbacks.isBridgeDisabled, false) ||
+        !safeCallBool(callbacks.isUnlocked, false)
+    ) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.GET_EXTENSION_CONTEXT_RESULT,
+            requestId,
+            ok: false,
+            unlocked: false,
+            error: "vault_locked",
+            aliasBaseEmail: "",
+            savedDomainIndex: [],
+        });
+        return;
+    }
+
+    const savedDomainIndex = [];
+    for (const note of items) {
+        if (!note || typeof note !== "object") continue;
+
+        const rawHtml =
+            typeof note.html === "string"
+                ? note.html
+                : (typeof note.content === "string"
+                    ? note.content
+                    : (typeof note.text === "string" ? note.text : ""));
+
+        // Hard security invariant: strictly exclude locked Sensitive Notes & sensitive envelopes.
+        if (
+            (Boolean(note.isSensitive) && !Boolean(note.isUnlocked)) ||
+            isSensitiveContent(rawHtml)
+        ) {
+            continue;
+        }
+
+        if (Boolean(note.isBinary) || rawHtml.trimStart().startsWith("data:")) {
+            continue;
+        }
+
+        const noteName =
+            typeof note.name === "string"
+                ? note.name.trim()
+                : (typeof note.title === "string" ? note.title.trim() : "");
+        const noteId = note.id != null ? String(note.id) : noteName;
+
+        const extracted = extractAllLoginsFromHtml(rawHtml, noteName);
+        if (!extracted.hasCredentials || extracted.logins.length === 0) continue;
+
+        const domainSet = new Set();
+        for (const login of extracted.logins) {
+            if (login.domain) {
+                const h = extractHostname(login.domain);
+                if (h) domainSet.add(h);
+            }
+            if (login.website) {
+                const h = extractHostname(login.website);
+                if (h) domainSet.add(h);
+            }
+        }
+
+        if (domainSet.size > 0) {
+            savedDomainIndex.push({
+                noteId,
+                noteName,
+                domains: Array.from(domainSet),
+            });
+        }
+    }
+
+    let rawAliasBase = "";
+    if (typeof callbacks.getAliasBaseEmail === "function") {
+        try {
+            const val = callbacks.getAliasBaseEmail();
+            if (typeof val === "string") rawAliasBase = val;
+        } catch {
+            rawAliasBase = "";
+        }
+    }
+    const aliasBaseEmail = normalizeAliasBaseEmail(rawAliasBase);
+
+    postToOrigin(win, {
+        channel: BRIDGE_CHANNEL,
+        type: BRIDGE_TYPES.GET_EXTENSION_CONTEXT_RESULT,
+        requestId,
+        ok: true,
+        unlocked: true,
+        aliasBaseEmail,
+        savedDomainIndex,
+    });
+}
+
+function handleGeneratePassword(win, callbacks, data, requestId) {
+    if (!isValidSessionNonce(data.nonce)) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.GENERATE_PASSWORD_RESULT,
+            requestId,
+            ok: false,
+            error: "invalid_nonce",
+            password: "",
+        });
+        return;
+    }
+
+    if (safeCallBool(callbacks.isBridgeDisabled, false)) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.GENERATE_PASSWORD_RESULT,
+            requestId,
+            ok: false,
+            bridgeDisabled: true,
+            error: "bridge_disabled",
+            password: "",
+        });
+        return;
+    }
+
+    if (!safeCallBool(callbacks.isUnlocked, false)) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.GENERATE_PASSWORD_RESULT,
+            requestId,
+            ok: false,
+            error: "vault_locked",
+            password: "",
+        });
+        return;
+    }
+
+    try {
+        const generated = generateRandomPassword({
+            length: data.length !== undefined ? data.length : 20,
+            upper: data.upper !== false,
+            lower: data.lower !== false,
+            digits: data.digits !== false,
+            symbols: data.symbols !== false,
+            excludeAmbiguous: Boolean(data.excludeAmbiguous),
+        });
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.GENERATE_PASSWORD_RESULT,
+            requestId,
+            ok: true,
+            password: generated.value,
+            entropyBits: generated.entropyBits,
+        });
+    } catch {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.GENERATE_PASSWORD_RESULT,
+            requestId,
+            ok: false,
+            error: "generate_failed",
+            password: "",
+        });
+    }
+}
+
+async function handleSaveOrUpdateLogin(win, callbacks, data, requestId) {
+    if (!isValidSessionNonce(data.nonce)) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
+            requestId,
+            ok: false,
+            error: "invalid_nonce",
+        });
+        return;
+    }
+
+    if (safeCallBool(callbacks.isBridgeDisabled, false)) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
+            requestId,
+            ok: false,
+            bridgeDisabled: true,
+            error: "bridge_disabled",
+        });
+        return;
+    }
+
+    if (!safeCallBool(callbacks.isUnlocked, false)) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
+            requestId,
+            ok: false,
+            error: "vault_locked",
+        });
+        return;
+    }
+
+    const cleanHost = extractHostname(typeof data.hostname === "string" ? data.hostname : "");
+    if (!cleanHost) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
+            requestId,
+            ok: false,
+            error: "invalid_hostname",
+        });
+        return;
+    }
+
+    const mode = data.mode === undefined || data.mode === "" ? "save" : data.mode;
+    if (mode !== "save" && mode !== "update") {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
+            requestId,
+            ok: false,
+            error: "invalid_mode",
+        });
+        return;
+    }
+
+    const password = typeof data.password === "string" ? data.password : "";
+    if (!password || password.length > 1024) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
+            requestId,
+            ok: false,
+            error: "invalid_password",
+        });
+        return;
+    }
+
+    const username = typeof data.username === "string" ? data.username.trim().slice(0, 512) : "";
+    const title = typeof data.title === "string" ? data.title.trim().slice(0, 200) : "";
+    const targetNoteId = typeof data.targetNoteId === "string" ? data.targetNoteId.trim().slice(0, 200) : "";
+
+    let cleanUrl = `https://${cleanHost}`;
+    if (typeof data.url === "string" && data.url.trim()) {
+        try {
+            const parsed = new URL(data.url.trim());
+            const urlHost = extractHostname(parsed.hostname);
+            if ((parsed.protocol === "https:" || parsed.protocol === "http:") && urlHost === cleanHost) {
+                cleanUrl = `${parsed.origin}${parsed.pathname}`.slice(0, 300);
+            }
+        } catch {
+            // Fall back to canonical https://<cleanHost>.
+        }
+    }
+
+    if (typeof callbacks.onSaveOrUpdateLogin !== "function") {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
+            requestId,
+            ok: false,
+            error: "not_supported",
+        });
+        return;
+    }
+
+    const nonceAtStart = sessionNonce;
+    let saveResult = null;
+    try {
+        saveResult = await callbacks.onSaveOrUpdateLogin({
+            hostname: cleanHost,
+            url: cleanUrl,
+            username,
+            password,
+            title,
+            mode,
+            targetNoteId: targetNoteId || undefined,
+        });
+    } catch {
+        saveResult = { ok: false, error: "save_failed" };
+    }
+
+    if (
+        win !== activeWindow ||
+        !isValidSessionNonce(nonceAtStart) ||
+        safeCallBool(callbacks.isBridgeDisabled, false) ||
+        !safeCallBool(callbacks.isUnlocked, false)
+    ) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
+            requestId,
+            ok: false,
+            error: "vault_locked",
+        });
+        return;
+    }
+
+    if (!saveResult || !saveResult.ok) {
+        postToOrigin(win, {
+            channel: BRIDGE_CHANNEL,
+            type: BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
+            requestId,
+            ok: false,
+            error: typeof saveResult?.error === "string" && saveResult.error ? saveResult.error : "save_failed",
+        });
+        return;
+    }
+
+    postToOrigin(win, {
+        channel: BRIDGE_CHANNEL,
+        type: BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN_RESULT,
+        requestId,
+        ok: true,
+        mode: saveResult.mode === "update" ? "update" : "save",
+        noteId: typeof saveResult.noteId === "string" ? saveResult.noteId : "",
+        noteName: typeof saveResult.noteName === "string" ? saveResult.noteName : "",
+    });
+}
+
 /**
  * Initialize the session-scoped eNotesMgr companion bridge on `window`
  * (or an injected window-like target for Node 22 tests).
@@ -587,6 +967,21 @@ export function initExtensionBridge(callbacks = {}) {
 
         if (type === BRIDGE_TYPES.FETCH_CREDENTIAL) {
             void handleFetchCredential(activeWindow, activeCallbacks, data, requestId);
+            return;
+        }
+
+        if (type === BRIDGE_TYPES.GET_EXTENSION_CONTEXT) {
+            void handleGetExtensionContext(activeWindow, activeCallbacks, data, requestId);
+            return;
+        }
+
+        if (type === BRIDGE_TYPES.GENERATE_PASSWORD) {
+            handleGeneratePassword(activeWindow, activeCallbacks, data, requestId);
+            return;
+        }
+
+        if (type === BRIDGE_TYPES.SAVE_OR_UPDATE_LOGIN) {
+            void handleSaveOrUpdateLogin(activeWindow, activeCallbacks, data, requestId);
         }
     };
 

@@ -81,11 +81,12 @@ console.log("\n=== 1. Manifest V3 Schema & Asset Integrity ===");
 
   // Permissions least-privilege check
   const perms = Array.isArray(manifest.permissions) ? manifest.permissions : [];
-  for (const required of ["tabs", "scripting", "sidePanel", "storage"]) {
+  for (const required of ["tabs", "scripting", "sidePanel", "storage", "contextMenus"]) {
     ok(perms.includes(required), `permissions includes '${required}'`);
   }
-  ok(!perms.includes("identity"), "permissions excludes 'identity' (zero-OAuth design)");
-  ok(!perms.includes("<all_urls>"), "permissions excludes '<all_urls>'");
+  for (const forbidden of ["identity", "<all_urls>", "cookies", "history", "webRequest", "bookmarks"]) {
+    ok(!perms.includes(forbidden), `permissions excludes '${forbidden}'`);
+  }
 
   const hostPerms = Array.isArray(manifest.host_permissions)
     ? manifest.host_permissions
@@ -147,6 +148,11 @@ console.log("\n=== 1. Manifest V3 Schema & Asset Integrity ===");
       Boolean(manifest.commands?.["open-side-panel"]?.description),
     "commands.open-side-panel keyboard shortcut is declared"
   );
+  ok(
+    manifest.commands?.["trigger-autofill"]?.suggested_key?.default === "Ctrl+Shift+L" &&
+      Boolean(manifest.commands?.["trigger-autofill"]?.description),
+    "commands.trigger-autofill Ctrl+Shift+L shortcut is declared"
+  );
 
   // Verify every file referenced in manifest exists on disk
   const manifestRefs = [
@@ -166,6 +172,7 @@ console.log("\n=== 1. Manifest V3 Schema & Asset Integrity ===");
   // Verify required extension files exist
   for (const rel of [
     "lib/domain.js",
+    "lib/phishing-guard.js",
     "lib/companion-ui.js",
     "content/autofill.js",
     "content/vault-bridge.js",

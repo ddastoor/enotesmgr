@@ -160,6 +160,7 @@ data class SettingsJson(
     val extensionBridgeDisabled: Boolean = false,
     val trustedDevices: Map<String, TrustedDeviceEntry> = emptyMap(),
     val adminDeviceIds: List<String> = emptyList(),
+    val emailAliasBase: String? = null,
     val extraFields: Map<String, JsonElement> = emptyMap(),
 ) {
     /**
@@ -402,6 +403,10 @@ data class SettingsJson(
             }
         }
 
+        emailAliasBase?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.let {
+            put("email_alias_base", it)
+        }
+
         // Lossless preservation of unknown/future keys from Web/CLI/future versions.
         extraFields.forEach { (key, value) ->
             if (key !in KNOWN_SETTINGS_KEYS && key !in FORBIDDEN_JSON_KEYS) {
@@ -457,6 +462,7 @@ data class SettingsJson(
             "extension_bridge_disabled",
             "trusted_devices",
             "admin_device_ids",
+            "email_alias_base",
         )
 
         fun normalizeOfflineCacheScope(raw: String?): String {
@@ -470,7 +476,7 @@ data class SettingsJson(
         }
 
         /**
-         * Losslessly parses `settings.json`, populating all 28 typed keys and capturing
+         * Losslessly parses `settings.json`, populating all 29 typed keys and capturing
          * every unknown/future JSON key verbatim inside [SettingsJson.extraFields].
          */
         fun fromJson(raw: String): SettingsJson {
@@ -653,6 +659,11 @@ object SettingsJsonSerializer : KSerializer<SettingsJson> {
             ?.distinct()
             .orEmpty()
 
+        val emailAliasBase = obj.optString("email_alias_base")
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() }
+
         val extraFields = buildMap<String, JsonElement> {
             obj.forEach { (key, value) ->
                 if (key !in SettingsJson.KNOWN_SETTINGS_KEYS && key !in SettingsJson.FORBIDDEN_JSON_KEYS) {
@@ -690,6 +701,7 @@ object SettingsJsonSerializer : KSerializer<SettingsJson> {
             extensionBridgeDisabled = extensionBridgeDisabled,
             trustedDevices = trustedDevices,
             adminDeviceIds = adminDeviceIds,
+            emailAliasBase = emailAliasBase,
             extraFields = extraFields,
         )
     }

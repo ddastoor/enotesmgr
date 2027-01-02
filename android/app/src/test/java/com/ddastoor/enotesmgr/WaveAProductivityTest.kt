@@ -555,6 +555,65 @@ class WaveAProductivityTest {
     }
 
     // =========================================================================
+    // 6b. Pure Unit Tests — Wave B (#20) SettingsJson email_alias_base Parity
+    // =========================================================================
+
+    @Test
+    fun settingsJson_emailAliasBase_preservesZeroByteFreshParityAndRoundTripsLosslessly() {
+        // 1. Fresh default SettingsJson omits email_alias_base (0-byte parity)
+        val freshCanonical = SettingsJson().toCanonicalJsonString()
+        assertEquals("""{"session_timeout_seconds":300,"app_theme":"Light"}""", freshCanonical)
+        assertFalse(freshCanonical.contains("email_alias_base"))
+        assertNull(SettingsJson.fromJson(freshCanonical).emailAliasBase)
+
+        // 2. Blank / whitespace-only emailAliasBase is omitted on serialization and parsed as null
+        val blankCanonical = SettingsJson(emailAliasBase = "   ").toCanonicalJsonString()
+        assertEquals("""{"session_timeout_seconds":300,"app_theme":"Light"}""", blankCanonical)
+        val parsedBlank = SettingsJson.fromJson(
+            """{"session_timeout_seconds":300,"app_theme":"Light","email_alias_base":"   "}""",
+        )
+        assertNull(parsedBlank.emailAliasBase)
+        assertFalse(parsedBlank.extraFields.containsKey("email_alias_base"))
+
+        // 3. Non-blank emailAliasBase serializes trimmed + lowercase and round-trips losslessly
+        //    alongside all other settings and unknown extraFields
+        val mixedCaseSettings = SettingsJson(
+            session_timeout_seconds = 600,
+            app_theme = "Dark",
+            pinned_ids = listOf("n-1"),
+            note_tags = mapOf("n-1" to listOf("Finance")),
+            shoulderSurfingDefault = true,
+            scratchpadNoteId = "n-scratch",
+            adminDeviceIds = listOf("brw-pc-1"),
+            emailAliasBase = "  Dinshaw77@Gmail.COM  ",
+            extraFields = mapOf(
+                "future_web_setting" to JsonPrimitive("enabled"),
+            ),
+        )
+        val serialized = mixedCaseSettings.toCanonicalJsonString()
+        assertTrue(serialized.contains(""""email_alias_base":"dinshaw77@gmail.com""""))
+
+        val roundTripped = SettingsJson.fromJson(serialized)
+        assertEquals("dinshaw77@gmail.com", roundTripped.emailAliasBase)
+        assertFalse(roundTripped.extraFields.containsKey("email_alias_base"))
+        assertEquals(600, roundTripped.session_timeout_seconds)
+        assertEquals("Dark", roundTripped.app_theme)
+        assertEquals(listOf("n-1"), roundTripped.pinned_ids)
+        assertEquals(mapOf("n-1" to listOf("Finance")), roundTripped.note_tags)
+        assertTrue(roundTripped.shoulderSurfingDefault)
+        assertEquals("n-scratch", roundTripped.scratchpadNoteId)
+        assertEquals(listOf("brw-pc-1"), roundTripped.adminDeviceIds)
+        assertEquals(JsonPrimitive("enabled"), roundTripped.extraFields["future_web_setting"])
+
+        // 4. Exact canonical serialization and Serializer parity for already-normalized value
+        val normalized = roundTripped.copy(app_theme = "Light")
+        val reserialized = normalized.toCanonicalJsonString()
+        assertTrue(reserialized.contains(""""email_alias_base":"dinshaw77@gmail.com""""))
+        assertEquals(normalized, SettingsJson.fromJson(reserialized))
+        assertEquals(normalized, VaultJson.decodeFromString(SettingsJson.serializer(), reserialized))
+    }
+
+    // =========================================================================
     // 7. Full VaultViewModel + FakeDriveServer End-to-End Wave A Integration
     // =========================================================================
 

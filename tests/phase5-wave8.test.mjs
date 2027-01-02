@@ -3605,7 +3605,7 @@ function parseAndVerifyZip(zipBuf) {
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 
   ok(manifest.manifest_version === 3, "manifest.json: manifest_version === 3");
-  ok(manifest.version === "2.0.0", `manifest.json: version === "2.0.0" (got ${manifest.version})`);
+  ok(manifest.version === "2.1.0", `manifest.json: version === "2.1.0" (got ${manifest.version})`);
   ok(manifest.name === "eNotesMgr Companion", "manifest.json: name === 'eNotesMgr Companion'");
 
   const contentScripts = Array.isArray(manifest.content_scripts) ? manifest.content_scripts : [];

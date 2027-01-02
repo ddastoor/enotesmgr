@@ -15,6 +15,7 @@
   const BRIDGE_CHANNEL = "enotesmgr-companion-v2";
   const HANDSHAKE_TIMEOUT_MS = 1200;
   const REQUEST_TIMEOUT_MS = 3000;
+  const SAVE_TIMEOUT_MS = 10000;
 
   let cachedSession = null;
   let handshakeInFlight = null;
@@ -402,6 +403,179 @@
     };
   }
 
+  function sanitizeDomainIndex(rawIndex) {
+    if (!Array.isArray(rawIndex)) {
+      return [];
+    }
+    const clean = [];
+    for (const item of rawIndex) {
+      if (!item || typeof item !== "object") continue;
+      const domains = Array.isArray(item.domains)
+        ? item.domains.filter((d) => typeof d === "string" && d.trim()).map((d) => d.trim().toLowerCase())
+        : [];
+      if (domains.length === 0) continue;
+      clean.push({
+        noteId: typeof item.noteId === "string" ? item.noteId : "",
+        noteName: typeof item.noteName === "string" ? item.noteName : "",
+        domains,
+      });
+    }
+    return clean;
+  }
+
+  async function sendAuthenticatedBridgeRequest(payload, expectedType, timeoutMs = REQUEST_TIMEOUT_MS) {
+    let session = await ensureHandshake(false);
+    if (!session.ok || !session.nonce || !session.unlocked || session.bridgeDisabled) {
+      session = await ensureHandshake(true);
+    }
+
+    if (!session.ok) {
+      return { ok: false, unlocked: false, bridgeDisabled: false, reason: session.reason || "no_bridge" };
+    }
+    if (session.bridgeDisabled) {
+      return { ok: false, unlocked: Boolean(session.unlocked), bridgeDisabled: true, reason: "bridge_disabled" };
+    }
+    if (!session.unlocked || !session.nonce) {
+      return { ok: false, unlocked: false, bridgeDisabled: false, reason: "vault_locked" };
+    }
+
+    let result = await postAndWait(
+      { ...payload, nonce: session.nonce },
+      expectedType,
+      timeoutMs
+    );
+
+    let resultReason =
+      typeof result?.reason === "string"
+        ? result.reason
+        : typeof result?.error === "string"
+          ? result.error
+          : undefined;
+
+    if (resultReason === "invalid_nonce") {
+      cachedSession = null;
+      session = await ensureHandshake(true);
+      if (!session.ok || session.bridgeDisabled || !session.unlocked || !session.nonce) {
+        return {
+          ok: false,
+          unlocked: Boolean(session.unlocked),
+          bridgeDisabled: Boolean(session.bridgeDisabled),
+          reason: session.bridgeDisabled ? "bridge_disabled" : "vault_locked",
+        };
+      }
+      result = await postAndWait(
+        { ...payload, nonce: session.nonce },
+        expectedType,
+        timeoutMs
+      );
+      resultReason =
+        typeof result?.reason === "string"
+          ? result.reason
+          : typeof result?.error === "string"
+            ? result.error
+            : undefined;
+    }
+
+    if (!result || result.type !== expectedType) {
+      return {
+        ok: false,
+        unlocked: Boolean(session.unlocked),
+        bridgeDisabled: Boolean(session.bridgeDisabled),
+        reason: resultReason || "timeout",
+      };
+    }
+
+    return { ...result, reason: resultReason };
+  }
+
+  async function handleGetExtensionContext() {
+    const result = await sendAuthenticatedBridgeRequest(
+      { type: "ENOTESMGR_GET_EXTENSION_CONTEXT" },
+      "ENOTESMGR_GET_EXTENSION_CONTEXT_RESULT",
+      REQUEST_TIMEOUT_MS
+    );
+
+    if (!result.ok) {
+      return {
+        ok: false,
+        unlocked: Boolean(result.unlocked),
+        bridgeDisabled: Boolean(result.bridgeDisabled),
+        reason: result.reason || "vault_locked",
+        aliasBaseEmail: "",
+        savedDomainIndex: [],
+      };
+    }
+
+    return {
+      ok: true,
+      unlocked: Boolean(result.unlocked),
+      bridgeDisabled: false,
+      aliasBaseEmail: typeof result.aliasBaseEmail === "string" ? result.aliasBaseEmail : "",
+      savedDomainIndex: sanitizeDomainIndex(result.savedDomainIndex),
+    };
+  }
+
+  async function handleGeneratePassword(message) {
+    const result = await sendAuthenticatedBridgeRequest(
+      {
+        type: "ENOTESMGR_GENERATE_PASSWORD",
+        length: message.length,
+        upper: message.upper,
+        lower: message.lower,
+        digits: message.digits,
+        symbols: message.symbols,
+        excludeAmbiguous: message.excludeAmbiguous,
+      },
+      "ENOTESMGR_GENERATE_PASSWORD_RESULT",
+      REQUEST_TIMEOUT_MS
+    );
+
+    if (!result.ok) {
+      return {
+        ok: false,
+        reason: result.reason || "generate_failed",
+        password: "",
+      };
+    }
+
+    return {
+      ok: true,
+      password: typeof result.password === "string" ? result.password : "",
+      entropyBits: Number(result.entropyBits) || 0,
+    };
+  }
+
+  async function handleSaveOrUpdateLogin(message) {
+    const result = await sendAuthenticatedBridgeRequest(
+      {
+        type: "ENOTESMGR_SAVE_OR_UPDATE_LOGIN",
+        hostname: typeof message.hostname === "string" ? message.hostname : "",
+        url: typeof message.url === "string" ? message.url : "",
+        username: typeof message.username === "string" ? message.username : "",
+        password: typeof message.password === "string" ? message.password : "",
+        title: typeof message.title === "string" ? message.title : "",
+        mode: message.mode === "update" ? "update" : "save",
+        targetNoteId: typeof message.targetNoteId === "string" ? message.targetNoteId : "",
+      },
+      "ENOTESMGR_SAVE_OR_UPDATE_LOGIN_RESULT",
+      SAVE_TIMEOUT_MS
+    );
+
+    if (!result.ok) {
+      return {
+        ok: false,
+        reason: result.reason || "save_failed",
+      };
+    }
+
+    return {
+      ok: true,
+      mode: result.mode === "update" ? "update" : "save",
+      noteId: typeof result.noteId === "string" ? result.noteId : "",
+      noteName: typeof result.noteName === "string" ? result.noteName : "",
+    };
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (chrome.runtime?.id && sender?.id !== chrome.runtime.id) {
       return false;
@@ -431,6 +605,55 @@
       (async () => {
         try {
           const response = await handleFetchCredential(message);
+          sendResponse(response);
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            reason: err?.message || "bridge_error",
+          });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === "BRIDGE_GET_EXTENSION_CONTEXT") {
+      (async () => {
+        try {
+          const response = await handleGetExtensionContext();
+          sendResponse(response);
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            unlocked: false,
+            reason: err?.message || "bridge_error",
+            aliasBaseEmail: "",
+            savedDomainIndex: [],
+          });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === "BRIDGE_GENERATE_PASSWORD") {
+      (async () => {
+        try {
+          const response = await handleGeneratePassword(message);
+          sendResponse(response);
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            reason: err?.message || "bridge_error",
+            password: "",
+          });
+        }
+      })();
+      return true;
+    }
+
+    if (message.type === "BRIDGE_SAVE_OR_UPDATE_LOGIN") {
+      (async () => {
+        try {
+          const response = await handleSaveOrUpdateLogin(message);
           sendResponse(response);
         } catch (err) {
           sendResponse({
