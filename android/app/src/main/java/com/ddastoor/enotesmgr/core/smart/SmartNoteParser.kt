@@ -4,6 +4,7 @@ import com.ddastoor.enotesmgr.core.diff.LineDiff
 import com.ddastoor.enotesmgr.core.richtext.EmbeddedMediaItem
 import com.ddastoor.enotesmgr.core.richtext.FreeFlowingTextCodec
 import com.ddastoor.enotesmgr.core.richtext.HtmlCodec
+import com.ddastoor.enotesmgr.core.richtext.NoteBlock
 import com.ddastoor.enotesmgr.core.richtext.QuickCopyLine
 import com.ddastoor.enotesmgr.core.richtext.RichTextSpanCodec
 import com.ddastoor.enotesmgr.core.richtext.RichTextSpanDocument
@@ -253,6 +254,20 @@ enum class NoteSortMode {
     MODIFIED_OLDEST,
     RECENT,
     EXPIRY_SOONEST,
+}
+
+/**
+ * Progress metrics for reusable checklists inside a rich-text note (#24).
+ */
+data class ChecklistProgress(
+    val done: Int = 0,
+    val total: Int = 0,
+) {
+    val hasItems: Boolean
+        get() = total > 0
+
+    val percent: Int
+        get() = if (total > 0) ((done * 100) / total).coerceIn(0, 100) else 0
 }
 
 /**
@@ -3298,6 +3313,38 @@ object SmartNoteParser {
             return if (newestFirst) bRaw.compareTo(aRaw) else aRaw.compareTo(bRaw)
         }
         return compareEntriesAlpha(a, b)
+    }
+
+    // ---- Reusable Checklists (#24) ------------------------------------------
+
+    /**
+     * Count completed vs total checklist items across structured [NoteBlock]s.
+     */
+    fun countChecklistProgress(blocks: List<NoteBlock>): ChecklistProgress {
+        var done = 0
+        var total = 0
+        for (block in blocks) {
+            if (block is NoteBlock.ChecklistBlock) {
+                total++
+                if (block.checked) done++
+            }
+        }
+        return ChecklistProgress(done = done, total = total)
+    }
+
+    /**
+     * Reset every checked [NoteBlock.ChecklistBlock] to `checked = false` while preserving
+     * 100% of block IDs, inline segments, formatting, secrets, and all non-checklist blocks.
+     */
+    fun uncheckAllChecklists(blocks: List<NoteBlock>): List<NoteBlock> {
+        if (blocks.none { it is NoteBlock.ChecklistBlock && it.checked }) return blocks
+        return blocks.map { block ->
+            if (block is NoteBlock.ChecklistBlock && block.checked) {
+                block.copy(checked = false)
+            } else {
+                block
+            }
+        }
     }
 
     // ---- Shared Internal Helpers --------------------------------------------

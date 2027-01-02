@@ -502,7 +502,15 @@ export async function openVaultSwitcherModal() {
 
 // Left vertical menu pane that slides in from the left. Rendered into
 // #overlay-root so it floats above the current page.
-export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing, onOpenScratchpad } = {}) {
+export function openMenu({
+    confirmLeave,
+    onOpenTrash,
+    onToggleShoulderSurfing,
+    onOpenScratchpad,
+    onOpenAuthHub,
+    onOpenStorageAnalyzer,
+    onOpenEmergencyBinder,
+} = {}) {
     const rootEl = document.getElementById("overlay-root");
     const isOffline = state.mode === "offline";
     const trashedObj = state.settingsJson && state.settingsJson.trashed_notes;
@@ -605,6 +613,39 @@ export function openMenu({ confirmLeave, onOpenTrash, onToggleShoulderSurfing, o
                 state.pendingIntent = { type: "scratchpad" };
                 navigate("main");
             }
+        },
+    });
+
+    addItem({
+        id: "menu-auth-hub",
+        action: "auth-hub",
+        label: "\u23F1 2FA Authenticator Hub",
+        title: "View and copy live 6-digit 2FA codes across your vault notes",
+        onClick: () => {
+            close();
+            if (typeof onOpenAuthHub === "function") onOpenAuthHub();
+        },
+    });
+
+    addItem({
+        id: "menu-storage-analyzer",
+        action: "storage-analyzer",
+        label: "\u{1F4CA} Vault Storage & Compressor",
+        title: "Inspect vault storage usage and compress oversized embedded images",
+        onClick: () => {
+            close();
+            if (typeof onOpenStorageAnalyzer === "function") onOpenStorageAnalyzer();
+        },
+    });
+
+    addItem({
+        id: "menu-emergency-binder",
+        action: "emergency-binder",
+        label: "\u{1F9F0} Emergency Family Binder",
+        title: "Export selected normal notes into one offline passphrase-encrypted HTML binder",
+        onClick: () => {
+            close();
+            if (typeof onOpenEmergencyBinder === "function") onOpenEmergencyBinder();
         },
     });
 

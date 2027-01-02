@@ -55,16 +55,26 @@ import com.ddastoor.enotesmgr.core.backup.BackupRestorePlan
 import com.ddastoor.enotesmgr.core.backup.ParsedVaultBackup
 import com.ddastoor.enotesmgr.core.backup.VaultBackupCodec
 import com.ddastoor.enotesmgr.core.crypto.NoteSensitivityAction
+import com.ddastoor.enotesmgr.core.expiry.ExpirySource
+import com.ddastoor.enotesmgr.core.expiry.ExpiryStatus
+import com.ddastoor.enotesmgr.core.expiry.VaultExpiryItem
 import com.ddastoor.enotesmgr.core.login.BatchLoginCandidate
 import com.ddastoor.enotesmgr.core.login.BatchLoginScanReport
 import com.ddastoor.enotesmgr.core.login.InteractiveLoginMapper
 import com.ddastoor.enotesmgr.core.login.LoginConfidence
 import com.ddastoor.enotesmgr.core.login.LoginParser
+import com.ddastoor.enotesmgr.core.media.StorageCategory
+import com.ddastoor.enotesmgr.core.media.StorageNoteBreakdown
+import com.ddastoor.enotesmgr.core.media.VaultStorageReport
 import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
 import com.ddastoor.enotesmgr.core.richtext.NoteBlock
 import com.ddastoor.enotesmgr.core.richtext.StyledSegment
+import com.ddastoor.enotesmgr.core.smart.ChecklistProgress
+import com.ddastoor.enotesmgr.core.smart.DashboardNoteCard
+import com.ddastoor.enotesmgr.core.smart.HomeDashboardModel
 import com.ddastoor.enotesmgr.core.smart.PasswordCandidateInfo
 import com.ddastoor.enotesmgr.core.templates.NoteTemplates
+import com.ddastoor.enotesmgr.core.totp.AuthenticatorEntry
 import com.ddastoor.enotesmgr.data.local.VaultSyncProgress
 import com.ddastoor.enotesmgr.data.model.DriveFileEntry
 import com.ddastoor.enotesmgr.data.model.LocalSecurityPrefs
@@ -77,9 +87,11 @@ import com.ddastoor.enotesmgr.ui.auth.GeneratedRecoveryCodesDialog
 import com.ddastoor.enotesmgr.ui.auth.LoginScreen
 import com.ddastoor.enotesmgr.ui.auth.UnlockScreen
 import com.ddastoor.enotesmgr.ui.components.ClipboardCountdownBanner
+import com.ddastoor.enotesmgr.ui.main.ChecklistProgressBar
 import com.ddastoor.enotesmgr.ui.main.ClipboardPayload
 import com.ddastoor.enotesmgr.ui.main.ConnectionStatusPill
 import com.ddastoor.enotesmgr.ui.main.FullscreenImageZoomDialog
+import com.ddastoor.enotesmgr.ui.main.HomeDashboardView
 import com.ddastoor.enotesmgr.ui.main.NoteInfoActionsModal
 import com.ddastoor.enotesmgr.ui.main.NoteSensitivityDialog
 import com.ddastoor.enotesmgr.ui.main.NoteToolbarSection
@@ -99,10 +111,12 @@ import com.ddastoor.enotesmgr.ui.settings.UnlockMethodSettingsSection
 import com.ddastoor.enotesmgr.ui.theme.ENotesMgrTheme
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
+import com.ddastoor.enotesmgr.ui.tools.AuthenticatorHubDialog
 import com.ddastoor.enotesmgr.ui.tools.AutofillSaveConfirmationDialog
 import com.ddastoor.enotesmgr.ui.tools.BatchLoginConverterDialog
 import com.ddastoor.enotesmgr.ui.tools.DeadDropDialog
 import com.ddastoor.enotesmgr.ui.tools.DuressPasswordDialog
+import com.ddastoor.enotesmgr.ui.tools.EmergencyBinderDialog
 import com.ddastoor.enotesmgr.ui.tools.EncryptedBackupRestoreDialog
 import com.ddastoor.enotesmgr.ui.tools.EscapeHatchDialog
 import com.ddastoor.enotesmgr.ui.tools.IncomingShareTargetDialog
@@ -110,12 +124,16 @@ import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
 import com.ddastoor.enotesmgr.ui.tools.OfflineConflictResolverDialog
 import com.ddastoor.enotesmgr.ui.tools.OverrideKeyManagementDialog
 import com.ddastoor.enotesmgr.ui.tools.PasswordGeneratorDialog
+import com.ddastoor.enotesmgr.ui.tools.StorageAnalyzerDialog
 import com.ddastoor.enotesmgr.ui.viewer.IdCardViewerDialog
+import com.ddastoor.enotesmgr.viewmodel.AuthenticatorHubDialogState
 import com.ddastoor.enotesmgr.viewmodel.AutofillSavePromptState
 import com.ddastoor.enotesmgr.viewmodel.BackupRestoreDialogState
 import com.ddastoor.enotesmgr.viewmodel.BatchLoginConverterState
 import com.ddastoor.enotesmgr.viewmodel.ConnectionPillKind
 import com.ddastoor.enotesmgr.viewmodel.ConnectionPillState
+import com.ddastoor.enotesmgr.viewmodel.EmergencyBinderCandidate
+import com.ddastoor.enotesmgr.viewmodel.EmergencyBinderDialogState
 import com.ddastoor.enotesmgr.viewmodel.IncomingSharePromptState
 import com.ddastoor.enotesmgr.viewmodel.InteractiveLoginConverterState
 import com.ddastoor.enotesmgr.viewmodel.LockoutUiState
@@ -125,6 +143,7 @@ import com.ddastoor.enotesmgr.viewmodel.OpenNoteState
 import com.ddastoor.enotesmgr.viewmodel.RamSearchResult
 import com.ddastoor.enotesmgr.viewmodel.RamSearchState
 import com.ddastoor.enotesmgr.viewmodel.RecoveryCodesFlowState
+import com.ddastoor.enotesmgr.viewmodel.StorageAnalyzerDialogState
 import com.ddastoor.enotesmgr.viewmodel.VaultMode
 import com.ddastoor.enotesmgr.viewmodel.VaultScreen
 import com.ddastoor.enotesmgr.viewmodel.VaultUiState
@@ -2036,6 +2055,214 @@ class NarrowPhoneUiLayoutTest {
         composeRule.onNodeWithTag("btn_sens_confirm", useUnmergedTree = true).performClick()
         composeRule.waitForIdle()
         assertTextNodeUnclipped("Current note password is incorrect.")
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 6 Wave A Narrow Phone (360dp @ 1.3x Font Scale) Layout Verification
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun homeDashboardView_fitsNarrowPhoneAt130PercentFontScale() {
+        val model = HomeDashboardModel(
+            totalNotes = 14,
+            pinnedNotes = listOf(
+                DashboardNoteCard(
+                    noteId = "n-1",
+                    displayTitle = "Primary Bank Login",
+                    isPinned = true,
+                    tags = listOf("Finance"),
+                ),
+            ),
+            recentNotes = listOf(
+                DashboardNoteCard(
+                    noteId = "n-2",
+                    displayTitle = "Travel Packing Checklist",
+                    isPinned = false,
+                ),
+            ),
+            expiringSoon = listOf(
+                VaultExpiryItem(
+                    noteId = "n-1",
+                    noteName = "Passport Renewal",
+                    date = "2027-01-20",
+                    label = "Passport",
+                    source = ExpirySource.EXPLICIT,
+                    status = ExpiryStatus.URGENT_30_DAYS,
+                    daysRemaining = 18,
+                ),
+            ),
+            totpCount = 4,
+            scratchpadEntry = DriveFileEntry(id = "n-pad", name = "Scratchpad"),
+            shoulderSurfing = false,
+        )
+
+        setNarrowPhoneContent {
+            HomeDashboardView(
+                model = model,
+                isOffline = false,
+                canEdit = true,
+                onOpenNote = {},
+                onOpenAuthenticatorHub = {},
+                onOpenExpiryRadar = {},
+                onOpenScratchpad = {},
+                onOpenSearch = {},
+                onCreateNote = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Home Dashboard")
+        assertTextNodeUnclipped("New Note")
+        assertTextNodeUnclipped("2FA Hub (4)")
+        assertTextNodeUnclipped("Scratchpad")
+        assertTextNodeUnclipped("Expiring Soon (1)")
+        assertTextNodeUnclipped("In 18d", requireSingleLine = true)
+        assertTextNodeUnclipped("Pinned Notes")
+        assertTextNodeUnclipped("Primary Bank Login")
+        assertTextNodeUnclipped("Recent Notes")
+        assertTextNodeUnclipped("Travel Packing Checklist")
+    }
+
+    @Test
+    fun authenticatorHubDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val entry = AuthenticatorEntry(
+            id = "n-gh::GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ::github::alice",
+            noteId = "n-gh",
+            noteName = "GitHub Account",
+            issuer = "GitHub",
+            account = "alice@example.com",
+            label = "GitHub (alice@example.com)",
+            uri = "otpauth://totp/GitHub:alice@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub",
+            secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+            algorithm = "SHA1",
+            digits = 6,
+            period = 30,
+            isFromSensitive = false,
+        )
+        val state = AuthenticatorHubDialogState(
+            isOpen = true,
+            isLoading = false,
+            entries = listOf(entry),
+            skippedSensitiveCount = 1,
+        )
+
+        setNarrowPhoneContent {
+            AuthenticatorHubDialog(
+                state = state,
+                initialNowMs = 59_000L,
+                onCopyCode = { _, _ -> },
+                onOpenNote = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("2FA Authenticator Hub")
+        assertTextNodeUnclipped("287 082", requireSingleLine = true)
+        assertTextNodeUnclipped("1s", requireSingleLine = true)
+        assertTextNodeUnclipped("Skipped 1 locked Sensitive Note(s)", substring = true)
+    }
+
+    @Test
+    fun checklistProgressBar_fitsNarrowPhoneAt130PercentFontScale() {
+        var resetClicked = false
+
+        setNarrowPhoneContent {
+            Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+                ChecklistProgressBar(
+                    progress = ChecklistProgress(done = 7, total = 12),
+                    canReset = true,
+                    onResetAll = { resetClicked = true },
+                )
+            }
+        }
+
+        assertTextNodeUnclipped("7/12 done (58%)")
+        assertTextNodeUnclipped("Reset All")
+        composeRule.onNodeWithTag("checklist_reset_all_btn", useUnmergedTree = true).performClick()
+        composeRule.waitForIdle()
+        assertTrue(resetClicked)
+    }
+
+    @Test
+    fun storageAnalyzerDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val bigNote = StorageNoteBreakdown(
+            noteId = "n-big",
+            noteName = "Receipts & Scans",
+            sizeBytes = 1_450_000L,
+            category = StorageCategory.RICH_TEXT,
+            isSensitive = false,
+            fileType = "richtext",
+            oversizedImageCount = 2,
+            embeddedImageBytes = 1_200_000L,
+        )
+        val report = VaultStorageReport(
+            totalBytes = 2_100_000L,
+            richTextBytes = 1_450_000L,
+            mediaBytes = 450_000L,
+            sensitiveBytes = 200_000L,
+            totalNoteCount = 3,
+            largestNotes = listOf(bigNote),
+            compressibleEntries = listOf(bigNote),
+        )
+        val state = StorageAnalyzerDialogState(
+            isOpen = true,
+            isLoading = false,
+            report = report,
+        )
+
+        setNarrowPhoneContent {
+            StorageAnalyzerDialog(
+                state = state,
+                isOffline = false,
+                onCompressNote = {},
+                onOpenNote = {},
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Vault Storage & Compressor")
+        assertTextNodeUnclipped("Total Vault Size:", substring = true)
+        assertTextNodeUnclipped("Compress Images")
+        assertTextNodeUnclipped("Receipts & Scans")
+    }
+
+    @Test
+    fun emergencyBinderDialog_fitsNarrowPhoneAt130PercentFontScale() {
+        val state = EmergencyBinderDialogState(
+            isOpen = true,
+            isLoading = false,
+            candidates = listOf(
+                EmergencyBinderCandidate(
+                    noteId = "n-1",
+                    noteName = "Insurance Policies",
+                    tags = listOf("Family"),
+                    approxBytes = 4_200L,
+                ),
+                EmergencyBinderCandidate(
+                    noteId = "n-2",
+                    noteName = "Emergency Contacts",
+                    tags = listOf("Family", "Health"),
+                    approxBytes = 2_100L,
+                ),
+            ),
+            availableTags = listOf("Family", "Health"),
+            skippedSensitiveCount = 2,
+            skippedBinaryCount = 1,
+        )
+
+        setNarrowPhoneContent {
+            EmergencyBinderDialog(
+                state = state,
+                onCopyPassphrase = {},
+                onCreateAndShare = { _, _, _ -> },
+                onDismiss = {},
+            )
+        }
+
+        assertTextNodeUnclipped("Emergency Family Binder")
+        assertTextNodeUnclipped("Select All")
+        assertTextNodeUnclipped("Clear")
+        assertTextNodeUnclipped("Cancel")
+        assertTextNodeUnclipped("Encrypt & Share")
     }
 
     private companion object {

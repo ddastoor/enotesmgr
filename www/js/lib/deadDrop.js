@@ -12,7 +12,7 @@ export const DEAD_DROP_CSP =
 const MIN_PASSPHRASE_LENGTH = 8;
 const HTML_TAG_RE = /<\/?(?:div|p|br|span|strong|b|em|i|u|s|del|ins|sub|sup|h[1-6]|ul|ol|li|pre|code|blockquote|table|thead|tbody|tr|td|th|img|audio|hr|input)\b[^>]*>/i;
 
-function escapeHtml(str) {
+export function escapeHtml(str) {
     return String(str).replace(/[&<>"']/g, (c) => ({
         "&": "&amp;",
         "<": "&lt;",
@@ -22,13 +22,13 @@ function escapeHtml(str) {
     }[c]));
 }
 
-function escapeScriptSource(js) {
+export function escapeScriptSource(js) {
     return String(js)
         .replace(/<\/script/gi, "<\\/script")
         .replace(/<!--/g, "<\\!--");
 }
 
-function safeJsonForScript(value) {
+export function safeJsonForScript(value) {
     return JSON.stringify(value)
         .replace(/</g, "\\u003c")
         .replace(/>/g, "\\u003e")
@@ -37,7 +37,7 @@ function safeJsonForScript(value) {
         .replace(/\u2029/g, "\\u2029");
 }
 
-function bytesToBase64(bytes) {
+export function bytesToBase64(bytes) {
     let binary = "";
     const chunk = 0x8000;
     for (let i = 0; i < bytes.length; i += chunk) {
@@ -86,7 +86,7 @@ function parseExportBlock(specList) {
 
 // Convert bundled ESM wasi-shim.js source into a classic-script factory body
 // that returns { WASI, OpenFile, File, ConsoleStdout } with zero module imports.
-function transformWasiShimToBody(wasiShimJs) {
+export function transformWasiShimToBody(wasiShimJs) {
     const exportedPairs = [];
     let body = String(wasiShimJs);
 
@@ -112,7 +112,7 @@ function transformWasiShimToBody(wasiShimJs) {
 
 // Convert ESM crypto.js source into a classic-script factory body taking
 // __wasiShim and returning { cryptoReady, encryptData, encryptVerified, decryptData }.
-function transformCryptoJsToBody(cryptoJs) {
+export function transformCryptoJsToBody(cryptoJs) {
     const exportedNames = [];
     let body = String(cryptoJs);
 
@@ -650,7 +650,7 @@ ${scriptBody}
 </html>`;
 }
 
-async function defaultLoadBrowserAssets() {
+export async function defaultLoadBrowserAssets() {
     if (typeof fetch !== "function") {
         throw new Error("Fetch API is unavailable; provide loadAssetsFn.");
     }
@@ -676,7 +676,7 @@ async function defaultLoadBrowserAssets() {
     };
 }
 
-async function defaultEncrypt(plaintext, passphrase) {
+export async function defaultEncrypt(plaintext, passphrase) {
     const mod = await import("../crypto/crypto.js");
     await mod.cryptoReady;
     return mod.encryptVerified(plaintext, passphrase);

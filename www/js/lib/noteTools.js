@@ -1064,3 +1064,171 @@ export function buildLoginRelaySequence(parsedRows) {
 
     return { steps, getNextAfter };
 }
+
+// ============================================================================
+// 7. Reusable Checklists progress counter & lossless Uncheck All (Wave A #24)
+// ============================================================================
+
+const CHECKLIST_DROP_SUBTREE_TAGS = new Set(["script", "style", "noscript", "template"]);
+
+function parseInputTagAttributes(attrStr) {
+    const attrs = [];
+    if (!attrStr) return attrs;
+    let i = 0;
+    const len = attrStr.length;
+    while (i < len) {
+        while (i < len && /[\s/]/.test(attrStr[i])) i++;
+        if (i >= len) break;
+        const attrStart = i;
+        const nameStart = i;
+        while (i < len && !/[\s=/>]/.test(attrStr[i])) i++;
+        const name = attrStr.slice(nameStart, i).toLowerCase();
+        while (i < len && /\s/.test(attrStr[i])) i++;
+        let hasValue = false;
+        let value = "";
+        if (i < len && attrStr[i] === "=") {
+            hasValue = true;
+            i++;
+            while (i < len && /\s/.test(attrStr[i])) i++;
+            if (i < len && (attrStr[i] === '"' || attrStr[i] === "'")) {
+                const q = attrStr[i++];
+                const valStart = i;
+                const qEnd = attrStr.indexOf(q, i);
+                if (qEnd === -1) {
+                    value = attrStr.slice(valStart);
+                    i = len;
+                } else {
+                    value = attrStr.slice(valStart, qEnd);
+                    i = qEnd + 1;
+                }
+            } else {
+                const valStart = i;
+                while (i < len && !/[\s/>]/.test(attrStr[i])) i++;
+                value = attrStr.slice(valStart, i);
+            }
+        }
+        attrs.push({ name, hasValue, value, start: attrStart, end: i });
+    }
+    return attrs;
+}
+
+function scanCheckboxInputTags(html) {
+    const found = [];
+    if (typeof html !== "string" || !html) return found;
+
+    const len = html.length;
+    let i = 0;
+    while (i < len) {
+        const lt = html.indexOf("<", i);
+        if (lt === -1) break;
+
+        if (html.startsWith("<!--", lt)) {
+            const close = html.indexOf("-->", lt + 4);
+            i = close === -1 ? len : close + 3;
+            continue;
+        }
+
+        const openMatch = /^<([A-Za-z][A-Za-z0-9:-]*)(?=[\s/>])/.exec(html.slice(lt));
+        if (!openMatch) {
+            i = lt + 1;
+            continue;
+        }
+
+        const tag = openMatch[1].toLowerCase();
+        const tagEnd = findTagEnd(html, lt + openMatch[0].length);
+        if (tagEnd === -1) break;
+
+        if (CHECKLIST_DROP_SUBTREE_TAGS.has(tag)) {
+            const closeRe = new RegExp(`</${tag}\\s*>`, "gi");
+            closeRe.lastIndex = tagEnd + 1;
+            const cm = closeRe.exec(html);
+            i = cm ? cm.index + cm[0].length : len;
+            continue;
+        }
+
+        if (tag === "input") {
+            const attrOffset = lt + openMatch[0].length;
+            const attrStr = html.slice(attrOffset, tagEnd);
+            const attrs = parseInputTagAttributes(attrStr);
+            const typeAttr = attrs.find((a) => a.name === "type");
+            if (typeAttr && typeAttr.value.trim().toLowerCase() === "checkbox") {
+                const checkedAttr = attrs.find((a) => a.name === "checked");
+                const dataCheckedAttr = attrs.find((a) => a.name === "data-checked");
+                const isChecked =
+                    Boolean(checkedAttr && checkedAttr.value.trim().toLowerCase() !== "false") ||
+                    Boolean(dataCheckedAttr && dataCheckedAttr.value.trim().toLowerCase() === "true");
+                found.push({
+                    tagStart: lt,
+                    tagEnd,
+                    attrOffset,
+                    attrStr,
+                    attrs,
+                    isChecked,
+                });
+            }
+        }
+
+        i = tagEnd + 1;
+    }
+
+    return found;
+}
+
+/**
+ * Count checked (`done`) and total checkboxes in a note's HTML string.
+ * Pure JS, zero DOM/innerHTML execution, 100% Node 22 compatible.
+ *
+ * @param {string} html
+ * @returns {{ done: number, total: number }}
+ */
+export function countChecklistProgress(html) {
+    const boxes = scanCheckboxInputTags(html);
+    let done = 0;
+    for (const box of boxes) {
+        if (box.isChecked) done++;
+    }
+    return { done, total: boxes.length };
+}
+
+/**
+ * Reset every checked `<input type="checkbox">` in a note's HTML string to
+ * unchecked while preserving 100% of surrounding text, formatting, masked
+ * secrets, and embedded media byte-for-byte.
+ *
+ * @param {string} html
+ * @returns {string}
+ */
+export function uncheckAllChecklists(html) {
+    if (typeof html !== "string" || !html) return typeof html === "string" ? html : "";
+    const boxes = scanCheckboxInputTags(html);
+    if (boxes.length === 0) return html;
+
+    const removals = [];
+    for (const box of boxes) {
+        if (!box.isChecked) continue;
+        for (const attr of box.attrs) {
+            if (attr.name === "checked" || attr.name === "data-checked") {
+                let start = box.attrOffset + attr.start;
+                const end = box.attrOffset + attr.end;
+                // Consume preceding whitespace inside the tag so we do not leave double spaces.
+                while (start > box.attrOffset && /\s/.test(html[start - 1])) {
+                    start--;
+                }
+                removals.push({ start, end });
+            }
+        }
+    }
+
+    if (removals.length === 0) return html;
+    removals.sort((a, b) => a.start - b.start);
+
+    let out = "";
+    let cursor = 0;
+    for (const rem of removals) {
+        if (rem.start < cursor) continue;
+        out += html.slice(cursor, rem.start);
+        cursor = rem.end;
+    }
+    out += html.slice(cursor);
+    return out;
+}

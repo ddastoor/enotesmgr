@@ -174,12 +174,35 @@ import {
     VALID_NOTE_SORT_ORDERS,
     DEFAULT_NOTE_SORT_ORDER,
     buildLoginRelaySequence,
+    countChecklistProgress,
+    uncheckAllChecklists,
 } from "../lib/noteTools.js";
 import {
     buildLoginConversionPlan,
     createInteractiveLoginMapper,
     extractAllLoginsFromHtml,
 } from "../lib/loginParser.js";
+import {
+    collectAuthenticatorEntries,
+    filterAuthenticatorEntries,
+    computeAuthenticatorCode,
+} from "../lib/authenticatorHub.js";
+import {
+    SMART_FILTER_KEYS,
+    SMART_FILTER_LABELS,
+    filterEntriesBySmartFilter,
+    countEntriesBySmartFilter,
+} from "../lib/noteFilters.js";
+import { buildHomeDashboardModel } from "../lib/homeDashboard.js";
+import {
+    analyzeVaultStorage,
+    compressOversizedImagesInHtml,
+    compressDataUrlWithCanvas,
+} from "../lib/storageAnalyzer.js";
+import {
+    collectEligibleBinderNotes,
+    createEmergencyBinderFile,
+} from "../lib/emergencyBinder.js";
 import { openMenu } from "./menu.js";
 
 export { DEFAULT_TRASH_DAYS, resolveTrashDays };
@@ -253,6 +276,9 @@ let activeRelayNextStep = null;
 let sidebarQuery = "";
 let sidebarActiveTag = "";
 let sidebarExpiringOnly = false;
+let sidebarSmartFilter = "all";
+let smartFilterWarmInFlight = false;
+let activeAuthHubCleanup = null;
 let sidebarCollapsed = false;
 let currentSortOrder = DEFAULT_NOTE_SORT_ORDER;
 let sidebarBulkMode = false;
@@ -397,6 +423,7 @@ export function render(container) {
                 <div class="header-top">
                     <h1 class="brand-title gradient">eNotesMgr</h1>
                     <div class="header-actions">
+                        <button id="btn-home-dashboard" class="icon-btn" type="button" title="Home Dashboard" aria-label="Home Dashboard">🏠</button>
                         <button id="btn-sync-offline" class="icon-btn" type="button" title="Sync offline vault" aria-label="Sync offline vault" aria-busy="false"><svg class="sync-offline-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.8 16.5C2.6 15.8 2 12.8 3.6 11.1c.7-.7 1.6-1.1 2.5-1.1a6 6 0 0 1 11.5-1.4 4.2 4.2 0 0 1 2.6 7.2"/><g class="sync-offline-arrows"><path d="M9 15.2a3.6 3.6 0 0 1 6.1-1.3"/><path d="M15.4 11.8v2.3h-2.3"/><path d="M15 17.8a3.6 3.6 0 0 1-6.1 1.3"/><path d="M8.6 21.2v-2.3h2.3"/></g></svg></button>
                         <button id="btn-settings" class="icon-btn" title="Settings">⚙️</button>
                         <button id="btn-more" class="icon-btn" title="More options">☰</button>
@@ -441,6 +468,7 @@ export function render(container) {
                         <input id="sidebar-search" type="search" class="text-input sidebar-search-input" placeholder="Filter notes..."
                                autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Filter notes in sidebar" />
                     </div>
+                    <div id="sidebar-smart-filters" class="sidebar-smart-filters" role="group" aria-label="Smart note filters"></div>
                     <div class="sidebar-controls-row">
                         <select id="sidebar-sort-select" class="sort-select" aria-label="Sort notes">
                             <option value="alpha">A–Z</option>
@@ -456,7 +484,8 @@ export function render(container) {
                 <button id="btn-sidebar-expand" class="sidebar-expand-strip" type="button" title="Expand notes sidebar" aria-label="Expand notes sidebar" aria-expanded="false" hidden>▶</button>
 
                 <section class="note-area">
-                    <div id="editor-wrap" class="editor-wrap is-readonly">
+                    <div id="home-dashboard" class="home-dashboard" aria-label="Home Dashboard"></div>
+                    <div id="editor-wrap" class="editor-wrap is-readonly" hidden>
                         <div id="remote-edit-conflict-banner" class="remote-edit-conflict-banner" role="alert" hidden>
                             <span id="remote-edit-conflict-text" class="remote-edit-conflict-text">This note changed on Google Drive while you were editing. Save to overwrite or Reload Remote.</span>
                             <div class="remote-edit-conflict-actions">
@@ -509,6 +538,10 @@ export function render(container) {
                                 <button id="btn-draft-discard" type="button" class="btn btn-secondary btn-sm">Discard</button>
                             </div>
                         </div>
+                        <div id="checklist-progress-bar" class="checklist-progress-bar" hidden>
+                            <span id="checklist-progress-text" class="checklist-progress-text" aria-live="polite"></span>
+                            <button id="btn-checklist-reset-all" type="button" class="btn btn-tonal btn-sm">Reset All</button>
+                        </div>
                         <!-- spellcheck off: browser "enhanced" / cloud spell checkers
                              (Chrome, Edge) send the typed text to their servers. -->
                         <div id="editor" class="editor is-readonly" contenteditable="false" spellcheck="false"
@@ -531,6 +564,7 @@ export function render(container) {
     ensureSrAnnouncer();
 
     // Header buttons
+    container.querySelector("#btn-home-dashboard").addEventListener("click", onGoHomeDashboard);
     container.querySelector("#btn-sync-offline").addEventListener("click", onSyncOffline);
     container.querySelector("#btn-settings").addEventListener("click", async () => {
         if (!(await confirmLeaveIfDirty("You have unsaved changes. Save before opening Settings?"))) return;
@@ -541,6 +575,9 @@ export function render(container) {
             confirmLeave: () => confirmLeaveIfDirty("You have unsaved changes. Save before leaving this note?"),
             onOpenTrash: () => openTrashModal(),
             onOpenScratchpad: () => openQuickScratchpad(),
+            onOpenAuthHub: () => openAuthenticatorHubModal(),
+            onOpenStorageAnalyzer: () => openStorageAnalyzerModal(),
+            onOpenEmergencyBinder: () => openEmergencyBinderModal(),
             onToggleShoulderSurfing: () => {
                 state.shoulderSurfing = !state.shoulderSurfing;
                 applyShoulderSurfingUi();
@@ -623,6 +660,7 @@ export function render(container) {
     container.querySelector("#btn-note-info").addEventListener("click", () => openNoteInfoModal());
     container.querySelector("#btn-draft-restore").addEventListener("click", onRestoreDraft);
     container.querySelector("#btn-draft-discard").addEventListener("click", onDiscardDraft);
+    container.querySelector("#btn-checklist-reset-all").addEventListener("click", onResetAllChecklists);
 
     // In-note Find bar controls
     const findInputEl = container.querySelector("#find-input");
@@ -740,11 +778,12 @@ export function render(container) {
         markDirty();
         scheduleLuhnCheck();
         scheduleTocRefresh();
+        updateChecklistProgressBar();
     });
 
     // Checklist toggles: interactive only in Edit mode.
     editorEl.addEventListener("change", (e) => {
-        const cb = e.target && e.target.closest && e.target.closest("input.checklist-box");
+        const cb = e.target && e.target.closest && e.target.closest('input[type="checkbox"]');
         if (!cb) return;
         if (!editMode) {
             cb.checked = cb.hasAttribute("checked");
@@ -753,6 +792,7 @@ export function render(container) {
         if (cb.checked) cb.setAttribute("checked", "");
         else cb.removeAttribute("checked");
         markDirty();
+        updateChecklistProgressBar();
     });
 
     // Inline secret masking: tapping a .secret-mask in Read-Only mode reveals
@@ -1060,6 +1100,10 @@ export function teardown() {
     closeRotatePasswordModal();
     closeSaveTemplateModal();
     closeLoginConvertModal();
+    if (activeAuthHubCleanup) {
+        try { activeAuthHubCleanup(); } catch (_) {}
+        activeAuthHubCleanup = null;
+    }
     void cleanupActiveMediaViewers({ clearPdfBytes: true });
     clearAllTotpIntervals();
     clearLuhnWarning();
@@ -1148,6 +1192,8 @@ export function teardown() {
     sidebarQuery = "";
     sidebarActiveTag = "";
     sidebarExpiringOnly = false;
+    sidebarSmartFilter = "all";
+    smartFilterWarmInFlight = false;
     sidebarCollapsed = false;
 }
 
@@ -1433,6 +1479,18 @@ async function refreshEntries(selectedName = "") {
         sortEntries();
         rebuildSelect(selectedName);
         updateButtons();
+        if (!current) {
+            showHomeDashboard();
+        }
+        // Silently hydrate locally cached normal notes from IndexedDB (zero Drive calls)
+        // so Home Dashboard & Smart Filter counts reflect cached notes right away.
+        if ((state.mode === "offline" || state.trustedDevice) && isLocalVaultSupported() && filePassword()) {
+            void hydrateLocalCachedNormalNotes().then((hydrated) => {
+                if (!hydrated || !document.getElementById("file-select")) return;
+                renderSidebar();
+                if (!current) renderHomeDashboard();
+            });
+        }
         if (state.mode === "online") {
             autoPurgeExpiredTrash().catch((err) => {
                 console.error("Trash auto-purge failed", err);
@@ -1471,6 +1529,7 @@ async function onSelectChange(e) {
         disarmUnsavedGuards();
         setEditMode(false);
         shownSelection = "";
+        showHomeDashboard();
         if (state.shoulderSurfing) rebuildSelect("");
         else renderSidebar();
         return;
@@ -2891,13 +2950,26 @@ function showEditor(html) {
         viewer.innerHTML = "";
         viewer.hidden = true;
     }
+    const dash = document.getElementById("home-dashboard");
     const wrap = document.getElementById("editor-wrap");
-    wrap.hidden = false;
     const editor = document.getElementById("editor");
-    editor.innerHTML = html;
-    decorateEmbeds(editor);
-    refreshNoteToc();
-    updateIdFrontBackButton();
+    if (editor) {
+        editor.innerHTML = html;
+        decorateEmbeds(editor);
+    }
+    if (!current) {
+        if (wrap) wrap.hidden = true;
+        if (dash) dash.hidden = false;
+        updateChecklistProgressBar();
+        renderHomeDashboard();
+    } else {
+        if (dash) dash.hidden = true;
+        if (wrap) wrap.hidden = false;
+        refreshNoteToc();
+        updateIdFrontBackButton();
+        updateChecklistProgressBar();
+    }
+    updateHomeButtonState();
 }
 
 function showMedia(dataUrl, fileType) {
@@ -2912,6 +2984,8 @@ function showMedia(dataUrl, fileType) {
     clearSecretRevealTimers();
     clearAllTotpIntervals();
     clearLuhnWarning();
+    const dash = document.getElementById("home-dashboard");
+    if (dash) dash.hidden = true;
     document.getElementById("editor-wrap").hidden = true;
     const viewer = document.getElementById("media-viewer");
     viewer.classList.remove("is-pdf-viewer");
@@ -2948,6 +3022,8 @@ function showMedia(dataUrl, fileType) {
     }
     refreshNoteToc();
     updateIdFrontBackButton();
+    updateChecklistProgressBar();
+    updateHomeButtonState();
 }
 
 function showPdf(dataUrl) {
@@ -2962,6 +3038,8 @@ function showPdf(dataUrl) {
     clearSecretRevealTimers();
     clearAllTotpIntervals();
     clearLuhnWarning();
+    const dash = document.getElementById("home-dashboard");
+    if (dash) dash.hidden = true;
     document.getElementById("editor-wrap").hidden = true;
     const viewer = document.getElementById("media-viewer");
     viewer.hidden = false;
@@ -2972,6 +3050,8 @@ function showPdf(dataUrl) {
     mountPdfIntoViewer(viewer, bytes, activePdfFileName, ++pdfMountGen);
     refreshNoteToc();
     updateIdFrontBackButton();
+    updateChecklistProgressBar();
+    updateHomeButtonState();
 }
 
 // Show a centered informational message inside #media-viewer (used for
@@ -2988,6 +3068,8 @@ function showViewerMessage(text) {
     clearSecretRevealTimers();
     clearAllTotpIntervals();
     clearLuhnWarning();
+    const dash = document.getElementById("home-dashboard");
+    if (dash) dash.hidden = true;
     document.getElementById("editor-wrap").hidden = true;
     const viewer = document.getElementById("media-viewer");
     viewer.classList.remove("is-pdf-viewer");
@@ -3000,6 +3082,8 @@ function showViewerMessage(text) {
     viewer.appendChild(msg);
     refreshNoteToc();
     updateIdFrontBackButton();
+    updateChecklistProgressBar();
+    updateHomeButtonState();
 }
 
 // For an uploaded note that isn't image/audio/PDF (a detected non-media type, or
@@ -3231,8 +3315,8 @@ function readEditorContent() {
         });
         clone.normalize();
     }
-    const origBoxes = editor.querySelectorAll("input.checklist-box");
-    clone.querySelectorAll("input.checklist-box").forEach((cb, i) => {
+    const origBoxes = editor.querySelectorAll('input[type="checkbox"]');
+    clone.querySelectorAll('input[type="checkbox"]').forEach((cb, i) => {
         cb.removeAttribute("disabled");
         const isChecked = origBoxes[i] ? origBoxes[i].checked : cb.checked;
         if (isChecked) cb.setAttribute("checked", "");
@@ -3698,6 +3782,7 @@ function setEditMode(enabled) {
     updateButtons();
     refreshNoteToc();
     updateIdFrontBackButton();
+    updateChecklistProgressBar();
 }
 
 async function hasUnsavedChanges() {
@@ -4698,6 +4783,7 @@ function updateOfflineBar() {
         }
     }
     updateSyncOfflineButton();
+    updateChecklistProgressBar();
 }
 
 async function writeThroughUpsert(id, name, meta, cipher) {
@@ -5723,6 +5809,10 @@ function relockSensitiveNote() {
     closeRotatePasswordModal();
     closeSaveTemplateModal();
     closeLoginConvertModal();
+    if (activeAuthHubCleanup) {
+        try { activeAuthHubCleanup(); } catch (_) {}
+        activeAuthHubCleanup = null;
+    }
     void cleanupActiveMediaViewers({ clearPdfBytes: true });
     closeInNoteFind();
     closeQuickCopyMode();
@@ -5893,6 +5983,7 @@ function closeQuickCopyMode() {
     }
     refreshNoteToc();
     updateIdFrontBackButton();
+    updateChecklistProgressBar();
 }
 
 function closeCharGridModal() {
@@ -6201,6 +6292,8 @@ function openQuickCopyMode() {
     quickCopyRelay = buildLoginRelaySequence(lines);
     qcv.classList.remove("has-login-relay");
     qcv.innerHTML = "";
+    const checklistBar = document.getElementById("checklist-progress-bar");
+    if (checklistBar) checklistBar.hidden = true;
 
     let relayBar = null;
     let relayNextBtn = null;
@@ -6829,7 +6922,7 @@ function stripSecretDecorationsForEdit(editor) {
 
 function syncChecklists(editor) {
     if (!editor) return;
-    const boxes = editor.querySelectorAll("input.checklist-box");
+    const boxes = editor.querySelectorAll('input[type="checkbox"]');
     if (!boxes.length) return;
     boxes.forEach((cb) => {
         cb.disabled = !editMode;
@@ -6941,6 +7034,7 @@ function insertChecklistItem() {
     );
     syncChecklists(editor);
     markDirty();
+    updateChecklistProgressBar();
 }
 
 function localYYYYMMDD(d = new Date()) {
@@ -10717,12 +10811,61 @@ async function onToggleSidebar() {
 }
 
 function renderSidebar() {
+    const smartHost = document.getElementById("sidebar-smart-filters");
     const tagsHost = document.getElementById("sidebar-tags");
     const listHost = document.getElementById("sidebar-list");
     if (!tagsHost || !listHost) return;
 
     const pinnedIds = getPinnedIds();
     const tagsById = getNoteTagsMap();
+    const activeUnlockedNote = getActiveUnlockedNoteContext();
+    const smartCtx = {
+        pinnedIds,
+        ramNoteTexts: state.ramNoteTexts,
+        activeUnlockedNote,
+    };
+
+    if (smartHost) {
+        const smartCounts = countEntriesBySmartFilter(entries, smartCtx);
+        smartHost.textContent = "";
+        for (const key of SMART_FILTER_KEYS) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            const isSelected = sidebarSmartFilter === key;
+            btn.className = "smart-filter-pill" + (isSelected ? " is-active" : "");
+            btn.dataset.smartFilter = key;
+            btn.setAttribute("aria-pressed", String(isSelected));
+
+            const lbl = document.createElement("span");
+            lbl.textContent = SMART_FILTER_LABELS[key] || key;
+            btn.appendChild(lbl);
+
+            const countVal = smartCounts[key] || 0;
+            if (key !== "all" && countVal > 0) {
+                const cnt = document.createElement("span");
+                cnt.className = "smart-filter-count";
+                cnt.textContent = String(countVal);
+                btn.appendChild(cnt);
+            }
+
+            btn.addEventListener("click", () => {
+                sidebarSmartFilter = (key !== "all" && sidebarSmartFilter === key) ? "all" : key;
+                renderSidebar();
+                if (sidebarSmartFilter === "logins" || sidebarSmartFilter === "totp") {
+                    void warmNormalRamNotesOnDemand({
+                        onUpdated: () => {
+                            if (document.getElementById("file-select")) {
+                                renderSidebar();
+                                if (!current) renderHomeDashboard();
+                            }
+                        },
+                    });
+                }
+            });
+            smartHost.appendChild(btn);
+        }
+    }
+
     const vaultExpiries = collectVaultExpiries(entries, state.settingsJson, state.ramNoteTexts);
     const expiringIds = new Set(
         vaultExpiries.items
@@ -10785,8 +10928,9 @@ function renderSidebar() {
         }
     }
 
+    const smartFiltered = filterEntriesBySmartFilter(entries, sidebarSmartFilter, smartCtx);
     const q = sidebarQuery.trim().toLowerCase();
-    const filtered = entries.filter((e) => {
+    const filtered = smartFiltered.filter((e) => {
         if (sidebarExpiringOnly && !expiringIds.has(e.id)) return false;
         if (sidebarActiveTag) {
             const tags = tagsById.get(e.id);
@@ -11676,6 +11820,7 @@ function applyShoulderSurfingUi({ skipRebuild = false } = {}) {
     if (!skipRebuild) {
         rebuildSelect(current ? current.name : shownSelection);
         if (quickCopyOpen) openQuickCopyMode();
+        if (!current) renderHomeDashboard();
     }
 }
 
@@ -14748,3 +14893,1367 @@ async function executeBulkAction(action, selectedIds) {
 }
 
 
+
+// ============================================================================
+// Phase 6 Wave A: Home Dashboard (#21), Smart Filters hydration (#11),
+// Reusable Checklists (#24), 2FA Authenticator Hub (#10),
+// Vault Storage Analyzer & Media Compressor (#23),
+// and Multi-Note Encrypted Emergency Family Binder (#22)
+// ============================================================================
+
+function getActiveUnlockedNoteContext() {
+    if (!current || isMediaType(current.meta)) return null;
+    if (state.mode === "offline" && current.cached === false) return null;
+    if (current.sensitive && !current.notePassword) return null;
+    const editor = document.getElementById("editor");
+    if (!editor) return null;
+    const html = readEditorContent();
+    if (typeof html !== "string" || isSensitiveContent(html) || html.trimStart().startsWith("data:")) {
+        return null;
+    }
+    return {
+        id: current.id,
+        name: current.name,
+        html,
+        isSensitive: Boolean(current.sensitive),
+        isUnlocked: true,
+    };
+}
+
+function updateHomeButtonState() {
+    const btn = document.getElementById("btn-home-dashboard");
+    if (!btn) return;
+    const onHome = !current;
+    btn.classList.toggle("is-active", onHome);
+    if (onHome) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+}
+
+function showHomeDashboard() {
+    void cleanupActiveMediaViewers({ clearPdfBytes: true });
+    closeCharGridModal();
+    closeRotatePasswordModal();
+    closeSaveTemplateModal();
+    closeLoginConvertModal();
+    closeInNoteFind();
+    closeQuickCopyMode();
+    hideTocPopover();
+    clearSecretRevealTimers();
+    clearAllTotpIntervals();
+    clearLuhnWarning();
+
+    const viewer = document.getElementById("media-viewer");
+    if (viewer) {
+        viewer.classList.remove("is-pdf-viewer");
+        viewer.innerHTML = "";
+        viewer.hidden = true;
+    }
+    const wrap = document.getElementById("editor-wrap");
+    if (wrap) wrap.hidden = true;
+    const bar = document.getElementById("checklist-progress-bar");
+    if (bar) bar.hidden = true;
+    const dash = document.getElementById("home-dashboard");
+    if (dash) {
+        dash.hidden = false;
+        renderHomeDashboard();
+    }
+    updateHomeButtonState();
+}
+
+function renderHomeDashboard() {
+    const dash = document.getElementById("home-dashboard");
+    if (!dash || current) return;
+
+    const model = buildHomeDashboardModel({
+        entries,
+        settingsJson: state.settingsJson,
+        recentNoteIds: Array.isArray(state.recentNoteIds) ? state.recentNoteIds : [],
+        ramNoteTexts: state.ramNoteTexts,
+        activeUnlockedNote: getActiveUnlockedNoteContext(),
+        nowMs: Date.now(),
+        shoulderSurfing: Boolean(state.shoulderSurfing),
+    });
+
+    dash.textContent = "";
+
+    const header = document.createElement("div");
+    header.className = "dash-header";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "dash-title-wrap";
+    const h2 = document.createElement("h2");
+    h2.className = "dash-title";
+    h2.textContent = "Vault Home";
+    const subtitle = document.createElement("span");
+    subtitle.id = "dash-total-badge";
+    subtitle.className = "dash-count-pill";
+    subtitle.textContent = model.totalNotes === 1 ? "1 note" : `${model.totalNotes} notes`;
+    titleWrap.append(h2, subtitle);
+    header.appendChild(titleWrap);
+    dash.appendChild(header);
+
+    // Quick actions row (2FA Hub, Quick Scratchpad, New Note)
+    const quickRow = document.createElement("div");
+    quickRow.className = "dash-quick-actions";
+
+    const authBtn = document.createElement("button");
+    authBtn.id = "dash-btn-auth-hub";
+    authBtn.type = "button";
+    authBtn.className = "dash-action-card dash-action-auth";
+    const authTop = document.createElement("div");
+    authTop.className = "dash-action-title";
+    authTop.textContent = "\u23F1 2FA Authenticator Hub";
+    const authSub = document.createElement("div");
+    authSub.id = "dash-totp-count";
+    authSub.className = "dash-action-sub";
+    authSub.textContent = model.totpCount === 1
+        ? "1 live code ready"
+        : model.totpCount > 1
+            ? `${model.totpCount} live codes ready`
+            : "Open live 2FA codes";
+    authBtn.append(authTop, authSub);
+    authBtn.addEventListener("click", () => {
+        void openAuthenticatorHubModal();
+    });
+
+    const scratchBtn = document.createElement("button");
+    scratchBtn.id = "dash-btn-scratchpad";
+    scratchBtn.type = "button";
+    scratchBtn.className = "dash-action-card dash-action-scratchpad";
+    const spTop = document.createElement("div");
+    spTop.className = "dash-action-title";
+    spTop.textContent = "\u{1F4DD} Quick Scratchpad";
+    const spSub = document.createElement("div");
+    spSub.className = "dash-action-sub";
+    spSub.textContent = model.scratchpadEntry
+        ? model.scratchpadEntry.displayName
+        : 'Open or create "Scratchpad"';
+    scratchBtn.append(spTop, spSub);
+    scratchBtn.addEventListener("click", () => {
+        void openQuickScratchpad();
+    });
+
+    const newBtn = document.createElement("button");
+    newBtn.id = "dash-btn-new-note";
+    newBtn.type = "button";
+    newBtn.className = "dash-action-card dash-action-new";
+    const newTop = document.createElement("div");
+    newTop.className = "dash-action-title";
+    newTop.textContent = "+ New Note";
+    const newSub = document.createElement("div");
+    newSub.className = "dash-action-sub";
+    const offlineReadOnly = state.mode === "offline" && !canOfflineWrite();
+    newSub.textContent = offlineReadOnly ? "Connect & Sync to create" : "Start a new encrypted note";
+    newBtn.disabled = offlineReadOnly;
+    newBtn.append(newTop, newSub);
+    newBtn.addEventListener("click", () => {
+        void onNew();
+    });
+
+    quickRow.append(authBtn, scratchBtn, newBtn);
+    dash.appendChild(quickRow);
+
+    const buildNoteCardsSection = (id, headingText, items) => {
+        if (!items || items.length === 0) return;
+        const sec = document.createElement("section");
+        sec.id = id;
+        sec.className = "dash-section";
+
+        const secTitle = document.createElement("h3");
+        secTitle.className = "dash-section-title";
+        secTitle.textContent = headingText;
+        sec.appendChild(secTitle);
+
+        const grid = document.createElement("div");
+        grid.className = "dash-card-grid";
+
+        for (const item of items) {
+            const card = document.createElement("button");
+            card.type = "button";
+            card.className = "dash-note-card";
+            card.dataset.noteId = item.id;
+            card.dataset.noteName = item.name;
+
+            const nameEl = document.createElement("span");
+            nameEl.className = "dash-note-name";
+            nameEl.textContent = item.displayName;
+            card.appendChild(nameEl);
+
+            const badges = document.createElement("span");
+            badges.className = "dash-note-badges";
+            if (item.isPinned) {
+                const b = document.createElement("span");
+                b.className = "dash-mini-badge";
+                b.textContent = "\u2605";
+                b.title = "Pinned";
+                badges.appendChild(b);
+            }
+            if (item.isFile) {
+                const b = document.createElement("span");
+                b.className = "dash-mini-badge";
+                b.textContent = "\u{1F4CE}";
+                b.title = "Uploaded file";
+                badges.appendChild(b);
+            }
+            if (item.isSensitive) {
+                const b = document.createElement("span");
+                b.className = "dash-mini-badge";
+                b.textContent = "\u{1F512}";
+                b.title = "Sensitive note";
+                badges.appendChild(b);
+            }
+            if (badges.childNodes.length > 0) card.appendChild(badges);
+
+            card.addEventListener("click", () => {
+                selectNoteByName(item.name);
+            });
+            grid.appendChild(card);
+        }
+
+        sec.appendChild(grid);
+        dash.appendChild(sec);
+    };
+
+    buildNoteCardsSection("dash-pinned-section", "\u2605 Pinned Notes", model.pinnedNotes);
+    buildNoteCardsSection("dash-recent-section", "\u{1F552} Recently Opened", model.recentNotes);
+
+    if (model.expiringSoon.length > 0) {
+        const expSec = document.createElement("section");
+        expSec.id = "dash-expiring-section";
+        expSec.className = "dash-section";
+
+        const expTitle = document.createElement("h3");
+        expTitle.className = "dash-section-title";
+        expTitle.textContent = "\u23F0 Expiring Soon";
+        expSec.appendChild(expTitle);
+
+        const expGrid = document.createElement("div");
+        expGrid.className = "dash-card-grid";
+
+        for (const item of model.expiringSoon) {
+            const card = document.createElement("button");
+            card.type = "button";
+            card.className = "dash-note-card dash-expiry-card" + (item.status === "expired" ? " is-expired" : " is-soon");
+            card.dataset.noteId = item.noteId;
+            card.dataset.noteName = item.noteName;
+
+            const top = document.createElement("div");
+            top.className = "dash-expiry-top";
+            const nameEl = document.createElement("span");
+            nameEl.className = "dash-note-name";
+            nameEl.textContent = item.displayName;
+            const badge = document.createElement("span");
+            badge.className = "dash-expiry-badge" + (item.status === "expired" ? " is-expired" : "");
+            badge.textContent = item.daysRemaining < 0
+                ? `Expired ${Math.abs(item.daysRemaining)}d ago`
+                : item.daysRemaining === 0
+                    ? "Expires today"
+                    : `In ${item.daysRemaining}d`;
+            top.append(nameEl, badge);
+
+            const metaEl = document.createElement("div");
+            metaEl.className = "dash-expiry-meta";
+            metaEl.textContent = `${item.displayLabel} \u00B7 ${item.date}`;
+
+            card.append(top, metaEl);
+            card.addEventListener("click", () => {
+                selectNoteByName(item.noteName);
+            });
+            expGrid.appendChild(card);
+        }
+
+        expSec.appendChild(expGrid);
+        dash.appendChild(expSec);
+    }
+
+    if (model.totalNotes === 0) {
+        const emptyBox = document.createElement("div");
+        emptyBox.className = "dash-empty-state";
+        const p = document.createElement("p");
+        p.textContent = "Your encrypted vault is ready. Create a note, upload a document, or open Quick Scratchpad to begin.";
+        emptyBox.appendChild(p);
+        dash.appendChild(emptyBox);
+    } else if (
+        model.pinnedNotes.length === 0 &&
+        model.recentNotes.length === 0 &&
+        model.expiringSoon.length === 0
+    ) {
+        const hintBox = document.createElement("div");
+        hintBox.className = "dash-empty-state";
+        const p = document.createElement("p");
+        p.textContent = "Pick any note from the selector or sidebar, or pin your favorite notes for one-tap access here.";
+        hintBox.appendChild(p);
+        dash.appendChild(hintBox);
+    }
+}
+
+async function onGoHomeDashboard() {
+    if (current && !(await confirmLeaveIfDirty())) return;
+    cancelDraftAutosave();
+    lastDraftedKey = null;
+    hideDraftRecoveryBanner();
+    hideRemoteEditConflictBanner();
+    current = null;
+    state.currentNoteId = null;
+    sensitiveHiddenAt = null;
+    savedContentHash = null;
+    savedContentHtml = null;
+    dirty = false;
+    disarmUnsavedGuards();
+    const sel = document.getElementById("file-select");
+    if (sel) sel.value = "";
+    shownSelection = "";
+    setEditMode(false);
+    showHomeDashboard();
+    if (state.shoulderSurfing) rebuildSelect("");
+    else renderSidebar();
+}
+
+async function hydrateLocalCachedNormalNotes(targetEntries = entries) {
+    const fp = filePassword();
+    if (!fp || !isLocalVaultSupported() || !Array.isArray(targetEntries) || targetEntries.length === 0) {
+        return false;
+    }
+    let hydratedAny = false;
+    let localKeyMap = null;
+    for (const e of targetEntries) {
+        if (!e || !e.id || isMarkedSensitive(e.meta) || isMediaType(e.meta)) continue;
+        if (state.ramNoteTexts && state.ramNoteTexts.has(e.id)) continue;
+        let localKey = e.localKey || null;
+        if (!localKey && state.trustedDevice) {
+            if (!localKeyMap) {
+                try {
+                    const man = await readDecryptedManifest(fp, state.activeAccountKey);
+                    localKeyMap = new Map(
+                        ((man && Array.isArray(man.entries)) ? man.entries : [])
+                            .filter((x) => x && x.id && x.localKey && x.cached !== false)
+                            .map((x) => [x.id, x.localKey])
+                    );
+                } catch (_) {
+                    localKeyMap = new Map();
+                }
+            }
+            localKey = localKeyMap.get(e.id) || null;
+        }
+        if (!localKey) continue;
+        try {
+            const cipher = await readCachedEntryCipher(localKey, state.activeAccountKey);
+            if (!filePassword()) return hydratedAny;
+            if (typeof cipher !== "string") continue;
+            const stored = decryptData(cipher, fp);
+            if (isSensitiveContent(stored)) continue;
+            const parsed = (e.meta && e.meta.FileType)
+                ? { meta: e.meta, content: stored }
+                : parseNote(stored);
+            if (!isMediaType(parsed.meta) && !parsed.content.trimStart().startsWith("data:")) {
+                if (state.ramNoteTexts) state.ramNoteTexts.set(e.id, parsed.content);
+                hydratedAny = true;
+            }
+        } catch (_) {
+            /* skip unreadable cached entry */
+        }
+    }
+    return hydratedAny;
+}
+
+async function warmNormalRamNotesOnDemand({
+    targetEntries = entries,
+    onUpdated = null,
+    allowRemote = true,
+} = {}) {
+    if (smartFilterWarmInFlight) return false;
+    const fp = filePassword();
+    if (!fp || !Array.isArray(targetEntries) || targetEntries.length === 0) return false;
+
+    const candidates = targetEntries.filter(
+        (e) =>
+            e &&
+            e.id &&
+            !isMarkedSensitive(e.meta) &&
+            !isMediaType(e.meta) &&
+            !(state.ramNoteTexts && state.ramNoteTexts.has(e.id))
+    );
+    if (candidates.length === 0) return false;
+
+    smartFilterWarmInFlight = true;
+    let warmedAny = false;
+    try {
+        const localWarmed = await hydrateLocalCachedNormalNotes(candidates);
+        if (localWarmed) {
+            warmedAny = true;
+            if (typeof onUpdated === "function") onUpdated();
+        }
+        if (allowRemote && state.mode === "online" && candidates.length <= 150) {
+            let remoteWarmed = false;
+            for (const e of candidates) {
+                if (!filePassword()) break;
+                if (state.ramNoteTexts && state.ramNoteTexts.has(e.id)) continue;
+                try {
+                    const cipher = await downloadText(e.id);
+                    if (!filePassword() || typeof cipher !== "string") continue;
+                    const stored = decryptData(cipher, fp);
+                    if (isSensitiveContent(stored)) continue;
+                    const parsed = (e.meta && e.meta.FileType)
+                        ? { meta: e.meta, content: stored }
+                        : parseNote(stored);
+                    if (!isMediaType(parsed.meta) && !parsed.content.trimStart().startsWith("data:")) {
+                        if (state.ramNoteTexts) state.ramNoteTexts.set(e.id, parsed.content);
+                        if (!e.size) e.size = utf8Encoder.encode(cipher).byteLength;
+                        remoteWarmed = true;
+                        warmedAny = true;
+                    }
+                } catch (_) {
+                    /* skip individual failed downloads cleanly */
+                }
+            }
+            if (remoteWarmed && typeof onUpdated === "function") onUpdated();
+        }
+    } finally {
+        smartFilterWarmInFlight = false;
+    }
+    return warmedAny;
+}
+
+async function resolveVaultEntriesForTools({ fetchDriveSizes = false } = {}) {
+    if (state.mode === "online" && fetchDriveSizes && state.folders && state.folders.entries) {
+        const files = await listChildrenForSync(state.folders.entries);
+        const mapped = files.map((f) => ({
+            id: f.id,
+            name: f.name,
+            meta: f.appProperties || null,
+            appProperties: f.appProperties || null,
+            size: typeof f.size === "number" ? f.size : (f.size ? Number(f.size) : 0),
+            modifiedTime: f.modifiedTime || null,
+            md5Checksum: f.md5Checksum || null,
+        }));
+        state.entries = mapped.slice();
+        if (document.getElementById("file-select")) {
+            entries = mapped.slice();
+            sortEntries();
+        }
+        return mapped;
+    }
+    if (Array.isArray(entries) && entries.length > 0) {
+        return entries.slice();
+    }
+    if (Array.isArray(state.entries) && state.entries.length > 0) {
+        return state.entries.slice();
+    }
+    if (state.mode === "offline" && isLocalVaultSupported() && filePassword()) {
+        const man = await readDecryptedManifest(filePassword(), state.activeAccountKey);
+        const list = (man && Array.isArray(man.entries)) ? man.entries : [];
+        return list.map((f) => ({
+            id: f.id,
+            name: f.name,
+            meta: f.appProperties || null,
+            appProperties: f.appProperties || null,
+            cached: f.cached !== false,
+            localKey: f.localKey || null,
+            size: typeof f.size === "number" ? f.size : 0,
+            modifiedTime: f.modifiedTime || null,
+        }));
+    }
+    if (state.mode === "online" && state.folders && state.folders.entries) {
+        const files = await listChildrenForSync(state.folders.entries);
+        const mapped = files.map((f) => ({
+            id: f.id,
+            name: f.name,
+            meta: f.appProperties || null,
+            appProperties: f.appProperties || null,
+            size: typeof f.size === "number" ? f.size : (f.size ? Number(f.size) : 0),
+            modifiedTime: f.modifiedTime || null,
+        }));
+        state.entries = mapped.slice();
+        return mapped;
+    }
+    return [];
+}
+
+// --- #24 Reusable Checklists progress bar & Reset All ------------------------
+function updateChecklistProgressBar() {
+    const bar = document.getElementById("checklist-progress-bar");
+    const textEl = document.getElementById("checklist-progress-text");
+    const resetBtn = document.getElementById("btn-checklist-reset-all");
+    if (!bar || !textEl || !resetBtn) return;
+
+    const showEligible = Boolean(
+        current &&
+        !isMediaType(current.meta) &&
+        !(state.mode === "offline" && current.cached === false) &&
+        !quickCopyOpen
+    );
+    if (!showEligible) {
+        bar.hidden = true;
+        return;
+    }
+
+    const html = readEditorContent();
+    const { done, total } = countChecklistProgress(html);
+    if (total < 1) {
+        bar.hidden = true;
+        return;
+    }
+
+    bar.hidden = false;
+    textEl.textContent = `\u2713 ${done} / ${total} done`;
+
+    const offlineReadOnly = state.mode === "offline" && !canOfflineWrite();
+    if (offlineReadOnly) {
+        resetBtn.disabled = true;
+        resetBtn.title = "Connect & Sync (or enable Offline Edit Outbox) to reset checklists";
+    } else {
+        resetBtn.disabled = done === 0;
+        resetBtn.title = done === 0 ? "All checklist items are already unchecked" : "Uncheck all checkboxes in this note";
+    }
+}
+
+async function onResetAllChecklists() {
+    if (!current || isMediaType(current.meta)) return;
+    if (state.mode === "offline" && !canOfflineWrite()) return;
+    const editor = document.getElementById("editor");
+    if (!editor) return;
+
+    const beforeHtml = readEditorContent();
+    const afterHtml = uncheckAllChecklists(beforeHtml);
+    if (afterHtml === beforeHtml) {
+        updateChecklistProgressBar();
+        return;
+    }
+
+    editor.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        cb.checked = false;
+        cb.removeAttribute("checked");
+        cb.removeAttribute("data-checked");
+    });
+    syncChecklists(editor);
+
+    if (editMode) {
+        markDirty();
+        updateChecklistProgressBar();
+        announceSr("All checklist items unchecked");
+        return;
+    }
+
+    // In Read-Only mode (when writable/online), save directly and refresh baseline hash.
+    try {
+        await saveCurrentNote();
+        updateChecklistProgressBar();
+        await flashStatus("Checklists reset", 900);
+    } catch (err) {
+        console.error("Failed to reset checklists", err);
+        // Roll back visible editor state if save failed.
+        if (typeof savedContentHtml === "string") {
+            editor.innerHTML = savedContentHtml;
+            decorateEmbeds(editor);
+        }
+        updateChecklistProgressBar();
+        await showAlert("Could not save checklist reset. Please try again.", "Error");
+    }
+}
+
+// --- #10 2FA Authenticator Hub Modal -----------------------------------------
+export async function openAuthenticatorHubModal() {
+    if (activeAuthHubCleanup) {
+        try { activeAuthHubCleanup(); } catch (_) {}
+        activeAuthHubCleanup = null;
+    }
+
+    const activeEntries = await withStatus("Loading 2FA codes...", async () => {
+        const list = await resolveVaultEntriesForTools({ fetchDriveSizes: false });
+        await warmNormalRamNotesOnDemand({ targetEntries: list, allowRemote: true });
+        return list;
+    }).catch(() => (Array.isArray(entries) && entries.length ? entries : (state.entries || [])));
+
+    if (!filePassword()) return;
+
+    const activeUnlockedNote = getActiveUnlockedNoteContext();
+    const allItems = collectAuthenticatorEntries({
+        entries: activeEntries,
+        ramNoteTexts: state.ramNoteTexts,
+        activeUnlockedNote,
+    });
+
+    const body = document.createElement("div");
+    body.id = "auth-hub-modal";
+    body.className = "auth-hub-modal";
+
+    const searchWrap = document.createElement("div");
+    searchWrap.className = "auth-hub-search-wrap";
+    const searchInput = document.createElement("input");
+    searchInput.id = "auth-hub-search";
+    searchInput.type = "search";
+    searchInput.className = "text-input";
+    searchInput.placeholder = "Search by issuer, account, or note...";
+    searchInput.autocomplete = "off";
+    searchInput.autocapitalize = "off";
+    searchInput.spellcheck = false;
+    searchInput.setAttribute("aria-label", "Search 2FA authenticator codes");
+    searchWrap.appendChild(searchInput);
+    body.appendChild(searchWrap);
+
+    const hintEl = document.createElement("p");
+    hintEl.className = "muted small auth-hub-hint";
+    hintEl.textContent = activeUnlockedNote && activeUnlockedNote.isSensitive
+        ? `Showing 2FA codes from normal notes plus currently unlocked sensitive note "${state.shoulderSurfing ? "••••••" : activeUnlockedNote.name}". Locked sensitive notes remain excluded.`
+        : "Showing live 2FA codes from normal notes. Locked sensitive notes stay excluded until you unlock them.";
+    body.appendChild(hintEl);
+
+    const listEl = document.createElement("div");
+    listEl.id = "auth-hub-list";
+    listEl.className = "auth-hub-list";
+    body.appendChild(listEl);
+
+    let tickTimer = null;
+    let closed = false;
+    let renderedRows = [];
+    let closeModal = () => {};
+
+    const stopTicker = () => {
+        closed = true;
+        if (tickTimer !== null) {
+            clearInterval(tickTimer);
+            tickTimer = null;
+        }
+        if (activeAuthHubCleanup === stopTicker) {
+            activeAuthHubCleanup = null;
+        }
+    };
+    activeAuthHubCleanup = stopTicker;
+
+    const refreshCodes = async () => {
+        if (closed || !listEl.isConnected) {
+            stopTicker();
+            return;
+        }
+        const nowMs = Date.now();
+        await Promise.all(
+            renderedRows.map(async (row) => {
+                if (closed || !row.codeEl.isConnected) return;
+                try {
+                    const res = await computeAuthenticatorCode(row.item, nowMs);
+                    if (closed || !row.codeEl.isConnected) return;
+                    row.latestCode = res.code;
+                    if (state.shoulderSurfing) {
+                        row.codeEl.textContent = "\u2022\u2022\u2022 \u2022\u2022\u2022";
+                        delete row.codeEl.dataset.code;
+                    } else {
+                        row.codeEl.textContent = res.formattedCode;
+                        row.codeEl.dataset.code = res.code;
+                    }
+                    row.timerEl.textContent = `${res.remainingSeconds}s`;
+                    row.timerEl.classList.toggle("is-expiring", res.remainingSeconds <= 5);
+                    row.barFillEl.style.width = `${Math.max(4, Math.round(res.progress * 100))}%`;
+                    row.barFillEl.classList.toggle("is-expiring", res.remainingSeconds <= 5);
+                } catch (_) {
+                    if (row.codeEl.isConnected) row.codeEl.textContent = "ERR";
+                }
+            })
+        );
+    };
+
+    const renderList = () => {
+        const filtered = filterAuthenticatorEntries(allItems, searchInput.value);
+        listEl.textContent = "";
+        renderedRows = [];
+
+        if (filtered.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "auth-hub-empty muted";
+            empty.textContent = allItems.length === 0
+                ? "No 2FA / TOTP secrets found in your normal notes yet. Add an otpauth://totp/... URI or a 2FA: Base32 line to any note."
+                : "No 2FA codes match your search.";
+            listEl.appendChild(empty);
+            return;
+        }
+
+        for (const item of filtered) {
+            const card = document.createElement("div");
+            card.className = "auth-hub-card";
+            card.dataset.totpId = item.id;
+            card.dataset.noteId = item.noteId;
+
+            const topRow = document.createElement("div");
+            topRow.className = "auth-hub-card-top";
+
+            const metaCol = document.createElement("div");
+            metaCol.className = "auth-hub-meta";
+
+            const titleEl = document.createElement("div");
+            titleEl.className = "auth-hub-issuer";
+            titleEl.textContent = state.shoulderSurfing
+                ? "\u2022\u2022\u2022\u2022\u2022\u2022"
+                : (item.issuer || item.label || item.noteName);
+            metaCol.appendChild(titleEl);
+
+            if (item.account && !state.shoulderSurfing) {
+                const accEl = document.createElement("div");
+                accEl.className = "auth-hub-account muted small";
+                accEl.textContent = item.account;
+                metaCol.appendChild(accEl);
+            }
+
+            const noteBtn = document.createElement("button");
+            noteBtn.type = "button";
+            noteBtn.className = "auth-hub-note-badge";
+            noteBtn.textContent = (state.shoulderSurfing ? "\u2022\u2022\u2022\u2022\u2022\u2022" : item.noteName)
+                + (item.isFromSensitive ? " \u{1F512}" : "");
+            noteBtn.title = "Open source note";
+            noteBtn.addEventListener("click", () => {
+                closeModal();
+                if (document.getElementById("file-select")) {
+                    selectNoteByName(item.noteName);
+                }
+            });
+            metaCol.appendChild(noteBtn);
+
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "btn btn-filled btn-sm btn-auth-hub-copy";
+            copyBtn.textContent = "Copy";
+
+            topRow.append(metaCol, copyBtn);
+
+            const codeRow = document.createElement("div");
+            codeRow.className = "auth-hub-code-row";
+
+            const codeEl = document.createElement("div");
+            codeEl.className = "auth-hub-code";
+            codeEl.textContent = "--- ---";
+
+            const timerEl = document.createElement("span");
+            timerEl.className = "auth-hub-remaining";
+            timerEl.textContent = `${item.period}s`;
+
+            codeRow.append(codeEl, timerEl);
+
+            const barTrack = document.createElement("div");
+            barTrack.className = "auth-hub-progress-track";
+            const barFillEl = document.createElement("div");
+            barFillEl.className = "auth-hub-progress-fill";
+            barTrack.appendChild(barFillEl);
+
+            const rowRef = { item, codeEl, timerEl, barFillEl, latestCode: "" };
+            copyBtn.addEventListener("click", async () => {
+                let codeToCopy = rowRef.latestCode;
+                if (!codeToCopy) {
+                    try {
+                        const res = await computeAuthenticatorCode(item, Date.now());
+                        codeToCopy = res.code;
+                        rowRef.latestCode = codeToCopy;
+                    } catch (_) {
+                        return;
+                    }
+                }
+                await copySecretWithAutoClear(codeToCopy, {
+                    label: state.shoulderSurfing ? "Copied" : `${item.issuer || item.noteName} 2FA copied`,
+                    seconds: 30,
+                });
+                copyBtn.textContent = "Copied";
+                setTimeout(() => {
+                    if (copyBtn.isConnected) copyBtn.textContent = "Copy";
+                }, 1400);
+            });
+
+            renderedRows.push(rowRef);
+            card.append(topRow, codeRow, barTrack);
+            listEl.appendChild(card);
+        }
+
+        void refreshCodes();
+    };
+
+    searchInput.addEventListener("input", renderList);
+
+    try {
+        const modalPromise = buildModal({
+            title: "2FA Authenticator Hub",
+            body,
+            buttons: [{ label: "Close", value: null, variant: "btn-tonal", isCancel: true }],
+        });
+        renderList();
+        tickTimer = setInterval(() => {
+            void refreshCodes();
+        }, 1000);
+        closeModal = () => {
+            const card = body.closest(".modal-card");
+            const closeBtn = card && card.querySelector(".modal-actions .btn");
+            if (closeBtn) closeBtn.click();
+        };
+        if (allItems.length > 0) setTimeout(() => searchInput.focus(), 0);
+        await modalPromise;
+    } finally {
+        stopTicker();
+    }
+}
+
+// --- #23 Vault Storage Analyzer & One-Tap Media Compressor Modal -------------
+export async function openStorageAnalyzerModal() {
+    let activeEntries = [];
+    try {
+        activeEntries = await withStatus("Analyzing vault storage...", async () => {
+            const list = await resolveVaultEntriesForTools({ fetchDriveSizes: state.mode === "online" });
+            await warmNormalRamNotesOnDemand({ targetEntries: list, allowRemote: state.mode === "online" });
+            return list;
+        });
+    } catch (err) {
+        console.error("Storage analyzer load failed", err);
+        await showAlert("Could not analyze vault storage right now. Please try again.", "Vault Storage");
+        return;
+    }
+    if (!filePassword()) return;
+
+    const body = document.createElement("div");
+    body.id = "storage-analyzer-modal";
+    body.className = "storage-analyzer-modal";
+
+    const summaryEl = document.createElement("div");
+    summaryEl.className = "storage-summary-box";
+    body.appendChild(summaryEl);
+
+    const catEl = document.createElement("div");
+    catEl.id = "storage-categories";
+    catEl.className = "storage-categories";
+    body.appendChild(catEl);
+
+    const compressResultEl = document.createElement("div");
+    compressResultEl.id = "storage-compress-result";
+    compressResultEl.className = "storage-compress-result";
+    compressResultEl.setAttribute("role", "status");
+    compressResultEl.hidden = true;
+    body.appendChild(compressResultEl);
+
+    const compSection = document.createElement("div");
+    compSection.id = "storage-compressible-section";
+    compSection.className = "storage-section";
+    body.appendChild(compSection);
+
+    const largestSection = document.createElement("div");
+    largestSection.id = "storage-largest-section";
+    largestSection.className = "storage-section";
+    body.appendChild(largestSection);
+
+    let compressing = false;
+
+    const renderReport = () => {
+        const report = analyzeVaultStorage({
+            entries: activeEntries,
+            ramNoteTexts: state.ramNoteTexts,
+        });
+
+        summaryEl.textContent = "";
+        const totalNum = document.createElement("div");
+        totalNum.id = "storage-total-bytes";
+        totalNum.className = "storage-total-value";
+        totalNum.textContent = formatBytes(report.totalBytes);
+        const totalSub = document.createElement("div");
+        totalSub.className = "muted small";
+        totalSub.textContent = `Across ${report.largestNotes.length} encrypted vault ${report.largestNotes.length === 1 ? "item" : "items"}`;
+        summaryEl.append(totalNum, totalSub);
+
+        catEl.textContent = "";
+        const categories = [
+            { key: "richText", label: "Rich-Text Notes", bytes: report.categoryBytes.richText, cls: "is-richtext" },
+            { key: "media", label: "Uploaded Media & PDFs", bytes: report.categoryBytes.media, cls: "is-media" },
+            { key: "sensitive", label: "Sensitive Notes", bytes: report.categoryBytes.sensitive, cls: "is-sensitive" },
+        ];
+        const denom = Math.max(1, report.totalBytes);
+        for (const c of categories) {
+            const pct = report.totalBytes > 0 ? Math.round((c.bytes / denom) * 100) : 0;
+            const row = document.createElement("div");
+            row.className = "storage-cat-row";
+
+            const top = document.createElement("div");
+            top.className = "storage-cat-top";
+            const lbl = document.createElement("span");
+            lbl.textContent = c.label;
+            const val = document.createElement("span");
+            val.className = "storage-cat-val";
+            val.textContent = `${formatBytes(c.bytes)} (${pct}%)`;
+            top.append(lbl, val);
+
+            const track = document.createElement("div");
+            track.className = "storage-bar-track";
+            const fill = document.createElement("div");
+            fill.className = `storage-bar-fill ${c.cls}`;
+            fill.style.width = `${pct}%`;
+            track.appendChild(fill);
+
+            row.append(top, track);
+            catEl.appendChild(row);
+        }
+
+        // Compressible embedded images section
+        compSection.textContent = "";
+        const compTitle = document.createElement("h3");
+        compTitle.className = "storage-section-title";
+        compTitle.textContent = "Oversized Embedded Images (>= 300 KB)";
+        compSection.appendChild(compTitle);
+
+        if (report.compressibleEntries.length === 0) {
+            const none = document.createElement("p");
+            none.className = "muted small";
+            none.textContent = "No oversized embedded images detected in normal rich-text notes.";
+            compSection.appendChild(none);
+        } else {
+            const compHint = document.createElement("p");
+            compHint.className = "muted small";
+            compHint.textContent = "Compresses oversized embedded photos in place (max 1600px, 80% quality). Google Drive keeps Previous Versions for 30 days.";
+            compSection.appendChild(compHint);
+
+            const compList = document.createElement("div");
+            compList.id = "storage-compressible-list";
+            compList.className = "storage-list";
+
+            for (const item of report.compressibleEntries) {
+                const row = document.createElement("div");
+                row.className = "storage-row storage-compress-row";
+                row.dataset.noteId = item.id;
+
+                const info = document.createElement("div");
+                info.className = "storage-row-info";
+                const nameEl = document.createElement("div");
+                nameEl.className = "storage-row-name";
+                nameEl.textContent = state.shoulderSurfing ? "\u2022\u2022\u2022\u2022\u2022\u2022" : item.name;
+                const detailEl = document.createElement("div");
+                detailEl.className = "muted small";
+                detailEl.textContent = `${item.oversizedImageCount} image${item.oversizedImageCount === 1 ? "" : "s"} (~${formatBytes(item.estimatedEmbeddedBytes)})`;
+                info.append(nameEl, detailEl);
+
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "btn btn-filled btn-sm btn-compress-note";
+                btn.textContent = "Compress Images";
+                if (state.mode === "offline") {
+                    btn.disabled = true;
+                    btn.title = "Connect & Sync Google to compress embedded images";
+                }
+                btn.addEventListener("click", async () => {
+                    if (compressing || state.mode === "offline") return;
+                    compressing = true;
+                    btn.disabled = true;
+                    btn.textContent = "Compressing...";
+                    compressResultEl.hidden = true;
+                    try {
+                        const targetEntry = activeEntries.find((e) => e.id === item.id);
+                        if (!targetEntry || isMarkedSensitive(targetEntry.meta)) {
+                            throw new Error("Only normal rich-text notes can be compressed.");
+                        }
+                        let html = state.ramNoteTexts && state.ramNoteTexts.get(item.id);
+                        if (typeof html !== "string") {
+                            const cipher = await downloadText(item.id);
+                            const stored = decryptData(cipher, filePassword());
+                            if (isSensitiveContent(stored)) throw new Error("Locked sensitive note skipped.");
+                            html = (targetEntry.meta && targetEntry.meta.FileType)
+                                ? stored
+                                : parseNote(stored).content;
+                        }
+                        const res = await withStatus("Compressing images...", () =>
+                            compressOversizedImagesInHtml(html, (dataUrl) =>
+                                compressDataUrlWithCanvas(dataUrl, { maxEdge: 1600, quality: 0.8 })
+                            )
+                        );
+                        if (res.imagesCompressed === 0 || res.savedBytes <= 0) {
+                            compressResultEl.textContent = `Images in "${state.shoulderSurfing ? "note" : item.name}" are already optimally sized.`;
+                            compressResultEl.hidden = false;
+                            return;
+                        }
+
+                        const nextMeta = {
+                            ...(targetEntry.meta || {
+                                DateTimeCreated: nowStamp(),
+                                CreationMethod: "new",
+                                FileType: "richtext",
+                            }),
+                            FileType: "richtext",
+                            DateTimeModified: nowStamp(),
+                        };
+                        const cipher = await withStatus("Saving compressed note...", async () => {
+                            const enc = encryptVerified(res.html, filePassword());
+                            await updateTextFile(item.id, enc, nextMeta);
+                            await writeThroughUpsert(item.id, targetEntry.name, nextMeta, enc);
+                            return enc;
+                        });
+                        const newCipherBytes = utf8Encoder.encode(cipher).byteLength;
+
+                        targetEntry.meta = nextMeta;
+                        targetEntry.size = newCipherBytes;
+                        if (state.ramNoteTexts) state.ramNoteTexts.set(item.id, res.html);
+                        const mainEntry = entries.find((e) => e.id === item.id);
+                        if (mainEntry) {
+                            mainEntry.meta = nextMeta;
+                            mainEntry.size = newCipherBytes;
+                        }
+                        if (Array.isArray(state.entries)) {
+                            const stateEntry = state.entries.find((e) => e && e.id === item.id);
+                            if (stateEntry) {
+                                stateEntry.meta = nextMeta;
+                                stateEntry.size = newCipherBytes;
+                            }
+                        }
+                        // If this note is currently open in #editor, refresh it cleanly!
+                        if (current && current.id === item.id && !current.sensitive) {
+                            current.meta = nextMeta;
+                            current.approxBytes = newCipherBytes;
+                            const editor = document.getElementById("editor");
+                            if (editor) {
+                                editor.innerHTML = res.html;
+                                decorateEmbeds(editor);
+                            }
+                            savedContentHtml = res.html;
+                            await snapshotContentHash();
+                            dirty = false;
+                            disarmUnsavedGuards();
+                        }
+
+                        const pctSaved = Math.round((res.savedBytes / Math.max(1, res.beforeBytes)) * 100);
+                        compressResultEl.textContent =
+                            `Compressed ${res.imagesCompressed} image${res.imagesCompressed === 1 ? "" : "s"} in "${state.shoulderSurfing ? "note" : item.name}": ` +
+                            `${formatBytes(res.beforeBytes)} \u2192 ${formatBytes(res.afterBytes)} (saved ${formatBytes(res.savedBytes)}, ${pctSaved}%).`;
+                        compressResultEl.hidden = false;
+                        renderReport();
+                    } catch (err) {
+                        console.error("Image compression failed", err);
+                        compressResultEl.textContent = "Could not compress embedded images right now. Please try again.";
+                        compressResultEl.hidden = false;
+                    } finally {
+                        compressing = false;
+                        if (btn.isConnected) {
+                            btn.disabled = state.mode === "offline";
+                            btn.textContent = "Compress Images";
+                        }
+                    }
+                });
+
+                row.append(info, btn);
+                compList.appendChild(row);
+            }
+            compSection.appendChild(compList);
+        }
+
+        // Top largest notes section
+        largestSection.textContent = "";
+        const lgTitle = document.createElement("h3");
+        lgTitle.className = "storage-section-title";
+        lgTitle.textContent = "Largest Notes";
+        largestSection.appendChild(lgTitle);
+
+        const lgList = document.createElement("div");
+        lgList.id = "storage-largest-list";
+        lgList.className = "storage-list";
+
+        const topItems = report.largestNotes.slice(0, 15);
+        if (topItems.length === 0) {
+            const empty = document.createElement("p");
+            empty.className = "muted small";
+            empty.textContent = "No notes in vault yet.";
+            lgList.appendChild(empty);
+        } else {
+            for (const item of topItems) {
+                const row = document.createElement("div");
+                row.className = "storage-row";
+                row.dataset.noteId = item.id;
+
+                const left = document.createElement("div");
+                left.className = "storage-row-info";
+                const nm = document.createElement("span");
+                nm.className = "storage-row-name";
+                nm.textContent = (state.shoulderSurfing ? "\u2022\u2022\u2022\u2022\u2022\u2022" : item.name)
+                    + (item.isSensitive ? " \u{1F512}" : "");
+                const catBadge = document.createElement("span");
+                catBadge.className = "storage-cat-badge";
+                catBadge.textContent = item.category === "sensitive"
+                    ? "Sensitive"
+                    : item.category === "media"
+                        ? "Media"
+                        : "Note";
+                left.append(nm, catBadge);
+
+                const sz = document.createElement("span");
+                sz.className = "storage-row-size";
+                sz.textContent = formatBytes(item.bytes);
+
+                row.append(left, sz);
+                lgList.appendChild(row);
+            }
+        }
+        largestSection.appendChild(lgList);
+    };
+
+    renderReport();
+
+    await buildModal({
+        title: "Vault Storage & Media Compressor",
+        body,
+        buttons: [{ label: "Close", value: null, variant: "btn-tonal", isCancel: true }],
+    });
+}
+
+// --- #22 Multi-Note Encrypted Emergency Family Binder Modal ------------------
+export async function openEmergencyBinderModal() {
+    let activeEntries = [];
+    try {
+        activeEntries = await withStatus("Preparing notes for Emergency Binder...", async () => {
+            const list = await resolveVaultEntriesForTools({ fetchDriveSizes: false });
+            await warmNormalRamNotesOnDemand({ targetEntries: list, allowRemote: state.mode === "online" });
+            return list;
+        });
+    } catch (err) {
+        console.error("Emergency binder preparation failed", err);
+        await showAlert("Could not load notes for Emergency Binder. Please try again.", "Emergency Family Binder");
+        return;
+    }
+    if (!filePassword()) return;
+
+    const allEligible = collectEligibleBinderNotes({
+        entries: activeEntries,
+        settingsJson: state.settingsJson,
+        ramNoteTexts: state.ramNoteTexts,
+    });
+    const skippedSensitiveCount = activeEntries.filter((e) => isMarkedSensitive(e.meta)).length;
+
+    const body = document.createElement("div");
+    body.id = "emergency-binder-modal";
+    body.className = "emergency-binder-modal";
+
+    const warn = document.createElement("div");
+    warn.className = "modal-warning";
+    warn.textContent =
+        "Security Notice: Choose a dedicated Emergency Passphrase (NEVER use your Master Password). " +
+        `Locked Sensitive Notes${skippedSensitiveCount > 0 ? ` (${skippedSensitiveCount} in vault)` : ""} and binary file uploads are strictly excluded.`;
+    body.appendChild(warn);
+
+    // Tag filter pills
+    const tagSet = new Set();
+    for (const n of allEligible) {
+        for (const t of n.tags) tagSet.add(t);
+    }
+    const allTags = Array.from(tagSet).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+    let activeTag = null;
+    const selectedIds = new Set(allEligible.map((n) => n.id));
+
+    const tagBar = document.createElement("div");
+    tagBar.id = "binder-tag-filters";
+    tagBar.className = "binder-tag-filters";
+    if (allTags.length === 0) tagBar.hidden = true;
+    body.appendChild(tagBar);
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "binder-select-toolbar";
+    const countSpan = document.createElement("span");
+    countSpan.id = "binder-selected-count";
+    countSpan.className = "muted small";
+    const btnRow = document.createElement("div");
+    btnRow.className = "binder-select-actions";
+    const selectAllBtn = document.createElement("button");
+    selectAllBtn.id = "btn-binder-select-all";
+    selectAllBtn.type = "button";
+    selectAllBtn.className = "btn btn-tonal btn-sm";
+    selectAllBtn.textContent = "Select All";
+    const clearAllBtn = document.createElement("button");
+    clearAllBtn.id = "btn-binder-clear-all";
+    clearAllBtn.type = "button";
+    clearAllBtn.className = "btn btn-tonal btn-sm";
+    clearAllBtn.textContent = "Clear";
+    btnRow.append(selectAllBtn, clearAllBtn);
+    toolbar.append(countSpan, btnRow);
+    body.appendChild(toolbar);
+
+    const listEl = document.createElement("div");
+    listEl.id = "binder-note-list";
+    listEl.className = "binder-note-checkbox-list";
+    body.appendChild(listEl);
+
+    const fields = document.createElement("div");
+    fields.className = "binder-fields";
+
+    const titleLabel = document.createElement("label");
+    titleLabel.className = "field-label small";
+    titleLabel.htmlFor = "binder-title-input";
+    titleLabel.textContent = "Binder Title";
+    const titleInput = document.createElement("input");
+    titleInput.id = "binder-title-input";
+    titleInput.type = "text";
+    titleInput.className = "text-input";
+    titleInput.value = "Family Emergency Binder";
+    titleInput.autocomplete = "off";
+
+    const passLabel = document.createElement("label");
+    passLabel.className = "field-label small";
+    passLabel.htmlFor = "binder-pass-input";
+    passLabel.textContent = "Emergency Passphrase (min 8 characters)";
+    const passInput = document.createElement("input");
+    passInput.id = "binder-pass-input";
+    passInput.type = "password";
+    passInput.className = "text-input";
+    passInput.placeholder = "Enter emergency passphrase";
+    passInput.autocomplete = "new-password";
+    passInput.spellcheck = false;
+
+    const confirmLabel = document.createElement("label");
+    confirmLabel.className = "field-label small";
+    confirmLabel.htmlFor = "binder-pass-confirm";
+    confirmLabel.textContent = "Confirm Emergency Passphrase";
+    const confirmInput = document.createElement("input");
+    confirmInput.id = "binder-pass-confirm";
+    confirmInput.type = "password";
+    confirmInput.className = "text-input";
+    confirmInput.placeholder = "Re-enter emergency passphrase";
+    confirmInput.autocomplete = "new-password";
+    confirmInput.spellcheck = false;
+
+    const errEl = document.createElement("div");
+    errEl.id = "binder-error";
+    errEl.className = "inline-error";
+    errEl.setAttribute("role", "alert");
+
+    fields.append(titleLabel, titleInput, passLabel, passInput, confirmLabel, confirmInput, errEl);
+    body.appendChild(fields);
+
+    const getVisibleEntries = () => {
+        if (!activeTag) return allEligible;
+        const needle = activeTag.toLowerCase();
+        return allEligible.filter((n) => n.tags.some((t) => t.toLowerCase() === needle));
+    };
+
+    const updateCount = () => {
+        countSpan.textContent = `${selectedIds.size} of ${allEligible.length} normal note${allEligible.length === 1 ? "" : "s"} selected`;
+    };
+
+    const renderTags = () => {
+        if (allTags.length === 0) return;
+        tagBar.textContent = "";
+        const makePill = (label, tagVal) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "sidebar-tag-pill" + (activeTag === tagVal ? " is-active" : "");
+            btn.dataset.binderTag = tagVal || "";
+            btn.textContent = label;
+            btn.addEventListener("click", () => {
+                activeTag = tagVal;
+                renderTags();
+                renderNoteCheckboxes();
+            });
+            return btn;
+        };
+        tagBar.appendChild(makePill("All Tags", null));
+        for (const t of allTags) {
+            tagBar.appendChild(makePill(t, t));
+        }
+    };
+
+    const renderNoteCheckboxes = () => {
+        const visible = getVisibleEntries();
+        listEl.textContent = "";
+        if (allEligible.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "muted small";
+            empty.textContent = "No eligible normal rich-text notes available.";
+            listEl.appendChild(empty);
+            updateCount();
+            return;
+        }
+        for (const note of visible) {
+            const row = document.createElement("label");
+            row.className = "checkbox-row binder-note-row";
+
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.className = "binder-note-cb";
+            cb.value = note.id;
+            cb.dataset.noteId = note.id;
+            cb.checked = selectedIds.has(note.id);
+            cb.addEventListener("change", () => {
+                if (cb.checked) selectedIds.add(note.id);
+                else selectedIds.delete(note.id);
+                updateCount();
+            });
+
+            const nameSpan = document.createElement("span");
+            nameSpan.className = "binder-note-label";
+            nameSpan.textContent = state.shoulderSurfing ? "\u2022\u2022\u2022\u2022\u2022\u2022" : note.name;
+
+            row.append(cb, nameSpan);
+            if (note.tags.length > 0 && !state.shoulderSurfing) {
+                const tBadge = document.createElement("span");
+                tBadge.className = "search-tag-badge";
+                tBadge.textContent = note.tags.join(", ");
+                row.appendChild(tBadge);
+            }
+            listEl.appendChild(row);
+        }
+        updateCount();
+    };
+
+    selectAllBtn.addEventListener("click", () => {
+        for (const n of getVisibleEntries()) selectedIds.add(n.id);
+        renderNoteCheckboxes();
+    });
+    clearAllBtn.addEventListener("click", () => {
+        for (const n of getVisibleEntries()) selectedIds.delete(n.id);
+        renderNoteCheckboxes();
+    });
+
+    renderTags();
+    renderNoteCheckboxes();
+
+    const onExportClick = async () => {
+        errEl.textContent = "";
+        const chosen = allEligible.filter((n) => selectedIds.has(n.id));
+        if (chosen.length === 0) {
+            errEl.textContent = "Select at least one normal note to include.";
+            return undefined;
+        }
+        const binderTitle = titleInput.value.trim() || "Family Emergency Binder";
+        const pass = passInput.value;
+        const confirm = confirmInput.value;
+        const passCheck = validateDeadDropPassphrase(pass);
+        if (!passCheck.ok) {
+            errEl.textContent = passCheck.reason;
+            passInput.focus();
+            return undefined;
+        }
+        if (pass !== confirm) {
+            errEl.textContent = "Passphrases do not match.";
+            confirmInput.focus();
+            return undefined;
+        }
+
+        try {
+            const { filename, html } = await withStatus("Encrypting Emergency Binder...", () =>
+                createEmergencyBinderFile({
+                    title: binderTitle,
+                    notes: chosen,
+                    passphrase: pass,
+                })
+            );
+            passInput.value = "";
+            confirmInput.value = "";
+            downloadBlob(filename, new Blob([html], { type: "text/html;charset=utf-8" }));
+            await flashStatus(`Downloaded ${filename}`, 1500);
+            return true;
+        } catch (err) {
+            console.error("Emergency Binder export failed", err);
+            errEl.textContent = err && err.message ? err.message : "Could not generate Emergency Binder.";
+            return undefined;
+        }
+    };
+
+    try {
+        await buildModal({
+            title: "Emergency Family Binder (.html)",
+            body,
+            buttons: [
+                { label: "Cancel", value: null, variant: "btn-tonal", isCancel: true },
+                {
+                    label: "Download Binder (.html)",
+                    variant: "btn-filled",
+                    primary: true,
+                    onClick: onExportClick,
+                },
+            ],
+        });
+    } finally {
+        passInput.value = "";
+        confirmInput.value = "";
+    }
+}

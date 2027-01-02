@@ -32,11 +32,13 @@ import com.ddastoor.enotesmgr.core.crypto.SensitiveNote
 import com.ddastoor.enotesmgr.core.crypto.decryptData
 import com.ddastoor.enotesmgr.core.crypto.encryptVerified
 import com.ddastoor.enotesmgr.core.deaddrop.DeadDropBuilder
+import com.ddastoor.enotesmgr.core.deaddrop.EmergencyBinderBuilder
 import com.ddastoor.enotesmgr.core.device.AndroidDeviceDescriptor
 import com.ddastoor.enotesmgr.core.device.DeviceConsolePolicy
 import com.ddastoor.enotesmgr.core.device.EscapeHatchSession
 import com.ddastoor.enotesmgr.core.diff.LineDiff
 import com.ddastoor.enotesmgr.core.expiry.ExpiryRadar
+import com.ddastoor.enotesmgr.core.expiry.ExpiryStatus
 import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.export.NoteExport
 import com.ddastoor.enotesmgr.core.lockout.LockoutManager
@@ -48,6 +50,7 @@ import com.ddastoor.enotesmgr.core.login.LoginParser
 import com.ddastoor.enotesmgr.core.login.VaultLoginScanInput
 import com.ddastoor.enotesmgr.core.media.CapturedImageResult
 import com.ddastoor.enotesmgr.core.media.MediaCaptureHelper
+import com.ddastoor.enotesmgr.core.media.VaultStorageAnalyzer
 import com.ddastoor.enotesmgr.core.media.VoiceMemoResult
 import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
 import com.ddastoor.enotesmgr.core.pdf.InRamPdfHelper
@@ -61,10 +64,12 @@ import com.ddastoor.enotesmgr.core.richtext.newBlockId
 import com.ddastoor.enotesmgr.core.share.IncomingSharePayload
 import com.ddastoor.enotesmgr.core.share.LauncherShortcutAction
 import com.ddastoor.enotesmgr.core.share.ShareParseResult
+import com.ddastoor.enotesmgr.core.smart.ChecklistProgress
 import com.ddastoor.enotesmgr.core.smart.InvalidLuhnCard
 import com.ddastoor.enotesmgr.core.smart.LoginCombo
 import com.ddastoor.enotesmgr.core.smart.LoginRelaySequence
 import com.ddastoor.enotesmgr.core.smart.NoteBodyRef
+import com.ddastoor.enotesmgr.core.smart.NoteFilterPolicy
 import com.ddastoor.enotesmgr.core.smart.NoteHeading
 import com.ddastoor.enotesmgr.core.smart.NoteSortMode
 import com.ddastoor.enotesmgr.core.smart.NoteTitleRef
@@ -72,10 +77,13 @@ import com.ddastoor.enotesmgr.core.smart.PasswordCandidateInfo
 import com.ddastoor.enotesmgr.core.smart.QuickCopyField
 import com.ddastoor.enotesmgr.core.smart.RelayRole
 import com.ddastoor.enotesmgr.core.smart.SmartFieldType
+import com.ddastoor.enotesmgr.core.smart.SmartNoteFilter
 import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
 import com.ddastoor.enotesmgr.core.smart.WifiBlock
 import com.ddastoor.enotesmgr.core.templates.NoteTemplates
 import com.ddastoor.enotesmgr.core.templates.TemplateValidationResult
+import com.ddastoor.enotesmgr.core.totp.ActiveUnlockedNoteSnapshot
+import com.ddastoor.enotesmgr.core.totp.AuthenticatorHub
 import com.ddastoor.enotesmgr.core.totp.QrGenerator
 import com.ddastoor.enotesmgr.core.totp.TotpEngine
 import com.ddastoor.enotesmgr.data.auth.AuthResolutionResult
@@ -200,6 +208,7 @@ class VaultViewModel(
     internal var authManagerSilentRefreshOverride: (suspend (Context, Account?) -> String?)? = null
 
     internal var hibpFetcher: HibpRangeFetcher = OkHttpHibpRangeFetcher()
+    internal var embeddedImageCompressor: (String) -> String? = VaultStorageAnalyzer::defaultAndroidImageCompressor
     internal var characterGridTimeoutSeconds: Int = DEFAULT_CHAR_GRID_TIMEOUT_SECONDS
     internal var draftDebounceMs: Long = DEFAULT_DRAFT_DEBOUNCE_MS
     internal var clock: () -> Long = System::currentTimeMillis
@@ -263,6 +272,12 @@ class VaultViewModel(
     private var backlinksJob: Job? = null
     private var lockoutCooldownJob: Job? = null
     private var batchLoginJob: Job? = null
+    private var waveATelemetryJob: Job? = null
+    private var authenticatorHubJob: Job? = null
+    private var storageAnalyzerJob: Job? = null
+    private var emergencyBinderJob: Job? = null
+    private var emergencyBinderHtmlCache: Map<String, String> = emptyMap()
+    private var storageAnalyzerHtmlCache: Map<String, String> = emptyMap()
     private var silentReconnectRetryJob: Job? = null
     private var connectedPillHideJob: Job? = null
     private var periodicSyncJob: Job? = null
@@ -293,6 +308,7 @@ class VaultViewModel(
         val embeddedPdfs: List<EmbeddedPdfItem>,
         val pairedIdImages: List<PairedIdImage>,
         val rotatablePasswords: List<PasswordCandidateInfo>,
+        val checklistProgress: ChecklistProgress,
     )
 
     // ---- Pending multi-step interactive flows (secrets kept out of UiState) --
@@ -4900,11 +4916,13 @@ class VaultViewModel(
                         embeddedPdfs = smart.embeddedPdfs,
                         pairedIdImages = smart.pairedIdImages,
                         rotatablePasswords = smart.rotatablePasswords,
+                        checklistProgress = smart.checklistProgress,
                         recoverableDraft = null,
                         focusedBlockId = blocks.firstOrNull()?.id,
                     ),
                 )
             }
+            updateSmartFilterCategoryForNote(entry = entry, decryptedHtml = canonicalHtml, isSensitive = isSensitive)
 
             // Crash-recovery draft check — strictly ONLY for non-sensitive notes!
             if (!isSensitive && !openInEditMode) {
@@ -5256,6 +5274,7 @@ class VaultViewModel(
         when (action) {
             PendingUnsavedAction.ExitEditMode -> exitEditModeClean()
             is PendingUnsavedAction.SelectNote -> viewModelScope.launch { loadNoteInternal(action.entry) }
+            PendingUnsavedAction.ReturnToHomeDashboard -> clearOpenNoteState()
             PendingUnsavedAction.RefreshNote -> {
                 val id = _uiState.value.openNote?.id ?: return
                 val entry = _uiState.value.entries.firstOrNull { it.id == id } ?: return
@@ -5323,6 +5342,7 @@ class VaultViewModel(
                     embeddedPdfs = smart.embeddedPdfs,
                     pairedIdImages = smart.pairedIdImages,
                     rotatablePasswords = smart.rotatablePasswords,
+                    checklistProgress = smart.checklistProgress,
                     recoverableDraft = null,
                     findMatches = updatedMatches,
                     activeFindIndex = 0,
@@ -5405,6 +5425,7 @@ class VaultViewModel(
                     embeddedPdfs = smart.embeddedPdfs,
                     pairedIdImages = smart.pairedIdImages,
                     rotatablePasswords = smart.rotatablePasswords,
+                    checklistProgress = smart.checklistProgress,
                     recoverableDraft = null,
                     findMatches = findMatches,
                     activeFindIndex = safeFindIdx,
@@ -5555,6 +5576,11 @@ class VaultViewModel(
                 decryptedHtml = serializedHtml,
                 isSensitive = open.isSensitive,
             )
+            updateSmartFilterCategoryForNote(
+                entry = updatedEntry,
+                decryptedHtml = serializedHtml,
+                isSensitive = open.isSensitive,
+            )
             val smart = buildRichTextSmartSnapshot(open.blocks, serializedHtml)
 
             activeRemoteConflictEntry = null
@@ -5598,6 +5624,7 @@ class VaultViewModel(
                         embeddedPdfs = smart.embeddedPdfs,
                         pairedIdImages = smart.pairedIdImages,
                         rotatablePasswords = smart.rotatablePasswords,
+                        checklistProgress = smart.checklistProgress,
                         // Stays in Edit mode after Save (exact web parity).
                     ),
                     toastMessage = if (isOfflineSave) "Saved offline — will sync when online" else "Saved",
@@ -6428,6 +6455,7 @@ class VaultViewModel(
                     embeddedPdfs = smart.embeddedPdfs,
                     pairedIdImages = smart.pairedIdImages,
                     rotatablePasswords = smart.rotatablePasswords,
+                    checklistProgress = smart.checklistProgress,
                     recoverableDraft = null,
                 ),
                 toastMessage = "Revision loaded into editor — tap Save to commit",
@@ -7503,6 +7531,16 @@ class VaultViewModel(
         lockoutCooldownJob = null
         batchLoginJob?.cancel()
         batchLoginJob = null
+        waveATelemetryJob?.cancel()
+        waveATelemetryJob = null
+        authenticatorHubJob?.cancel()
+        authenticatorHubJob = null
+        storageAnalyzerJob?.cancel()
+        storageAnalyzerJob = null
+        emergencyBinderJob?.cancel()
+        emergencyBinderJob = null
+        emergencyBinderHtmlCache = emptyMap()
+        storageAnalyzerHtmlCache = emptyMap()
         silentReconnectRetryJob?.cancel()
         silentReconnectRetryJob = null
         connectedPillHideJob?.cancel()
@@ -7687,6 +7725,10 @@ class VaultViewModel(
                 revisionsState = null,
                 characterGrid = null,
                 remoteEditConflictNotice = null,
+                smartFilterCategoriesByNoteId = it.smartFilterCategoriesByNoteId - open.id,
+                authenticatorHubState = it.authenticatorHubState.copy(
+                    entries = it.authenticatorHubState.entries.filterNot { e -> e.isFromSensitive },
+                ),
                 toastMessage = "Sensitive note re-locked due to inactivity.",
             )
         }
@@ -8190,6 +8232,7 @@ class VaultViewModel(
                     embeddedPdfs = smart.embeddedPdfs,
                     pairedIdImages = smart.pairedIdImages,
                     rotatablePasswords = smart.rotatablePasswords,
+                    checklistProgress = smart.checklistProgress,
                     recoverableDraft = null,
                 ),
                 toastMessage = "Recovered unsaved draft — tap Save to commit",
@@ -12453,6 +12496,7 @@ class VaultViewModel(
                                 embeddedPdfs = smart.embeddedPdfs,
                                 pairedIdImages = smart.pairedIdImages,
                                 rotatablePasswords = smart.rotatablePasswords,
+                                checklistProgress = smart.checklistProgress,
                                 recoverableDraft = null,
                             )
                         } else {
@@ -12677,6 +12721,7 @@ class VaultViewModel(
                                     loginCombo = smart.loginCombo,
                                     loginRelay = smart.loginRelay,
                                     rotatablePasswords = smart.rotatablePasswords,
+                                    checklistProgress = smart.checklistProgress,
                                 ),
                             )
                         }
@@ -13302,6 +13347,7 @@ class VaultViewModel(
     }
 
     private fun clearOpenNoteState() {
+        val closingOpen = _uiState.value.openNote
         closeCharacterGrid()
         draftSaveJob?.cancel()
         draftSaveJob = null
@@ -13316,11 +13362,25 @@ class VaultViewModel(
         savedContentHtml = null
         savedContentHash = null
         _uiState.update {
+            val nextFilterCats = if (closingOpen?.isSensitive == true) {
+                it.smartFilterCategoriesByNoteId - closingOpen.id
+            } else {
+                it.smartFilterCategoriesByNoteId
+            }
+            val nextAuthState = if (closingOpen?.isSensitive == true) {
+                it.authenticatorHubState.copy(
+                    entries = it.authenticatorHubState.entries.filterNot { e -> e.isFromSensitive },
+                )
+            } else {
+                it.authenticatorHubState
+            }
             it.copy(
                 openNote = null,
                 revisionsState = null,
                 backlinksState = BacklinksState(),
                 remoteEditConflictNotice = null,
+                smartFilterCategoriesByNoteId = nextFilterCats,
+                authenticatorHubState = nextAuthState,
             )
         }
     }
@@ -13353,6 +13413,7 @@ class VaultViewModel(
             .getOrDefault(emptyList())
         val rotatablePasswords = runCatching { SmartNoteParser.findRotatablePasswords(canonicalHtml) }
             .getOrDefault(emptyList())
+        val checklistProgress = SmartNoteParser.countChecklistProgress(blocks)
 
         return RichTextSmartSnapshot(
             quickCopyLines = quickCopyLines,
@@ -13367,6 +13428,7 @@ class VaultViewModel(
             embeddedPdfs = embeddedPdfs,
             pairedIdImages = pairedIdImages,
             rotatablePasswords = rotatablePasswords,
+            checklistProgress = checklistProgress,
         )
     }
 
@@ -14425,6 +14487,7 @@ class VaultViewModel(
         }
         autofillHydrateJob = viewModelScope.launch {
             handle.allCompleted.await()
+            refreshWaveATelemetry(allowDriveFetch = false)
         }
     }
 
@@ -14477,6 +14540,769 @@ class VaultViewModel(
         }
     }
 
+    // ---- Phase 6 Wave A: Home Dashboard (#21), Smart Filters (#11), 2FA Hub (#10),
+    // ---- Reusable Checklists (#24), Storage Analyzer (#23), Emergency Binder (#22)
+
+    fun returnToHomeDashboard() {
+        onUserActivity()
+        if (_uiState.value.openNote == null) return
+        if (hasUnsavedChanges()) {
+            _uiState.update {
+                it.copy(
+                    unsavedChangesPrompt = UnsavedChangesPrompt(
+                        message = "You have unsaved changes. Save before returning to Home?",
+                        pendingAction = PendingUnsavedAction.ReturnToHomeDashboard,
+                    ),
+                )
+            }
+            return
+        }
+        clearOpenNoteState()
+    }
+
+    fun setSmartFilter(filter: SmartNoteFilter) {
+        onUserActivity()
+        _uiState.update { it.copy(activeSmartFilter = filter) }
+        if (filter == SmartNoteFilter.LOGINS || filter == SmartNoteFilter.TOTP) {
+            refreshWaveATelemetry(allowDriveFetch = true)
+        }
+    }
+
+    fun refreshWaveATelemetry(allowDriveFetch: Boolean = true) {
+        if (filePasswordChars == null) return
+        waveATelemetryJob?.cancel()
+        waveATelemetryJob = viewModelScope.launch {
+            try {
+                val state = _uiState.value
+                val normalHtmlMap = if (allowDriveFetch) {
+                    decryptAllNormalNotesForScan().notes.associate { it.entry.id to it.bodyHtml }
+                } else {
+                    decryptCachedNormalNotesOnly()
+                }
+                val activeSnap = buildActiveUnlockedNoteSnapshot()
+                val entries = _uiState.value.entries
+                val settings = _uiState.value.settings
+                val pins = _uiState.value.pinnedIds
+
+                val (categoriesMap, expiringSoon, totpCount) = withContext(Dispatchers.Default) {
+                    val cats = HashMap<String, Set<SmartNoteFilter>>(entries.size)
+                    for (entry in entries) {
+                        cats[entry.id] = NoteFilterPolicy.classifyEntry(
+                            entry = entry,
+                            pinnedIds = pins,
+                            decryptedNormalNotes = normalHtmlMap,
+                            activeUnlockedNote = activeSnap,
+                        )
+                    }
+                    val expiryTextMap = normalHtmlMap.mapValues { (_, html) -> HtmlCodec.extractPlainText(html) }
+                    val expiring = ExpiryRadar.collectVaultExpiries(
+                        entries = entries,
+                        settings = settings,
+                        decryptedTexts = expiryTextMap,
+                    ).items.filter { item ->
+                        item.status == ExpiryStatus.EXPIRED || item.status == ExpiryStatus.URGENT_30_DAYS
+                    }
+                    val authCount = AuthenticatorHub.collectAuthenticatorEntries(
+                        entries = entries,
+                        decryptedNormalNotes = normalHtmlMap,
+                        activeUnlockedNote = activeSnap,
+                    ).size
+                    Triple(cats, expiring, authCount)
+                }
+
+                if (filePasswordChars == null) return@launch
+                _uiState.update { cur ->
+                    cur.copy(
+                        smartFilterCategoriesByNoteId = categoriesMap,
+                        dashboardExpiringSoon = expiringSoon,
+                        dashboardTotpCount = totpCount,
+                    )
+                }
+            } catch (_: CancellationException) {
+                throw CancellationException()
+            } catch (_: Exception) {
+                // Non-fatal background telemetry refresh
+            }
+        }
+    }
+
+    private suspend fun decryptCachedNormalNotesOnly(): Map<String, String> {
+        val fp = filePasswordChars ?: return emptyMap()
+        val entries = _uiState.value.entries
+        val out = LinkedHashMap<String, String>()
+        for (entry in entries) {
+            if (entry.appProperties["Sensitive"]?.equals("yes", ignoreCase = true) == true) continue
+            val ft = entry.appProperties["FileType"]?.lowercase().orEmpty()
+            if (ft.isNotEmpty() && ft != "richtext") continue
+            val localKey = entry.localKey?.takeIf { it.isNotBlank() && entry.cached } ?: continue
+            val cipher = runCatching { localVault.readCachedEntryCipher(localKey, activeAccountKey) }.getOrNull()
+                ?: continue
+            val body = withContext(Dispatchers.Default) {
+                val plainRaw = runCatching { crypto.decryptData(cipher, fp) }.getOrNull() ?: return@withContext null
+                if (SensitiveNote.isSensitiveContent(plainRaw)) return@withContext null
+                val (_, parsedBody) = HtmlCodec.parseLegacyNote(plainRaw)
+                parsedBody.takeIf { NoteExport.inferNoteType(it) == "richtext" }
+            } ?: continue
+            out[entry.id] = body
+        }
+        return out
+    }
+
+    private fun buildActiveUnlockedNoteSnapshot(): ActiveUnlockedNoteSnapshot? {
+        val open = _uiState.value.openNote ?: return null
+        if (open.viewMode != NoteViewMode.RICH_TEXT) return null
+        val html = HtmlCodec.serializeBlocksToHtml(open.blocks)
+        if (SensitiveNote.isSensitiveContent(html)) return null
+        return ActiveUnlockedNoteSnapshot(
+            noteId = open.id,
+            noteName = open.name,
+            html = html,
+            isSensitive = open.isSensitive,
+            isUnlocked = true,
+        )
+    }
+
+    private fun updateSmartFilterCategoryForNote(
+        entry: DriveFileEntry,
+        decryptedHtml: String,
+        isSensitive: Boolean,
+    ) {
+        if (SensitiveNote.isSensitiveContent(decryptedHtml)) return
+        val activeSnap = ActiveUnlockedNoteSnapshot(
+            noteId = entry.id,
+            noteName = entry.name,
+            html = decryptedHtml,
+            isSensitive = isSensitive,
+            isUnlocked = true,
+        )
+        val categories = NoteFilterPolicy.classifyEntry(
+            entry = entry,
+            pinnedIds = _uiState.value.pinnedIds,
+            decryptedNormalNotes = if (isSensitive) emptyMap() else mapOf(entry.id to decryptedHtml),
+            activeUnlockedNote = activeSnap,
+        )
+        _uiState.update { cur ->
+            cur.copy(
+                smartFilterCategoriesByNoteId = cur.smartFilterCategoriesByNoteId + (entry.id to categories),
+            )
+        }
+    }
+
+    fun openAuthenticatorHub() {
+        onUserActivity()
+        if (filePasswordChars == null) return
+        authenticatorHubJob?.cancel()
+        authenticatorHubJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    authenticatorHubState = AuthenticatorHubDialogState(
+                        isOpen = true,
+                        isLoading = true,
+                    ),
+                )
+            }
+            try {
+                val scanned = decryptAllNormalNotesForScan()
+                val normalHtmlMap = scanned.notes.associate { it.entry.id to it.bodyHtml }
+                val activeSnap = buildActiveUnlockedNoteSnapshot()
+                val entriesSnapshot = _uiState.value.entries
+                val hubEntries = withContext(Dispatchers.Default) {
+                    AuthenticatorHub.collectAuthenticatorEntries(
+                        entries = entriesSnapshot,
+                        decryptedNormalNotes = normalHtmlMap,
+                        activeUnlockedNote = activeSnap,
+                    )
+                }
+                val activeSensitiveIncluded = activeSnap != null && activeSnap.isSensitive
+                val skippedSens = (scanned.skippedSensitive - if (activeSensitiveIncluded) 1 else 0)
+                    .coerceAtLeast(0)
+                if (filePasswordChars == null) return@launch
+                _uiState.update { cur ->
+                    cur.copy(
+                        dashboardTotpCount = hubEntries.size,
+                        authenticatorHubState = AuthenticatorHubDialogState(
+                            isOpen = true,
+                            isLoading = false,
+                            entries = hubEntries,
+                            skippedSensitiveCount = skippedSens,
+                            error = null,
+                        ),
+                    )
+                }
+            } catch (_: CancellationException) {
+                throw CancellationException()
+            } catch (_: Exception) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        authenticatorHubState = cur.authenticatorHubState.copy(
+                            isLoading = false,
+                            error = "Could not load 2FA codes.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeAuthenticatorHub() {
+        authenticatorHubJob?.cancel()
+        authenticatorHubJob = null
+        _uiState.update { it.copy(authenticatorHubState = AuthenticatorHubDialogState()) }
+    }
+
+    fun resetCurrentNoteChecklists() {
+        onUserActivity()
+        val state = _uiState.value
+        val open = state.openNote ?: return
+        if (open.viewMode != NoteViewMode.RICH_TEXT) return
+        val progress = SmartNoteParser.countChecklistProgress(open.blocks)
+        if (!progress.hasItems) return
+        if (progress.done == 0) {
+            _uiState.update { it.copy(toastMessage = "All checklist items are already unchecked.") }
+            return
+        }
+
+        val resetBlocks = SmartNoteParser.uncheckAllChecklists(open.blocks)
+        if (open.editMode) {
+            updateBlocks(resetBlocks)
+            _uiState.update {
+                it.copy(toastMessage = "Unchecked ${progress.done} item(s) — tap Save to commit")
+            }
+            return
+        }
+
+        if (!state.canEditInCurrentMode) {
+            _uiState.update {
+                it.copy(toastMessage = "Connect online or trust this device to reset checklists.")
+            }
+            return
+        }
+
+        val fp = filePasswordChars ?: return
+        val isOfflineSave = state.mode == VaultMode.OFFLINE
+        viewModelScope.launch {
+            _uiState.update { it.copy(busyMessage = "Resetting checklist...") }
+            try {
+                val serializedHtml = HtmlCodec.serializeBlocksToHtml(resetBlocks)
+                val newHash = crypto.sha256Hex(serializedHtml)
+                val sealed = if (open.isSensitive) {
+                    val notePwd = currentNotePasswordChars
+                        ?: throw IllegalStateException("The sensitive note's password is not available")
+                    withContext(Dispatchers.Default) {
+                        SensitiveNote.wrapSensitive(crypto.encryptVerified(serializedHtml, notePwd))
+                    }
+                } else {
+                    serializedHtml
+                }
+                val outerCipher = withContext(Dispatchers.Default) {
+                    crypto.encryptData(sealed, fp)
+                }
+                val updatedMeta = NoteExport.updateNoteMeta(open.meta)
+                val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                val existingEntry = _uiState.value.entries.firstOrNull { it.id == open.id }
+
+                val updatedEntry: DriveFileEntry
+                var pendingOutboxCountNow = _uiState.value.pendingOutboxCount
+                if (isOfflineSave) {
+                    val now = clock()
+                    val baseUpdatedEntry = (existingEntry ?: DriveFileEntry(id = open.id, name = open.name)).copy(
+                        appProperties = updatedMeta,
+                        size = cipherBytes,
+                        cached = true,
+                        pendingOfflineSync = true,
+                    )
+                    updatedEntry = localVault.cacheUpsertedNote(
+                        filePassword = fp,
+                        entry = baseUpdatedEntry,
+                        cipher = outerCipher,
+                        settingsJson = _uiState.value.settings,
+                        accountKey = activeAccountKey,
+                    ) ?: baseUpdatedEntry
+                    val existingOps = runCatching { localVault.listOfflineOutboxOps(fp, activeAccountKey) }
+                        .getOrDefault(emptyList())
+                    val priorOp = existingOps.lastOrNull { it.noteId == open.id }
+                    val coalescedOp = if (priorOp != null && priorOp.opType == OfflineOutboxOp.OP_CREATE) {
+                        priorOp.copy(noteName = open.name, cipher = outerCipher, updatedAt = now)
+                    } else {
+                        OfflineOutboxOp(
+                            opId = priorOp?.opId ?: UUID.randomUUID().toString(),
+                            accountKey = activeAccountKey,
+                            opType = OfflineOutboxOp.OP_UPDATE,
+                            noteId = open.id,
+                            noteName = open.name,
+                            cipher = outerCipher,
+                            baseModifiedTime = priorOp?.baseModifiedTime ?: existingEntry?.modifiedTime,
+                            baseMd5 = priorOp?.baseMd5 ?: existingEntry?.md5Checksum,
+                            createdAt = priorOp?.createdAt ?: now,
+                            updatedAt = now,
+                        )
+                    }
+                    localVault.enqueueOfflineOutboxOp(coalescedOp, fp, activeAccountKey)
+                    pendingOutboxCountNow = runCatching { localVault.countOfflineOutboxOps(activeAccountKey) }
+                        .getOrDefault(pendingOutboxCountNow)
+                } else {
+                    driveApi.updateTextFile(
+                        fileId = open.id,
+                        content = outerCipher,
+                        appProperties = updatedMeta,
+                    )
+                    val baseUpdatedEntry = (existingEntry ?: DriveFileEntry(id = open.id, name = open.name)).copy(
+                        appProperties = updatedMeta,
+                        size = cipherBytes,
+                        cached = true,
+                        pendingOfflineSync = false,
+                    )
+                    updatedEntry = writeThroughUpsert(baseUpdatedEntry, outerCipher)
+                }
+
+                savedContentHtml = serializedHtml
+                savedContentHash = newHash
+                val smart = buildRichTextSmartSnapshot(resetBlocks, serializedHtml)
+                if (updatedEntry.modifiedTime != null) {
+                    openNoteLoadedModifiedTime = updatedEntry.modifiedTime
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        busyMessage = null,
+                        entries = cur.entries.map { if (it.id == open.id) updatedEntry else it },
+                        pendingOutboxCount = pendingOutboxCountNow,
+                        openNote = cur.openNote?.takeIf { it.id == open.id }?.copy(
+                            blocks = resetBlocks,
+                            meta = updatedMeta,
+                            cached = updatedEntry.cached,
+                            localKey = updatedEntry.localKey,
+                            approxBytes = cipherBytes,
+                            isDirty = false,
+                            quickCopyLines = smart.quickCopyLines,
+                            quickCopyFields = smart.quickCopyFields,
+                            loginCombo = smart.loginCombo,
+                            loginRelay = smart.loginRelay,
+                            inlineTags = smart.inlineTags,
+                            wikiLinks = smart.wikiLinks,
+                            headings = smart.headings,
+                            wifiBlock = smart.wifiBlock,
+                            invalidLuhnCards = smart.invalidLuhnCards,
+                            embeddedPdfs = smart.embeddedPdfs,
+                            pairedIdImages = smart.pairedIdImages,
+                            rotatablePasswords = smart.rotatablePasswords,
+                            checklistProgress = smart.checklistProgress,
+                        ) ?: cur.openNote,
+                        toastMessage = if (isOfflineSave) {
+                            "Reset ${progress.done} checklist item(s) offline — will sync when online"
+                        } else {
+                            "Reset ${progress.done} checklist item(s)"
+                        },
+                    )
+                }
+            } catch (_: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        alertDialog = AlertDialogState("Reset failed", "Could not reset checklist items."),
+                    )
+                }
+            }
+        }
+    }
+
+    fun openStorageAnalyzer() {
+        onUserActivity()
+        if (filePasswordChars == null) return
+        storageAnalyzerJob?.cancel()
+        storageAnalyzerJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    storageAnalyzerState = StorageAnalyzerDialogState(
+                        isOpen = true,
+                        isLoading = true,
+                    ),
+                )
+            }
+            try {
+                val scanned = decryptAllNormalNotesForScan()
+                val htmlMap = scanned.notes.associate { it.entry.id to it.bodyHtml }
+                storageAnalyzerHtmlCache = htmlMap
+                val entriesSnapshot = _uiState.value.entries
+                val report = withContext(Dispatchers.Default) {
+                    VaultStorageAnalyzer.analyzeVaultStorage(
+                        entries = entriesSnapshot,
+                        decryptedNormalNotes = htmlMap,
+                    )
+                }
+                if (filePasswordChars == null) return@launch
+                _uiState.update { cur ->
+                    cur.copy(
+                        storageAnalyzerState = cur.storageAnalyzerState.copy(
+                            isLoading = false,
+                            report = report,
+                            error = null,
+                        ),
+                    )
+                }
+            } catch (_: CancellationException) {
+                throw CancellationException()
+            } catch (_: Exception) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        storageAnalyzerState = cur.storageAnalyzerState.copy(
+                            isLoading = false,
+                            error = "Could not analyze vault storage.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeStorageAnalyzer() {
+        storageAnalyzerJob?.cancel()
+        storageAnalyzerJob = null
+        storageAnalyzerHtmlCache = emptyMap()
+        _uiState.update { it.copy(storageAnalyzerState = StorageAnalyzerDialogState()) }
+    }
+
+    fun compressEmbeddedImagesInNote(noteId: String) {
+        onUserActivity()
+        val state = _uiState.value
+        if (state.mode == VaultMode.OFFLINE) {
+            _uiState.update {
+                it.copy(
+                    storageAnalyzerState = it.storageAnalyzerState.copy(
+                        error = "Connect online to compress embedded images.",
+                    ),
+                    toastMessage = "Connect online to compress embedded images.",
+                )
+            }
+            return
+        }
+        val fp = filePasswordChars ?: return
+        val entry = state.entries.firstOrNull { it.id == noteId } ?: return
+        if (entry.appProperties["Sensitive"]?.equals("yes", ignoreCase = true) == true) {
+            _uiState.update {
+                it.copy(
+                    storageAnalyzerState = it.storageAnalyzerState.copy(
+                        error = "Sensitive notes are skipped by automatic image compression.",
+                    ),
+                )
+            }
+            return
+        }
+
+        storageAnalyzerJob?.cancel()
+        storageAnalyzerJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    storageAnalyzerState = it.storageAnalyzerState.copy(
+                        compressingNoteId = noteId,
+                        error = null,
+                    ),
+                )
+            }
+            try {
+                val rawBody = storageAnalyzerHtmlCache[noteId]
+                    ?: decryptNormalNoteBody(entry)?.let { (isSens, body) -> if (isSens) null else body }
+                if (rawBody.isNullOrBlank() || SensitiveNote.isSensitiveContent(rawBody)) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            storageAnalyzerState = cur.storageAnalyzerState.copy(
+                                compressingNoteId = null,
+                                error = "Could not read note content for compression.",
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                val compression = withContext(Dispatchers.Default) {
+                    VaultStorageAnalyzer.compressOversizedImagesInHtml(
+                        html = rawBody,
+                        compressDataUrl = embeddedImageCompressor,
+                    )
+                }
+
+                if (compression.imagesCompressed == 0 || compression.savedBytes <= 0L) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            storageAnalyzerState = cur.storageAnalyzerState.copy(
+                                compressingNoteId = null,
+                                lastCompressionSummary = "No oversized images could be reduced further in \"${entry.name}\".",
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                val outerCipher = withContext(Dispatchers.Default) {
+                    crypto.encryptData(compression.html, fp)
+                }
+                val updatedMeta = NoteExport.updateNoteMeta(entry.appProperties)
+                val cipherBytes = outerCipher.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                driveApi.updateTextFile(
+                    fileId = noteId,
+                    content = outerCipher,
+                    appProperties = updatedMeta,
+                )
+                val baseUpdatedEntry = entry.copy(
+                    appProperties = updatedMeta,
+                    size = cipherBytes,
+                    cached = true,
+                    pendingOfflineSync = false,
+                )
+                val updatedEntry = writeThroughUpsert(baseUpdatedEntry, outerCipher)
+                storageAnalyzerHtmlCache = storageAnalyzerHtmlCache + (noteId to compression.html)
+
+                val nextEntries = _uiState.value.entries.map { if (it.id == noteId) updatedEntry else it }
+                val updatedReport = withContext(Dispatchers.Default) {
+                    VaultStorageAnalyzer.analyzeVaultStorage(
+                        entries = nextEntries,
+                        decryptedNormalNotes = storageAnalyzerHtmlCache,
+                    )
+                }
+
+                val summary = "Compressed ${compression.imagesCompressed} image(s) in \"${entry.name}\": " +
+                    "${VaultStorageAnalyzer.formatBytes(compression.beforeBytes)} \u2192 " +
+                    "${VaultStorageAnalyzer.formatBytes(compression.afterBytes)} " +
+                    "(saved ${VaultStorageAnalyzer.formatBytes(compression.savedBytes)})"
+
+                val openNow = _uiState.value.openNote
+                val updatedOpen = if (openNow != null && openNow.id == noteId && openNow.viewMode == NoteViewMode.RICH_TEXT) {
+                    val blocks = HtmlCodec.parseHtmlToBlocks(compression.html)
+                    val canon = HtmlCodec.serializeBlocksToHtml(blocks)
+                    savedContentHtml = canon
+                    savedContentHash = crypto.sha256Hex(canon)
+                    val smart = buildRichTextSmartSnapshot(blocks, canon)
+                    openNow.copy(
+                        blocks = blocks,
+                        meta = updatedMeta,
+                        cached = updatedEntry.cached,
+                        localKey = updatedEntry.localKey,
+                        approxBytes = cipherBytes,
+                        isDirty = false,
+                        quickCopyLines = smart.quickCopyLines,
+                        quickCopyFields = smart.quickCopyFields,
+                        loginCombo = smart.loginCombo,
+                        loginRelay = smart.loginRelay,
+                        inlineTags = smart.inlineTags,
+                        wikiLinks = smart.wikiLinks,
+                        headings = smart.headings,
+                        wifiBlock = smart.wifiBlock,
+                        invalidLuhnCards = smart.invalidLuhnCards,
+                        embeddedPdfs = smart.embeddedPdfs,
+                        pairedIdImages = smart.pairedIdImages,
+                        rotatablePasswords = smart.rotatablePasswords,
+                        checklistProgress = smart.checklistProgress,
+                    )
+                } else {
+                    openNow
+                }
+
+                _uiState.update { cur ->
+                    cur.copy(
+                        entries = nextEntries,
+                        openNote = updatedOpen,
+                        storageAnalyzerState = cur.storageAnalyzerState.copy(
+                            compressingNoteId = null,
+                            report = updatedReport,
+                            lastCompressionSummary = summary,
+                            error = null,
+                        ),
+                        toastMessage = summary,
+                    )
+                }
+            } catch (_: CancellationException) {
+                throw CancellationException()
+            } catch (_: Exception) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        storageAnalyzerState = cur.storageAnalyzerState.copy(
+                            compressingNoteId = null,
+                            error = "Could not compress images for \"${entry.name}\".",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun openEmergencyBinder() {
+        onUserActivity()
+        if (filePasswordChars == null) return
+        emergencyBinderJob?.cancel()
+        emergencyBinderJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    emergencyBinderState = EmergencyBinderDialogState(
+                        isOpen = true,
+                        isLoading = true,
+                    ),
+                )
+            }
+            try {
+                val entriesSnapshot = _uiState.value.entries
+                val settingsSnapshot = _uiState.value.settings
+                val scanned = decryptAllNormalNotesForScan()
+                val htmlMap = scanned.notes.associate { it.entry.id to it.bodyHtml }
+                emergencyBinderHtmlCache = htmlMap
+
+                val eligible = withContext(Dispatchers.Default) {
+                    EmergencyBinderBuilder.collectEligibleBinderNotes(
+                        entries = entriesSnapshot,
+                        settings = settingsSnapshot,
+                        decryptedNormalNotes = htmlMap,
+                    )
+                }
+                val candidates = eligible.map { n ->
+                    EmergencyBinderCandidate(
+                        noteId = n.id,
+                        noteName = n.name,
+                        tags = n.tags,
+                        approxBytes = n.approxBytes,
+                    )
+                }
+                val availableTags = candidates
+                    .flatMap { it.tags }
+                    .distinct()
+                    .sortedBy { it.lowercase() }
+                val binaryCount = entriesSnapshot.count { entry ->
+                    val isSens = entry.appProperties["Sensitive"]?.equals("yes", ignoreCase = true) == true
+                    val ft = entry.appProperties["FileType"]?.lowercase().orEmpty()
+                    !isSens && ft.isNotEmpty() && ft != "richtext"
+                }
+
+                if (filePasswordChars == null) return@launch
+                _uiState.update { cur ->
+                    cur.copy(
+                        emergencyBinderState = EmergencyBinderDialogState(
+                            isOpen = true,
+                            isLoading = false,
+                            candidates = candidates,
+                            availableTags = availableTags,
+                            skippedSensitiveCount = scanned.skippedSensitive,
+                            skippedBinaryCount = binaryCount,
+                            error = null,
+                        ),
+                    )
+                }
+            } catch (_: CancellationException) {
+                throw CancellationException()
+            } catch (_: Exception) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        emergencyBinderState = cur.emergencyBinderState.copy(
+                            isLoading = false,
+                            error = "Could not load notes for Emergency Family Binder.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeEmergencyBinder() {
+        emergencyBinderJob?.cancel()
+        emergencyBinderJob = null
+        emergencyBinderHtmlCache = emptyMap()
+        _uiState.update { it.copy(emergencyBinderState = EmergencyBinderDialogState()) }
+    }
+
+    fun createAndShareEmergencyBinder(
+        title: String,
+        selectedIds: Set<String>,
+        passphrase: String,
+    ) {
+        onUserActivity()
+        val check = DeadDropBuilder.validatePassphrase(passphrase)
+        if (!check.ok) {
+            _uiState.update {
+                it.copy(
+                    emergencyBinderState = it.emergencyBinderState.copy(error = check.reason),
+                    toastMessage = check.reason,
+                )
+            }
+            return
+        }
+        if (selectedIds.isEmpty()) {
+            val msg = "Select at least one note to include in the Emergency Family Binder."
+            _uiState.update {
+                it.copy(
+                    emergencyBinderState = it.emergencyBinderState.copy(error = msg),
+                    toastMessage = msg,
+                )
+            }
+            return
+        }
+        if (filePasswordChars == null) return
+
+        emergencyBinderJob?.cancel()
+        emergencyBinderJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    busyMessage = "Encrypting Emergency Family Binder...",
+                    emergencyBinderState = it.emergencyBinderState.copy(isBuilding = true, error = null),
+                )
+            }
+            try {
+                val htmlMap = emergencyBinderHtmlCache.ifEmpty {
+                    decryptAllNormalNotesForScan().notes.associate { it.entry.id to it.bodyHtml }
+                }
+                val eligible = withContext(Dispatchers.Default) {
+                    EmergencyBinderBuilder.collectEligibleBinderNotes(
+                        entries = _uiState.value.entries,
+                        settings = _uiState.value.settings,
+                        decryptedNormalNotes = htmlMap,
+                        selectedTag = null,
+                        selectedIds = selectedIds,
+                    )
+                }
+                if (eligible.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            busyMessage = null,
+                            emergencyBinderState = it.emergencyBinderState.copy(
+                                isBuilding = false,
+                                error = "No eligible non-sensitive notes matched your selection.",
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                val binderFile = withContext(Dispatchers.Default) {
+                    EmergencyBinderBuilder.buildEmergencyBinderHtml(
+                        title = title,
+                        notes = eligible,
+                        passphrase = passphrase,
+                        crypto = crypto,
+                    )
+                }
+                emergencyBinderHtmlCache = emptyMap()
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        emergencyBinderState = EmergencyBinderDialogState(),
+                        pendingShareFileEvent = PendingShareFileEvent(
+                            fileName = binderFile.filename,
+                            mimeType = "text/html",
+                            content = binderFile.html,
+                            subject = "Encrypted Emergency Family Binder: ${binderFile.title}",
+                        ),
+                        toastMessage = "Emergency Family Binder encrypted (${binderFile.noteCount} notes) — ready to share",
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyMessage = null,
+                        emergencyBinderState = it.emergencyBinderState.copy(
+                            isBuilding = false,
+                            error = e.message ?: "Could not encrypt Emergency Family Binder.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         stopPeriodicBackgroundSync()
@@ -14488,6 +15314,12 @@ class VaultViewModel(
         backlinksJob?.cancel()
         lockoutCooldownJob?.cancel()
         batchLoginJob?.cancel()
+        waveATelemetryJob?.cancel()
+        authenticatorHubJob?.cancel()
+        storageAnalyzerJob?.cancel()
+        emergencyBinderJob?.cancel()
+        emergencyBinderHtmlCache = emptyMap()
+        storageAnalyzerHtmlCache = emptyMap()
         silentReconnectRetryJob?.cancel()
         silentReconnectRetryJob = null
         connectedPillHideJob?.cancel()

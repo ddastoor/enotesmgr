@@ -95,12 +95,14 @@ import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.FileCopy
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.FormatBold
 import androidx.compose.material.icons.rounded.FormatItalic
 import androidx.compose.material.icons.rounded.FormatUnderlined
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
@@ -128,7 +130,9 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -259,6 +263,7 @@ import com.ddastoor.enotesmgr.core.smart.QuickCopyField
 import com.ddastoor.enotesmgr.core.smart.ReadOnlyTokenType
 import com.ddastoor.enotesmgr.core.smart.RelayRole
 import com.ddastoor.enotesmgr.core.smart.SmartFieldType
+import com.ddastoor.enotesmgr.core.smart.SmartNoteFilter
 import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
 import com.ddastoor.enotesmgr.core.smart.TotpSpec
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
@@ -269,10 +274,12 @@ import com.ddastoor.enotesmgr.ui.search.SearchDialog
 import com.ddastoor.enotesmgr.ui.theme.LocalENotesExtendedColors
 import com.ddastoor.enotesmgr.ui.theme.NoteFontScale
 import com.ddastoor.enotesmgr.ui.tools.AccountSwitcherDialog
+import com.ddastoor.enotesmgr.ui.tools.AuthenticatorHubDialog
 import com.ddastoor.enotesmgr.ui.tools.AutofillSaveConfirmationDialog
 import com.ddastoor.enotesmgr.ui.tools.BatchLoginConverterDialog
 import com.ddastoor.enotesmgr.ui.tools.CsvImportDialog
 import com.ddastoor.enotesmgr.ui.tools.DeadDropDialog
+import com.ddastoor.enotesmgr.ui.tools.EmergencyBinderDialog
 import com.ddastoor.enotesmgr.ui.tools.EncryptedBackupRestoreDialog
 import com.ddastoor.enotesmgr.ui.tools.ExpiryRadarDialog
 import com.ddastoor.enotesmgr.ui.tools.IncomingShareTargetDialog
@@ -281,6 +288,7 @@ import com.ddastoor.enotesmgr.ui.tools.OfflineConflictResolverDialog
 import com.ddastoor.enotesmgr.ui.tools.PasswordGeneratorDialog
 import com.ddastoor.enotesmgr.ui.tools.PrintEmergencySheetDialog
 import com.ddastoor.enotesmgr.ui.tools.SecurityAuditDialog
+import com.ddastoor.enotesmgr.ui.tools.StorageAnalyzerDialog
 import com.ddastoor.enotesmgr.ui.tools.TemplatePickerDialog
 import com.ddastoor.enotesmgr.ui.tools.TrashDialog
 import com.ddastoor.enotesmgr.ui.viewer.IdCardViewerDialog
@@ -490,11 +498,13 @@ fun MainScreen(
         viewModel.toggleEditMode()
     }
 
-    val sortedEntries = uiState.sortedEntries
+    val sortedEntries = uiState.filteredEntries
     val anyModalOpen = modals.hasAnyLocalModalOpen() ||
         uiState.characterGrid != null || uiState.trashState.isOpen ||
         uiState.expiryRadarState.isOpen || uiState.securityAuditState.isOpen ||
-        uiState.scratchpadState.isOpen || uiState.revisionsState != null
+        uiState.scratchpadState.isOpen || uiState.revisionsState != null ||
+        uiState.authenticatorHubState.isOpen || uiState.storageAnalyzerState.isOpen ||
+        uiState.emergencyBinderState.isOpen
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -571,7 +581,11 @@ fun MainScreen(
                         }
                     },
                     title = {
-                        Column {
+                        Column(
+                            modifier = Modifier.clickable(enabled = openNote != null) {
+                                viewModel.returnToHomeDashboard()
+                            },
+                        ) {
                             Text(
                                 text = "eNotesMgr",
                                 style = MaterialTheme.typography.titleLarge,
@@ -647,6 +661,7 @@ fun MainScreen(
                             uiState = uiState,
                             onSelectEntry = { entry -> viewModel.selectNote(entry) },
                             onQueryChange = { q -> viewModel.setSearchFilterQuery(q) },
+                            onSelectSmartFilter = { filter -> viewModel.setSmartFilter(filter) },
                             onSelectTag = { tag -> viewModel.setActiveTagFilter(tag) },
                             onChangeSortMode = { mode -> viewModel.setSortMode(mode) },
                             onToggleBulkMode = { viewModel.toggleBulkMode() },
@@ -828,6 +843,7 @@ fun MainScreen(
                             onSave = { viewModel.saveCurrentNote() },
                             onRename = { modals.showRenameDialog = true },
                             onDelete = { modals.showDeleteDialog = true },
+                            onReturnHome = { viewModel.returnToHomeDashboard() },
                         )
 
                         // Encrypted Draft Recovery Banner (#23 — normal notes ONLY)
@@ -935,6 +951,15 @@ fun MainScreen(
                                     onClose = { viewModel.closeInNoteFind() },
                                 )
                             }
+
+                            // Reusable Checklist Progress & One-Tap Reset Bar (#24)
+                            if (openNote.checklistProgress.hasItems) {
+                                ChecklistProgressBar(
+                                    progress = openNote.checklistProgress,
+                                    canReset = openNote.editMode || uiState.canEditInCurrentMode,
+                                    onResetAll = { viewModel.resetCurrentNoteChecklists() },
+                                )
+                            }
                         }
 
                         // Main Workspace Body
@@ -945,9 +970,17 @@ fun MainScreen(
                         ) {
                             when {
                                 openNote == null -> {
-                                    EmptyWorkspaceView(
-                                        entryCount = uiState.entries.size,
+                                    HomeDashboardView(
+                                        model = uiState.homeDashboard,
                                         isOffline = uiState.isOffline,
+                                        canEdit = uiState.canEditInCurrentMode,
+                                        onOpenNote = { noteId ->
+                                            uiState.entries.firstOrNull { it.id == noteId }
+                                                ?.let { viewModel.selectNote(it) }
+                                        },
+                                        onOpenAuthenticatorHub = { viewModel.openAuthenticatorHub() },
+                                        onOpenExpiryRadar = { viewModel.openExpiryRadar() },
+                                        onOpenScratchpad = { viewModel.openScratchpad() },
                                         onOpenSearch = { modals.showSearchDialog = true },
                                         onCreateNote = {
                                             modals.newNoteSensitive = false
@@ -1200,6 +1233,101 @@ private fun MainScreenDrawerContent(
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
+            // Home Dashboard & Smart Filter Pills (#21, #11)
+            NavigationDrawerItem(
+                label = { Text("Home Dashboard") },
+                selected = uiState.openNote == null,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.returnToHomeDashboard()
+                },
+                icon = { Icon(Icons.Rounded.Home, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            Text(
+                text = "SMART FILTERS",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+            )
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("drawer_smart_filter_pills"),
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(SmartNoteFilter.entries, key = { "drawer_sf_${it.name}" }) { filter ->
+                    val count = uiState.smartFilterCounts[filter] ?: 0
+                    val selected = uiState.activeSmartFilter == filter
+                    FilterChip(
+                        selected = selected,
+                        onClick = { viewModel.setSmartFilter(filter) },
+                        label = { Text("${filter.label} ($count)", maxLines = 1) },
+                    )
+                }
+            }
+            if (uiState.activeSmartFilter != SmartNoteFilter.ALL) {
+                val matched = uiState.filteredEntries
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (matched.isEmpty()) {
+                        Text(
+                            text = "No notes match ${uiState.activeSmartFilter.label}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    } else {
+                        matched.take(6).forEach { entry ->
+                            val isSens = entry.appProperties["Sensitive"] == "yes"
+                            val label = if (uiState.shoulderSurfingMode && uiState.openNote?.id != entry.id) {
+                                "••••••"
+                            } else {
+                                entry.name
+                            }
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onCloseDrawer()
+                                        viewModel.selectNote(entry)
+                                    },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            ) {
+                                Text(
+                                    text = if (isSens) "🔒 $label" else label,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (matched.size > 6) {
+                            TextButton(
+                                onClick = {
+                                    onCloseDrawer()
+                                    modals.showSearchDialog = true
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            ) {
+                                Text("View all ${matched.size} matches")
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
             // Wave 3 Multi-Vault & Migration Tools
             NavigationDrawerItem(
                 label = {
@@ -1263,7 +1391,21 @@ private fun MainScreenDrawerContent(
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-            // Wave 2 Vault Intelligence & Productivity Tools
+            // Wave 2 & Wave A Vault Intelligence & Productivity Tools
+            NavigationDrawerItem(
+                label = { Text("2FA Authenticator Hub") },
+                badge = if (uiState.dashboardTotpCount > 0) {
+                    { Badge { Text(uiState.dashboardTotpCount.toString()) } }
+                } else null,
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.openAuthenticatorHub()
+                },
+                icon = { Icon(Icons.Rounded.Timer, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
             NavigationDrawerItem(
                 label = { Text("Quick Scratchpad") },
                 selected = false,
@@ -1321,6 +1463,28 @@ private fun MainScreenDrawerContent(
                     }
                 },
                 icon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Vault Storage & Compressor") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.openStorageAnalyzer()
+                },
+                icon = { Icon(Icons.Rounded.Storage, contentDescription = null) },
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+
+            NavigationDrawerItem(
+                label = { Text("Emergency Family Binder (.html)") },
+                selected = false,
+                onClick = {
+                    onCloseDrawer()
+                    viewModel.openEmergencyBinder()
+                },
+                icon = { Icon(Icons.Rounded.FolderZip, contentDescription = null) },
                 modifier = Modifier.padding(horizontal = 12.dp),
             )
 
@@ -1510,6 +1674,7 @@ private fun MainScreenModals(
             onBulkPin = { pin -> viewModel.bulkPinSelected(pin) },
             onBulkRequestTag = { modals.showBulkTagDialog = true },
             onBulkMoveToTrash = { viewModel.bulkMoveSelectedToTrash() },
+            onSelectSmartFilter = { filter -> viewModel.setSmartFilter(filter) },
         )
     }
 
@@ -1988,6 +2153,50 @@ private fun MainScreenModals(
         )
     }
 
+    if (uiState.authenticatorHubState.isOpen) {
+        AuthenticatorHubDialog(
+            state = uiState.authenticatorHubState,
+            shoulderSurfingMode = uiState.shoulderSurfingMode,
+            isPrivacyCurtainActive = isPrivacyCurtainActive,
+            onCopyCode = { code, label ->
+                viewModel.copySecret(text = code, label = "2FA: $label", seconds = 30)
+            },
+            onOpenNote = { noteId ->
+                uiState.entries.firstOrNull { it.id == noteId }?.let { viewModel.selectNote(it) }
+            },
+            onDismiss = { viewModel.closeAuthenticatorHub() },
+        )
+    }
+
+    if (uiState.storageAnalyzerState.isOpen) {
+        StorageAnalyzerDialog(
+            state = uiState.storageAnalyzerState,
+            isOffline = uiState.isOffline,
+            onCompressNote = { noteId -> viewModel.compressEmbeddedImagesInNote(noteId) },
+            onOpenNote = { noteId ->
+                uiState.entries.firstOrNull { it.id == noteId }?.let { viewModel.selectNote(it) }
+            },
+            onDismiss = { viewModel.closeStorageAnalyzer() },
+        )
+    }
+
+    if (uiState.emergencyBinderState.isOpen) {
+        EmergencyBinderDialog(
+            state = uiState.emergencyBinderState,
+            onCopyPassphrase = { pass ->
+                viewModel.copySecret(text = pass, label = "Emergency Binder passphrase", seconds = 30)
+            },
+            onCreateAndShare = { title, ids, pass ->
+                viewModel.createAndShareEmergencyBinder(
+                    title = title,
+                    selectedIds = ids,
+                    passphrase = pass,
+                )
+            },
+            onDismiss = { viewModel.closeEmergencyBinder() },
+        )
+    }
+
     if (uiState.securityAuditState.isOpen) {
         SecurityAuditDialog(
             state = uiState.securityAuditState,
@@ -2287,6 +2496,7 @@ private fun TabletNotesSidebar(
     uiState: VaultUiState,
     onSelectEntry: (DriveFileEntry) -> Unit,
     onQueryChange: (String) -> Unit,
+    onSelectSmartFilter: (SmartNoteFilter) -> Unit,
     onSelectTag: (String?) -> Unit,
     onChangeSortMode: (NoteSortMode) -> Unit,
     onToggleBulkMode: () -> Unit,
@@ -2374,6 +2584,17 @@ private fun TabletNotesSidebar(
                 isPassword = false,
                 singleLine = true,
             )
+
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(SmartNoteFilter.entries, key = { "sb_sf_${it.name}" }) { filter ->
+                    val count = uiState.smartFilterCounts[filter] ?: 0
+                    FilterChip(
+                        selected = uiState.activeSmartFilter == filter,
+                        onClick = { onSelectSmartFilter(filter) },
+                        label = { Text("${filter.label} ($count)", maxLines = 1) },
+                    )
+                }
+            }
 
             if (uiState.allTags.isNotEmpty() && !uiState.shoulderSurfingMode) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2741,6 +2962,7 @@ internal fun NoteToolbarSection(
     onSave: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
+    onReturnHome: (() -> Unit)? = null,
 ) {
     val extended = LocalENotesExtendedColors.current
     var dropdownExpanded by remember { mutableStateOf(false) }
@@ -2888,6 +3110,14 @@ internal fun NoteToolbarSection(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (hasNote && onReturnHome != null) {
+                    ToolbarActionChip(
+                        label = "Home",
+                        icon = Icons.Rounded.Home,
+                        enabled = true,
+                        onClick = onReturnHome,
+                    )
+                }
                 ToolbarActionChip(
                     label = "New",
                     icon = Icons.Rounded.Add,
@@ -7642,82 +7872,6 @@ private fun RevisionsDialog(
 // ============================================================================
 // Standard Workspace Dialogs
 // ============================================================================
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun EmptyWorkspaceView(
-    entryCount: Int,
-    isOffline: Boolean,
-    onOpenSearch: () -> Unit,
-    onCreateNote: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(28.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.size(68.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.Description,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(32.dp),
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(16.dp))
-            Text(
-                text = if (entryCount == 0) "Your vault is ready" else "Select a note to view",
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = if (entryCount == 0) {
-                    "Create an encrypted note or upload a file to get started."
-                } else {
-                    "Choose from the dropdown above or search across $entryCount encrypted note(s)."
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(modifier = Modifier.height(18.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (entryCount > 0) {
-                    FilledTonalButton(onClick = onOpenSearch) {
-                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Search Notes")
-                    }
-                }
-                if (!isOffline) {
-                    Button(onClick = onCreateNote) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("New Note")
-                    }
-                }
-            }
-        }
-    }
-}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

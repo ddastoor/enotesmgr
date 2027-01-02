@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.ddastoor.enotesmgr.core.smart.NoteSortMode
+import com.ddastoor.enotesmgr.core.smart.SmartNoteFilter
 import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
 import com.ddastoor.enotesmgr.data.model.DriveFileEntry
 import com.ddastoor.enotesmgr.ui.components.SecureOutlinedTextField
@@ -106,6 +107,7 @@ fun SearchDialog(
     onBulkPin: ((Boolean) -> Unit)? = null,
     onBulkRequestTag: (() -> Unit)? = null,
     onBulkMoveToTrash: (() -> Unit)? = null,
+    onSelectSmartFilter: ((SmartNoteFilter) -> Unit)? = null,
 ) {
     // Strictly volatile RAM state — NEVER use rememberSaveable for search queries!
     var query by remember { mutableStateOf("") }
@@ -158,6 +160,8 @@ fun SearchDialog(
 
     val tagFilteredEntries = remember(
         uiState.entries,
+        uiState.activeSmartFilter,
+        uiState.smartFilterCategoriesByNoteId,
         tagsMap,
         selectedTag,
         uiState.sortMode,
@@ -165,11 +169,16 @@ fun SearchDialog(
         uiState.recentNoteIds,
         uiState.explicitExpiryDaysByNoteId,
     ) {
-        val tag = selectedTag?.trim()?.takeIf { it.isNotEmpty() }
-        val filtered = if (tag == null) {
+        val smartBase = if (uiState.activeSmartFilter == SmartNoteFilter.ALL) {
             uiState.entries
         } else {
-            uiState.entries.filter { entry ->
+            uiState.entries.filter { uiState.matchesSmartFilter(it, uiState.activeSmartFilter) }
+        }
+        val tag = selectedTag?.trim()?.takeIf { it.isNotEmpty() }
+        val filtered = if (tag == null) {
+            smartBase
+        } else {
+            smartBase.filter { entry ->
                 tagsMap[entry.id].orEmpty().any { it.equals(tag, ignoreCase = true) }
             }
         }
@@ -378,6 +387,24 @@ fun SearchDialog(
                         },
                     ),
                 )
+
+                // Smart Filter Pills (#11) composing with search & tag filters
+                if (onSelectSmartFilter != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(SmartNoteFilter.entries, key = { "sf_${it.name}" }) { filter ->
+                            val count = uiState.smartFilterCounts[filter] ?: 0
+                            FilterChip(
+                                selected = uiState.activeSmartFilter == filter,
+                                onClick = { onSelectSmartFilter(filter) },
+                                label = { Text("${filter.label} ($count)", maxLines = 1) },
+                            )
+                        }
+                    }
+                }
 
                 // Encrypted Tag Filter Chips (hidden during Shoulder-Surfing Mode)
                 if (allTags.isNotEmpty() && !uiState.shoulderSurfingMode) {

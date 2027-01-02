@@ -16,27 +16,35 @@ import com.ddastoor.enotesmgr.core.device.DeviceConsolePolicy
 import com.ddastoor.enotesmgr.core.device.EscapeHatchMethod
 import com.ddastoor.enotesmgr.core.diff.LineDiffResult
 import com.ddastoor.enotesmgr.core.expiry.ExpiryRadar
+import com.ddastoor.enotesmgr.core.expiry.VaultExpiryItem
 import com.ddastoor.enotesmgr.core.expiry.VaultExpiryReport
 import com.ddastoor.enotesmgr.core.export.ExportedNote
 import com.ddastoor.enotesmgr.core.lockout.LockoutDisplayCopy
 import com.ddastoor.enotesmgr.core.login.BatchLoginScanReport
 import com.ddastoor.enotesmgr.core.login.InteractiveMapperState
+import com.ddastoor.enotesmgr.core.media.VaultStorageReport
 import com.ddastoor.enotesmgr.core.pdf.EmbeddedPdfItem
 import com.ddastoor.enotesmgr.core.pdf.PairedIdImage
 import com.ddastoor.enotesmgr.core.richtext.FindMatch
 import com.ddastoor.enotesmgr.core.richtext.NoteBlock
 import com.ddastoor.enotesmgr.core.richtext.QuickCopyLine
 import com.ddastoor.enotesmgr.core.smart.CharGridCell
+import com.ddastoor.enotesmgr.core.smart.ChecklistProgress
+import com.ddastoor.enotesmgr.core.smart.HomeDashboardModel
+import com.ddastoor.enotesmgr.core.smart.HomeDashboardPolicy
 import com.ddastoor.enotesmgr.core.smart.InvalidLuhnCard
 import com.ddastoor.enotesmgr.core.smart.LoginCombo
 import com.ddastoor.enotesmgr.core.smart.LoginRelaySequence
+import com.ddastoor.enotesmgr.core.smart.NoteFilterPolicy
 import com.ddastoor.enotesmgr.core.smart.NoteHeading
 import com.ddastoor.enotesmgr.core.smart.NoteSortMode
 import com.ddastoor.enotesmgr.core.smart.NoteTitleRef
 import com.ddastoor.enotesmgr.core.smart.PasswordCandidateInfo
 import com.ddastoor.enotesmgr.core.smart.QuickCopyField
+import com.ddastoor.enotesmgr.core.smart.SmartNoteFilter
 import com.ddastoor.enotesmgr.core.smart.SmartNoteParser
 import com.ddastoor.enotesmgr.core.smart.WifiBlock
+import com.ddastoor.enotesmgr.core.totp.AuthenticatorEntry
 import com.ddastoor.enotesmgr.core.totp.QrMatrix
 import com.ddastoor.enotesmgr.data.local.LocalVaultRepository
 import com.ddastoor.enotesmgr.data.local.VaultSyncProgress
@@ -109,6 +117,7 @@ enum class ReplaceAccountSource {
 sealed interface PendingUnsavedAction {
     data object ExitEditMode : PendingUnsavedAction
     data class SelectNote(val entry: DriveFileEntry) : PendingUnsavedAction
+    data object ReturnToHomeDashboard : PendingUnsavedAction
     data object RefreshNote : PendingUnsavedAction
     data object OpenSettings : PendingUnsavedAction
     data object LockOrLogout : PendingUnsavedAction
@@ -311,6 +320,7 @@ data class OpenNoteState(
     val embeddedPdfs: List<EmbeddedPdfItem> = emptyList(),
     val pairedIdImages: List<PairedIdImage> = emptyList(),
     val rotatablePasswords: List<PasswordCandidateInfo> = emptyList(),
+    val checklistProgress: ChecklistProgress = ChecklistProgress(),
     val recoverableDraft: RecoverableDraftState? = null,
     val findOpen: Boolean = false,
     val findQuery: String = "",
@@ -495,6 +505,57 @@ data class AutofillSavePromptState(
     val matchingNoteName: String? = null,
 )
 
+// ---- Phase 6 Wave A Productivity UI State Models ----------------------------
+
+/**
+ * Volatile RAM-only dialog state for the live 2FA Authenticator Hub (#10).
+ * Immediately cleared when the dialog closes, a sensitive note re-locks, or the vault locks.
+ */
+data class AuthenticatorHubDialogState(
+    val isOpen: Boolean = false,
+    val isLoading: Boolean = false,
+    val entries: List<AuthenticatorEntry> = emptyList(),
+    val skippedSensitiveCount: Int = 0,
+    val error: String? = null,
+)
+
+/**
+ * Dialog state for Vault Storage Analyzer & One-Tap Media Compressor (#23).
+ */
+data class StorageAnalyzerDialogState(
+    val isOpen: Boolean = false,
+    val isLoading: Boolean = false,
+    val compressingNoteId: String? = null,
+    val report: VaultStorageReport? = null,
+    val lastCompressionSummary: String? = null,
+    val error: String? = null,
+)
+
+/**
+ * Non-secret metadata descriptor for a normal note selectable in the Emergency Family Binder (#22).
+ * Security invariant: NEVER stores plaintext note HTML in UI state.
+ */
+data class EmergencyBinderCandidate(
+    val noteId: String,
+    val noteName: String,
+    val tags: List<String> = emptyList(),
+    val approxBytes: Long = 0L,
+)
+
+/**
+ * Dialog state for Multi-Note Encrypted Emergency Family Binder builder (#22).
+ */
+data class EmergencyBinderDialogState(
+    val isOpen: Boolean = false,
+    val isLoading: Boolean = false,
+    val isBuilding: Boolean = false,
+    val candidates: List<EmergencyBinderCandidate> = emptyList(),
+    val availableTags: List<String> = emptyList(),
+    val skippedSensitiveCount: Int = 0,
+    val skippedBinaryCount: Int = 0,
+    val error: String? = null,
+)
+
 /**
  * Immutable UI state for the entire eNotesMgr application.
  * Security invariant: NEVER holds `file_password`, Master Passwords, note passwords,
@@ -534,6 +595,10 @@ data class VaultUiState(
     val outboxConflicts: List<OfflineConflictItem> = emptyList(),
     val recentNoteIds: List<String> = emptyList(),
     val activeTagFilter: String? = null,
+    val activeSmartFilter: SmartNoteFilter = SmartNoteFilter.ALL,
+    val smartFilterCategoriesByNoteId: Map<String, Set<SmartNoteFilter>> = emptyMap(),
+    val dashboardExpiringSoon: List<VaultExpiryItem>? = null,
+    val dashboardTotpCount: Int = 0,
     val searchFilterQuery: String = "",
     val sortMode: NoteSortMode = NoteSortMode.ALPHA_ASC,
     val bulkMode: BulkModeState = BulkModeState(),
@@ -578,6 +643,9 @@ data class VaultUiState(
     val pendingSharePrompt: IncomingSharePromptState? = null,
     val pendingAutofillSavePrompt: AutofillSavePromptState? = null,
     val pendingMainActionEvent: MainUiActionEvent? = null,
+    val authenticatorHubState: AuthenticatorHubDialogState = AuthenticatorHubDialogState(),
+    val storageAnalyzerState: StorageAnalyzerDialogState = StorageAnalyzerDialogState(),
+    val emergencyBinderState: EmergencyBinderDialogState = EmergencyBinderDialogState(),
 
     // Sync & hygiene telemetry
     val isSyncing: Boolean = false,
@@ -667,6 +735,59 @@ data class VaultUiState(
             .distinct()
             .sortedBy { it.lowercase() }
 
+    val homeDashboard: HomeDashboardModel
+        get() = HomeDashboardPolicy.buildDashboardModel(
+            entries = entries,
+            settings = settings,
+            recentNoteIds = recentNoteIds,
+            shoulderSurfing = shoulderSurfingMode,
+            precomputedExpiringSoon = dashboardExpiringSoon,
+            precomputedTotpCount = dashboardTotpCount,
+        )
+
+    val smartFilterCounts: Map<SmartNoteFilter, Int>
+        get() {
+            val counts = java.util.EnumMap<SmartNoteFilter, Int>(SmartNoteFilter::class.java)
+            for (f in SmartNoteFilter.entries) counts[f] = 0
+            val pins = pinnedIds
+            for (entry in entries) {
+                counts[SmartNoteFilter.ALL] = (counts[SmartNoteFilter.ALL] ?: 0) + 1
+                if (entry.id in pins) {
+                    counts[SmartNoteFilter.PINNED] = (counts[SmartNoteFilter.PINNED] ?: 0) + 1
+                }
+                if (NoteFilterPolicy.matchesMetadataOnly(entry, SmartNoteFilter.SENSITIVE, pins)) {
+                    counts[SmartNoteFilter.SENSITIVE] = (counts[SmartNoteFilter.SENSITIVE] ?: 0) + 1
+                }
+                val ramCats = smartFilterCategoriesByNoteId[entry.id].orEmpty()
+                if (
+                    NoteFilterPolicy.matchesMetadataOnly(entry, SmartNoteFilter.FILES, pins) ||
+                    SmartNoteFilter.FILES in ramCats
+                ) {
+                    counts[SmartNoteFilter.FILES] = (counts[SmartNoteFilter.FILES] ?: 0) + 1
+                }
+                if (SmartNoteFilter.LOGINS in ramCats) {
+                    counts[SmartNoteFilter.LOGINS] = (counts[SmartNoteFilter.LOGINS] ?: 0) + 1
+                }
+                if (SmartNoteFilter.TOTP in ramCats) {
+                    counts[SmartNoteFilter.TOTP] = (counts[SmartNoteFilter.TOTP] ?: 0) + 1
+                }
+            }
+            return counts
+        }
+
+    fun matchesSmartFilter(entry: DriveFileEntry, filter: SmartNoteFilter = activeSmartFilter): Boolean {
+        val pins = pinnedIds
+        return when (filter) {
+            SmartNoteFilter.ALL -> true
+            SmartNoteFilter.PINNED -> entry.id in pins
+            SmartNoteFilter.SENSITIVE -> NoteFilterPolicy.matchesMetadataOnly(entry, SmartNoteFilter.SENSITIVE, pins)
+            SmartNoteFilter.FILES -> NoteFilterPolicy.matchesMetadataOnly(entry, SmartNoteFilter.FILES, pins) ||
+                (smartFilterCategoriesByNoteId[entry.id]?.contains(SmartNoteFilter.FILES) == true)
+            SmartNoteFilter.LOGINS -> smartFilterCategoriesByNoteId[entry.id]?.contains(SmartNoteFilter.LOGINS) == true
+            SmartNoteFilter.TOTP -> smartFilterCategoriesByNoteId[entry.id]?.contains(SmartNoteFilter.TOTP) == true
+        }
+    }
+
     val sortedEntries: List<DriveFileEntry>
         get() = SmartNoteParser.sortVaultEntries(
             entries = entries,
@@ -678,8 +799,13 @@ data class VaultUiState(
 
     val filteredEntries: List<DriveFileEntry>
         get() {
+            val smartFiltered = if (activeSmartFilter == SmartNoteFilter.ALL) {
+                entries
+            } else {
+                entries.filter { matchesSmartFilter(it, activeSmartFilter) }
+            }
             val filtered = SmartNoteParser.filterVaultEntries(
-                entries = entries,
+                entries = smartFiltered,
                 noteTags = noteTagsMap,
                 requiredTag = activeTagFilter,
                 query = searchFilterQuery,

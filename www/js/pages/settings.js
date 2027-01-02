@@ -146,7 +146,12 @@ import {
 } from "../lib/reconnect.js";
 import { createAutoSyncController } from "../lib/autoSync.js";
 import { resolveNoteSortOrder, DEFAULT_NOTE_SORT_ORDER } from "../lib/noteTools.js";
-import { flushOfflineOutboxBeforeSync, createInteractiveLoginMapperController } from "./main.js";
+import {
+    flushOfflineOutboxBeforeSync,
+    createInteractiveLoginMapperController,
+    openStorageAnalyzerModal,
+    openEmergencyBinderModal,
+} from "./main.js";
 import { openRecoverySheetModal, openVaultSwitcherModal } from "./menu.js";
 
 const MIN_TIMEOUT = 60;
@@ -514,6 +519,7 @@ export function render(container) {
                         <button id="btn-backup-export" type="button" class="btn btn-tonal">Download Full Encrypted Backup</button>
                         <button id="btn-backup-restore" type="button" class="btn btn-tonal">Restore Encrypted Backup</button>
                         <button id="btn-csv-import" type="button" class="btn btn-tonal">Import Passwords from CSV</button>
+                        <button id="btn-settings-emergency-binder" type="button" class="btn btn-tonal">Emergency Family Binder (.html)</button>
                     </div>
                     <input id="backup-restore-input" type="file" accept=".json,.enotesmgr-backup.json" hidden />
                     <input id="csv-import-input" type="file" accept=".csv,text/csv" hidden />
@@ -546,6 +552,7 @@ export function render(container) {
                         <button id="btn-audit-hibp" type="button" class="btn btn-tonal">Check Breaches (HIBP)</button>
                         <button id="btn-audit-duplicates" type="button" class="btn btn-secondary">Find Duplicate Notes</button>
                         <button id="btn-batch-convert-logins" type="button" class="btn btn-secondary">Scan &amp; Convert Login Notes</button>
+                        <button id="btn-settings-storage-analyzer" type="button" class="btn btn-tonal">Vault Storage &amp; Media Compressor</button>
                     </div>
                     <div id="audit-results" class="audit-results" hidden></div>
                     <div id="set-dup-audit-results" class="dup-audit-results" hidden></div>
@@ -630,6 +637,7 @@ export function render(container) {
         backupRestoreInput: container.querySelector("#backup-restore-input"),
         csvImportBtn: container.querySelector("#btn-csv-import"),
         csvImportInput: container.querySelector("#csv-import-input"),
+        emergencyBinderBtn: container.querySelector("#btn-settings-emergency-binder"),
         extBridgeStatus: container.querySelector("#set-ext-bridge-status"),
         extBridgeEnabledCheckbox: container.querySelector("#set-ext-bridge-enabled"),
         hygieneRecovery: container.querySelector("#hygiene-recovery"),
@@ -640,6 +648,7 @@ export function render(container) {
         auditHibpBtn: container.querySelector("#btn-audit-hibp"),
         auditDuplicatesBtn: container.querySelector("#btn-audit-duplicates"),
         batchConvertLoginsBtn: container.querySelector("#btn-batch-convert-logins"),
+        storageAnalyzerBtn: container.querySelector("#btn-settings-storage-analyzer"),
         auditResults: container.querySelector("#audit-results"),
         dupAuditResults: container.querySelector("#set-dup-audit-results"),
         batchConvertStatus: container.querySelector("#set-batch-convert-status"),
@@ -1663,6 +1672,12 @@ export function render(container) {
         refs.batchConvertLoginsBtn.addEventListener("click", () =>
             onRunBatchLoginConvert(refs, { selectiveState, renderSelectivePicker, renderScratchpadSelect })
         );
+    }
+    if (refs.storageAnalyzerBtn) {
+        refs.storageAnalyzerBtn.addEventListener("click", () => openStorageAnalyzerModal());
+    }
+    if (refs.emergencyBinderBtn) {
+        refs.emergencyBinderBtn.addEventListener("click", () => openEmergencyBinderModal());
     }
 
     bridgeDetectedHandler = () => {

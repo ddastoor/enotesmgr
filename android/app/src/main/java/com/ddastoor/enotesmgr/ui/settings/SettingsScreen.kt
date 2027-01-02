@@ -129,12 +129,14 @@ import com.ddastoor.enotesmgr.ui.tools.AccountSwitcherDialog
 import com.ddastoor.enotesmgr.ui.tools.BatchLoginConverterDialog
 import com.ddastoor.enotesmgr.ui.tools.CsvImportDialog
 import com.ddastoor.enotesmgr.ui.tools.DuressPasswordDialog
+import com.ddastoor.enotesmgr.ui.tools.EmergencyBinderDialog
 import com.ddastoor.enotesmgr.ui.tools.EncryptedBackupRestoreDialog
 import com.ddastoor.enotesmgr.ui.tools.EscapeHatchDialog
 import com.ddastoor.enotesmgr.ui.tools.InteractiveLoginConverterDialog
 import com.ddastoor.enotesmgr.ui.tools.OverrideKeyManagementDialog
 import com.ddastoor.enotesmgr.ui.tools.PrintEmergencySheetDialog
 import com.ddastoor.enotesmgr.ui.tools.SelectiveOfflinePickerDialog
+import com.ddastoor.enotesmgr.ui.tools.StorageAnalyzerDialog
 import com.ddastoor.enotesmgr.ui.tools.TrustedDevicesAdminCard
 import com.ddastoor.enotesmgr.viewmodel.ConnectionPillKind
 import com.ddastoor.enotesmgr.viewmodel.TotpEnrollmentState
@@ -878,6 +880,22 @@ fun SettingsScreen(
                 ) {
                     Text("Batch Convert Free-Text Logins")
                 }
+                OutlinedButton(
+                    onClick = { viewModel.openStorageAnalyzer() },
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Vault Storage & Media Compressor")
+                }
+                OutlinedButton(
+                    onClick = { viewModel.openEmergencyBinder() },
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("Emergency Family Binder (.html)")
+                }
             }
 
             // ---- 5c. Multi-Vault Accounts & Strict PC-Only Admin Console ----
@@ -1412,6 +1430,39 @@ private fun SettingsScreenModals(
             onSelectAll = { all -> viewModel.selectAllCsvRecords(all) },
             onExecuteImport = { viewModel.executeCsvImport() },
             onDismiss = { viewModel.closeCsvImportDialog() },
+        )
+    }
+
+    if (uiState.storageAnalyzerState.isOpen) {
+        StorageAnalyzerDialog(
+            state = uiState.storageAnalyzerState,
+            isOffline = uiState.isOffline,
+            onCompressNote = { noteId -> viewModel.compressEmbeddedImagesInNote(noteId) },
+            onOpenNote = { noteId ->
+                uiState.entries.firstOrNull { it.id == noteId }?.let { entry ->
+                    viewModel.closeStorageAnalyzer()
+                    viewModel.navigateBackToMain()
+                    viewModel.selectNote(entry)
+                }
+            },
+            onDismiss = { viewModel.closeStorageAnalyzer() },
+        )
+    }
+
+    if (uiState.emergencyBinderState.isOpen) {
+        EmergencyBinderDialog(
+            state = uiState.emergencyBinderState,
+            onCopyPassphrase = { pass ->
+                viewModel.copySecret(text = pass, label = "Emergency Binder passphrase", seconds = 30)
+            },
+            onCreateAndShare = { title, ids, pass ->
+                viewModel.createAndShareEmergencyBinder(
+                    title = title,
+                    selectedIds = ids,
+                    passphrase = pass,
+                )
+            },
+            onDismiss = { viewModel.closeEmergencyBinder() },
         )
     }
 
